@@ -120,5 +120,5 @@ export const PHRASEBOOK: Record<Other, { slug: string; title: string }> = {
   python: { slug: 'python', title: 'Python' }, typescript: { slug: 'typescript', title: 'TypeScript' },
   ruby: { slug: 'ruby', title: 'Ruby' }, php: { slug: 'php', title: 'PHP' },
   java: { slug: 'java', title: 'Java' }, kotlin: { slug: 'kotlin', title: 'Kotlin' }, csharp: { slug: 'csharp', title: 'C#' },
-  c: { slug: 'c-cpp', title: 'C and C++' }, cpp: { slug: 'c-cpp', title: 'C and C++' },
+  c: { slug: 'c', title: 'C' }, cpp: { slug: 'cpp', title: 'C++' },
 }

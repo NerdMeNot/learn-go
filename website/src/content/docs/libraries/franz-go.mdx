@@ -1,0 +1,131 @@
+---
+title: "Produce and consume Kafka messages in Go with franz-go"
+description: "A pure Go Kafka client: produce and consume with franz-go's kgo package, what it does with a missing topic, how big it is, and how other Go clients compare."
+sidebar:
+  label: "franz-go"
+lib:
+  name: "franz-go"
+  job: "messaging-rpc"
+  facts:
+    what: 'franz-go is "an all-encompassing Apache Kafka client fully written in Go".'
+    source: "From its README. It aims to provide every Kafka feature from Apache Kafka v0.8.0 onward."
+    repo: "https://github.com/twmb/franz-go"
+    version: "v1.22.3"
+    released: "9 Nov 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You send an invoice event to a topic called `invoices`. Nobody ever created that topic, and nobody told you. What does your Kafka client do? It could hang, or crash, or quietly make the topic for you and hide your typo for a year. franz-go does none of those. It tries a few times, then hands you an error with the name of the problem in it.
+
+</div>
+
+[franz-go](https://github.com/twmb/franz-go) is a Kafka client. Kafka keeps messages in a log, split into partitions, and your program either appends to it (producing) or reads along it (consuming). This library does both from one `kgo.Client`, in plain Go, with no C library underneath.
+
+## Why it makes sense
+
+Kafka is a big enough commitment that you shouldn't take it on for a small job. If you need one service to tell another that something happened, [NATS or plain HTTP](/libraries/messaging-rpc/) may be all you need. Reach for Kafka when you want the log: messages kept for a set time, several readers each keeping their own place, and messages with the same key staying in order.
+
+If you've decided on Kafka, franz-go suits you when you want the whole protocol. Its README lists transactions, idempotent producers, group consumers with several balancing strategies, every SASL login mechanism, and a high-level admin package, [`kadm`](https://pkg.go.dev/github.com/twmb/franz-go/pkg/kadm). It says it covers "Kafka >= 0.8.0 through v4.4+" ([README at v1.22.3](https://github.com/twmb/franz-go/blob/v1.22.3/README.md)). It also takes a `context` on its calls, so you cancel a produce the way you cancel anything else in Go.
+
+It might not suit you if you only want the smallest reader and writer, with the fewest options to learn. [kafka-go](/libraries/kafka-go/) has that shape, and the comparison page lays the two side by side.
+
+## Is anyone still looking after it?
+
+Yes. We ran v1.22.3, released 9 November 2026. There's a v1.22.4 from 2 December, and someone pushed to the repository on 17 December. The licence is BSD-3-Clause, the repository isn't archived, and deps.dev lists no advisories for either version. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+This program produces three orders and reads them back. There's no Kafka broker on the machine that ran it, so it talks to **kfake**, a fake cluster from the franz-go repository. It speaks the real Kafka protocol and keeps everything in memory. That tells you the client's API works. It tells you nothing about a real broker's replication or speed, and we didn't run against one.
+
+Here's the fake cluster, then the program:
+
+<Files guide="libraries-messaging-rpc" dir="kfake" files={['main.go']} title="kfake (the fake cluster)" />
+<Files guide="libraries-messaging-rpc" dir="franz" files={['main.go', 'go.mod']} />
+
+`kgo.NewClient` takes options: where the brokers are, and which topic to consume. `ProduceSync` sends a record and waits. `PollFetches` hands back whatever has arrived, and `EachRecord` walks it. Start the fake, then the program:
+
+<Session guide="libraries-messaging-rpc" run="franz" only={[0, 1]} />
+
+Each produced record came back with its partition and offset filled in. All three have the same key, so they landed on the same partition, and they were consumed in the order they were sent. The last line is the surprise from the top of this page, and we'll get to it below.
+
+## What's unusual about it
+
+**One client does everything.** The README says so: "One client can both produce and consume!" You don't build a producer and a consumer and wire them together. Give it `ConsumeTopics` and it consumes, call `Produce` and it produces.
+
+**The defaults are the careful ones.** The docs for [`RequiredAcks`](https://github.com/twmb/franz-go/blob/v1.22.3/pkg/kgo/config.go#L1209-L1212) say the default is to wait for all in-sync replicas, and [`DisableIdempotentWrite`](https://github.com/twmb/franz-go/blob/v1.22.3/pkg/kgo/config.go#L1214-L1229) is an option precisely because idempotent writes are on until you turn them off. You opt out of safety, not into it. We couldn't see what these do on a real cluster, but you can read them in the source.
+
+**A synchronous produce doesn't sit out a timer.** If you set a linger (a wait to collect more records into a batch), the docs for [`ProduceSync`](https://github.com/twmb/franz-go/blob/v1.22.3/pkg/kgo/producer.go#L373-L383) say it stops lingering once your records are queued. We didn't time this, so take it as the documented behaviour. kafka-go's writer is the one in this comparison where a one-message synchronous write waited out a batch timer, and [its section](/libraries/kafka-go/) has the run.
+
+## Where it bites
+
+We found one thing worth a run, and it's the example's last line. Most of what else matters about a Kafka client (rebalances, commits, retention) needs a real broker, which we didn't have. The fake cluster can't prove any of it, so we'd rather say so than guess.
+
+<details>
+<summary>A topic that doesn't exist is an error, not a surprise topic</summary>
+
+The program's last step produces to `invoices`, which kfake doesn't have, with a two-second context. Look at the final line of the run above:
+
+```text
+produce to a missing topic: UNKNOWN_TOPIC_OR_PARTITION: This server does not host this topic-partition.
+```
+
+That's good behaviour, and also a trap if you expected the topic to appear. franz-go doesn't create topics on its own. [`AllowAutoTopicCreation`](https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#AllowAutoTopicCreation) "enables topics to be auto created if they do not exist when fetching their metadata", and it's off unless you ask. The produce side also gives up on its own: [`UnknownTopicRetries`](https://github.com/twmb/franz-go/blob/v1.22.3/pkg/kgo/config.go#L1429-L1442) defaults to 4, and its docs say that continuing to produce to a topic that doesn't exist is pointless.
+
+So a typo in a topic name shows up as a loud error within a few retries, which is what you want. The cost is that you have to create topics on purpose, with the partition count you want. We tested this only against kfake, not a real cluster.
+
+</details>
+
+## What else is out there
+
+These are all on the [comparison page](/libraries/messaging-rpc/), run against the same fake cluster where they apply.
+
+**[kafka-go](/libraries/kafka-go/)** is a pure Go Kafka client with a simple `Reader` and `Writer` API. It's still v0, and its README names the Kafka versions it was tested with, so check that against your cluster.
+
+**[confluent-kafka-go](/libraries/confluent-kafka-go/)** is Confluent's client, built on their C library, librdkafka. It needs cgo, which means a C compiler for every target you build for.
+
+**[NATS](/libraries/nats/)** isn't Kafka, but it's the usual answer when what you need is lightweight pub/sub and request/reply, and a server small enough to embed.
+
+**[Connect](/libraries/connect/)** and **[gRPC-Go](/libraries/grpc-go/)** are for when you want one service to call another with a schema, not to share a log. Connect is RPC on plain `net/http` that speaks gRPC, gRPC-Web and its own protocol, so browsers can call it. gRPC-Go is the standard gRPC implementation, with the widest ecosystem.
+
+## How big it is
+
+Each client on the comparison page ends with the same four counts. Here are franz-go's:
+
+<Session guide="libraries-messaging-rpc" run="franz" only={[2, 3, 4, 5, 6]} title="franz-go" />
+
+Five modules go into the program: your own, franz-go, its `kmsg` package for the wire protocol, and two compression libraries (`klauspost/compress` and `pierrec/lz4`). The built program is 11,848,656 bytes. [The others' counts](/libraries/messaging-rpc/#dependencies-side-by-side) are in the table on the comparison page.
+
+## If an AI writes your franz-go code
+
+An assistant will write `kgo` code quickly, and an invented topic name won't make it crash. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- franz-go does not create topics unless kgo.AllowAutoTopicCreation is set. Create topics before producing, with the partition count you want.
+- Produce with a context that has a deadline, and read the error from ProduceSync(...).FirstErr(). UNKNOWN_TOPIC_OR_PARTITION means the topic is missing.
+- Say plainly when franz-go code was only run against kfake. It proves the client's calls work, not a real cluster's behaviour.
+```
+
+## The health check, in full
+
+franz-go, with the other clients and RPC libraries on the comparison page. This is the one run recorded for that page, so its date is the day that page was last built:
+
+<Session guide="libraries-messaging-rpc" run="health" />
+
+## Related on this site
+
+- [Go RPC and messaging compared](/libraries/messaging-rpc/), for every library above, run side by side
+- [Context and cancellation](/learn/context/), for the `ctx` every `kgo` call takes
+- [Errors](/learn/errors/), for reading the error `ProduceSync` returns
+- [Channels](/learn/channels/), for the shape of a consume loop
+
+<Aside type="note" title="How this page was checked">
+The programs and outputs on this page are the runs recorded for the comparison page, on 19 December 2026 with Go 1.27.5 and franz-go v1.22.3 on Linux (arm64). Nothing was re-run for this page. No Kafka broker was used: everything ran against kfake. The health dates (version, release, advisories, last push) were re-checked on 18 December 2026 from the Go module proxy, deps.dev and GitHub. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

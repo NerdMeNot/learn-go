@@ -1,0 +1,162 @@
+---
+title: "Load and save CSV files as Go structs with csvutil"
+description: "How to read a CSV file into Go structs and write it back with csvutil, what a spreadsheet's header can quietly break, three places it bites with real runs."
+sidebar:
+  label: "csvutil"
+lib:
+  name: "csvutil"
+  job: "work-with-excel-and-csv"
+  facts:
+    what: 'csvutil provides "fast, idiomatic, and dependency free mapping between CSV and Go (golang) values".'
+    source: "From its README. It needs Go 1.18 or later, and its go.mod has no requirements."
+    repo: "https://github.com/jszwec/csvutil"
+    version: "v1.10.2"
+    released: "21 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody saves a spreadsheet as CSV. The first column is called `name`, and your struct field is tagged `csv:"name"`. You load the file, and every single `Name` is empty. No error, no warning, nothing in the logs. The file is fine and the code is fine. There's an invisible character at the very start of the file, and it's now part of the column's name.
+
+</div>
+
+[csvutil](https://github.com/jszwec/csvutil) turns CSV rows into structs and structs into CSV rows. You write a struct, put the column names in tags, and call `Unmarshal` or `Marshal`. It feels a lot like `encoding/json`.
+
+## Why it makes sense
+
+Go's own [`encoding/csv`](https://pkg.go.dev/encoding/csv) gives you each row as a `[]string`. That's all it does, and it does it well. The trouble starts on the next line, when you write `strconv.Atoi(row[3])` and `time.Parse(layout, row[2])` and check three errors per row, for twelve columns, and then somebody reorders the columns in the spreadsheet.
+
+csvutil does that part. It finds columns by their header name, so reordering doesn't matter, and it converts numbers, bools, floats and anything with an `UnmarshalText` method (that includes `time.Time`).
+
+You may not need it. If your file has three columns that never change, a loop over `[]string` is shorter than a struct. And if the other side will only accept a real Excel file, with tabs and formulas, you want [excelize](/libraries/excelize/).
+
+## Is anyone still looking after it?
+
+Yes, quietly. We used v1.10.2, released on 21 November 2026. The repository isn't archived, the licence is MIT, and the deps.dev check found no known advisories. The last push was on 12 December (a pull-request template tweak, [per the commit list](https://github.com/jszwec/csvutil/commits/master)); before that, the last change to the code was the release on 21 November. GitHub showed one open issue or pull request. That's as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A spreadsheet export with five columns, of which we only care about four. We read it, change one row and write it back. Whole program:
+
+<Files guide="libraries-csvutil" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Guess first: what happens to the `notes` column? And what about Grace's empty `seats` cell?
+
+<Session guide="libraries-csvutil" run="run" />
+
+The `notes` column isn't in the struct, so it's skipped, and it doesn't come back when we write the file out. Grace's blank `seats` is fine because of `omitempty` in the tag; it gave her 0. And the date came out the way `time.Time` likes it, as RFC 3339, which isn't the way a spreadsheet likes it. We'll get to that.
+
+## What's unusual about it
+
+**It isn't a CSV parser.** The [README says so](https://github.com/jszwec/csvutil#csvutil-): it works on anything that implements its `Reader` and `Writer` interfaces, and the standard library's `csv.Reader` and `csv.Writer` happen to. `Unmarshal` and `Marshal` use them with their defaults. For anything else you build the `csv.Reader` yourself, set what you need on it and hand it over. All the awkward questions about quoting, line endings and delimiters are still `encoding/csv`'s to answer.
+
+**Extra columns can be kept.** After each `Decode`, [`Unused`](https://pkg.go.dev/github.com/jszwec/csvutil@v1.10.2#Decoder.Unused) tells you which columns didn't land in the struct, so you can stash them in a map instead of dropping them.
+
+**Custom formats are one function.** [`Register`](https://pkg.go.dev/github.com/jszwec/csvutil@v1.10.2#Decoder.Register) takes a function for any type, which is how you teach it a different date format.
+
+Here's all three at once. A file the way a European spreadsheet might save it, with semicolons and day-first dates:
+
+<Files guide="libraries-csvutil" dir="ws" files={['custom/main.go']} />
+
+<Session guide="libraries-csvutil" run="custom" />
+
+The `room` and `floor` columns went into `Extra`. Note that `04/03/2026` is 4 March here because we said so with the layout `02/01/2006`; csvutil didn't guess.
+
+## Where it bites
+
+I looked for gotchas in the README, the docs and the source, and then tried to break it with the files a spreadsheet really produces. These three are real.
+
+<details>
+<summary>A header that doesn't match is skipped, without an error</summary>
+
+Two files with the same data. One starts with a byte order mark, which is the invisible character some programs put at the very start of a UTF-8 file ([Wikipedia explains it](https://en.wikipedia.org/wiki/Byte_order_mark)). In the other the header says `Name` instead of `name`. Then we ask csvutil to complain:
+
+<Session guide="libraries-csvutil" run="silent" />
+
+Both loads said `error: <nil>` and both lost the name. Header names are matched exactly, and a struct field with no matching column is just [skipped](https://github.com/jszwec/csvutil/blob/v1.10.2/decoder.go#L532-L537). `encoding/csv` doesn't remove the byte order mark, so the first header is really `"\ufeffname"`, as the third line shows. If you only look at the printed text, you will never see it.
+
+(We couldn't run Excel here, so we can't tell you which of its save options write that character. Some guides say "CSV UTF-8" does, but we haven't verified that. Check with your own files.)
+
+The fix is one line. Set `DisallowMissingColumns` on a `Decoder` and the same file fails loudly with `missing columns: "name"`. It's off by default, and I'd turn it on any time the file comes from a person.
+
+<Files guide="libraries-csvutil" dir="ws" files={['silent/main.go']} />
+
+</details>
+
+<details>
+<summary>One bad cell and Unmarshal gives you nothing</summary>
+
+Five customers. Grace has no seats, which is a blank cell, and Zed's seats are "four". An empty cell is not a number, to csvutil:
+
+<Session guide="libraries-csvutil" run="onebad" />
+
+The error is a good one: it has the column, the line and the offending text. But `Unmarshal` returns as soon as it [hits the first one](https://github.com/jszwec/csvutil/blob/v1.10.2/csvutil.go#L73-L77) and only [sets your slice at the very end](https://github.com/jszwec/csvutil/blob/v1.10.2/csvutil.go#L80), so you get an empty slice and one complaint, about Grace. You find out about Zed after you've fixed Grace and run it again.
+
+A `Decoder` in a loop does better. After a `*csvutil.DecodeError` it carries on with the next row, so you can collect the bad lines, keep the three good customers and print a report. (And `omitempty` on the tag is what makes blanks legal, as in the quick example.)
+
+<Files guide="libraries-csvutil" dir="ws" files={['onebad/main.go']} />
+
+</details>
+
+<details>
+<summary>A zero time is written out even with omitempty</summary>
+
+Ada joined on a known day. Grace's date is unknown, so it's the zero `time.Time`. Look at what we get with `omitempty`, and then with a pointer:
+
+<Session guide="libraries-csvutil" run="zerotime" />
+
+`omitempty` handled the numbers and strings in the earlier examples, but not this. A `time.Time` goes through its `MarshalText` method, and [that path ignores the option](https://github.com/jszwec/csvutil/blob/v1.10.2/encode.go#L129). So Grace's row says she joined on 1 January in the year 1. The [docs for `Encode`](https://pkg.go.dev/github.com/jszwec/csvutil@v1.10.2#Encoder.Encode) say nil values are written as empty strings, and that's the fix: make the field a `*time.Time`. Reading it back, an empty cell becomes `nil` as well, [per the docs on `Decode`](https://pkg.go.dev/github.com/jszwec/csvutil@v1.10.2#Decoder.Decode).
+
+<Files guide="libraries-csvutil" dir="ws" files={['zerotime/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[encoding/csv](https://pkg.go.dev/encoding/csv)** on its own, if the file is small, fixed and you'd write the loop in five minutes. It's also what csvutil sits on, so you're never far from it.
+
+**[gocsv](/libraries/gocsv/)** does the same job: CSV rows to structs and back, with tags. It has no version tags, so `go get` gives you a pseudo-version like `v0.0.0-20261212214654-b282c2f0144e`, which pins one exact commit. The repository was pushed to on 12 December 2026, the same day as csvutil. We didn't compare the two libraries' behaviour in our own runs, so try your own file in both.
+
+**[parquet-go](/libraries/parquet-go/)** is for when the spreadsheet has ten million rows. Parquet is a columnar binary format, and its README describes the library as a "high-performance Go library to manipulate parquet files". It isn't a CSV tool, but it's where you look when a CSV has become a data dump.
+
+**[Apache Arrow for Go](/libraries/arrow/)** is the official implementation of Arrow, an in-memory columnar format, and it also reads and writes Parquet. It fits when other Arrow tools are on the other end of your data, and it's more than a customer list needs.
+
+**[excelize](/libraries/excelize/)** is the one for real `.xlsx` files, with their tabs, styles and formulas.
+
+## If an AI writes your csvutil code
+
+An assistant will happily write the version that works on the test file with five tidy rows. Tell it what you found here:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Read CSV that people produced with a csvutil.Decoder, not csvutil.Unmarshal, and set DisallowMissingColumns = true. Unmatched headers (case, a leading byte order mark) are skipped silently otherwise.
+- Decode in a loop and collect *csvutil.DecodeError values per row. Unmarshal returns an empty slice on the first bad cell.
+- Use *time.Time for optional dates. A zero time.Time is written as 0001-01-01T00:00:00Z even with omitempty.
+- Give time fields a custom layout with Decoder.Register / Encoder.Register. The default is RFC 3339, which is not what spreadsheets write.
+```
+
+## The health check, in full
+
+csvutil, with the three libraries named above for comparison:
+
+<Session guide="libraries-csvutil" run="health" />
+
+GitHub's rate limit was used up when this ran, so the last two columns say "unknown". We read the same facts from the GitHub API on 18 December instead: none of the four repositories is archived, and they were last pushed to on 12 December (csvutil and gocsv), 16 December (parquet-go) and 17 December (arrow-go).
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for readers, writers and files from the start
+- [Structs and embedding](/learn/structs-embedding/), for the struct and tag side of this
+- [Errors](/learn/errors/), for `errors.As` and the `DecodeError` loop above
+- [Excelize](/libraries/excelize/), for the `.xlsx` side of "Excel and CSV"
+- [time](/learn/time/), for layouts like `02/01/2006`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and csvutil v1.10.2 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. We didn't open any file in Excel, and we didn't measure speed: the README's claims about performance are the author's, from their own benchmark, and we didn't repeat them. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

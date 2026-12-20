@@ -1,0 +1,229 @@
+# The go command in depth: build, run, install, list, env, the build and test caches,
+# version stamping, -trimpath, cross-compiling, build tags, cgo, toolchains, workspaces,
+# go fix and go mod edit. Only the standard library: nothing here downloads a module,
+# except the toolchain session, which downloads Go 1.27.5 itself for the older go1.21.13.
+#
+# hello/          one module, two packages: main (version stamping, build tags, a file
+#                 named *_windows.go) and greet, whose test reads a file and a variable.
+# snippet-badtag/ edition_pro.go with "// go:build" (a space): not a constraint at all.
+# cgo/            a program that calls C through cgo.
+# snippet-broken/ greet.go that does not compile, for go build -json.
+# snippet-net/    a program that imports net, built with and without cgo.
+# newer/          a go.mod that asks for go 1.28.0, newer than any release on the day.
+# ws/             two modules side by side for go work.
+# modern/         code in the style Go 1.17 needed, for go fix.
+#
+# The runner image has no git, and Debian's git cannot be baked in without changing the
+# image, so the `vcs` session installs Debian's git 2.47.3 first (hidden behind
+# `show: "$ git --version"`) and commits with a fixed name and date, so the commit hash is
+# the same on every run. The page says so.
+name: hello
+sessions:
+  build:
+    dir: hello
+    steps:
+      - cmd: go run .
+      - cmd: go run . version
+      - cmd: go build -o bin/hello . && ./bin/hello
+      - cmd: go build ./...
+      - cmd: go install .
+      - cmd: go env GOBIN GOPATH
+      - cmd: ls "$(go env GOPATH)/bin"
+      - cmd: hello
+  buildjson:
+    dir: hello
+    overlay:
+      greet/greet.go: snippet-broken/greet.go
+    steps:
+      - cmd: go build ./...
+        expect: fail
+      - cmd: go build -json ./...
+        expect: fail
+  list:
+    dir: hello
+    steps:
+      - cmd: go list ./...
+      - cmd: "go list -f '{{.ImportPath}}: {{join .GoFiles \" \"}}' ./..."
+      - cmd: "go list -f '{{.Name}} {{.Dir}} ignored={{.IgnoredGoFiles}}' ."
+      - cmd: go list -json=ImportPath,Name,Imports,TestGoFiles ./greet
+      - cmd: go list -deps . | wc -l
+      - cmd: "go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ."
+      - cmd: go list -m -json
+  env:
+    dir: hello
+    steps:
+      - cmd: go env GOOS GOARCH GOROOT GOCACHE GOMODCACHE GOENV
+      - cmd: go env -changed
+      - cmd: go env -w GOFLAGS=-tags=pro
+      - cmd: cat "$(go env GOENV)"
+      - cmd: go run .
+      - cmd: go run -tags= .
+      - cmd: go env -u GOFLAGS
+      - cmd: go run .
+      - cmd: cat "$(go env GOROOT)/go.env"
+  # Go does not cache a test result when a file the test read is under two seconds old
+  # (cmd/go/internal/test: modTimeCutoff). The runner has just written every file, so the
+  # first step waits three seconds, as files on a reader's disk are already old.
+  cache:
+    dir: hello
+    steps:
+      - cmd: sleep 3 && go clean -testcache
+        show: "$ go clean -testcache"
+      - cmd: go test ./greet
+      - cmd: go test ./greet
+      - cmd: go test ./...
+      - cmd: GREET_NAME=ada go test ./greet
+      - cmd: GREET_NAME=ada go test ./greet
+      - cmd: go test -count=1 ./greet
+      - cmd: go test -v ./greet
+      - cmd: go test -v ./greet
+      - cmd: touch greet/testdata/prefix.txt && GODEBUG=gocachetest=1 go test ./greet 2>&1 | grep -e 'too new' -e '^ok'
+      - cmd: sleep 3 && go test ./greet && go test ./greet
+  buildcache:
+    dir: hello
+    steps:
+      - cmd: go env GOCACHE
+      - cmd: go clean -cache
+      - cmd: go build -v ./... 2>&1 | wc -l
+      - cmd: go build -v ./... 2>&1 | wc -l
+      - cmd: echo '// a comment' >> greet/greet.go && go build -v ./...
+  stamp:
+    dir: hello
+    steps:
+      - cmd: go build -ldflags "-X main.version=1.4.0" -o hello . && ./hello version
+      - cmd: go version -m ./hello
+      - cmd: go build -ldflags "-X main.Version=1.4.0" -o hello . && ./hello version
+  nogit:
+    dir: hello
+    steps:
+      - cmd: mkdir .git && go build -o hello . && ./hello version
+      - cmd: go build -buildvcs=true -o hello .
+        expect: fail
+  vcs:
+    dir: hello
+    steps:
+      - cmd: "(apt-get update -qq && apt-get install -y -qq --no-install-recommends -o Dir::Cache::Archives=/dev/shm/ git=1:2.47.3-0+deb13u1) >/dev/null 2>&1; git --version"
+        show: "$ git --version"
+      - cmd: "export GIT_AUTHOR_NAME=You GIT_AUTHOR_EMAIL=you@example.com GIT_AUTHOR_DATE=2026-11-28T10:00:00Z GIT_COMMITTER_NAME=You GIT_COMMITTER_EMAIL=you@example.com GIT_COMMITTER_DATE=2026-11-28T10:00:00Z; git init -q -b main && git add . && git commit -q -m 'First version' && git tag v1.4.0 && git log --oneline --decorate"
+        show: "$ git init -q && git add . && git commit -q -m 'First version' && git tag v1.4.0 && git log --oneline --decorate"
+      - cmd: go build -o hello . && ./hello version
+      - cmd: go build -o hello . && ./hello version
+      - cmd: git status --short
+      - cmd: go version -m ./hello
+      - cmd: "export GIT_AUTHOR_NAME=You GIT_AUTHOR_EMAIL=you@example.com GIT_AUTHOR_DATE=2026-11-28T11:00:00Z GIT_COMMITTER_NAME=You GIT_COMMITTER_EMAIL=you@example.com GIT_COMMITTER_DATE=2026-11-28T11:00:00Z; echo /hello > .gitignore && git add .gitignore && git commit -q -m 'Ignore the binary'"
+        show: "$ echo /hello > .gitignore && git add .gitignore && git commit -q -m 'Ignore the binary'"
+      - cmd: go build -o hello . && ./hello version
+      - cmd: go build -ldflags "-X main.version=$(git describe --tags)" -o hello . && ./hello version
+      - cmd: go build -buildvcs=false -o hello . && ./hello version
+      - cmd: chown -R nobody . && go build -o hello .
+        expect: fail
+  trimpath:
+    dir: hello
+    steps:
+      - cmd: go build -o hello . && ./hello crash
+        expect: fail
+      - cmd: go build -trimpath -o hello . && ./hello crash
+        expect: fail
+      - cmd: cp -r . /tmp/elsewhere && go build -o /tmp/a . && (cd /tmp/elsewhere && go build -o /tmp/b .) && sha256sum /tmp/a /tmp/b
+      - cmd: go build -trimpath -o /tmp/a . && (cd /tmp/elsewhere && go build -trimpath -o /tmp/b .) && sha256sum /tmp/a /tmp/b
+  cross:
+    dir: hello
+    steps:
+      - cmd: go tool dist list | wc -l
+      - cmd: go tool dist list | grep -E '^(linux|darwin|windows|freebsd)/' | tr '\n' ' '
+      - cmd: "for t in linux/amd64 linux/arm64 darwin/arm64 windows/amd64 freebsd/amd64; do GOOS=${t%/*} GOARCH=${t#*/} go build -o dist/hello-${t%/*}-${t#*/} . || exit 1; done; ls dist"
+      - cmd: go version -m dist/hello-windows-amd64 | grep -E 'GOOS|GOARCH|GOAMD64'
+      - cmd: "go list -f '{{.GoFiles}}' ."
+      - cmd: "GOOS=windows go list -f '{{.GoFiles}}' ."
+      - cmd: GOOS=windows GOARCH=amd64 go build && ls
+      - cmd: GOOS=js GOARCH=wasm go build -o hello.wasm . && ls *.wasm
+  tags:
+    dir: hello
+    steps:
+      - cmd: go run .
+      - cmd: go run -tags pro .
+      - cmd: "go list -f '{{.GoFiles}} ignored={{.IgnoredGoFiles}}' ."
+      - cmd: "go list -tags pro -f '{{.GoFiles}} ignored={{.IgnoredGoFiles}}' ."
+  badtag:
+    dir: hello
+    overlay:
+      edition_pro.go: snippet-badtag/edition_pro.go
+    steps:
+      - cmd: go build .
+        expect: fail
+      - cmd: go vet .
+        expect: fail
+  cgo:
+    dir: cgo
+    steps:
+      - cmd: go build .
+        expect: fail
+        show: "$ CGO_ENABLED=0 go build ."
+      - cmd: CGO_ENABLED=1 go build -o twice . && ./twice
+      - cmd: ldd ./twice
+      - cmd: env -u CGO_ENABLED go env CGO_ENABLED
+        show: "$ go env CGO_ENABLED"
+      - cmd: env -u CGO_ENABLED GOOS=windows go env CGO_ENABLED
+        show: "$ GOOS=windows go env CGO_ENABLED"
+  cgonet:
+    dir: cgo
+    overlay:
+      main.go: snippet-net/main.go
+    steps:
+      - cmd: CGO_ENABLED=1 go build -o lookup . && ldd ./lookup
+      - cmd: CGO_ENABLED=0 go build -o lookup . && ldd ./lookup
+        expect: fail
+  toolchain:
+    dir: newer
+    steps:
+      - cmd: go version
+      - cmd: go env GOTOOLCHAIN
+      - cmd: go build .
+        expect: fail
+      # Fails while no Go 1.28.0 exists; once it is released this downloads it instead.
+      - cmd: GOTOOLCHAIN=auto go build .
+        expect: any
+        varies: true
+  switch:
+    dir: hello
+    steps:
+      - cmd: go1.21.13 version
+      - cmd: go1.21.13 build .
+        expect: fail
+      - cmd: GOTOOLCHAIN=auto go1.21.13 version
+        raw: true
+      - cmd: GOTOOLCHAIN=auto go1.21.13 run .
+      - cmd: go get go@1.26.0 toolchain@go1.27.5
+      - cmd: cat go.mod
+  work:
+    dir: ws
+    steps:
+      - cmd: go work init ./app
+      - cmd: go work use ./greet
+      - cmd: cat go.work
+      - cmd: go list -m
+      - cmd: go run ./app
+      - cmd: go env GOWORK
+        cwd: app
+        show: "$ cd app && go env GOWORK"
+      - cmd: GOWORK=off go run .
+        cwd: app
+        show: "$ cd app && GOWORK=off go run ."
+        expect: fail
+      - cmd: go work edit -json
+  fix:
+    dir: modern
+    steps:
+      - cmd: go vet ./...
+      - cmd: go fix -diff ./...
+        expect: fail
+      - cmd: go fix ./...
+      - cmd: go run .
+  modedit:
+    dir: modern
+    steps:
+      - cmd: go mod edit -go=1.26.0 -require=golang.org/x/text@v0.21.0
+      - cmd: cat go.mod
+      - cmd: go mod edit -json
+      - cmd: go mod edit -droprequire=golang.org/x/text -go=1.27.5
+      - cmd: cat go.mod

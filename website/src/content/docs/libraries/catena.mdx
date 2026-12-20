@@ -1,0 +1,143 @@
+---
+title: "Chain filters, groups and parallel lookups in Go with catena"
+description: "What catena adds to Go's iterators, a worked orders example with a bounded parallel lookup, three places it bites with real runs, and who should wait."
+sidebar:
+  label: "catena"
+lib:
+  name: "catena"
+  job: "data-pipelines"
+  facts:
+    what: 'catena describes itself as "Chained, fully typed, lazy pipelines for Go".'
+    source: "From its README. Its one require line is a test-only library; nothing outside the module is compiled into your program."
+    repo: "https://github.com/NerdMeNot/catena"
+    version: "v1.6.0"
+    released: "1 Nov 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "2 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a job you've probably written a few times. Take your orders, keep the paid ones, add up the money per country, and show the biggest three. Then someone adds "and look up the customer for each paid order, but only four calls at a time, and stop if one fails". The first half is a loop and a map. The second half is a semaphore, a wait group, a results slice indexed so the order survives, and an error channel. catena is a library that wants to make both halves one chain of method calls.
+
+</div>
+
+One thing first, because it matters for how you read this page: catena is the site owner's library. It's judged here with the same runs and the same health check as everything else, and the [comparison page](/libraries/data-pipelines/) doesn't pick it as its winner.
+
+catena builds on `iter.Seq`, Go's lazy sequence type, and on *generic methods*, which arrived in Go 1.27. A generic method can bring its own type parameters, so `.Map` on a sequence of orders can hand back a sequence of ints and the chain keeps going. A separate `catena/parallel` package holds the stages that start goroutines.
+
+## Why it makes sense
+
+You might not need it. A loop, plus [`slices`](https://pkg.go.dev/slices) and [`maps`](https://pkg.go.dev/maps), does filtering, grouping and sorting with no dependency at all, and if your slice is small and the work is cheap, that's the right answer. Go's own [`iter`](https://pkg.go.dev/iter) package gives you lazy sequences too. The catch is that the standard library has no adapters like `Filter` and `Map` for them, so you write your own, and they're short.
+
+catena earns a look in two places. One is the grouping loop: the map, the slice of keys so the output has an order, the sort at the end. The other is the bounded parallel map, because that's where hand-written code gets long and subtly wrong. If you don't have either of those jobs, skip it.
+
+It asks for one thing in return, and it's a big one: Go 1.27. We'll get to that.
+
+## Is anyone still looking after it?
+
+It's alive, and it's very young. We used v1.6.0, released on 1 November 2026, and the last push to the repository was the next day. It's Apache-2.0, not archived and has no known advisories. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+Young is the word to hold onto. The changelog dates the first release it still supports, v1.1.0, to 31 August 2026, and the module's `go.mod` retracts everything before it. When we looked on 28 November, pkg.go.dev listed one known module importing it. None of that says it's bad. It says very few people have run it in anger, so you'd be early.
+
+## A quick example
+
+Here are the three jobs from the top, on twelve orders. This is the pipeline file; the orders and the slow customer service sit in a shared file next to it:
+
+<Files guide="libraries-data-pipelines" dir="catena" files={['pipeline.go']} />
+
+Run it:
+
+<Session guide="libraries-data-pipelines" run="catena" only={[0]} />
+
+`FoldedBy` keeps one running total per country, so memory depends on the number of countries, not orders. `TopNBy` holds three orders while it reads the rest. Then `parallel.Map(ctx, 4, s.lookup)` runs the lookups four at a time and gives the customers back in source order, and the run shows `most lookups in flight at once: 4`.
+
+The line to look at is the failure one. With lookup 7 failing, `Collect` returned the four customers before it plus the error, and the cancel reached the lookups still running, so none were left over. The [package docs](https://pkg.go.dev/github.com/NerdMeNot/catena@v1.6.0/parallel#Map) say what it buffers and when it stops, which is the part you'd otherwise discover in production.
+
+## What's unusual about it
+
+**The element type can change mid-chain.** `FoldedBy` turns orders into country totals, and `MapTo` turns those into your own struct, all as methods. Libraries built on plain generics can't do that, because a method couldn't have type parameters before 1.27.
+
+**The error policy is yours.** catena has a `Try` type, and the README's own example shows `Collect`, `CollectAll` and `Ignore().Collect()` as three ways to treat a bad row. You pick at the end of the chain, not buried inside a helper.
+
+**The parallel stages join before they return.** The README says every goroutine has exited by the time `Collect` does, on success, error, cancel and panic. In our runs `goroutines still running: 1` is just `main`.
+
+## Where it bites
+
+All three of these compile and behave exactly as documented. They're still easy to miss.
+
+<details>
+<summary>Adding it changes your go.mod, and everyone who builds your code needs 1.27</summary>
+
+The [README](https://github.com/NerdMeNot/catena/blob/v1.6.0/README.md) warns about this. Here's a module that says `go 1.24` taking the dependency:
+
+<Session guide="libraries-data-pipelines" run="catena-get" />
+
+`go get` rewrote the module's own `go` line from 1.24 to 1.27 without asking. If you write an application and control your toolchain, that's one line in a pull request. If you maintain a library that still supports older Go, your users are now forced up with you, so catena isn't a dependency you can take.
+
+</details>
+
+<details>
+<summary>Every terminal runs the whole pipeline again</summary>
+
+A catena pipeline is a function. Building it calls nothing, and each terminal (`Count`, `Collect`, a `range` loop) runs the chain from the start, parallel calls included. The doc on [`Seq`](https://pkg.go.dev/github.com/NerdMeNot/catena@v1.6.0#Seq) says so in its first line. Here's what that costs with a slow service behind it:
+
+<Files guide="libraries-data-pipelines" dir="snippet-catena-lazy" files={['main.go']} run="catena-lazy" />
+
+Nine calls to count the customers, then nine more to collect them. Eighteen calls for one set of answers. Collect once into a slice and count the slice. The second half of that run also shows cancelling the caller's context mid-stage: it ends with `context canceled` and no goroutines left behind.
+
+</details>
+
+<details>
+<summary>Some operations are functions, not methods</summary>
+
+You see `countries.Distinct()` in your head, you type it, and:
+
+<Files guide="libraries-data-pipelines" dir="snippet-catena-distinct" files={['main.go']} run="catena-distinct" />
+
+A method on `Seq[T any]` can't ask more of `T` than `any`, so operations that need comparable or ordered elements (`Distinct`, `Sorted`, `Sum`) are package functions. The spelling is `catena.Distinct(countries)`, or `countries.Then(catena.Distinct)` to stay in the chain. That's a rule of Go 1.27's generic methods, not a catena quirk, and the package doc even quotes the compiler message above. It's still the first thing you'll trip on.
+
+</details>
+
+## What else is out there
+
+**[iter, slices and maps](/libraries/iter-slices-maps/)** are built in. Sorting, collecting and lazy sequences with no dependency, and a few small adapters of your own cover a lot of ground.
+
+**[samber/lo](/libraries/samber-lo/)** has map, filter, group and a hundred other helpers over slices and maps, and it works on older Go versions. Its functions build a new slice at every step, so it suits small inputs.
+
+**[samber/mo](/libraries/samber-mo/)** gives you `Option` and `Result` types, if you want that style in Go. It's a different idea from a pipeline, and the two can sit side by side.
+
+## If an AI writes your catena code
+
+An assistant that hasn't seen catena will either write loops or invent methods. Give it these:
+
+```text title="AGENTS.md or CLAUDE.md"
+- catena needs Go 1.27. Adding it raises the go directive in go.mod. Do not add it to a module that must build on older Go.
+- A catena pipeline reruns from the start on every terminal. Collect into a slice once, then count or reuse the slice.
+- Operations that need comparable or ordered elements (Distinct, Sorted, Sum) are package functions: catena.Distinct(seq) or seq.Then(catena.Distinct), never seq.Distinct().
+- For remote calls, use parallel.Map(ctx, n, fn) with a small n and handle the error from Collect. Do not use plain goroutines inside a Map callback.
+```
+
+## The health check, in full
+
+catena with the two other libraries this job compares it with. This is the recorded run from 28 November; the version, release date, licence, advisory count and last push on this page were re-read on 18 December and match it:
+
+<Session guide="libraries-data-pipelines" run="health" />
+
+The Scorecard column says `none` for catena: deps.dev has no OpenSSF Scorecard for the repository.
+
+## Related on this site
+
+- [Data pipelines compared](/libraries/data-pipelines/), for the same job in the standard library, lo, mo and catena, plus allocations measured
+- [Iterators](/learn/iterators/), for the `iter.Seq` that catena is built on
+- [Slices and maps](/learn/slices-maps/), for the standard library version of most of this
+- [Worker pools and pipelines](/learn/worker-pools-pipelines/), for the hand-written version of `parallel.Map`
+
+<Aside type="note" title="How this page was checked">
+The programs and their output are the recorded runs from 19 December 2026 on the comparison page, with Go 1.27.5 and catena v1.6.0 on Linux (arm64). The repository facts were re-read on 18 December. The health table is one run and changes between runs. catena is the site owner's library, and it was run and judged like the others. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

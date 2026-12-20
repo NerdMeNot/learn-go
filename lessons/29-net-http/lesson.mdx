@@ -1,0 +1,204 @@
+So far your to-do list has lived in a file on one computer. Suppose you want your phone to see it too. The phone can't open a file on your laptop. It has to ask a program on the laptop, and that program has to answer.
+
+The program that waits and answers is a **server**. The one that asks is a **client**, such as a web browser or an app. They talk using **HTTP**, the language of the web, and it comes down to two messages:
+
+- A **request** has a **method** that says what kind of asking this is (`GET` for "give me", `POST` for "here's something new") and a **path** such as `/tasks`.
+- A **response** has a **status code**, a number that says how it went (`200` is OK, `404` is "not found"), and a **body**, the content itself.
+
+Go's package for both sides is `net/http`.
+
+## Your first server
+
+The code that answers a request is called a **handler**. It's a function with two arguments: `r` is the request that came in, and `w` is where you write your reply.
+
+To see it work we need a server and a client. `httptest.NewServer` starts a real server on your own machine, so one program can be both and then exit:
+
+<Snippet file="first.go" />
+
+The handler printed two lines into `w`, and those lines arrived at the client as the body. You never set a status, so it was `200 OK`. `srv.URL` is the address the test server picked.
+
+`http.HandlerFunc(tasks)` is there because the server wants an `http.Handler`, an [interface](/learn/interfaces/) with one method, `ServeHTTP`. `HandlerFunc` dresses a plain function up as one.
+
+In a program that's meant to stay running, you'd call [`http.ListenAndServe`](https://pkg.go.dev/net/http#ListenAndServe) with an address such as `":8080"`.
+
+Each request is handled in [its own goroutine](https://pkg.go.dev/net/http#Server.Serve), so many can be answered at once. That also means anything your handlers share, such as a slice of tasks they add to, needs a [mutex](/learn/sync/).
+
+<Coming only="typescript">
+Express hands you `(req, res)`. Go puts the writer first, and the other way round doesn't build:
+<Snippet file="handler-signature.fail.go" />
+</Coming>
+
+<Coming only="php">
+No web server runs your script here. Your Go program **is** the server: it stays running, so a global variable lives on from one request to the next.
+</Coming>
+
+## Routing with ServeMux: methods and wildcards
+
+One handler for everything won't get you far. You want `/tasks` to list them and `/tasks/7` to show one. The thing that sends each request to the right handler is called a router, and Go's is `http.ServeMux`.
+
+You give it **patterns**: a method, then a path. A part in braces, like `{id}`, is a **wildcard** that matches whatever is there, and `r.PathValue("id")` tells you what it was.
+
+<Snippet file="routes.go" />
+
+The first two did what you'd expect. Look at the other two, because you didn't write any code for them. `DELETE /tasks/7` got `405`, "that path exists, but not with that method". And `/shopping` matched nothing, so it got `404`.
+
+Methods and wildcards in patterns arrived in [Go 1.22](https://go.dev/blog/routing-enhancements).
+
+## Headers, then status, then body
+
+Now someone adds a task, and you want to answer properly: "created", which is status `201`, with the task as JSON. Besides status and body, a response has **headers**, small labelled notes about it. `Content-Type` is the one that says what kind of thing the body is.
+
+<Snippet file="json-reply.go" />
+
+The order in `add` is the order things are sent: headers, status, body. `json.NewEncoder(w)` writes straight into the response, since `w` is an [`io.Writer`](/learn/os-io/#anything-you-can-read-from).
+
+What if you get the order wrong? This handler writes some of a report, then finds a problem and tries to say `500`, "something broke here":
+
+<Snippet file="headers-after-body.go" guess />
+
+The client saw `200` and no sign of trouble. Your first write to `w` sends the status and headers, so there's no taking them back. The only clue is that `superfluous response.WriteHeader call` line in the server's log. Decide the status before you write anything.
+
+## Saying no
+
+Your list has a secret on it, so you want a password. `http.Error` is the quick way to refuse: it writes a status and a short plain-text message. What does a stranger get from this?
+
+<Snippet file="no-return.go" guess />
+
+They got the `401`, "unauthorized". Then they got the present. `http.Error` is an ordinary function: it writes its reply and returns, and your handler carries on to the next line. Put a `return` after it:
+
+```go
+http.Error(w, "who are you?", http.StatusUnauthorized)
+return
+```
+
+Nothing will warn you if you forget, so make the two lines one habit.
+
+## The client
+
+Now let's be the one asking. You've seen `http.Get`. It returns a response and an error, and there's a surprise in what counts as an error. This server says `404` to everything:
+
+<Snippet file="not-found.go" guess />
+
+`err` is `nil`. You asked, and the server answered, so from Go's point of view nothing went wrong. The answer just happened to be "no". You have to check the status yourself.
+
+That gives four steps, in this order:
+
+<Snippet file="client.go" />
+
+Step 2 matters more than it looks: `resp.Body` holds on to a network connection until you [close it](#close-the-body-or-lose-the-connection).
+
+And step 1 has to come first. When there's no answer at all, `resp` is `nil`, and touching it panics:
+
+<Snippet file="nil-response.panic.vet.go" />
+
+The server was gone, the error was thrown away with `_`, and `resp.Body` reached into a [nil pointer](/errors/invalid-memory-address-or-nil-pointer-dereference/). `go vet` spotted it before it ran.
+
+<Coming only="python">
+`requests` can raise for a 404 when you call `raise_for_status()`. Go has nothing like it: compare `resp.StatusCode` yourself.
+</Coming>
+
+## The client that waits forever
+
+`http.Get` uses a ready-made client called `http.DefaultClient`. How long will it wait for a slow server?
+
+<Snippet file="slow.go" />
+
+Our own client gave up after 300 milliseconds. The default one has a `Timeout` of `0s`, and [zero means no timeout](https://pkg.go.dev/net/http#Client). It waited the full two seconds, and if the server had never answered, it would never have given up.
+
+So in real code make your own client with a `Timeout`, and reuse it:
+
+```go
+var client = &http.Client{Timeout: 10 * time.Second}
+```
+
+<Coming only="csharp">
+.NET's `HttpClient` gives up after [100 seconds by default](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.timeout). Go's waits forever unless you set `Timeout`.
+</Coming>
+
+## A deadline for one request
+
+Sometimes one request needs a shorter limit, or should stop when whoever asked you gives up. That's what a [context](/learn/context/) is for. Build the request with it, and send it with `client.Do`:
+
+<Snippet file="deadline.go" />
+
+`http.NewRequestWithContext` ties the context to the request, so when the 100 milliseconds run out, `Do` returns an error that `errors.Is` recognises as `context.DeadlineExceeded`.
+
+That's enough to serve your list and fetch it. The rest is worth knowing before you put a server in front of real people, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Close the body, or lose the connection
+
+Opening a network connection takes work, so the client likes to keep one open after a response and use it again for the next request to the same server. It can only do that once you're done with the previous body. This makes ten requests and counts the connections the server saw:
+
+<Snippet file="body-close.go" />
+
+Read and closed, all ten shared one connection. Never closed, every request opened a new one and left goroutines behind. In a program that runs for weeks, that's a leak.
+
+Since Go 1.27, `Close` itself reads what's left of a body, up to a limit, so closing without reading now usually keeps the connection too ([release notes](https://go.dev/doc/go1.27)). Not closing at all still loses it. If you don't want the body at all, `io.Copy(io.Discard, resp.Body)` before closing reads it to the end and throws it away, which makes the reuse certain.
+
+## When the caller gives up
+
+A server's side of the same story: every request carries a context, `r.Context()`, which is cancelled if the client disconnects. A slow handler can watch it and stop working on an answer nobody will read. Here `select` waits for whichever happens first:
+
+<Snippet file="handler-context.go" />
+
+The client left after 100 milliseconds, and the handler stopped well before its five seconds. Pass `r.Context()` on to the database queries and requests your handler makes, and they stop too.
+
+## More patterns
+
+A few more shapes. `GET /items/new` beats `GET /items/{id}` because it's more exact. `{path...}` takes the whole rest of the path, slashes and all. `/{$}` means `/` and nothing else, where a pattern ending in `/` would match everything below it:
+
+<Snippet file="mux-patterns.go" />
+
+If two patterns match the same requests and neither is more exact, the ServeMux panics when you register the second, so you find out at start-up:
+
+<Snippet file="mux-conflict.panic.go" />
+
+## Before Go 1.22, patterns had no methods or wildcards
+
+You'll care about this the day you copy a route into an older project. The same program under Go 1.21 and under Go 1.27:
+
+<Snippet file="mux-patterns.go121.go" />
+
+<Snippet file="mux-patterns-new.go" />
+
+No error, only a `404`: the old ServeMux read `GET /items/{id}` as an ordinary path. Go decides which behaviour you get from the `go` line in your `go.mod` file, which records the Go version your project is written for ([GODEBUG](https://go.dev/doc/godebug)). The setting behind it, [`httpmuxgo121`](https://go.dev/doc/go1.22#enhanced_routing_patterns), brings the old router back even on new Go:
+
+<Snippet file="mux-patterns-godebug.go" />
+
+## Shutting down gracefully, in outline
+
+When you stop a server, you don't want to hang up on people halfway through an answer. A real program makes an `http.Server` and, when it's time to stop, calls its `Shutdown` method. It stops taking new connections, waits for the requests already running, and then returns:
+
+<Snippet file="shutdown.go" />
+
+The request that was in progress still got its answer, and `Serve` returned `http.ErrServerClosed` to say the stop was on purpose. Catching the operating system's "please stop" signal, and the other timeouts a server should set, have [their own lesson](/learn/shutdown-structured/).
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test`. The tests start a server with `httptest`, the way this page does.
+
+<Exercise name="greet" title="A JSON route">
+Write `NewMux()`, a ServeMux with one route, `GET /greet/{name}`, which answers `{"greeting": "hello, <name>"}` with the `Content-Type` `application/json`. Remember which goes first, the header or the body. The tests also expect `405` for a `POST` and `404` for a wrong path, and the pattern gives you both for free.
+</Exercise>
+
+<Exercise name="fetch" title="Fetch JSON, carefully">
+Write `JSON(ctx, client, url, v)`, which gets a URL and decodes the JSON body into `v`. Build the request with the context, close the body, and treat any status but `200` as an error without decoding. One of the test servers never answers, so you'll find out if the context made it onto the request.
+</Exercise>
+
+## What you can do now
+
+- Write a handler, and route requests to it by method and path.
+- Reply in the right order (headers, status, body), and `return` after `http.Error`.
+- Call a server: check the error, close the body, check the status, and set a timeout.
+
+Next, [time](/learn/time/): those `300 * time.Millisecond` values, and dates.
+
+## Read more
+
+- [`net/http`](https://pkg.go.dev/net/http): [`ServeMux`](https://pkg.go.dev/net/http#ServeMux), [`Client`](https://pkg.go.dev/net/http#Client) and [`Server.Shutdown`](https://pkg.go.dev/net/http#Server.Shutdown).
+- [`net/http/httptest`](https://pkg.go.dev/net/http/httptest), for tests like the ones in the exercises.
+- [Routing enhancements for Go 1.22](https://go.dev/blog/routing-enhancements).

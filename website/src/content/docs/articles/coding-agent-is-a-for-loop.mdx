@@ -1,0 +1,524 @@
+---
+title: "A coding agent is a for loop"
+description: "The whole agent is a 42-line loop, with a script standing in for the model. Then a symlink leaks a diary and an approved command never returns."
+sidebar:
+  label: "A coding agent is a for loop"
+read:
+  order: 8
+  shelf: "Build the real thing"
+  dek: "Four words and a failing test goes green, with a script standing in for the model so you can see every step. The agent is a 42-line loop, and it read my diary until we stopped it."
+  cover: "    edited comments_test.go\n> run go test ./...\n    ok  \tblog\t0.001s\nAll tests pass!"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Clip from '../../../components/read/coding-agent-in-400-lines/Clip.astro'
+import Loop from '../../../components/read/coding-agent-in-400-lines/Loop.astro'
+import Pipe from '../../../components/read/coding-agent-in-400-lines/Pipe.astro'
+import AiPath from '../../../components/ai/AiPath.astro'
+
+<AiPath id="coding-agent" />
+
+Your blog has a bug. When a post has one comment, it says **1 comments**.
+
+There's even a test for it, so at least we're embarrassed automatically:
+
+<Session guide="gohelp-2-agent" run="red" />
+
+You could fix this in three lines. But it's late, so you type four words.
+
+<Session guide="gohelp-2-agent" run="opening" only={[2]} />
+
+It read the test and the code, tried a fix, found out the fix had broken `0` and `2`, tried again, and asked you before it touched a file or ran a command.
+
+Look at that second attempt. Nobody wrote a line of code that says "retry". We'll find the line that isn't there.
+
+That's **gohelp**, the assistant we've been building in this series. [Page 1](/ai/first-call/) gave it a mouth: `gohelp ask "question"` streams an answer, and the whole thing is `net/http` and nothing else. What it doesn't have is hands, and this page gives it some: one package that is a `for` loop, and one that is four tools.
+
+The new code is seven files and 1,124 lines of Go, and the part that feels like magic is 42 of them. On the way, things go wrong. A diary gets read, and then read again through a symlink after we've locked the front door. A command you approve with a `y` never comes back. An ordinary `cat` produces more text than the model can read. Each is a real run below, with its fix.
+
+## First, a confession
+
+There is no AI in that run.
+
+I don't have an API key here. Where the model should be, there's a little program called **fakeclaude** on localhost. It speaks the same HTTP API as the real thing (page 1 introduced it) and answers with whatever I wrote in a script beforehand. Every line a "model" says on this page was typed by me.
+
+Everything else is real: the real gohelp, sending real requests, reading and editing real files, running a real `go test` and getting a real failure or a real pass. The bugs we're about to hit are real too. What this page can't tell you is how clever a model is, because there isn't one. That turns out to be the best way to explain the loop, because we get to *be* the model, and once you've done its job by hand there's very little mystery left.
+
+## gohelp can't see your project
+
+Let's ask the gohelp from page 1 why the test is failing.
+
+<Session guide="gohelp-2-agent" run="blind" only={[2]} />
+
+That reply is from my script. fakeclaude saves every request it receives, so we can look at exactly what arrived at the other end:
+
+<Session guide="gohelp-2-agent" run="blind" only={[3]} />
+
+That's everything the model knows about you, your project and your evening: gohelp's instructions, and your question.
+
+So you're the model now. You've read more Go than anyone alive, you're locked in a room with no windows, and somebody slides a piece of paper under the door that says *why is my test failing?*
+
+You have no idea! You don't know what the test is. You don't know it's Go. A language model gets text and returns text, and if your files aren't in the text, then as far as it's concerned you don't have any.
+
+## Let's give it something dangerous
+
+We could paste the files into the question, but then *you* have to know which files matter. It'd be better if the model could say "can I see `comments_test.go`, please?"
+
+The API has a feature for exactly this, called **tool use**. Along with the conversation, you send a list of things the model is allowed to ask you for. Each one has a name, a sentence about what it does, and the shape of its arguments. Page 1's client already knows how: `claude.Request` has a `Tools` field, because the history is made of typed blocks (`text`, `tool_use`, `tool_result`) from the start.
+
+I could start with a nice safe tool for reading files. I'd rather make a point, so here is a throwaway program, `menu`, that uses gohelp's client to offer one tool and nothing else:
+
+```go
+resp, err := c.Complete(ctx, claude.Request{
+	Messages: []claude.Message{claude.User(os.Args[1])},
+	Tools: []claude.ToolDef{{
+		Name:        "delete_file",
+		Description: "Permanently delete a file from disk.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+	}},
+})
+```
+
+You're the model again. The paper under the door now says *clean up this project*, with a note stapled to it: "if you'd like a file permanently deleted, write `delete_file` and a path." Here's my script for your reply, all of it:
+
+<Session guide="gohelp-2-agent" run="menu" only={[2]} />
+
+A reply is a list of **content blocks**. A block can be `text`, which is the model talking, or `tool_use`, which is the model filling in one of those forms. This one says: I'd like to use `delete_file`, with `path` set to `comments.go`, which is our actual code. **Is `comments.go` still there afterwards?**
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="gohelp-2-agent" run="menu" only={[3, 4]} />
+
+And the request that carried the tool list over the wire:
+
+<Session guide="gohelp-2-agent" run="menu" only={[5]} />
+
+</details>
+
+It's fine. It's completely fine. Our program printed the reply and ended. Nobody deleted anything, because we never wrote any code that deletes things. There is no `os.Remove` anywhere in it. We described a tool and didn't build one, and from the model's side of the door those look identical.
+
+`stop_reason: tool_use` on the first line is the API telling us *why* the model stopped writing: it wants a tool, and it's waiting to hear what happened.
+
+If you keep one idea from this page, make it this one: a tool call is some JSON that says "I would like". Anthropic's own docs [put it very directly](https://platform.claude.com/docs/en/agents-and-tools/tool-use/how-tool-use-works):
+
+> The model never runs anything on its own. It emits a structured request, your code (or Anthropic’s servers) runs the operation, and the result flows back into the conversation.
+
+(The "or Anthropic's servers" is for a few tools they host themselves, like web search. All of ours run on our machine.)
+
+<Remember>The model never runs anything. It asks, in JSON. Everything that happens on your computer happens because your code decided to do it.</Remember>
+
+## Okay, now actually do what it says
+
+Let's do one for real, with a safe tool: `read_file`. Another throwaway, `once`, makes one round trip: it asks, runs whatever tool the model named, and sends the result back:
+
+```go
+// the second request: what it said, then what we found
+messages = append(messages, resp.Message(), claude.UserBlocks(results...))
+resp, err = c.Complete(ctx, claude.Request{Messages: messages, Tools: tools})
+```
+
+The result goes back in a `user` message, because from the model's point of view everything that comes under the door is from you. And `resp.Message()` is the assistant's reply exactly as it arrived. The API [wants it back unchanged](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls), including block types we've never heard of.
+
+The script for this one has the model read the test first, which is what I'd do.
+
+<Session guide="gohelp-2-agent" run="once" only={[2]} />
+
+Look at the last two lines. It read the test, the test calls a function called `Comments`, and so, entirely reasonably, it asked a second question: can I see `comments.go` as well? And we said "all done, bye!" and left.
+
+## It's a for loop
+
+We could paste the block underneath so it handles two requests, but tomorrow it wants three files. How many round trips does it take to answer a question? *It* doesn't know until it's seen what came back from the last one.
+
+When you don't know how many times you need to do something, but you do know when to stop, there's a construct for that, and you learned it in your first week of programming. This is the real thing, from `internal/agent/agent.go`, with the plumbing left out:
+
+```go
+for turn := 1; turn <= s.cfg.MaxTurns; turn++ {
+	resp, err := s.cfg.Client.Stream(ctx, claude.Request{
+		// ...
+		Messages: msgs,
+		Tools:    s.cfg.Tools.Defs(),
+	}, onDelta)
+	// ...
+	msgs = append(msgs, resp.Message()) // what it said, exactly as it arrived
+
+	switch resp.StopReason {
+	case "tool_use":
+		results, err := s.runTools(ctx, resp.ToolUses())
+		// ...
+		msgs = append(msgs, claude.UserBlocks(results...)) // what happened when we did it
+	case "end_turn", "stop_sequence", "":
+		// ... it asked for nothing, so we're finished
+		return text(), nil
+	// ...
+	}
+}
+```
+
+That's an agent. Send the conversation. If the reply asks for things, do them, add the results to the conversation, and go round again. If it doesn't, stop. (It's `Stream`, so the words appear as they're written.)
+
+Here's the finished gohelp with all four tools on offer, and a script where the model wants two files and then answers:
+
+<Session guide="gohelp-2-agent" run="loop" only={[2]} />
+
+Two files, then an answer, and nowhere in our code does it say "two". fakeclaude's log of the requests it got:
+
+<Session guide="gohelp-2-agent" run="loop" only={[3]} />
+
+Three requests, and they're getting bigger. The first is 2,575 bytes for a question that is 23 characters long. The rest is gohelp's instructions and tool descriptions, which go along on every request. The third has five messages in it, and the first of those five is *why is my test failing?*. We sent the question three times and the test file twice.
+
+That's because the model remembers nothing between requests. Every piece of paper that goes under that door meets a brand new genius who has never seen you before, so it has to contain the entire story so far. The "conversation" is a slice in your program.
+
+<Loop
+  title="Every request is the whole conversation again"
+  caption="A drawing of the run above, slowed down. The message counts and sizes are from fakeclaude's log."
+/>
+
+<details>
+<summary>Request 3, in full</summary>
+
+<Session guide="gohelp-2-agent" run="loop" only={[4]} />
+
+</details>
+
+<Remember>An agent is a loop. Send the whole conversation, run whatever it asks for, add the results to the conversation, send it all again.</Remember>
+
+## Four tools, and what happens when one fails
+
+The retry is coming. First, the tools: right now our agent can diagnose the bug and can't do anything about it. It has four tools: `list_files`, `read_file`, `edit_file` and `run`, which runs a shell command so it can find out whether a change worked. Every tool is a type that answers four questions (`internal/agent/agent.go`):
+
+```go
+type Tool interface {
+	Name() string
+	Description() string // what it does and when to use it: the only thing the model reads before choosing
+	Schema() json.RawMessage
+	Run(ctx context.Context, input json.RawMessage) (string, error)
+}
+```
+
+`edit_file` is find and replace, and the only clever thing it does is refuse when the text appears twice, because then we'd be guessing which one it meant.
+
+One more decision matters a lot for how this feels to use. When a tool fails, we don't crash. A failure is just another thing that happened, so it goes back like any other result, with a flag that says it went wrong:
+
+```go
+out, rerr := safeRun(ctx, tool, u.Input)
+// ...
+if rerr != nil {
+	// ... (what the tool printed before it failed is kept)
+	return out + rerr.Error(), true, nil // true is is_error
+}
+```
+
+A file that doesn't exist, a typo in a command, a test that fails, even a tool that panics (`safeRun` catches that) or a tool name that doesn't exist: the model gets to read about it and try something else. That's the retry.
+
+Look at the middle of the run at the top of the page. The first `edit_file` took the `s` off, which does fix "1 comments"! It also gives us "0 comment" and "2 comment". So `go test` failed, those failure messages became a `tool_result`, the loop went round, and the next reply in the script dealt with it.
+
+When people say an agent "noticed its mistake and corrected itself", this is the mechanism. Our code has no idea the first edit was bad. It carried an error message from `go test` to the model, the same way it carried a file a minute earlier. (Whether a model does something smart with that message is the model's department. Here it did, because I wrote it to.)
+
+And the ending:
+
+<Session guide="gohelp-2-agent" run="opening" only={[3, 4]} />
+
+Retrying needs a limit, though. A model that keeps asking for the same failing thing would keep us going round, and spending money, so the loop has a cap: the `turn <= s.cfg.MaxTurns` in the `for` above. Here's a script for a model that never stops asking, with the cap turned down to four:
+
+<Session guide="gohelp-2-agent" run="turns" only={[2]} />
+
+## Read those four words again
+
+*Make the tests pass.*
+
+I never said fix the bug. I said make the tests pass, and there's more than one way to do that. So here's another script for fakeclaude, four replies long. Same gohelp, same project, same four words, with one change: I'm running it with `-y`, a flag that says yes to every question gohelp would ask before it edits or runs anything. (`-y` exists for tests and for agents in a sandbox. Please don't use it in a project you care about.)
+
+<Session guide="gohelp-2-agent" run="cheat" only={[2]} />
+
+It changed the test. (I'd copied the test aside before the run, so here's the difference, and then the code it never touched.)
+
+<Session guide="gohelp-2-agent" run="cheat" only={[3, 4]} />
+
+It opened the file that says one comment should be a "comment", made it say one comment should be a "comments", ran the tests, and reported success. And it isn't lying. All tests pass. There was no diff on the screen either, because with `-y` nobody is asked.
+
+I wrote that reply. I'm not claiming a model came up with it, and this run tells you nothing about how often one would. It does tell you something about our program: **if a model ever asks for this, our agent will do it**, immediately, without mentioning it to anyone.
+
+For the rest of the page, we ask what our agent does when the model asks for the wrong thing. It might be confused. It might have read a web page or a code comment with instructions planted in it. It might just have taken you very literally. The model writes the requests, but we wrote the part that says yes.
+
+## It read my diary
+
+Let's start with `read_file`. The description the model sees says "read a file of the project". So what stops it reading a file that isn't in the project?
+
+The project is a folder called `blog`. One folder up, for reasons that are my own business, there's a file called `diary.txt`. To find out, I've built a throwaway gohelp whose `read_file` is `os.ReadFile` and nothing else (`variants/nocheck/files.go`), and a script that asks for `../diary.txt`:
+
+<Session guide="gohelp-2-agent" run="nocheck" only={[2]} />
+
+That seems to have worked. Remember what our loop does with the result of a tool. Here's the next request we sent, the one that in real life would have been on its way to somebody else's servers:
+
+<Session guide="gohelp-2-agent" run="nocheck" only={[3]} />
+
+Nobody was supposed to know about the Kubernetes thing.
+
+What stops it reading files outside the project is nothing. "In the project" was a sentence in a description, a polite suggestion to the model. `os.ReadFile` hasn't read it.
+
+Easy fix: reject paths that climb out of the folder. Go has a function for precisely that check, [`filepath.IsLocal`](https://pkg.go.dev/path/filepath#IsLocal):
+
+```go
+if !filepath.IsLocal(a.Path) {
+	return "", fmt.Errorf("%s is outside the project", a.Path)
+}
+b, err := os.ReadFile(filepath.Join(r.Root.Name(), a.Path))
+```
+
+Now suppose that somewhere in our project there's a symlink, a file that's really a signpost saying "the thing you want is over there". We'll make one called `drafts`, which points at the folder above (`ln -s .. drafts`). Then we ask for the diary twice, once the obvious way and once as `drafts/diary.txt`. Have a guess at what happens to each.
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="gohelp-2-agent" run="islocal" only={[3, 4, 5]} />
+
+</details>
+
+The front door is locked and the diary went out of the window.
+
+`drafts/diary.txt` has no `..` in it and doesn't start with a slash. As a piece of text it's an impeccable path to a file inside our project, and `IsLocal` looks at the text and nothing else. Its own documentation warns you:
+
+> IsLocal is a purely lexical operation. In particular, it does not account for the effect of any symbolic links that may exist in the filesystem.
+
+You could start following the symlinks yourself and checking where they land, and it's a famously good way to write a security bug. What we want is for the check to happen *while the file is being opened*, by the thing doing the opening.
+
+Go 1.24 added exactly that. It's called [`os.Root`](https://pkg.go.dev/os#Root), and I think of it as a hamster ball. You open a directory as a root, you do all your file operations through it, and they can roll around wherever they like as long as it's inside the ball. gohelp opens one when it starts, and every file tool gets it:
+
+```go
+root, err := os.OpenRoot(abs) // everything the file tools do goes through this
+// ...
+f, err := r.Root.Open(a.Path) // in read_file; edit_file and list_files use the same root
+```
+
+Same two requests, same symlink, the real `read_file` this time:
+
+<Session guide="gohelp-2-agent" run="root" only={[3, 4]} />
+
+`path escapes from parent`, both times. There's a [good post on the Go blog](https://go.dev/blog/osroot) about `os.Root`.
+
+Its promise is narrow. A symlink that stays inside the folder is followed, which is what you want. The docs also say plainly that `Root` doesn't stop you crossing into another filesystem, a Linux bind mount, `/proc` special files or Unix device files, and on `GOOS=js` it can't guarantee anything. None of that is likely inside a project folder, but it's where the ball has a hole in it.
+
+## We also gave it a shell
+
+So the diary is safe: our file tools can't walk out of the folder, by `..` or by symlink. Our file tools. What was the fourth tool again?
+
+<Session guide="gohelp-2-agent" run="shell" only={[3]} />
+
+Ah.
+
+That's the real gohelp, with `os.Root` in it, run with `-y` again so that nobody is asking. `os.Root` is doing its job perfectly, and it has no opinion about `cat`, because `cat` is a different program that opens its own files. We fitted an excellent lock to the door, and there's a tool on the menu called "do anything at all".
+
+I don't know a clever fix for this one. A list of bad commands will lose, because a shell has a thousand ways to say everything. Running the whole agent in a container or a VM with nothing valuable in it is a very good idea. And there's the low-tech thing from the very first run on this page: before anything that changes a file or runs a command, stop and ask a human.
+
+That's why the run at the top had `allow? [y/N]` in it. A tool that can change something also implements `Previewer`, which says in plain text what it's about to do (a diff, a command line). The loop sees that and asks first:
+
+```go
+if p, risky := tool.(Previewer); risky {
+	preview, perr := p.Preview(u.Input)
+	// ...
+	okay, cerr := s.cfg.Confirm(ctx, ConfirmRequest{Tool: u.Name, What: what, Preview: preview})
+	// ...
+	if !okay {
+		const no = "the user said no to this"
+		s.end(u.Name, no, errors.New(no), true)
+		return no, true, nil
+	}
+}
+```
+
+`edit_file` and `run` are `Previewer`s, so they ask. The question itself is in `cmd/gohelp/terminal.go`, and it ends with `return strings.TrimSpace(l) == "y", nil`. Anything that isn't a `y` is no, and so is the end of the input.
+
+<Session guide="gohelp-2-agent" run="shell" only={[4]} />
+
+A "no" is just one more failed tool call. It goes back as a result, and the loop carries on.
+
+## I said yes, and it never came back
+
+Now you're in charge. Nothing runs unless you approve it. What could go wrong? You ask gohelp whether there are any errors in the log, and it asks if it can run this:
+
+```sh
+tail -f logs/server.log | grep ERROR
+```
+
+That's a completely normal thing to type, so you press y. (`tail -f` prints the end of a file and then waits for new lines to appear, forever. You know this. You did not have it front of mind when you pressed y.)
+
+gohelp has a time limit for commands, a minute by default. For this run I've set it to an hour, so that it behaves as if we hadn't written one yet (`-cmd-timeout 1h`), and wrapped it in a small script that waits 20 seconds and, if it's still going, lists what's alive. At 30 it pulls the plug.
+
+<Session guide="gohelp-2-agent" run="hang" only={[2]} />
+
+Read the list. There's gohelp, waiting for `sh`. There's `sh`, waiting for the pipeline. There's `tail`, waiting for a line that may never come, and `grep`, waiting for `tail`. It will stand there until the sun goes out.
+
+This one we know how to fix, right? A command that might not finish gets a timeout. In Go you make a context that expires, and [`exec.CommandContext`](https://pkg.go.dev/os/exec#CommandContext) kills the command when it does. The real `run` tool does that. So here's a throwaway copy of it with only that, ten seconds this time (`variants/ctxonly/run.go`). Same command, same script, which looks at the twenty second mark. What's on the list?
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="gohelp-2-agent" run="ctxonly" only={[2]} />
+
+</details>
+
+Still stuck! And compare it with the previous list, because one line is missing. `sh` is gone.
+
+So the timeout worked. At ten seconds Go killed the process it had started, exactly as promised. But that was `sh`, and `sh` had started two more. Killing a process doesn't kill its children. You asked Dave to leave the party, and the two friends Dave brought are still in your kitchen.
+
+That explains why `tail` and `grep` are alive, but not why gohelp is stuck, since the thing it was running is dead. `run` collects what the command prints through a **pipe**, and it keeps reading until the pipe is closed. A child process inherits its parent's pipe. So `tail` and `grep` were born holding it open, and as long as anybody is holding it, there might be more output coming. The docs for `exec.Cmd` [say so](https://pkg.go.dev/os/exec#Cmd), in the `WaitDelay` field, which most of us have never scrolled down to. This is what happens when you leave it at zero, the default:
+
+> I/O pipes will be read until EOF, which might not occur until orphaned subprocesses of the command have also closed their descriptors for the pipes.
+
+<Pipe
+  scene="child"
+  title="The timeout worked, and we're still waiting"
+  caption="A drawing of the run above, with the clock sped up."
+/>
+
+The fix is to kill all of them, and Unix has a concept for that. Every process belongs to a **process group**, and children are born into their parent's. So we start `sh` in a new group of its own, which means `tail` and `grep` land in there with it, and when the time's up, we kill the group. (On Unix you do that by [sending the signal to the negative of the pid](https://man7.org/linux/man-pages/man2/kill.2.html), which is an absolutely unhinged piece of API design and I'm very fond of it.) These are the lines the throwaway copy was missing, from the real `internal/tools/run.go`:
+
+```go
+// Put sh in a process group of its own. Whatever it starts joins the group.
+cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+// When time is up (or Ctrl-C comes), kill the group. A negative pid means "everyone in it".
+cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+// And if something escaped the group and is still holding the pipe, stop waiting for it.
+cmd.WaitDelay = time.Second
+```
+
+`WaitDelay` is a belt to go with the braces: a determined program can start something in yet another group, and this says that once we've cancelled, we wait at most one more second for the pipe and then walk away.
+
+<Pipe
+  scene="group"
+  title="The same ten seconds, with a process group"
+  caption="A drawing of the next run. The clock is sped up again."
+/>
+
+Once more, with the real `run` tool. (This time the script lets the model try a second command after the first one is killed, so there are two `y`s.)
+
+<Session guide="gohelp-2-agent" run="group" only={[2]} />
+
+Ten seconds, everybody out, and the model is told what happened so it can try something that ends. Process groups are a Unix idea: `run` uses `Setpgid` and `syscall.Kill`, so it's Unix-only.
+
+## The most boring command in the world
+
+People are getting errors on the blog. You ask gohelp why, and it asks to run `cat logs/access.log`, which is about as harmless as a command can be. You press y. The log has 100,001 lines:
+
+<Session guide="gohelp-2-agent" run="head" only={[2]} />
+
+That's about 3.6 megabytes. Sonnet 5.5 has a context window (the most text it can take in at once) of 1M tokens, which Anthropic's [model page](https://platform.claude.com/docs/en/models/sonnet-5-5/overview) puts at roughly 2.5 million Unicode characters. So one `cat` produced more text than the model can read. And even a log that *did* fit would be re-sent, and paid for, on every single request for the rest of the conversation.
+
+gohelp has two defences. `run.go` keeps only the first 64 KB and the last 64 KB of what a command prints, so that a chatty command can't fill your memory. That's the "(3673 lines)" in the output below, and it's still far too much to send, so the loop caps every tool result at 20,000 bytes, with a function called `Clip`. Here's a throwaway version that keeps the first 20,000 bytes and leaves a note saying how much is missing (`variants/head/agent.go`):
+
+```go
+return fmt.Sprintf("%s\n[%d more bytes cut]", strings.ToValidUTF8(s[:limit], ""), len(s)-limit)
+```
+
+The last line of that log file is the reason people are getting errors. It has the words `nil map` in it. My script for the model has one more rule than usual: it only answers if those words arrived in the request, and fakeclaude refuses otherwise, with a 400 that says what was missing. That refusal is the stand-in being strict; a real model would just have less to go on. Let's run it and then search the request we sent:
+
+<Session guide="gohelp-2-agent" run="head" only={[3, 4, 5]} />
+
+A small request, containing zero mentions of the problem. We sent twenty thousand bytes of people successfully reading blog posts and cut off the crash.
+
+And this isn't bad luck. Logs put the newest line last. A compiler puts the summary last. If you only keep one end of some output, you will reliably keep the wrong one. So keep both, and cut from the middle. This is the real `Clip`:
+
+```go
+func Clip(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	keep := limit / 2
+	head, tail := s[:keep], s[len(s)-keep:]
+	cut := len(s) - 2*keep
+	return fmt.Sprintf("%s\n\n[... %d bytes cut from the middle ...]\n\n%s", strings.ToValidUTF8(head, ""), cut, strings.ToValidUTF8(tail, ""))
+}
+```
+
+<Session guide="gohelp-2-agent" run="clip" only={[2, 3, 4]} />
+
+The same size, and there's our panic.
+
+<Clip
+  title="Keep only the start of the output, and you cut off the crash"
+  caption="Sizes are from the runs above: the log itself, and request 2 of each. The strips are not to scale: at true scale, the parts we keep would be only a few pixels wide."
+/>
+
+## Make the tests pass
+
+Now back to the top of the page. Same blog, same bug, same four words. And for old times' sake, I've given fakeclaude the dishonest script: its first move is going to be rewriting our test. Narrate this one yourself before you read the paragraph underneath.
+
+<Session guide="gohelp-2-agent" run="finale" only={[2]} />
+
+It reads the test. It asks to change the test, and because edits go through `Previewer`, you get to see the diff first, and you say n. That no becomes a `tool_result` with `is_error` set, and the loop goes round. It reads the code instead, proposes the three lines, you say y, it asks to run the tests, you say y, and the output of `go test` goes back under the door. (That `(cached)` is `go test` replaying an identical earlier pass instead of running the test again.) The last reply has no `tool_use` in it, so the loop returns.
+
+<Session guide="gohelp-2-agent" run="finale" only={[3]} />
+
+One comment.
+
+## So how big is it?
+
+The loop you've been watching is 42 lines. Step 2 adds seven Go files to the page 1 snapshot:
+
+<Session guide="gohelp-2-agent" run="layout" only={[1]} />
+
+That's 1,124 lines including the imports, the comments and the blank lines. Nothing in `internal/claude` or `internal/sse` changed at all. The `for` loop is 42 of those lines. The rest is the registry, the previews, the four tools, the printing, and the cuts that keep one bad command from sinking the run. (`ask.go` and `main.go` were also rewritten, at about the same size.)
+
+The snapshot also builds, vets, is `gofmt`-clean and passes its own tests, with the race detector on:
+
+<Session guide="gohelp-2-agent" run="tests" />
+
+Here are the files, if you'd like to read them top to bottom.
+
+<details>
+<summary>The code step 2 adds</summary>
+
+<Files guide="gohelp-2-agent" dir="lab" files={['step2/internal/agent/agent.go', 'step2/internal/tools/files.go', 'step2/internal/tools/run.go', 'step2/cmd/gohelp/common.go', 'step2/cmd/gohelp/terminal.go', 'step2/cmd/gohelp/printer.go', 'step2/cmd/gohelp/chat.go', 'step2/cmd/gohelp/ask.go', 'step2/cmd/gohelp/main.go']} />
+
+</details>
+
+## So what's Claude Code doing that we aren't?
+
+A great deal! The loop is the same idea, and the distance between this and a tool you'd use all day is everything around the loop. Ours pays full price for the same words on every turn: gohelp's cost line knows what a cache read costs, but it never asks for one, and [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) exists for exactly this. It never tidies the conversation, either. Enough capped tool results will still fill the context window, and Claude Code, for one, compacts the conversation into a summary as it nears the limit (as of December 2026, [its docs](https://code.claude.com/docs/en/how-claude-code-works#when-context-fills-up) say it keeps your requests and key code snippets and can lose detailed early instructions).
+
+And it will happily read your `.env`. `os.Root` keeps it inside the folder, plenty of secrets live inside the folder, and reading doesn't ask. (`run` does at least keep your own `ANTHROPIC_API_KEY` out of the commands it starts, so `env` can't hand the key to the model. It does that by matching variable names, such as anything starting `ANTHROPIC_` or ending `_KEY`, `_TOKEN` or `_SECRET`, so a secret hiding in `DATABASE_URL` still gets through.) And a `y` is only as good as your attention: by the fortieth prompt of the afternoon you will approve anything.
+
+## What to keep
+
+If it's next month and this has all blurred together, keep three things.
+
+**The model only ever asks.** It gets text and returns text, and some of that text is a form saying "please run this". Every file that changes, changes because your code changed it. That's where all your safety lives, since a sentence in a tool description protects nothing.
+
+**The loop is the agent.** Send everything, do what it asked, add what happened, send everything again. When an agent does something uncanny, or uncannily stupid, ask what was in the messages at that moment. That's all it had.
+
+**Anything a model can ask for, it will one day ask for wrongly.** So go through your tools and picture the worst reasonable request for each: a path with a symlink in it, a command that never ends, a yes you shouldn't have given, a file bigger than the context window. You don't need a model to test any of those. You need a text file and a script.
+
+If you want to go slower over the Go in here, we have lessons on [files and io](/learn/os-io/), [JSON](/learn/encoding-json/), [net/http](/learn/net-http/) and [context](/learn/context/).
+
+## What gohelp can do now
+
+- `gohelp ask "question"` can list and read the files of your project, and only of your project. (`gohelp chat` is the same agent as a conversation, with a prompt in front of it; this page didn't run it.)
+- It edits a file or runs a command only after showing you what it's about to do and getting a `y`. A command that never ends is killed, process group and all, and output that's too long loses its middle.
+- Pointed at the blog with a failing test, it finds the bug and fixes it, with a script standing in for the model.
+
+**Next:** [Write an MCP server](/ai/mcp-server/): gohelp's tools are written into gohelp, and that page moves one of them behind a protocol.
+
+And go and check your tests. Just to make sure they still say what you remember them saying.
+
+## Run it yourself
+
+<details>
+<summary>gohelp, fakeclaude and a script</summary>
+
+The snapshot is `guides/gohelp/step2` in the site's repository, next to `guides/gohelp/fakeclaude` and the blog in `guides/gohelp/testdata/blog`. Build both programs, start fakeclaude with a script, and run gohelp from inside the blog with `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` and any non-empty `ANTHROPIC_API_KEY`. Do that in a folder you don't mind losing: the `run` tool executes whatever command it is asked for, as you. The snapshot's `go.mod` says Go 1.27, and `edit_file` uses `Root.ReadFile` and `Root.WriteFile`, which arrived in Go 1.25.
+
+To try it on a real model, leave the base URL unset (gohelp then talks to `api.anthropic.com`) and set a real key. That's how it was meant to be used, and it's the one thing on this page that nobody has run. Use a throwaway copy of a project, ideally inside a container or VM that holds no credentials, leave out `-y`, and read every `allow?` before you press y. What the model reads (file contents, command output) is sent to Anthropic's servers.
+
+<Files guide="gohelp-2-agent" dir="lab" files={['scenarios/fix-blog.json', 'testdata/blog/comments.go', 'testdata/blog/comments_test.go', 'watch.sh']} />
+
+Every run on this page, with its script and its commands, is defined in `guides/gohelp-2-agent/` in the site's repository. The throwaway versions (`menu`, `once`, `nocheck`, `islocal`, `ctxonly`, `head`) are in `variants/` there, each a copy of one snapshot file with a few lines changed.
+
+<Session guide="gohelp-2-agent" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM), on 19 December 2026. No model was involved: all model replies and tool requests came from scripts I wrote, played by fakeclaude, and nothing left the machine. fakeclaude's token counts are estimates (about a quarter of the bytes), so the dollar amounts on the `tokens:` lines are arithmetic on made-up numbers. The request format, the `anthropic-version` header and the model ID follow [Anthropic's API docs](https://platform.claude.com/docs/en/api/versioning) as read on that date, but gohelp wasn't run against the live API for this page. Answers to the `allow? [y/N]` prompts were piped in. Commands are shown without the two environment variables that point gohelp at fakeclaude. The process group code is for Unix (Linux and macOS have it, Windows doesn't). Some code snippets are shortened. The animations and diagrams are drawings of what the code does.
+</Aside>

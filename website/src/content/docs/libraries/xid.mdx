@@ -1,0 +1,182 @@
+---
+title: "Make short, sortable IDs in Go with xid"
+description: "What rs/xid does: 20-character IDs that sort by time, a quick example, five places it bites with real runs, and how it compares with UUID, ULID and KSUID."
+sidebar:
+  label: "xid"
+lib:
+  name: "xid"
+  job: "make-an-id"
+  facts:
+    what: 'Package xid is "a globally unique id generator library, ready to safely be used directly in your server code".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/rs/xid"
+    version: "v1.6.0"
+    released: "23 Aug 2024"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "12 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Think about hunting through a log for one ID. Which would you rather look for, `550e8400-e29b-41d4-a716-446655440000` or `dcifc101gcvc7jd9n170`? The second is an xid: 20 characters, and IDs made one after another look so alike that you can see the difference at a glance. They also sort in the order they were made, up to a point.
+
+</div>
+
+[xid](https://github.com/rs/xid) makes IDs from the current second, a hash of your machine, your process id and a counter. No configuration, no server to ask, nothing random except where the counter starts.
+
+## Why it makes sense
+
+Two servers that can't talk to each other still need IDs that never match. A random UUID gets there by being huge and random. xid is made of things that differ: when, where, which process, which number. That's 12 bytes, which the [README](https://github.com/rs/xid#readme) writes as 20 characters of base32, in an alphabet ordered so the strings sort the way the bytes do. Its table calls that "configuration free, sortable", and its feature list says "1 second precision". The README calls the string ["URL-safe"](https://github.com/rs/xid#readme), and there are no dependencies.
+
+You may not need it. If something else wants UUIDs, use UUIDs; Go 1.27 and later has a [`uuid` package in the standard library](/libraries/google-uuid/). If an ID must not be guessable, look elsewhere: the README says xid "is not cryptographically secure. If unpredictability of IDs is important, you should not use Xids".
+
+## Is anyone still looking after it?
+
+Somebody is, but releases lag commits. We used v1.6.0, released 23 August 2024; the last push was 12 September 2026. It's MIT-licensed, not archived, with no known advisories, as of 18 December 2026.
+
+GitHub's compare view shows ten commits on `master` after the v1.6.0 tag, none released, and there are six open pull requests. Two of those commits fix bites below. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+We make four IDs, wait a bit over a second, make four more, and look inside the first one.
+
+<Files guide="libraries-xid" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-xid" run="run" />
+
+Of the first 18 characters, only one differs, and it changed when the second did. After that only the last few wiggle: that's the counter, which started at a random number and goes up by one each time. Your IDs will differ; the shape won't. (The `pid` line looks odd; more below.)
+
+## What's unusual about it
+
+**It's made of parts, not dice.** [`NewWithTime`](https://github.com/rs/xid/blob/v1.6.0/id.go#L144-L161) writes the Unix second, three bytes of machine id, two of process id, then three of counter. The machine id is [a hash of the platform's machine id](https://github.com/rs/xid/blob/v1.6.0/id.go#L107-L127) (on Linux, `/etc/machine-id`), the hostname, or a random number. Two IDs from one program differ in little but the counter, so anyone holding one can guess the next.
+
+**An `ID` is a 12-byte array.** `==` works and it can be a map key. `Time()`, `Machine()`, `Pid()` and `Counter()` take one apart.
+
+**`NewWithTime` lets you choose the second.** `New` is `NewWithTime(time.Now())`. Handy for tests and old records.
+
+**The zero ID has two faces.** A struct with an `xid.ID` nobody filled in, asked for its JSON, its text and its round trip:
+
+<Session guide="libraries-xid" run="zero" />
+
+In JSON the zero ID is `null`, because [`MarshalJSON` says so](https://github.com/rs/xid/blob/v1.6.0/id.go#L191-L199). `omitempty` can't help: an array is never empty. Elsewhere it's twenty zeros, which read back as the zero ID, and so does incoming `null`, but `""` is an error: a client that sends `""` for "no parent" gets `xid: invalid ID`.
+
+<Files guide="libraries-xid" dir="ws" files={['zero/main.go']} />
+
+## Where it bites
+
+<details>
+<summary>"Sorted by time" means by the second</summary>
+
+Two programs on one machine make five IDs each, taking turns, inside one second.
+
+<Session guide="libraries-xid" run="order" />
+
+Sorted as strings, all of A's come first, then all of B's. Inside one second, [the counter is the last thing compared](https://github.com/rs/xid/blob/v1.6.0/id.go#L144-L161), after machine and process. Inside one process the counter keeps IDs in order, except when it wraps from 16,777,215 to 0. Across processes or machines, you only know the order of IDs more than a second apart. To sort events, keep a timestamp column and let the xid be the name. ULID, below, goes to the millisecond; its README says "monotonic, but only to millisecond precision".
+
+<Files guide="libraries-xid" dir="ws" files={['order/main.go']} />
+
+</details>
+
+<details>
+<summary>The README's validation regexp accepts IDs that FromString rejects</summary>
+
+The README says to "expect a 20 chars long, all lowercase sequence of `a` to `v` letters and `0` to `9` numbers (`[0-9a-v]{20}`)". We break a real ID a few ways and ask both:
+
+<Session guide="libraries-xid" run="strict" />
+
+The row ending in `a` has the right length and alphabet, and `FromString` says no. 12 bytes is 96 bits and 20 characters hold 100, so the last character has four spare bits, and [`decode` checks they're zero](https://github.com/rs/xid/blob/v1.6.0/id.go#L266-L268). Only `0` and `g` can end an xid, as the last line shows. Upper case is refused too.
+
+Let `FromString` be the validator; the regexp is a first glance.
+
+<Files guide="libraries-xid" dir="ws" files={['strict/main.go']} />
+
+</details>
+
+<details>
+<summary>Pid() is not your process id</summary>
+
+In the quick example the process id was 65 and the ID said 50125. Here are the process id, the ID's idea of it, and the file the library reads:
+
+<Session guide="libraries-xid" run="pid" />
+
+`cat -A` shows the file is `/` and a newline, two bytes. [`init`](https://github.com/rs/xid/blob/v1.6.0/id.go#L98-L104) says it mixes in the file "If /proc/self/cpuset exists and is not /", but the test is `len(b) > 1`, and that newline makes it true. So the process id is XORed with a checksum of `/\n`, which gives the number in the ID, as the last line shows. Every process there gets the same XOR, so different pids still come out different (I didn't test uniqueness beyond that). But you can't look `Pid()` up in `ps`.
+
+<Files guide="libraries-xid" dir="ws" files={['pid/main.go']} />
+
+</details>
+
+<details>
+<summary>Two fixes are on master and not in any release</summary>
+
+v1.6.0 can't scan a binary column, and will read a number as an ID. This calls `Scan` directly, as `database/sql` does, with three kinds of column, then some JSON.
+
+<Session guide="libraries-xid" run="unreleased" />
+
+A text column works, since `Value` [stores the 20 characters](https://github.com/rs/xid/blob/v1.6.0/id.go#L311-L318). A binary column holding the raw 12 bytes doesn't, because [`Scan` treats every `[]byte` as text](https://github.com/rs/xid/blob/v1.6.0/id.go#L321-L333); that was [fixed on master in July 2026](https://github.com/rs/xid/commit/40a728ce78a40c2c2ef30d2fad55402e74ae920d).
+
+[`UnmarshalJSON`](https://github.com/rs/xid/blob/v1.6.0/id.go#L246-L257) drops the first and last byte without checking they're quotes, so a number or array of the right length becomes an ID with no error. Those two inputs come from the maintainers' tests for [the fix](https://github.com/rs/xid/commit/34d39051ca0d70f40a8cd8c5491ef835e624b71d), in September 2026.
+
+Until a release, store text, or call `xid.FromBytes` yourself.
+
+<Files guide="libraries-xid" dir="ws" files={['unreleased/main.go']} />
+
+</details>
+
+<details>
+<summary>ID number 16,777,217 in a second is ID number 1</summary>
+
+The README promises "unicity guaranteed for 16,777,216 (24 bits) unique ids per second and per host/process": the counter's three bytes. `New` is unlikely to get there, but `NewWithTime` can: stamp millions of imported records with one second. Make 16,777,217 for one second and compare the first with the last:
+
+<Session guide="libraries-xid" run="backfill" />
+
+The counter wrapped and everything else in the ID is the same, so it's the same ID, and nothing complains. Spread backfills over different seconds.
+
+<Files guide="libraries-xid" dir="ws" files={['backfill/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[google/uuid](/libraries/google-uuid/)** makes standard 36-character UUIDs, including the time-ordered version 7 that [a database's `uuid` column expects](/libraries/google-uuid/). It's finished more than active: v1.6.0 is from January 2024 and the last push was November 2024.
+
+**[oklog/ulid](/libraries/ulid/)** makes [26-character IDs](https://github.com/oklog/ulid#background) from a millisecond timestamp and random data, in Crockford's base32. Its README says `ulid.Make` uses a pseudo-random source and that "security-sensitive use cases should always use cryptographically secure entropy provided by crypto/rand". You import `github.com/oklog/ulid/v2`; v2.1.2 is from July 2026, and the last push was October 2026.
+
+**[segmentio/ksuid](/libraries/ksuid/)** is 27 characters of base62, a 32-bit timestamp followed by 128 bits from "a cryptographically-strong pseudorandom number generator". Its time ordering is "not a strong guarantee (an invariant) as it depends on wall clocks". The last release is v1.0.4 from July 2021, and the newest commit on its default branch is from October 2023.
+
+**[matoous/go-nanoid](/libraries/nanoid/)** makes random, URL-safe strings with no time inside, so they don't sort. Its README says it "uses cryptographically strong random generator" and "There's little to no development on this repo, intentionally. It does what it needs to do." You import the `/v2` path; v2.1.0 is from May 2024.
+
+## If an AI writes your xid code
+
+An assistant knows xid as "the short sortable ID", and will lean on "sortable" harder than it holds. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- xid IDs sort by creation time only to the second. Across processes or machines, and within one second, order by a timestamp column, not by the ID.
+- Validate with xid.FromString and treat an error as invalid input. Do not use the README's [0-9a-v]{20} regexp for that, and do not accept upper case.
+- Pid() on an ID is not os.Getpid(). Do not log it as a process id.
+- At v1.6.0, Scan on a raw 12-byte binary column fails, and a JSON number can decode as an ID. Store IDs in text columns or convert binary ones with xid.FromBytes.
+- Do not call NewWithTime with one timestamp more than 16,777,216 times. Spread backfills over different seconds. xid IDs are guessable, so never use one as a secret.
+```
+
+## The health check, in full
+
+xid, with the four libraries named above for comparison. The ulid and nanoid rows use their `/v2` modules.
+
+<Session guide="libraries-xid" run="health" />
+
+GitHub's rate limit left the last two columns empty, so these are from GitHub's API on 18 December 2026. Last push: xid 12 September 2026, ulid 29 October 2026, ksuid 25 June 2026, go-nanoid 3 December 2025, google/uuid 14 November 2024. None of the five is archived.
+
+## Related on this site
+
+- [google/uuid](/libraries/google-uuid/), for 36-character UUIDs and the standard library's `uuid`
+- [encoding/json](/learn/encoding-json/), for `omitempty`, `null` and `MarshalJSON`
+- [Databases](/libraries/databases/), for `Scan` and `Value`
+- [Types and zero values](/learn/types-zero-values/), for why an array is never "empty"
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and xid v1.6.0 on Linux (arm64). Every output is from a real run. The IDs, process ids and the clock differ on every run. No database was involved: `Scan` was called directly. The other four libraries were not run: what the page says about them comes from their READMEs and the health table. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

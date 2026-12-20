@@ -1,0 +1,207 @@
+---
+title: "Task and Taskfile.yml for Go projects: go tool task, up-to-date checks, Make compared"
+description: "Task as a Go tool dependency run with go tool task: a Taskfile.yml for a Go project, up-to-date checks, dotenv, includes, and how it compares with Make."
+sidebar:
+  label: "Taskfile (Task)"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+
+Every Go project grows the same pile of commands you're supposed to remember. Build it with the version stamped in. Test it, test it with the race detector, lint it, check for vulnerabilities, regenerate the code. You want one `ci` that does the lot. For decades the thing that remembered all this for you was `make`. [Task](https://taskfile.dev) is the newer option, and describes itself as "a fast, cross-platform build tool inspired by Make, designed for modern workflows". It reads a `Taskfile.yml`. The bit I really like is that Task is a Go program, so your module can pin it in `go.mod` and run it with `go tool task`, and every developer and every CI job gets the same version.
+
+Let's write a `Taskfile.yml` for a small command, run it, look at the two mistakes our first version made, and then do the same jobs with a Makefile. We're on **Task v3.54.0** (released 1 October 2026), staticcheck v0.8.2, govulncheck v1.10.0 and stringer from golang.org/x/tools v0.53.0, with Go 1.27.5 and GNU Make 4.4.1.
+
+<Remember>`go get -tool github.com/go-task/task/v3/cmd/task@v3.54.0` puts Task in `go.mod`, and from then on `go tool task ci` runs the same Task everywhere. The two things that'll bite you: `sources:` fingerprints files and not variables, and an exported environment variable beats the Taskfile's `env:`.</Remember>
+
+## Task as a tool dependency
+
+Since Go 1.24, "Go modules can now track executable dependencies using `tool` directives in go.mod" ([Go 1.24 release notes](https://go.dev/doc/go1.24#tools)). Task's own installation page is up for this: "If you're working in a Go project, a nice possibility is using `go tool`" ([Task installation, Go Tool](https://taskfile.dev/docs/installation#go-tool)). The [go tool page](/tooling/go-tool/) covers the `tool` directive itself. Here we start from an empty folder and add four tools:
+
+<Session guide="tooling-taskfile" run="setup" />
+
+- **`go tool task --version` printed `3.54.0`, and we never installed anything.** The first `go tool task` builds Task. Since Go 1.24, "Executables created by `go run` and the new behavior of `go tool` are now cached in the Go build cache" ([release notes](https://go.dev/doc/go1.24#tools)), so later runs start straight away. Anyone who clones the repository runs exactly this version. To change it, you run `go get -tool github.com/go-task/task/v3/cmd/task@v3.55.0` (or `go get tool` for every tool at once) and commit that, like any other dependency.
+- **You pay for it in `go.mod`.** Task alone added 125 `// indirect` requirements. Most come from [hashicorp/go-getter](https://github.com/hashicorp/go-getter), which Task uses to fetch remote Taskfiles ([taskfile/node_git.go](https://github.com/go-task/task/blob/v3.54.0/taskfile/node_git.go)) and whose [go.mod at v1.8.9](https://github.com/hashicorp/go-getter/blob/v1.8.9/go.mod) requires the Google Cloud Storage and AWS S3 clients. After four tools, `go.mod` has 145 lines and `go.sum` 279, for a program that imports nothing outside the standard library.
+- **Your tools and your code share one module graph.** Adding staticcheck, govulncheck and stringer printed `go: upgraded golang.org/x/tools v0.49.0 => v0.53.0` and seven more: modules that Task required got raised to what the newer tools needed. The Go documentation is plain about it: tool requirements "participate in minimal version selection and respect `require`, `replace` and `exclude` directives" ([Managing dependencies: tools](https://go.dev/doc/modules/managing-dependencies#tools)). So a tool can raise a module your own code uses, and a tool can end up running against versions its authors never released it with.
+
+The good news is that only packages your program imports are compiled into it, so those 125 requirements don't make your binary bigger (the [database project](/tooling/database-workflow/) shows this with `go version -m`). If the shared graph is a problem for you, the [go tool page](/tooling/go-tool/) shows how to keep tools in a separate `go.mod`.
+
+## The project and its Taskfile
+
+Our victim is `greet`, a small command. It has a `Level` type whose `String` method `stringer` generates, a `version` variable set at build time, and table tests.
+
+<Tree guide="tooling-taskfile" dir="greet" name="greet" notes={{ 'Taskfile.yml': 'the tasks', 'Makefile': 'the same tasks for make', 'level_string.go': 'written by stringer', '.env.example': 'GREET_LEVEL=warm' }} hide={['go.sum']} />
+<Files guide="tooling-taskfile" dir="greet" files={['main.go', 'greet.go', 'greet_test.go']} />
+
+And here's the Taskfile. Every task with a `desc` appears in `--list`, and `default` is what you get when you run a bare `go tool task`:
+
+<Files guide="tooling-taskfile" dir="greet" files={['Taskfile.yml']} title="YAML" />
+
+<Session guide="tooling-taskfile" run="tour" only={[0]} />
+
+- **`desc` is what makes a task visible.** `--list` "List[s] all available tasks with their descriptions", and `--list-all` lists those without one too ([CLI reference](https://taskfile.dev/docs/reference/cli#task-list)). `default` has no `desc`, so it's missing from its own list.
+- **`default` calls `go tool task --list`, and not `task --list`.** Commands run in Task's embedded shell interpreter, which "does not start your interactive shell or load that shell's startup configuration" ([Platforms and shells](https://taskfile.dev/docs/guide/platforms#understand-command-shells)). We only have Task as a tool, so there's no `task` on the `PATH`, and a task that calls Task again has to go through `go tool` too.
+- **`{{exeExt}}`** is a Task template function that returns `.exe` on Windows and an empty string elsewhere ([its source at v3.54.0](https://github.com/go-task/task/blob/v3.54.0/internal/templater/funcs.go)), so `BIN` is `bin/greet` here and `bin/greet.exe` on Windows.
+
+## Skipping work: sources and generates
+
+The whole point of a build tool is not building things. "A build should run when its inputs change or its output is missing" ([Up-to-date checks](https://taskfile.dev/docs/guide/up-to-date#skipping-work-that-is-up-to-date)). You list the inputs in `sources:` and the outputs in `generates:`. Let's run `build` twice in a row:
+
+<Session guide="tooling-taskfile" run="tour" only={[1, 2, 3, 4]} />
+
+The second time, it printed `task: Task "build" is up to date` and ran nothing. Same for `generate`, which `build` depends on. Task keeps a fingerprint of each task's sources in `.task/checksum/` ("Task stores its file fingerprints in `.task/` under the project directory", [Store fingerprints](https://taskfile.dev/docs/guide/up-to-date#store-fingerprints)). Add `.task/` to your `.gitignore`.
+
+The default method is `checksum`, which "compares the content of source files with a saved fingerprint" ([By fingerprinting](https://taskfile.dev/docs/guide/up-to-date#by-fingerprinting-locally-generated-files-and-their-sources)). That's content, and the modification time doesn't come into it. So what should happen if we `touch` a file, and what if we add a comment to it?
+
+<Session guide="tooling-taskfile" run="tour" only={[8, 9]} />
+
+`touch greet.go` changed the file's time, and nothing was rebuilt. Adding a comment changed its content, so `generate` (whose source is `greet.go`) and `build` both ran again. `make`, which we'll get to, does the opposite: it compares times, so the same `touch` rebuilds. Anything that gives your files new timestamps without changing them (a fresh clone in CI, switching branches and back) costs you a rebuild with `make` and nothing with Task.
+
+### Gotcha: a variable is not a source
+
+Now for our first mistake. The first version of this Taskfile had no `status:` on `build`. We built once, and then built again as v1.2.3, like you would for a release:
+
+<Files guide="tooling-taskfile" dir="snippet-first" files={['Taskfile.yml']} title="YAML" run="first" />
+
+`go tool task build VERSION=v1.2.3` said `Task "build" is up to date`. It exited 0. And `./bin/greet --version` still printed `greet dev`. Nothing failed, so you'd have shipped that release with the wrong version string on it. The fingerprint covers the files in `sources:`, and `VERSION` isn't a file. You'll get the same with any variable that changes the output: build tags, `GOOS`, `-ldflags`.
+
+There are two fixes, both in Task's documentation:
+
+- **A `status:` check that looks at the output.** `status:` holds commands that must all succeed for the task to count as up to date, and when a task has both, Task "skips the build only when the sources are unchanged **and** the status check succeeds" ([Combine files and status](https://taskfile.dev/docs/guide/up-to-date#combine-files-and-status)). Our final Taskfile simply asks the binary what version it is: `test "$(./bin/greet --version)" = "greet {{.VERSION}}"`.
+- **A label and an output path per variant.** Task "stores one source fingerprint per task label", and the docs' advice is: "If build variables affect the result, include them in the label and use separate output paths" ([Track different inputs](https://taskfile.dev/docs/guide/up-to-date#track-different-inputs)).
+
+You need both halves of that second one. It's tempting to add `label: build-{{.VERSION}}`, keep the one `bin/greet`, and call it done. Watch:
+
+<Session guide="tooling-taskfile" run="label" />
+
+It looks great at first. The label shows in the output (`[build-v1.2.3]`), and the version change rebuilt. But then we went back to `dev`. Task found the fingerprint from the very first build, still valid, printed `Task "build-dev" is up to date`, and left the `v1.2.3` binary sitting there. With one output path, `status:` is the check that works, and with it the same commands do the right thing:
+
+<Session guide="tooling-taskfile" run="tour" only={[5, 6, 7]} />
+
+`VERSION` is a top-level variable, so `VERSION=v1.2.3` on the command line overrides it. If you'd declared it in the task's own `vars:`, it wouldn't: "a variable declared on the task always wins" ([Variables: resolution order](https://taskfile.dev/docs/guide/variables#a-task-s-own-variables-cannot-be-overridden-from-the-command-line)).
+
+### Gotcha: the environment beats `env:`
+
+Second mistake. The race detector needs cgo, so our first `test-race` very sensibly turned cgo on with `env:`:
+
+```yaml
+  test-race:
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go test -race ./...
+```
+
+<Session guide="tooling-taskfile" run="first" only={[3]} />
+
+It says right there in the Taskfile that cgo is on, and Go says it isn't: `go: -race requires cgo; enable cgo by setting CGO_ENABLED=1`. The reason is that `CGO_ENABLED=0` was already exported, as it is in many CI images and Dockerfiles (and this site's runner), so the task's `CGO_ENABLED: '1'` was ignored. Task's documentation says so: "By default, a variable already present in the process environment takes precedence over Taskfile `env` values" ([Environment variables](https://taskfile.dev/docs/guide/environment#task)). There's an experiment that reverses it (`TASK_X_ENV_PRECEDENCE=1`, [Env Precedence](https://taskfile.dev/docs/experiments/env-precedence)), but I wouldn't build CI on an experiment. The final Taskfile sets it on the command itself, which nothing outside can override:
+
+<Session guide="tooling-taskfile" run="tour" only={[10]} />
+
+Look at the exit status in the failing run, too. Task exits **201** when a command fails, "Command execution error" in its [exit codes](https://taskfile.dev/docs/reference/cli#exit-codes), and not with the command's own status (here 2). `-x` / `--exit-code` passes the command's status through. If your CI step only checks for non-zero, you're fine either way.
+
+`make` is the other way round. "An explicit assignment in the makefile, or with a command argument, overrides the environment" unless `make -e` is used ([GNU Make: Variables from the Environment](https://www.gnu.org/software/make/manual/html_node/Environment.html)), and so the Makefile further down gets the race detector with `CGO_ENABLED=0` exported.
+
+## Variables, environment and .env files
+
+There are three kinds of values here, and they're really easy to mix up:
+
+- **`vars:`** are Task's own values, the ones you use in templates (`{{.VERSION}}`). "A `vars:` entry is not exported to commands in `cmds`" ([Variables](https://taskfile.dev/docs/guide/variables#env-and-vars-are-not-the-same-thing)), so `$VERSION` in a command would be empty. A `vars:` entry with `sh:` is computed by running a command. Ours is `git describe` with a fallback, so a checkout without tags (or the runner, which has no git) builds as `dev`.
+- **`env:`** sets environment variables for commands, at the top level or per task.
+- **`dotenv:`** loads environment variables from files. "When several dotenv files define a name, the **first file wins**", and "Missing dotenv files are skipped" ([Environment variables: env files](https://taskfile.dev/docs/guide/environment#env-files), [file precedence](https://taskfile.dev/docs/guide/environment#choose-file-precedence)).
+
+Our Taskfile loads `['.env', '.env.example']`. The committed `.env.example` holds the defaults, and your own `.env`, which stays out of git, wins over it. `{{.CLI_ARGS}}` is "All extra arguments passed after `--` as a string" ([Templating reference](https://taskfile.dev/docs/reference/templating#cli-args)):
+
+<Session guide="tooling-taskfile" run="tour" only={[11, 12, 13]} />
+
+With no `.env`, the level came from `.env.example` (`warm`). We added a `.env` saying `loud`, and got shouted at. Then `GREET_LEVEL=calm` in the shell won over both files, because the process environment comes first here as well.
+
+## Platform-specific commands
+
+`rm -rf` isn't going to get you far on Windows. `platforms:` restricts a command (or a whole task) to some operating systems and architectures, written as Go's `GOOS` and `GOARCH` values, and "A command whose platform does not match is skipped without an error" ([Platforms and shells](https://taskfile.dev/docs/guide/platforms#platform-specific-tasks-and-commands)). Our `clean` task has one command for Unix-like systems and one for Windows. `--dry` "Compile[s] and print[s] tasks without executing them" ([CLI reference](https://taskfile.dev/docs/reference/cli#n-dry)), so we can see which one Linux would run:
+
+<Session guide="tooling-taskfile" run="tour" only={[14]} />
+
+Only the `rm -rf` line. Task's shell interpreter is built in, so by its documentation the same `Taskfile.yml` works on Windows without bash installed, and Task "compiles a small set of core utilities in Go and enables them by default on Windows" ([FAQ](https://taskfile.dev/docs/faq#are-shell-core-utilities-available-on-windows)). We only ran this page on Linux, so the Windows command is untested here.
+
+## One `ci` task
+
+Now we can put it all together. `ci` lists `fmt`, `lint`, `test` and `vuln` as `deps`, and "Dependencies run concurrently by default" ([Dependencies](https://taskfile.dev/docs/guide/dependencies#control-parallel-work)). Its own command, `task: build`, runs once they've all succeeded:
+
+<Session guide="tooling-taskfile" run="tour" only={[15]} />
+
+All four started together, so their lines are interleaved, and the order changes between runs. And notice that `build` rebuilt: the binary from the earlier step still said `v1.2.3` and this build is `dev`, so that's our `status:` check earning its keep. Your whole CI pipeline is now `go tool task ci`: the same command you run at your desk, with the same versions of Task, staticcheck and govulncheck, from `go.mod`.
+
+Let's break it. We'll add a file that isn't gofmt-clean, with an unused variable in it:
+
+<Session guide="tooling-taskfile" run="tour" only={[16, 17]} />
+
+`fmt` failed and so did `ci`, with exit status 201. But the other deps had already started and they ran to the end, which is why staticcheck's `var messy is unused (U1000)` is in there too. If you don't want that, there's `--failfast`: "When running tasks in parallel, stop all tasks if one fails" (`go tool task --help`, and the [CLI reference](https://taskfile.dev/docs/reference/cli#f-failfast)).
+
+## Includes: one Taskfile per service
+
+Once a repository has several services, one Taskfile for all of them gets crowded. Each service can keep its own `Taskfile.yml`, and the root one includes them under a namespace. "The `docs` namespace comes from the include key, not the directory name", and "Without `dir`, included tasks use the including Taskfile's execution directory" ([Including Taskfiles](https://taskfile.dev/docs/guide/includes#directory-of-included-taskfile)), which is why each include here sets `dir` to its service's folder:
+
+<Tree guide="tooling-taskfile" dir="mono" name="shop" notes={{ 'Taskfile.yml': 'includes api/ and worker/', 'go.mod': 'tool github.com/go-task/task/v3/cmd/task' }} hide={['go.sum']} />
+<Files guide="tooling-taskfile" dir="mono" files={['Taskfile.yml', 'api/Taskfile.yml']} title="YAML" />
+<Session guide="tooling-taskfile" run="mono" />
+
+- The included tasks are listed as `api:build`, `worker:run` and so on, and the root `build` runs both services' builds concurrently (the order varies).
+- Each service's `go build -o ../bin/api .` ran in `api/`, because of `dir: ./api`.
+- `cd api && go tool task build` used `api/Taskfile.yml` directly. `go tool` found the module's `go.mod` in the parent folder, so the tool dependency works from any folder in the module.
+
+This is one module with two `main` packages. A repository with a module per service and a `go.work` works the same way as far as Task is concerned. Where the `tool` directive lives then is a [go tool page](/tooling/go-tool/) question.
+
+## The same jobs with Make
+
+To be fair to Make, let's give it the same project:
+
+<Files guide="tooling-taskfile" dir="greet" files={['Makefile']} title="Makefile" />
+<Session guide="tooling-taskfile" run="make" />
+
+And go through it against Task:
+
+- **Up to date:** `make: Nothing to be done for 'build'.` is how Make says "up to date". It compares the modification time of `bin/greet` with those of its prerequisites.
+- **Same gotcha with variables:** `make build VERSION=v1.2.3` did nothing and the binary still says `dev`. Make tracks files, just like Task, so it falls into the same hole.
+- **Time, not content:** `touch greet.go` rebuilt everything, `go generate` included, though no byte had changed. Task left it alone.
+- **The environment:** with `CGO_ENABLED=0` exported, the target-specific `export CGO_ENABLED = 1` won and `go test -race` ran. It printed `(cached)` because the same tests had passed with `-race` in the Task session before it, and the go command reuses a passing result when nothing changed.
+- **`make -n`** prints commands without running them, like `--dry`. Well, mostly. It did run the recursive `$(MAKE) build` line: "Recipe lines containing `MAKE` are executed normally despite the presence of a flag that causes most recipes not to be run" ([GNU Make: How the MAKE Variable Works](https://www.gnu.org/software/make/manual/html_node/MAKE-Variable.html)).
+
+And we can't talk about Make without its most famous trap. Here's the same Makefile with its recipes indented by spaces, as an editor set to "spaces" writes it. It looks identical on your screen:
+
+<Session guide="tooling-taskfile" run="make-spaces" />
+
+`Makefile:11: *** missing separator.  Stop.` If that message means nothing to you, it has meant nothing to generations of people. The GNU Make manual explains: "One of the most common reasons for this message is that you (or perhaps your oh-so-helpful editor, as is the case with many MS-Windows editors) have attempted to indent your recipe lines with spaces instead of a tab character" ([GNU Make: Error Messages](https://www.gnu.org/software/make/manual/html_node/Error-Messages.html)). YAML has the opposite rule, "tab characters must not be used in indentation" ([YAML 1.2.2](https://yaml.org/spec/1.2.2/#61-indentation-spaces)), which is what editors do by default.
+
+### Which is better at what
+
+| | Task | Make |
+| --- | --- | --- |
+| Installed | From `go.mod` with `go tool task`: one pinned version, nothing else to install | A system package, at whatever version each machine has (the runner image installs Debian's `make`) |
+| Up-to-date checks | Content checksums (or timestamps), plus `status:` commands | File timestamps; pattern rules and real file targets are its strength |
+| Shell | Built-in interpreter, the same on every OS | `/bin/sh` unless the makefile sets `SHELL` ([Choosing the Shell](https://www.gnu.org/software/make/manual/html_node/Choosing-the-Shell.html)), so recipes use the system's tools |
+| Environment | The process environment beats `env:` | The Makefile beats the environment (unless `-e`) |
+| Listing tasks | `--list` from `desc` | No built-in list with descriptions; a `help` target by hand |
+| Parallel | `deps` run concurrently | `make -j` |
+| Monorepos | `includes:` with namespaces and `dir` | Recursive `$(MAKE) -C dir` |
+| Known by everyone | Less so | Decades of it, in every language |
+
+If your work really is files built from files (C, documents, generated assets) and your team already knows Make, use Make. Same if adding nothing to `go.mod` matters to you. But in a Go project most "targets" aren't files at all (`test`, `lint`, `ci` are all `.PHONY`), and the go command already caches build and test results ([Build and test caching](https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching)), so you'd hardly be using the thing Make is good at. What Task gives you is the stuff a team notices: one version from `go.mod`, the same behaviour on Windows, and `--list` as documentation. We ran both columns on Linux only. What the table says about Windows comes from each tool's documentation.
+
+### Two more: Mage and just
+
+- **[Mage](https://magefile.org/)** is "a make/rake-like build tool using Go": "You write plain-old go functions". Your targets are Go code, so they're type-checked and need no shell, at the cost of being more verbose than a line of YAML. It's a Go module too ([github.com/magefile/mage](https://github.com/magefile/mage)).
+- **[just](https://just.systems/man/en/)** is "a handy way to save and run project-specific commands", and its manual says "`just` is a command runner, not a build system, so it avoids much of `make`’s complexity and idiosyncrasies". It's written in Rust ([casey/just](https://github.com/casey/just)), so you can't pin it in `go.mod` and have to install it separately.
+
+We didn't run either of them for this page.
+
+## Read more
+
+- [Task's guide](https://taskfile.dev/docs/guide), its [CLI reference](https://taskfile.dev/docs/reference/cli) and [templating reference](https://taskfile.dev/docs/reference/templating).
+- [Tool dependencies](https://go.dev/doc/modules/managing-dependencies#tools) in the Go documentation, and this section's [go tool page](/tooling/go-tool/).
+- [A SQL-first database workflow](/tooling/database-workflow/), where Task ties goose, sqlc and the tests together.
+- [The race detector](/learn/race-detector/) for what `test-race` finds, and [Constants and iota](/learn/constants-iota/) for the `Level` constants that `stringer` names.
+
+<Aside type="note" title="How this page was checked">
+On 29 November 2026 the newest releases of Task (v3.54.0, 1 October 2026), staticcheck (honnef.co/go/tools v0.8.2), govulncheck (golang.org/x/vuln v1.10.0) and golang.org/x/tools (v0.53.0) were read from proxy.golang.org. Every session on this page ran in the site's runner image (Linux on arm64, Go 1.27.5, GNU Make 4.4.1) against those versions, pinned in `go.mod` and `go.sum` by `go get -tool` in the same image. The runner exports `CGO_ENABLED=0`. Outputs where Task runs dependencies concurrently, and govulncheck's result (its database grows), are one run each. Quotations are from Task's documentation at taskfile.dev, the Go documentation and the GNU Make manual, read the same day. We didn't run the Windows behaviour described. A newer release may change a detail here, and a detail found out of date is a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

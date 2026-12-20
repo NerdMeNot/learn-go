@@ -1,0 +1,540 @@
+---
+title: "A thousand requests, one expired key: the thundering herd in Go"
+description: "A cache key expires and a thousand requests hit the database at once. Fix it in Go with singleflight, watch the fix break, then jitter, stale data and otter."
+sidebar:
+  label: "The thundering herd"
+read:
+  order: 9
+  shelf: "When it's in production"
+  dek: "You added a cache to protect your database. An hour later the cache takes the database down. We'll fix it, and then the fix will do something worse."
+  cover: "09:59  1000 views at once: served 1000\n       database: 0 queries\n10:00  1000 views at once: served 100, failed 900\n       database: 1000 queries, 900 refused"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Expiry from '../../../components/read/thundering-herd/Expiry.astro'
+import Fleet from '../../../components/read/thundering-herd/Fleet.astro'
+import Gap from '../../../components/read/thundering-herd/Gap.astro'
+import Herd from '../../../components/read/thundering-herd/Herd.astro'
+import Lock from '../../../components/read/thundering-herd/Lock.astro'
+import Stale from '../../../components/read/thundering-herd/Stale.astro'
+
+You had a slow endpoint, so you put a cache in front of it.
+
+You know this feeling. It took twenty minutes, the latency graph fell off a cliff, and you posted a screenshot of it in Slack. You did that at nine o'clock. Here's your endpoint, getting a thousand requests at the same instant at 9:59, and another thousand at 10:00:
+
+<Session guide="articles-thundering-herd" run="map" />
+
+Read the two lines at 9:59. A thousand requests, **zero queries**. That's the screenshot.
+
+Now read the two lines at 10:00. Same endpoint, same traffic, one minute later. **900 failed, `too many connections`.** Nobody deployed anything. The cache entry turned an hour old, and the thing you added to protect your database knocked your database over.
+
+This is called a **thundering herd**, which is one of the few names in our industry that's as good as the bug. By the end of this post you'll know exactly why it happened. We'll fix it, and then I want to show you how the fix can take the same endpoint down in a new and much quieter way, because that's my favourite part.
+
+If you know what a function and a map are in Go, and you've seen a goroutine before, you know enough. The rest we'll pick up on the way.
+
+## What just ran
+
+It's about the most ordinary endpoint there is. `GET /products/42` looks up row 42 in a `products` table and returns it, price and all.
+
+The database is fake, a hundred lines of Go in the same program, because we're going to be horrible to it. It does three things a real one does:
+
+- A query takes a moment: 50 milliseconds when nothing else is going on.
+- It gets slower when it's busy. Every other query already running adds a millisecond.
+- It has room for a hundred queries at once. Number 101 gets told `too many connections` and sent away.
+
+That last one isn't me being unfair to it. PostgreSQL has a setting called `max_connections`, and [the default is typically 100](https://www.postgresql.org/docs/current/runtime-config-connection.html).
+
+And here's the cache. I'd bet money you've written this function:
+
+```go
+func (c *MapCache) Get(ctx context.Context, id int) (Product, error) {
+	c.mu.Lock()
+	e, ok := c.entries[id] // have we got this one?
+	c.mu.Unlock()
+	if ok && clock.Now().Before(e.expires) {
+		return e.p, nil // yes, and it hasn't expired. done
+	}
+
+	p, err := c.db.Product(ctx, id) // otherwise, ask the database
+	if err != nil {
+		return Product{}, err
+	}
+	c.mu.Lock()
+	c.entries[id] = entry{p, clock.Now().Add(c.ttl)} // and remember the answer for an hour
+	c.mu.Unlock()
+	return p, nil
+}
+```
+
+Look in a map. If the answer's there and it isn't too old, return it. If not, ask the database and write the answer down. How long an answer stays good is called its **TTL**, for "time to live", and ours is an hour.
+
+The `mu` is a **mutex**. Every request runs in its own goroutine, and a Go map falls apart if two goroutines write to it at once. `Lock` means "my turn" and `Unlock` means "done". Notice how briefly we hold it: once to read the map, once to write it, and never while we're waiting for the database. That all seems right.
+
+(Nobody wants to wait an hour for a test, by the way, so `clock` is a clock the program moves by hand. That's how 10:00 arrives.)
+
+Here's that minute again, slowly.
+
+<Herd
+  scene="herd"
+  title="One minute it's free, the next it's a stampede"
+  caption="A drawing of the 9:59 and 10:00 lines of the run above, slowed right down. One square per request. The counts are from the run."
+/>
+
+The part that really gets me is what the lucky hundred found when they reached the database. $19.99. The price hadn't changed. We had the right answer sitting in the map, we looked at it, saw that it was a moment past its expiry time and treated it as garbage. Then we served 900 error pages while we went to fetch the value we already had.
+
+Hang on to that. I'm going to want that old value back later.
+
+## But they all checked the cache first
+
+This is the bit that feels unfair, because the code is right. Every one of those thousand requests looked in the map before it went to the database. How did they *all* miss?
+
+Because a query takes time.
+
+Request 1 looks in the map, sees the entry has expired, and goes to the database. It'll be back in 50 milliseconds with a fresh value. But request 2 looks in the map one millisecond later, and request 1 isn't back yet. The map still says what it said. So request 2 goes too. So does request 3. None of them has done anything wrong, and none of them has any way of knowing that somebody else already went.
+
+<Gap
+  title="Until the first query comes back, the entry is still expired"
+  caption="A drawing, not to scale. Request 4 is the first to arrive after the cache has been refilled."
+/>
+
+So a key that has just expired behaves as if you have no cache at all, for as long as the first query takes. Everything that arrives inside that window is in the herd.
+
+It feeds itself, too. Each query in the herd makes the others slower (look back at the run: 50 milliseconds had become 149 by the hundredth), so the window stays open longer, so more requests fall into it.
+
+You can even see a baby version of it on the first line of that output, at 9:00. The cache was empty, ten requests arrived together, and the database got 10 queries for one row. Same bug. It was just too small to hurt, which is why you didn't see it when you tried it on your laptop.
+
+## Fine. Everybody queue
+
+If the problem is that a thousand requests go at once, make them go one at a time. We already have a mutex. All we have to do is not let go of it until the query is done:
+
+```go
+func (c *LockedCache) Get(ctx context.Context, id int) (Product, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock() // don't unlock until this whole function is finished
+	// ... everything else exactly as before, query included
+}
+```
+
+One `defer`. The first request takes the lock, queries, fills the cache and lets go. The second one gets the lock, looks in the map, and the answer's there. So does everyone behind it.
+
+I think this is very satisfying. Let's run it:
+
+<Session guide="articles-thundering-herd" run="locked" />
+
+Look at the first two lines. A thousand requests for an expired key, **one query**. Ship it, go home.
+
+Now look at the middle, at 10:31. Somebody requests product **7**. Product 7 has expired, and today its query is slow. It's going to take two seconds. Meanwhile a thousand requests arrive for product **42**, which is in the cache and completely fine.
+
+How many of them were served while product 7's query ran? **0 of 1,000.**
+
+<Lock
+  title="A thousand cache hits, stuck behind somebody else's cache miss"
+  caption="A drawing of the 10:31 lines of the run above."
+/>
+
+We put one lock on the whole map. To read *any* key you need it, and somebody has taken it with them to the database. The last line of the output is the same problem from another angle: a hundred different products, none cached, and the database never saw more than one query at a time. We've made our web server single-file.
+
+## Queue for your own key
+
+What we actually want is narrower. If somebody is already fetching *42*, and you want *42*, wait for them and use their answer. If you want 7, that's none of your business, carry on.
+
+It's like shouting "I'm ordering lunch, who else wants the same thing?" across the office. One person makes the call and everybody who wanted that gets it from that one call.
+
+This is such a common thing to want that the Go team wrote it already. It's a package called [`singleflight`](https://pkg.go.dev/golang.org/x/sync/singleflight), in `golang.org/x/sync`, and it has basically one function:
+
+```go
+v, err, _ := c.loads.Do(strconv.Itoa(id), func() (any, error) {
+	return c.load(ctx, id) // ask the database, fill the cache
+})
+```
+
+You give `Do` a key, here the product id as a string, and a function. If nobody is currently running a function for that key, it runs yours. If somebody *is*, it doesn't run yours at all. It makes you wait until theirs is finished, and hands you their result.
+
+The word for this is **coalescing**. So here's ten o'clock again. Same expired key, same thousand requests:
+
+<Herd
+  scene="flight"
+  title="The same ten o'clock, with singleflight"
+  caption="A drawing of what Do does. We'll check it with a run in a second."
+/>
+
+And here's that minute for real, with nothing changed except that the map cache now has a `singleflight` in it:
+
+<Session guide="articles-thundering-herd" run="again" />
+
+A thousand requests. **One query.** That's the whole fix, and it's about three lines.
+
+But we got one query with the big lock too, so let's make sure we haven't just built that again. Same test with product 7:
+
+<Session guide="articles-thundering-herd" run="flight" />
+
+All 1,000 requests for 42 served while 7's slow query was still running. And the hundred different products at noon went to the database side by side, a hundred at once. Each key gets its own queue, and the queue only exists while a query for it is running.
+
+<details>
+<summary>Want to see the whole cache?</summary>
+
+There's one line in `load` that's easy to miss. It checks the map again before it queries, because a request can miss the map a split second before the previous flight lands, and without that second look it would go and ask all over again.
+
+<Files guide="articles-thundering-herd" dir="shop" files={['flight.go']} />
+
+</details>
+
+<Remember>When a lot of requests are missing the same value, send one of them to get it and make the others wait for that one. A cache without this will protect your database right up until the moment it's needed.</Remember>
+
+## So what if that one never comes back?
+
+I love this fix. Let's ruin it.
+
+singleflight is assuming something, though. It's assuming that the request which went to the database comes back. With an answer, with an error, whatever, but it comes *back*.
+
+Network connections don't promise that. You've met this one. A database fails over, or a firewall forgets a connection existed, and you get a query that isn't failing and isn't succeeding. It just sits there.
+
+So let's give ourselves one of those. The first query for product 42 will take an hour, which is our stand-in for a dead connection. **Only that one query.** The database is healthy, and any other query, including another one for 42, takes 50 milliseconds like normal.
+
+Then we'll send requests for 42, two hundred every half second until there are a thousand, and wait eight seconds. Have a guess how many get a response.
+
+<details>
+<summary>Got a guess? Open this</summary>
+
+<Session guide="articles-thundering-herd" run="stuck" />
+
+</details>
+
+None. Not one.
+
+Now read the last three lines. The database ran one query. The exact same query, sent by hand, came back immediately with $19.99. And a brand new request, arriving after all of that, was *still* left waiting.
+
+<Herd
+  scene="stuck"
+  title="One dead connection, a thousand very polite requests"
+  caption="A redrawing of the run above. The counts are from the run, the pacing is drawn."
+/>
+
+Go back through what singleflight promised. If somebody is already running a function for this key, wait for them. Somebody *is* already running a function for this key. They will be running it for an hour. So every request that arrives, for that whole hour, sees that a query is already on its way and settles in to wait for it.
+
+We had a problem with one connection, and we very efficiently shared it with everybody.
+
+Nothing would alert you, either. There are no errors to count. The database graphs look fantastic. The endpoint is down and every dashboard you own is green.
+
+## Surely they just get bored
+
+You might be thinking this fixes itself. In a real web server, every request comes with a **context**, that `ctx` that's been riding along in all our function signatures. Think of it as a kitchen timer that comes with the job. When it rings, or when whoever set it snatches it back, you're supposed to drop what you're doing. And Go's HTTP server snatches it back [when the client's connection closes](https://pkg.go.dev/net/http#Request.Context).
+
+So the first user stares at a loading spinner for a while, gives up and closes the tab. Their context is cancelled. That cancels their query. The stuck flight ends, the queue clears, problem solved?
+
+Let's run it. One request starts a slow query for 42, 999 more arrive and wait behind it, and then the first user closes their tab:
+
+<Session guide="articles-thundering-herd" run="flight-cancel" />
+
+The first one got `context canceled`, which, fine, they left.
+
+**So did the 999 people who didn't.**
+
+Look at where the `ctx` came from in that `Do` call. The function we handed to singleflight is using the context of *whichever request happened to get there first*. So the shared query is running on that one person's timer. When they closed their tab they cancelled it for everybody, and singleflight did its job and faithfully handed all of them the error.
+
+I find this one very funny. A stranger in another city got bored, and your page broke.
+
+## Two timers
+
+There are two different questions here, and we were answering both with one context.
+
+*How long am I willing to wait?* That belongs to each request. If you leave, you stop waiting, and it's nobody else's problem.
+
+*How long is this query allowed to take?* That belongs to the query. It shouldn't care who started it, and it definitely shouldn't be allowed to take an hour.
+
+So, two timers:
+
+```go
+ch := c.loads.DoChan(strconv.Itoa(id), func() (any, error) {
+	// the query's timer: not cancelled when this request is, rings after 5 seconds
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return c.load(ctx, id)
+})
+
+// my timer: wait for the answer, or until my own request is over
+select {
+case r := <-ch:
+	return r.Val.(Product), r.Err
+case <-ctx.Done():
+	return Product{}, ctx.Err()
+}
+```
+
+[`context.WithoutCancel`](https://pkg.go.dev/context#WithoutCancel) takes the request's context and gives back one that doesn't get cancelled when the request does. `WithTimeout` then puts a five second limit on it. `DoChan` is the same as `Do`, except that it hands you a channel the answer will arrive on instead of making you stand there, which leaves us free to use a `select`: wait for the answer *or* for my own context, whichever comes first.
+
+Same closed tab:
+
+<Session guide="articles-thundering-herd" run="detached" />
+
+One person leaves, 999 get their page. And the same dead connection from before:
+
+<Session guide="articles-thundering-herd" run="stuck-detached" />
+
+After eight seconds: a thousand error pages.
+
+I'd like you to know that I consider this a triumph. The query gave up at five seconds, everybody was told, the queue was cleared, and the very next request got served. We've turned "down for an hour, silently" into "down for five seconds, loudly", and that's an enormous improvement.
+
+It's also still a thousand error pages. For a value we had an hour ago and could have just returned.
+
+## Can I have my old value back?
+
+This is the thing I said I'd want later.
+
+At ten o'clock we had $19.99 in the map, one moment past its expiry, and we treated it as worthless. But if a colleague asked you what something cost and you'd checked an hour ago, you wouldn't refuse to speak until you'd checked again. You'd say "$19.99, last I looked" and then go and look.
+
+So give a cached value two expiry times instead of one.
+
+<Stale
+  title="A cached value with two expiry times"
+  caption="With the settings we'll use: fresh for an hour, usable for one more."
+/>
+
+This has a name too, **stale-while-revalidate**, and it's old enough that [HTTP has a header for it](https://www.rfc-editor.org/rfc/rfc5861). In our cache it's one extra branch:
+
+```go
+if ok && now.Before(e.expires) {
+	if !now.Before(e.fresh) && !e.refreshing {
+		e.refreshing = true // only the first request to notice starts a refresh
+		c.entries[id] = e
+		c.background.Go(func() { c.refresh(id) })
+	}
+	c.mu.Unlock()
+	return e.p, nil // and every request, including that one, gets the old value right now
+}
+```
+
+Read the last line of that. Nobody waits, not even the request that noticed. The query runs in a goroutine of its own, on its own five second timer, and whenever it gets back it replaces the value in the map.
+
+Which means we can do something I've been looking forward to. Same dead connection, same thousand requests, third time:
+
+<Session guide="articles-thundering-herd" run="stuck-stale" />
+
+Every line says served. The query hung exactly as it did before, timed out exactly as it did before, and not one user knew. I could look at this output all day.
+
+It isn't free, though, and you should know what we just paid with. Here's a longer day with the same cache. Watch the price:
+
+<Session guide="articles-thundering-herd" run="stale" />
+
+At 10:20 the price in the database goes up to $24.99. At 10:59 the page still says $19.99, which is ordinary: that's the hour-long TTL. At 11:00 the value is stale, so that request *also* gets $19.99, and it's the one that kicks off the refresh. The request after it sees $24.99.
+
+Then at noon the database goes down completely, and the endpoint stays up for an hour on an old value. Sixty requests served, sixty failed refreshes that no user heard about. At 13:00 the value hits its second expiry time, and now there really is nothing left to say but `connection refused`.
+
+So you get two numbers to choose. **Fresh** is how often you bother the database. **Fresh plus stale** is the oldest answer a user could ever be shown. For a product description, two hours might be fine. For a bank balance, please don't.
+
+<details>
+<summary>The whole stale cache</summary>
+
+<Files guide="articles-thundering-herd" dir="shop" files={['stale.go']} />
+
+</details>
+
+## It's never just one key
+
+So far we've had one hot row. Your table has more than one. Ours has five hundred.
+
+Say you deploy at nine. The new version starts with an empty cache, and a warm-up job politely loads all five hundred products, twenty at a time. Database barely notices. We'll use singleflight, so there's only ever one query per product, and a TTL of an hour.
+
+What happens at ten? You know enough to work this one out before you watch it.
+
+<Expiry
+  title="Things that are cached together expire together"
+  caption="Queries per minute, from two real runs (below). Every product is requested once a minute, all at the same instant, so a minute's queries arrive at once."
+/>
+
+Singleflight did exactly what it says: one query per key. There are just five hundred keys. They were all cached in the same minute, so they all expired in the same minute, and we got a herd made of *different* rows. It took five minutes to drain and failed a thousand requests on the way. If you've ever had something fall over suspiciously close to an hour after every deploy, hello.
+
+The fix is almost insultingly small. Don't give them all the same expiry time. When you cache something, give it an hour *plus or minus a random six minutes*:
+
+```go
+expires := clock.Now().Add(jittered(c.ttl, c.spread, id, 0)) // was: Add(c.ttl)
+```
+
+That's called **jitter**, and it's the second half of that animation. Instead of five hundred queries at 10:00, they trickle in between 9:55 and 10:06, somewhere from 37 to 48 a minute. Nothing is refused. And it gets better by itself, because every refresh rolls the dice again, so keys that started out in step drift further apart each hour.
+
+<details>
+<summary>Both runs, in full</summary>
+
+Without jitter. Look at 11:00, by the way: the hundred that got through first are due again, together. A herd you don't break up comes back on a schedule.
+
+<Session guide="articles-thundering-herd" run="expiry" />
+
+With it:
+
+<Session guide="articles-thundering-herd" run="jitter" />
+
+<Files guide="articles-thundering-herd" dir="shop" files={['jitter.go']} />
+
+</details>
+
+One warning if you copy this. In your service the random part should be properly random, `rand.N` from `math/rand/v2`. Ours is seeded so this page prints the same numbers every time it's run.
+
+## The row that isn't there
+
+There's one more way to walk straight past all of this, and it's a little bit stupid.
+
+You delete a product. An old link to it is still out there, and a bot finds the link. It requests `/products/404404`. Not in the cache, so we ask the database. The database says `no rows`. And what do we put in the cache?
+
+Nothing. We only cache things we get back. So the next request asks again, and the next. singleflight can't help if they arrive one after another, because there's never a query in flight to wait for.
+
+The fix is to cache the "no" as well, with a short TTL:
+
+<Session guide="articles-thundering-herd" run="negative" />
+
+First line: a thousand requests for nothing, a thousand queries. Second: the same thousand, one query. That's **negative caching**.
+
+The middle shows you why the TTL is short. Product 404404 was created ten seconds later, and for the rest of that minute the endpoint insisted it didn't exist. A slightly old price is one thing. A 404 on something a user has just created is a support ticket, so give a no a much shorter life than a yes.
+
+And the last line is a little trap for later. A bot asking for a thousand *different* made-up ids left a thousand entries behind, and nothing ever removes them. Strangers can fill up our map. Whatever cache you ship needs a maximum size.
+
+## The version I'd actually ship
+
+Count what we've got. One query per key, a timer on the query, old values served while a new one loads, jitter, a short memory for "no", and now a size limit. You could assemble that by hand. You'd have written a caching library, on a Tuesday, and you'd own it forever.
+
+Or there's [otter](https://github.com/maypok86/otter), which is a caching library that already does it. Its `Get` takes a function that loads the value and [coalesces calls to it](https://pkg.go.dev/github.com/maypok86/otter/v2#Cache.Get). It has [refreshing](https://pkg.go.dev/github.com/maypok86/otter/v2#Options), which is stale-while-revalidate. It lets you pick the times per entry, which gets us jitter and the short "no". Most of the work is filling in a form:
+
+```go
+f.cache = otter.Must(&otter.Options[int, *Product]{
+	MaximumSize: 100_000, // strangers can't fill it up
+	RefreshCalculator: otter.RefreshWritingFunc(func(e otter.Entry[int, *Product]) time.Duration {
+		if e.Value == nil {
+			return time.Hour
+		}
+		return jittered(55*time.Minute, 5*time.Minute, e.Key, f.instance) // stale after 50 to 60 minutes
+	}),
+	ExpiryCalculator: otter.ExpiryWritingFunc(func(e otter.Entry[int, *Product]) time.Duration {
+		if e.Value == nil {
+			return time.Minute // "no such product", for a minute
+		}
+		return 2 * time.Hour // never return anything older than this
+	}),
+	// ...
+})
+```
+
+The loader, the function otter calls when it needs the database, is where the last two decisions live. otter knows *when* to query. Only you know how much your database can take:
+
+```go
+func (f *Final) load(ctx context.Context, id int) (*Product, error) {
+	select {
+	case f.slots <- struct{}{}: // a channel with room for 50. no more than 50 queries at once
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-f.slots }()
+
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout) // and no query gets more than 5 seconds
+	defer cancel()
+
+	p, err := f.db.Product(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil // "no such product" is an answer. cache it
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+```
+
+That `WithTimeout` is there because I tried it without. It's very easy to read "the library does singleflight" and feel finished. So I took that line out and pointed our dead connection at otter:
+
+<Session guide="articles-thundering-herd" run="final-no-timeout" />
+
+You've seen this output before. A good library will share one query between a thousand requests, including a query that's never coming back. With the line in:
+
+<Session guide="articles-thundering-herd" run="final-stuck" />
+
+Five seconds, an error, and the next request is served. (Both of these start with nothing cached. If there'd been a stale value, they'd have been given that.)
+
+<details>
+<summary>The whole thing, plus what otter does about the closed tab</summary>
+
+<Files guide="articles-thundering-herd" dir="shop" files={['final.go']} />
+
+The closed-tab test comes out slightly differently from ours. otter runs the query with the first request's context, so it *is* cancelled when that user leaves. But it [checks why the load failed](https://github.com/maypok86/otter/blob/v2.4.0/singleflight.go), sees that it was them and nothing to do with the key, and has one of the others load it again. Two queries, no errors:
+
+<Session guide="articles-thundering-herd" run="final-cancel" />
+
+And a failed *refresh* fails nobody. otter logs it and keeps serving the old value. That log line may be the only sign your database is unwell, so alert on it:
+
+<Session guide="articles-thundering-herd" run="final-error" />
+
+</details>
+
+Okay. Let's give it the worst morning we can think of.
+
+Nine o'clock, straight after a deploy, nothing cached at all. All five hundred products are requested at the same instant. On top of that come a thousand requests for product 42 and a thousand from bots for a product that doesn't exist. Then two hours of every product being requested every minute, and at ten o'clock, the moment that got us in the first place, the two thousand extra requests come back.
+
+<Session guide="articles-thundering-herd" run="final" />
+
+62,000 requests after the opening stampede, and **0 failed**. Not one query refused. Never more than 50 at once. And the program measured the other side of the bargain too: the oldest answer anybody was given had been read from the database an hour before.
+
+So now you can explain the output at the top of this post. At 10:00 a key expired. For 50 milliseconds nobody had replaced it, a thousand requests looked at it in that gap, and each of them independently did the reasonable thing. With this cache, the same requests get the same $19.99 out of memory, and one goroutine you never think about goes to check whether it's still true.
+
+<Remember>If requests are going to share a query, give that query a time limit of its own. And if you have an old value, serve it while you fetch the new one.</Remember>
+
+## And then you scale up
+
+One more, because you're going to deploy this and it's going to go well, and then you're going to type `replicas: 10`.
+
+Each replica has its own memory. So each one has its own cache, and its own singleflight. Ask yourself what happens when a thousand requests for 42 are spread across all ten.
+
+<Fleet
+  title="singleflight works perfectly, ten times"
+  caption="A drawing of the first two lines of the run below."
+/>
+
+<Session guide="articles-thundering-herd" run="fleet" />
+
+First result: 10 queries for one row. Every replica coalesced its own hundred requests flawlessly, and none of them has ever heard of the other nine.
+
+Second result is the one that'll page you: a cold start, every product on every replica, and nearly everything refused. (That count moves a bit from run to run. "Nearly everything" doesn't.) We told each replica it could run 50 queries at once, which was a fine number when there was one of them. Ten times 50 is 500, and the database still has room for 100.
+
+The cheap fix is to divide. A hundred connections, ten replicas, ten each:
+
+<Session guide="articles-thundering-herd" run="fleet-split" />
+
+No failures. But compare the query count with the single server: 10,000 in two hours instead of about 1,000, because every replica refreshes every product for itself. And that "ten each" is now a number in a config file which will be wrong on the day the autoscaler starts number eleven.
+
+When that starts to hurt, you need something the replicas share. I didn't run any of these here, but now you'll know what they're for when you meet them:
+
+- A shared cache like Memcached or Redis, where a miss hands out a lease so that only one server goes to the database. Facebook [wrote up doing this](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf). It's singleflight, with "somebody's already fetching this" written down where all ten can see it.
+- Sending all requests for a key to the same replica, so that replica's singleflight is everybody's. [groupcache](https://github.com/golang/groupcache) works like this.
+- Coalescing before requests reach your code at all. If you have nginx in front, [`proxy_cache_lock`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_lock) is this whole idea as one line of config.
+
+## If you only keep three things
+
+**Ask what happens in the second after a cache entry expires.** Your hit rate tells you about the average. The herd lives in the gap, and `singleflight`, or a cache with a loader, is what closes it.
+
+**The moment requests share work, they share its fate.** One slow query becomes a thousand slow requests, one cancelled user becomes a thousand errors. So shared work gets its own timeout, and each caller keeps their own right to leave.
+
+**A slightly old answer is usually better than no answer.** Don't throw a value away until you have the next one. Do decide how old you're willing to let it get.
+
+There's plenty this still doesn't handle. The big one is writes: when you change the price yourself, you probably don't want to wait an hour for your own cache to notice, and deleting a key while a refresh is halfway back with the old value is a whole bug of its own. It also has nothing for a key so hot that one server can't keep up with it even from memory.
+
+If you want to go further into the pieces, we have lessons on [context](/learn/context/), [mutexes and the rest of sync](/learn/sync/) and [testing concurrent code](/learn/testing-concurrency/), a page on [singleflight and its siblings](/concurrency/x-sync/#singleflight-one-call-for-many-callers), and one that compares [otter with the other Go caches](/libraries/caching/).
+
+And if there's a map with a TTL somewhere in your codebase at work, and you've just gone a bit quiet, go and have a look at it.
+
+I'll wait.
+
+With a timeout.
+
+## Run it yourself
+
+<details>
+<summary>The fake database, the clock, and everything else you need</summary>
+
+Every run on this page is `go run . <name>` in this one folder. Most of the caches are above; these are the rest, with the plumbing and the scenarios.
+
+<Files guide="articles-thundering-herd" dir="shop" files={['main.go', 'db.go', 'traffic.go', 'clock.go', 'stuck.go', 'nocache.go', 'mapcache.go', 'lockedload.go', 'detach.go', 'negative.go', 'final_run.go', 'fleet.go', 'go.mod']} />
+
+<Session guide="articles-thundering-herd" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs), golang.org/x/sync v0.25.0 and otter v2.4.0, on 19 December 2026. The database is a fake in the same program: query times are simulated, the clock the caches see is moved by hand, requests are function calls, and the dead connection is a query made to take an hour. That's enough to show who queries, who waits and who gets an error, and it tells you nothing about how fast a real database is. The counts come out the same on every run except the refused count in the ten-replica cold start. A few code snippets are shortened or have extra comments, and the jitter snippet is condensed to one line. The animations and diagrams are drawings of what the code does, slowed down so you can follow them; where they show counts, the counts are from the runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

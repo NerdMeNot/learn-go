@@ -1,0 +1,174 @@
+---
+title: "go tool and tool dependencies in go.mod (Go 1.24+): go get -tool, pprof, cover"
+description: "The tools Go ships (pprof, cover, nm, objdump, vet) and Go 1.24's tool directive: go get -tool, go tool, what tools add to your module graph, and -modfile."
+sidebar:
+  label: "go tool and tool dependencies"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+You already have a profiler. It came with Go, along with the compiler, linker and assembler that `go build` drives. `go tool` is how you get at `pprof`, and at others like `cover` and `objdump`. Since Go 1.24 the same command also runs any Go program your module declares in `go.mod` with a `tool` line: a linter, a code generator, a migration runner. Each one is pinned to an exact version like any dependency, so "which version of the linter have you got?" stops being a conversation.
+
+We'll run both kinds, with **Go 1.27.5**. Each third-party tool is pinned to its newest release on 28 November 2026: staticcheck 2026.2.2 (honnef.co/go/tools v0.8.2), govulncheck (golang.org/x/vuln v1.10.0), stringer and goimports (golang.org/x/tools v0.53.0), mockgen (go.uber.org/mock v0.6.0), goose (github.com/pressly/goose/v3 v3.30.2) and sqlc (github.com/sqlc-dev/sqlc v1.31.1).
+
+<Remember>A `tool` line gets everyone who clones your module the same version of the tool. The catch is that the tool's dependencies join your module graph, and they can raise the versions your own code builds with. If that matters to you, keep heavy tools in a separate `-modfile`.</Remember>
+
+## The tools that ship with Go
+
+<Session guide="tooling-go-tool" run="builtin" />
+
+Run `go tool` with no arguments and you get eight tools, and if you look in the toolchain's tool directory, those eight are all there is. So where's pprof? Since Go 1.25, "The Go distribution will include fewer prebuilt tool binaries. Core toolchain binaries such as the compiler and linker will still be included, but tools not invoked by build or test operations will be built and run by go tool as needed" ([Go 1.25 notes](https://go.dev/doc/go1.25#go-command)). `pprof`, `trace`, `nm`, `objdump`, `addr2line`, `covdata`, `test2json` and `dist` all still work: `go tool -n pprof` shows the binary being built into the build cache on first use. `go tool doc`, on the other hand, really is gone. Go 1.26 deleted it in favour of `go doc` ([Go 1.26 notes](https://go.dev/doc/go1.26#go-command)).
+
+To try them out we need some code. This is one small package with a test and a benchmark:
+
+<Files guide="tooling-go-tool" dir="prof" files={['stats/stats.go', 'stats/stats_test.go']} />
+
+### cover
+
+<Session guide="tooling-go-tool" run="cover" />
+
+`go test -cover` gives you a percentage per package, which tells you that *something* isn't tested. To find out what, `-coverprofile` writes the detail and `go tool cover -func` reads it back per function. `Mean` and `NewPoint` have no test, so there they are at 0%. `go tool cover -html=cover.out` opens your source in a browser with the coverage marked on it, or with `-o` writes an HTML file, as here (`go tool cover -help`). `go test -covermode` picks what gets recorded: `set`, `count`, or `atomic`, "count, but correct in multithreaded tests" ([testing flags](https://pkg.go.dev/cmd/go#hdr-Testing_flags)). Unless `-race` is on, the default is `set` ("does this statement run?").
+
+### pprof
+
+Where's the time going? Add `-cpuprofile` to `go test` and it writes a CPU profile, and keeps the test binary next to it, which pprof needs to name the functions:
+
+<Session guide="tooling-go-tool" run="pprof" />
+
+`-top` prints the hottest functions, and there's our culprit: nearly all the time is in `isPrime`, inlined into `CountPrimes`. `flat` is time in the function itself, and `cum` includes what it calls. The numbers are one run's. If you'd rather click around, `go tool pprof -http=:8080 cpu.prof` serves the same profile in a browser, which since Go 1.26 "defaults to the flame graph view" ([Go 1.26 notes](https://go.dev/doc/go1.26#pprof)). Profiles from a running server come from [`net/http/pprof`](https://pkg.go.dev/net/http/pprof), and `-memprofile`, `-blockprofile` and `-mutexprofile` work like `-cpuprofile` ([testing flags](https://pkg.go.dev/cmd/go#hdr-Testing_flags)).
+
+### trace
+
+<Session guide="tooling-go-tool" run="trace" />
+
+Sometimes it's slow and the CPU is sitting there doing nothing. A CPU profile can't help you with that, because it only sees work, and this is what the trace is for. `go tool trace trace.out` serves a web UI with a timeline of every goroutine, system call, garbage collection and processor. Since Go 1.27 its `-http` flag "restricts the listen address to localhost when passed only a port (e.g., -http=:6060)" ([Go 1.27 notes](https://go.dev/doc/go1.27#trace)). We didn't open the UI for this page.
+
+### What the compiler did: -gcflags, nm, objdump
+
+<Session guide="tooling-go-tool" run="compiler" />
+
+- `-gcflags=-m` makes the compiler tell you what it decided about inlining and escape analysis. `&Point{...} escapes to heap`: the function returns that pointer, so the value has to outlive the call and gets allocated on the heap. `xs does not escape`: the slice's backing array can stay where it is. When you want to know why a function allocates, this is how you find out.
+- `-gcflags=-S` prints the assembly the compiler produced, in Go's own assembler syntax, with the source line of each instruction. The [Go assembler guide](https://go.dev/doc/asm) explains the notation. `go tool asm` assembles hand-written `.s` files, which the standard library uses for some cryptography and `math` routines.
+- `go tool nm` lists the symbols in a binary, and it looks like we've lost some. `stats.Sum`, `Mean` and `CountPrimes` are missing. The compiler inlined `Sum` and `CountPrimes` into their callers, so the standalone copies got dropped. Nothing in this test binary calls `Mean` at all, so the linker left it out. That's why `objdump -s 'stats\.Sum$'` found nothing. Build again with `-gcflags=-l` (no inlining) and `objdump` shows you `Sum`'s machine code line by line.
+
+### vet
+
+`go vet` is the front end, and `go tool vet` is the analysis program behind it. So if you've ever wondered what `go vet` actually checks, ask it for its list of analyzers:
+
+<Session guide="tooling-go-tool" run="vet" />
+
+`go test` runs a subset of these automatically, and Go 1.27 added `stdversion` to that subset ([Go 1.27 notes](https://go.dev/doc/go1.27#go-command)). Since Go 1.26, `go fix` runs on the same framework with modernizers ([the go command page](/tooling/go-command/#go-fix-and-go-mod-edit)).
+
+## Tool dependencies: the tool directive (Go 1.24+)
+
+For years the way to pin a tool was a slightly ridiculous trick involving imports you never used. That's over. "Go modules can now track executable dependencies using tool directives in go.mod. This removes the need for the previous workaround of adding tools as blank imports to a file conventionally named "tools.go"" ([Go 1.24 notes](https://go.dev/doc/go1.24#go-command)). The [Managing dependencies](https://go.dev/doc/modules/managing-dependencies#tools) guide puts it like this: "Tool dependencies let you manage developer tools that are written in Go and used when working on your module."
+
+We'll add some tools to a very innocent module: one small program that title-cases text, using `golang.org/x/text` **v0.14.0**. Keep an eye on that version.
+
+<Files guide="tooling-go-tool" dir="app" files={['main.go', 'go.mod']} />
+
+### Adding tools: go get -tool
+
+`go get -tool` "causes a tool directive to be added to the current module for named packages in addition to adding require directives". Here's before and after the first four tools:
+
+<Session guide="tooling-go-tool" run="tools" only={[0, 1, 2, 3, 4, 5, 6]} />
+
+The module graph went from 5 modules to 24. Between them, staticcheck and govulncheck moved `golang.org/x/tools` from v0.6.0 (what `x/text` v0.14.0 asked for) to v0.53.0. Our program doesn't import that module, so nothing in the binary has changed yet.
+
+Now let's add goose, a database migration tool, and sqlc, a SQL-to-Go generator. The line to look for is in goose's output, near the end, and it's about `golang.org/x/text`:
+
+<Session guide="tooling-go-tool" run="tools" only={[7, 8]} />
+
+goose brings drivers for the databases it supports (pgx for PostgreSQL, MySQL, modernc.org/sqlite, ClickHouse, SQL Server, Vertica, YDB, libSQL), and with them come Azure SDKs, gRPC and OpenTelemetry. And it raised `golang.org/x/text` **from v0.14.0 to v0.44.0**. That's the module our program *does* import.
+
+### What go.mod and go.sum look like now
+
+<Session guide="tooling-go-tool" run="tools" only={[9, 10, 11, 12, 13, 14, 15]} />
+
+- The `tool` block names packages, not modules. The versions are in the `require` lines, all 104 of them `// indirect`, since the program imports none of them.
+- `go.sum` has 369 lines, and pins each tool the same way as any module: an `h1:` hash for the code and one for its `go.mod`. When a teammate runs `go tool staticcheck`, it builds exactly v0.8.2, checked against the same hash, or refuses.
+- **250 modules, 1,180 edges** in the module graph. It was 5 and 6 before we started.
+
+"Requirements needed to satisfy tool dependencies behave like any other requirements in your module graph. They participate in minimal version selection and respect require, replace and exclude directives" ([Managing dependencies](https://go.dev/doc/modules/managing-dependencies#tools)). That's the trade-off of the design, right there.
+
+And sharing the graph was a deliberate choice. In the 2021 discussion, Daniel Martí argued for `go run pkg@version`, whose pinned versions "won't interfere with your main go.mod module dependency graph" ([proposal #48429](https://github.com/golang/go/issues/48429)). The accepted design shares the graph because that "allows us to do this without introducing a separate dependency tree or resolution path" ([design document](https://go.googlesource.com/proposal/+/master/design/48429-go-tool-modules.md)). If you'd rather keep them apart, you can, and the [`-modfile` section](#keeping-tools-apart--modfile) below shows how.
+
+The docs do have some reassuring news: "Due to module pruning, when you depend on a module that itself has a tool dependency, requirements that exist just to satisfy that tool dependency do not usually become requirements of your module." So the weight stays with the module that declares the tools. Its users don't carry it.
+
+### Running them: go tool name
+
+<Session guide="tooling-go-tool" run="tools" only={[16, 17, 18, 19, 20, 21, 22, 23, 24]} />
+
+- `go tool` now lists the seven tools after the built-in ones, each by "the last non-major-version component of the tool's import path" (so it's `goose`, not `v3`). If two tools share that name, or one matches a built-in tool, use the full path: `go tool golang.org/x/tools/cmd/stringer`.
+- sqlc built and ran with `CGO_ENABLED=0`. Its PostgreSQL engine is built on PostgreSQL's own parser, and the [databases page](/libraries/databases/#sqlc-for-postgresql-built-without-cgo) checks that it still generates code without cgo.
+- `go tool -n` prints the path of the built binary, which is a file in the build cache. "Executables created by go run and the new behavior of go tool are now cached in the Go build cache. This makes repeated executions faster at the expense of making the cache larger" ([Go 1.24 notes](https://go.dev/doc/go1.24#go-command)). (The design document proposed a `$GOCACHE/tool/<module>/<name>` folder. Go 1.27.5 keeps them in the content-addressed cache with everything else.)
+- **The program now builds with `golang.org/x/text v0.44.0`**, as `go version -m` shows. We didn't change a line of `main.go`, and nothing on the screen said the binary had changed. We added a migration tool, and it upgraded a library the application ships!
+
+That upgrade was harmless here, and even welcome: govulncheck finds a known vulnerability in v0.14.0 that the program reaches, fixed in v0.39.0 (see `go run pkg@version` below). The uncomfortable part is that it happened as a side effect of adding a tool. A tool that needs an older, or a breaking, version of something your code also uses would push the other way, and minimal version selection always picks the higher version.
+
+If `go tool` has to build the thing first, is that going to be annoying? Here's the first run and the second:
+
+<Session guide="tooling-go-tool" run="toolcache" />
+
+You pay once. `go clean -cache` removes the built tools too, and the cache's periodic trimming removes ones not used recently, so a CI job without a saved `GOCACHE` builds each tool once per run.
+
+### Upgrading and removing
+
+The `tool` meta-pattern "refers to all tools in the current module. This can be used to upgrade them all with go get tool or to install them into your GOBIN directory with go install tool" ([Go 1.24 notes](https://go.dev/doc/go1.24#go-command)). Careful with that first one: `go get tool` means `tool@upgrade`, the newest versions, so name versions instead if you want the same result tomorrow. To remove a tool, "If -tool is used with @none, the line will be removed" (`go help get`):
+
+<Session guide="tooling-go-tool" run="remove" />
+
+`@none` removed the `tool` line but left behind the requirements it had added. It took `go mod tidy` to clear those out.
+
+## Keeping tools apart: -modfile
+
+What if you want goose, and you don't want goose deciding which `x/text` you ship? Give it its own `go.mod`. `-modfile` makes the `go` command "read (and possibly write) an alternate go.mod file instead of the one in the module root directory", with a matching `.sum` file beside it (`go help build`), and `go tool` accepts it too: "The -modfile=file.mod build flag causes tool to use an alternate file instead of the go.mod in the module root directory" (`go help tool`). We'll put the heavy tools into `tools.mod`:
+
+<Session guide="tooling-go-tool" run="modfile" />
+
+- `go.mod` hasn't changed, the program still builds with `x/text` v0.14.0, and its graph is still 5 modules. `tools.mod` holds the 206 modules that goose and staticcheck need, with `x/text` at v0.44.0 for them.
+- Plain `go tool` doesn't see these tools. Every command needs `-modfile=tools.mod`, which is the sort of thing you hide in a [Taskfile](/tooling/taskfile/) or Makefile target.
+- You pay with the other side of the trade-off: a tool and your code no longer agree on versions. For a linter or a migration runner, that's what you want. For a generator such as sqlc or mockgen whose output imports a library (`go.uber.org/mock/gomock`), it's wrong. The generated code has to build against the version in your real `go.mod`, so those belong there.
+
+A common split is generators in `go.mod`, and everything else (linters, vulnerability scanners, migration and release tools) in `tools.mod`.
+
+## The old way: tools.go, and migrating from it
+
+Here's that ridiculous trick. You'll meet it in older projects. Before Go 1.24, you wrote a file with a build tag nobody sets and filled it with blank imports of your tools, purely so that `go mod tidy` would keep their modules in `go.mod`:
+
+<Files guide="tooling-go-tool" dir="legacy" files={['tools/tools.go', 'go.mod']} />
+
+<Session guide="tooling-go-tool" run="legacy" />
+
+`go run golang.org/x/tools/cmd/stringer` ran the version in `go.mod`, but you had to type it in full, and it was compiled again whenever its cached build was gone. To migrate, run `go get -tool` for each import at the version already required (name the version, because without one `go get` takes the newest), then delete `tools.go` and run `go mod tidy`. `go tool stringer` then runs the same version. In `//go:generate` lines, `go run golang.org/x/tools/cmd/stringer` becomes `go tool stringer` ([Code generation](/tooling/generate/) uses it).
+
+## One-off runs: go run pkg@version
+
+Sometimes you just want to run a tool once, without it moving into your `go.mod`. "If the package argument has a version suffix (like @latest or @v1.0.0), "go run" builds the program in module-aware mode, ignoring the go.mod file in the current directory or any parent directory, if there is one. This is useful for running programs without affecting the dependencies of the main module" (`go help run`):
+
+<Session guide="tooling-go-tool" run="gorun" />
+
+`go.mod` is untouched, and govulncheck still analysed this module's code. It found that `golang.org/x/text` v0.14.0 has [GO-2026-5970](https://pkg.go.dev/vuln/GO-2026-5970), reachable from `main.go`, and exited with status 3. The vulnerability database grows, so this step's output can change on a later run. `go install pkg@version` is the same thing with the binary kept in `GOBIN`. Both suit a tool you run once, or one whose version shouldn't depend on the project. There's no `go.sum` entry for it, so the checksum database is what vouches for the download.
+
+## Which to use
+
+| You want | Use |
+| --- | --- |
+| A generator whose output imports a library (mockgen, sqlc, protoc-gen-go) | A `tool` line in `go.mod` |
+| A linter or scanner pinned for the whole team, without touching your dependency versions | `go get -modfile=tools.mod -tool`, run through a task runner |
+| A small tool with few dependencies | A `tool` line in `go.mod`; count `go list -m all` before and after |
+| A one-off run, or the newest version on purpose | `go run pkg@version` |
+| Something not written in Go (`protoc`, `buf`'s non-Go plugins, a database) | Your package manager or a container; `go tool` cannot pin it |
+
+The official docs won't settle this for you. The [Managing dependencies](https://go.dev/doc/modules/managing-dependencies#tools) guide presents the `tool` directive as the answer and doesn't mention `-modfile`, and `go help tool` documents `-modfile` but recommends nothing. So measure your own module: `go list -m all | wc -l` and `go list -m <a dependency you care about>`, before and after `go get -tool`.
+
+## Where next
+
+- [Code generation](/tooling/generate/): `go generate`, `//go:generate go tool stringer` and mockgen.
+- [Taskfile](/tooling/taskfile/) and [the database workflow](/tooling/database-workflow/), where goose and sqlc are used in earnest.
+- [The go command in depth](/tooling/go-command/), and [Modules and dependencies](/start/modules/) for `go.mod`, `go.sum` and minimal version selection.
+
+<Aside type="note" title="How this page was checked">
+Every session ran on 19 December 2026 in the site's runner image (linux/arm64, `CGO_ENABLED=0`) with Go 1.27.5, downloading each tool module from proxy.golang.org at the version named, the newest release of each on 28 November 2026 (read from proxy.golang.org's `@latest`). The module and edge counts are from `go list -m all` and `go mod graph` in those runs. The pprof profile, the timings and the govulncheck result are one run each and change between runs. We didn't open the trace UI, or `cover -html` in a browser. Quotations are from `go help` in Go 1.27.4, the Go 1.24–1.27 release notes, the Managing dependencies guide, the tool-dependencies design document and the proposal issue, read on 28 November 2026. More than 200 of the issue's comments are collapsed on the page and were not all read. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

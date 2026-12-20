@@ -1,0 +1,161 @@
+---
+title: "Decide who can do what in Go with OpenFGA"
+description: "OpenFGA for Go permissions: a model, tuples and checks run in-process, three places it bites (stale cache, silent limits, repeat writes), and alternatives."
+sidebar:
+  label: "OpenFGA"
+lib:
+  name: "OpenFGA"
+  job: "decide-who-s-allowed-to-do-what"
+  facts:
+    what: 'OpenFGA is "a high-performance, flexible authorization/permission engine inspired by Google Zanzibar".'
+    source: "From its README. It is mainly a server you run; the README adds that it can also be embedded as a Go library, which is how this page runs it."
+    repo: "https://github.com/openfga/openfga"
+    version: "v1.23.1"
+    released: "10 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Nobody ever wrote down that Anne can read the Q4 budget. She's in the finance group, the finance group can view the Q4 folder, and the budget sits in that folder. Ask OpenFGA whether Anne can view the budget and it says yes. Take Anne out of finance, change nothing else, ask again, and it says no.
+
+</div>
+
+[OpenFGA](https://github.com/openfga/openfga) stores facts about who is related to what ("Anne is a member of finance", "this document is in that folder") and answers questions about them. You describe the rules once, in a small model, and it walks the facts to work out the rest. The idea comes from [Google's Zanzibar paper](https://research.google/pubs/pub48190/), and OpenFGA says so in its description.
+
+## Why it makes sense
+
+Most apps start with `if user.Role == "admin"`, and for plenty of apps that's the right place to stop. A middleware, a role column, done. You don't need this page.
+
+The trouble starts when the rule becomes "anyone who can see the folder can see what's in it, unless it's been shared with a different team, and owners can always edit". Those rules end up spread across handlers and SQL queries, and the question "who can see this?" has no single answer anymore. OpenFGA's pitch is that the rules live in one model and the facts live in one store.
+
+There's no standard library package for this, so the alternative to a library is code you write yourself. The honest cost of OpenFGA is that it's another thing to run: the README lists PostgreSQL, MySQL and SQLite (beta) as storage, and says the in-memory store is "for development only".
+
+## Is anyone still looking after it?
+
+Yes. We used v1.23.1, released 10 December 2026, and the last push was 17 December. It's Apache-2.0, not archived, and has no known security advisories. All of that is as of 18 December, and [the full check is at the bottom](#the-health-check-in-full). The README lists it as "Used in production by Auth0 FGA since December 2021", and links a [list of adopters](https://github.com/openfga/community/blob/main/ADOPTERS.md).
+
+## A quick example
+
+OpenFGA is normally a server you call over HTTP or gRPC, with an [SDK for Go](https://github.com/openfga/go-sdk). Its README also says it can be embedded as a Go library, and ships [an example of doing that](https://github.com/openfga/openfga/blob/v1.23.1/pkg/server/server_test.go#L56-L57). That's what we'll do, because it runs in one program. It's the real server code with its in-memory store, called as Go functions. The HTTP and gRPC layers, a real database and authentication aren't in this run.
+
+Here's the model, four facts, and some questions. Anne has no fact about the budget document. Before you run it, will she be able to view it? Will she be able to edit it?
+
+<Files guide="libraries-openfga" dir="ws" files={['app/main.go']} />
+
+<Session guide="libraries-openfga" run="run" />
+
+She can view it, three hops away: Anne is a member of `group:finance`, that group's members are viewers of `folder:q4`, and the budget's parent is that folder, so `viewer from parent` lets her in. She can't edit it, because nothing makes her an editor. Ben owns the memo, and the model says owners are editors and editors are viewers, so he can view it without a fact that says so.
+
+`ListObjects` asks the question the other way round: which documents can Anne view? `ListUsers` asks who can view the budget. And the last line is the part I like. One deleted fact, `anne member group:finance`, and everything she reached through it is gone.
+
+## What's unusual about it
+
+**The rules aren't Go.** The model is text in its own small language, parsed at run time, and the facts ("tuples") are strings like `user:anne`, `member` and `group:finance`. The compiler can't tell you that you typed `docment`. More on that below.
+
+**A fact can point at a set of people.** `group:finance#member` means "everyone who is a member of finance". That's how one tuple grants access to a whole group, and why removing someone from the group is a single delete.
+
+**Embedding it brings a lot with it.** The smallest program that starts the server, with nothing else in it:
+
+<Session guide="libraries-openfga" run="weight" />
+
+That's 60 modules besides ours: OpenFGA itself, and with it gRPC, OpenTelemetry, Prometheus and viper, among others. A server has to speak gRPC and report metrics, and embedding means you take all of that along. If you only call a server somewhere else with the Go SDK, your program doesn't carry this.
+
+## Where it bites
+
+These came from reading the docs and then trying to break them, on the defaults or on the option the library's own example turns on.
+
+<details>
+<summary>A revoked user still gets a "yes"</summary>
+
+OpenFGA's own embedding example switches on `WithCheckQueryCacheEnabled(true)`, so here's the same thing. Anne can view a document. We delete her tuple and ask again, then ask once more with `HIGHER_CONSISTENCY`. What do you think the second answer is?
+
+<Session guide="libraries-openfga" run="stale" />
+
+The tuple is gone and the cache still said yes. The [docs on consistency](https://openfga.dev/docs/interacting/consistency) say that "OpenFGA caching is disabled by default", and that `HIGHER_CONSISTENCY` "will skip the cache and query the database directly". The cached answer lives for a [default of 10 seconds](https://github.com/openfga/openfga/blob/v1.23.1/pkg/server/config/config.go#L44).
+
+If you turn the cache on, decide which checks can be a few seconds behind. For the ones that can't (revoking access is the obvious one), ask for `HIGHER_CONSISTENCY`. I haven't tried the cache controller option, which the source describes as cache invalidation.
+
+<Files guide="libraries-openfga" dir="ws" files={['stale/main.go']} />
+
+</details>
+
+<details>
+<summary>ListObjects stops at 1,000 and doesn't say so</summary>
+
+Anne can view 1,100 documents. We ask OpenFGA which ones, with a server on its default settings:
+
+<Session guide="libraries-openfga" run="toomany" />
+
+No error, and `ListObjectsResponse` has [one field](https://pkg.go.dev/github.com/openfga/api/proto/openfga/v1#ListObjectsResponse), the list of objects, so there's nowhere for a warning to go. The [docs say](https://openfga.dev/docs/interacting/relationship-queries) it returns results "up to the maximum number of results configured (`listObjectsMaxResults`, default: `1000`)", and it also stops after a deadline, 3 seconds by default. The [source](https://github.com/openfga/openfga/blob/v1.23.1/pkg/server/commands/list_objects.go#L636-L639) just breaks out of the loop once it has enough.
+
+So a page that renders "everything you can see" will be quietly wrong for a user with 1,001 things. Either raise the limit, or don't use `ListObjects` to build a list that has to be complete. Use `Check` per row, or filter in your own database and check each page.
+
+<Files guide="libraries-openfga" dir="ws" files={['toomany/main.go']} />
+
+</details>
+
+<details>
+<summary>Writing the same tuple twice is an error, and a typo can be a quiet "no"</summary>
+
+This one is two things, with one program. First we write Anne's tuple, then write it again, then again with `OnDuplicate` set to `"ignore"`. Then we make three kinds of typo in a check.
+
+<Session guide="libraries-openfga" run="dups" />
+
+A repeated write fails by default, which hurts the day you add a retry or a "make sure this exists" step. `OnDuplicate: "ignore"` fixes it (`OnMissing: "ignore"` is the matching option for deletes, in the [source](https://github.com/openfga/openfga/blob/v1.23.1/pkg/server/commands/write.go#L58-L81)).
+
+The typos split. An unknown type or relation is an error, which is a good one. But a wrong object ID, `document:budgt`, is just a `false`, because as far as OpenFGA knows that document exists and nobody can see it. It does make "why can't she see it?" a hard question when the real answer is a typo in your own code.
+
+<Files guide="libraries-openfga" dir="ws" files={['dups/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[Casbin](/libraries/casbin/)** keeps its rules in a model file and a policy file, and its README lists ACL, RBAC, ABAC and others as supported models. It runs inside your program with no server. It fits when your permissions are roles and rules on a fixed set of things, and you want them in a file you can read. The Go module path is `github.com/casbin/casbin/v3` even though the repository is now `apache/casbin`.
+
+**[OPA](/libraries/opa/)** is a general-purpose policy engine, and you write policies in a language called Rego. The README describes a [Go SDK](https://www.openpolicyagent.org/docs/integration#integrating-with-the-go-sdk) to embed it, and a REST API to run it beside your service. It fits when the decision depends on lots of context (request attributes, other systems' data) and not only on who's related to what. Its README talks about enforcing policy "across the entire stack", so it isn't only for your app. The README calls it a CNCF graduated project.
+
+**[SpiceDB](/libraries/spicedb/)** is the other Zanzibar-style database on the list, and it's written in Go too. Its README says it's "often ran as a centralized service". It fits when you've decided on relationship-based permissions and want to compare. The schema language and the API differ from OpenFGA's, and I haven't run it here.
+
+**[scs](/libraries/scs/)** does something else: server-side sessions for `net/http`. It knows who is logged in, not what they may do. Its README says its status is "stable" and "actively maintained". You'd likely use it next to any of the above.
+
+**[Goth](/libraries/goth/)** handles "sign in with" for dozens of providers, so you know who the user is in the first place. Its latest release is v1.82.0 from August 2025, and the last push was in February 2026. It sits beside a permissions library.
+
+## If an AI writes your OpenFGA code
+
+An assistant will copy a quick start, with the cache on and a `ListObjects` call that looks fine. Tell it what the runs on this page found:
+
+```text title="AGENTS.md or CLAUDE.md"
+- If the OpenFGA check cache is enabled, pass Consistency: HIGHER_CONSISTENCY on any Check that must see a revoke straight away. A cached Check can still say allowed after the tuple is deleted, for up to the cache TTL (10 seconds by default).
+- Do not treat ListObjects as a complete list. It returns at most 1000 objects by default and gives no sign it stopped. Page or filter another way, or raise listObjectsMaxResults on purpose.
+- Writing a tuple that already exists is an error. Set OnDuplicate to "ignore" (and OnMissing for deletes) when a write has to be repeatable.
+- An unknown type or relation in a Check returns an error, but a wrong object ID returns allowed=false. Build object IDs from one helper, not by hand.
+```
+
+## The health check, in full
+
+OpenFGA, with the other libraries named above for comparison:
+
+<Session guide="libraries-openfga" run="health" />
+
+GitHub's rate limit stopped the last two columns in this run, so they say "unknown". On 18 December 2026 `gh api` said none of these six repositories is archived. The last pushes were OpenFGA on 17 December, Casbin on 15 December, OPA on 18 December, SpiceDB on 17 December, scs on 19 November and Goth on 11 February 2026.
+
+## Related on this site
+
+- [context](/learn/context/), because every call to the server takes a `context.Context` first
+- [Errors](/learn/errors/), for reading the `rpc error: code = ...` messages above
+- [JWTs and OAuth2](/libraries/auth-tokens/), for working out who the user is before you ask what they can do
+- [Security](/libraries/security/), for the rest of what a service needs besides permissions
+- [Databases and SQL](/libraries/databases/), for the PostgreSQL or MySQL store a real deployment uses
+- [chi](/libraries/chi/), for the middleware where a permission check usually lives
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and OpenFGA v1.23.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. They ran the server code in-process with its in-memory store. Not run here: the standalone server over HTTP or gRPC, PostgreSQL, MySQL or SQLite storage, authentication, the Go SDK and the playground. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

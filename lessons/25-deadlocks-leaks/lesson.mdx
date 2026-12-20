@@ -1,0 +1,295 @@
+Two people reach a narrow doorway from opposite sides. Each decides to let the other go first, so each stands still and waits. Both are being perfectly polite, and neither is ever getting through that door.
+
+Goroutines can do exactly this to each other. In the last few lessons you met several places where a goroutine stops and waits: sending on a channel, receiving from one, `wg.Wait()`, `mu.Lock()`. While it waits, we say it's **blocked**. It carries on only when some *other* goroutine does the thing it's waiting for. So what if that other goroutine never does?
+
+Let's find out on purpose, one way at a time.
+
+## Nobody can move
+
+Here's the smallest version. An **unbuffered** channel (one made without a size) has nowhere to keep a value, so a send waits until somebody receives it:
+
+<Snippet file="unbuffered-send.deadlock.go" />
+
+The receive is right there on the next line, but `main` never gets to it. It's still standing on the send, and it's the only goroutine there is.
+
+This is a **deadlock**: goroutines waiting for something that only each other could do, so none of them can ever continue. Here every goroutine in the program is stuck, and Go notices and stops the program.
+
+The message [has its own page](/errors/all-goroutines-are-asleep-deadlock/), because you'll meet it again. It's worth learning to read, since it lists every goroutine and where each one stopped:
+
+- `goroutine 1 [chan send]` says goroutine number 1, which is `main`, is stuck sending on a channel.
+- `main.go:7` a little further down says on which line.
+
+For this one, a channel with a **buffer**, which is room to hold values, is enough. With room for one, the send puts the value down and moves on:
+
+<Snippet file="unbuffered-send.go" />
+
+A buffer helps when you know how many values will be waiting. When you don't, what you need is a receiver in another goroutine.
+
+## Each waits for the other
+
+Here's our doorway, in code. There are two goroutines, A and B, and each wants to hear from the other before it says anything:
+
+<Snippet file="cycle.deadlock.go" />
+
+The message lists three goroutines. `main` is in `wg.Wait()`, waiting for A and B to finish, and A and B are both in `[chan receive]`. A is waiting for B, and B is waiting for A. A buffer wouldn't help, because nobody ever sends. One side has to speak first.
+
+## A loop waiting for one more
+
+`for v := range ch` keeps receiving until the channel is **closed**, which is the sender's way of saying "that's all". Here a goroutine sends three numbers and then simply finishes, without closing. What happens after the third?
+
+<Snippet file="range-never-closed.deadlock.go" guess />
+
+All three arrived. Then `main` stood there waiting for a fourth, because nobody had told it there wasn't one. The trace says `[chan receive]`.
+
+So the sending side closes, once, after its last send. The easy way to remember is to write `defer close(ch)` as the first line of the sending goroutine. When several goroutines send on one channel, none of them knows when the others are done, so one extra goroutine does `wg.Wait()` and then `close`. And the receiver can't get this wrong for you: the compiler [won't close a receive-only channel](https://go.dev/ref/spec#Close) (`<-chan int`).
+
+## A count that never reaches zero
+
+A `sync.WaitGroup` is a counter. `Add` puts it up, `Done` takes it down by one, and `Wait` blocks until it's back to zero. This program says it's waiting for three workers, then starts two:
+
+<Snippet file="waitgroup.deadlock.go" />
+
+The third `Done` never comes. When you see `[sync.WaitGroup.Wait]` in a trace, go and check your counting.
+
+The opposite mistake, one `Done` too many, takes the counter below zero, and you get a panic straight away:
+
+<Snippet file="waitgroup-negative.panic.go" />
+
+Both come from counting by hand. `wg.Go(f)` does the counting for you: it adds one, runs `f` in a new goroutine, and calls `Done` when `f` returns. If you do count by hand, put `wg.Add(1)` right before each `go`, and make `defer wg.Done()` the goroutine's first line.
+
+## A mutex is not re-entrant
+
+A `sync.Mutex` is a lock with one key. `Lock` takes the key, `Unlock` gives it back, and anyone who calls `Lock` while the key is out has to wait. What if the one waiting is the one holding the key?
+
+That sounds too silly to do by accident. Here's a bank account. `Balance` locks before reading, which is sensible. `Withdraw` locks before changing, also sensible, and it asks `Balance` how much there is:
+
+<Snippet file="mutex-relock.deadlock.go" guess />
+
+Read the trace from the bottom up. `main` called `Withdraw`, which took the lock and called `Balance`, which is waiting for the lock. The only one who can free it is its own caller, and the caller is waiting for `Balance` to return.
+
+A lock you could take twice like this is called **re-entrant**, and Go's isn't. It has no idea who locked it, only that it's locked. The fix is for a method that already holds the lock to read the field directly:
+
+<Snippet file="mutex-relock.go" />
+
+<Coming only="java csharp">
+This one's likely to catch you, because [`synchronized`](https://docs.oracle.com/javase/tutorial/essential/concurrency/locksync.html) and C#'s [`lock`](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/statements/lock) let the thread that holds a lock take it again. Go's `sync.Mutex` doesn't, so nested locked calls deadlock on the first one.
+</Coming>
+
+## Lock ordering: the classic deadlock
+
+Now two accounts, each with its own lock. To move money you lock the one you're taking from, then the one you're giving to. At the same moment somebody else moves money the other way:
+
+- The transfer from `a` to `b` holds `a` and wants `b`.
+- The transfer from `b` to `a` holds `b` and wants `a`.
+
+It's the doorway again. In real code this needs unlucky timing. To make it happen on every run, the program below uses a `WaitGroup` to make sure both transfers have their first lock before either asks for its second.
+
+<Flow
+  title="Each transfer holds the lock the other one needs"
+  lanes={['main', 'a→b', 'b→a']}
+  boxes={[{ name: 'a.mu' }, { name: 'b.mu' }]}
+  beats={[
+    { say: 'Two transfers start, in opposite directions: a→b is `transfer(a, b)` and b→a is `transfer(b, a)`. Both locks are free, and `main` waits for the transfers to finish.',
+      lanes: [['wait', 'done.Wait()'], ['run', 'from.mu.Lock() // a'], ['run', 'from.mu.Lock() // b']],
+      boxes: ['free', 'free'] },
+    { say: 'Each takes its first lock. a→b has `a`, b→a has `b`. So far nothing is wrong.',
+      lanes: [['wait', 'done.Wait()'], ['run', 'holds a'], ['run', 'holds b']],
+      boxes: [{ v: 'held by a→b', tone: 'ok' }, { v: 'held by b→a', tone: 'ok' }] },
+    { say: 'a→b asks for `b`. It is held, so it waits for b→a to let go.',
+      lanes: [['wait', 'done.Wait()'], ['wait', 'to.mu.Lock() // b', 'blocked: b'], ['run', 'holds b']],
+      boxes: [{ v: 'held by a→b', tone: 'ok' }, { v: 'held by b→a', tone: 'warn' }] },
+    { say: 'b→a asks for `a`, which a→b holds. Now each is waiting for the other, and neither will ever let go.',
+      lanes: [['wait', 'done.Wait()'], ['stuck', 'to.mu.Lock() // b', 'waits for b→a'], ['stuck', 'to.mu.Lock() // a', 'waits for a→b']],
+      boxes: [{ v: 'held by a→b', tone: 'bad' }, { v: 'held by b→a', tone: 'bad' }] },
+    { say: '`main` is blocked too, so no goroutine at all can run. The runtime notices and stops the program.',
+      lanes: [['stuck', 'done.Wait()', 'all asleep'], ['stuck', 'to.mu.Lock() // b', 'waits for b→a'], ['stuck', 'to.mu.Lock() // a', 'waits for a→b']],
+      boxes: [{ v: 'held by a→b', tone: 'bad' }, { v: 'held by b→a', tone: 'bad' }] },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order: either transfer may ask for its second lock first, and both end up stuck either way. The real run is `lock-order.deadlock.go`, just below."
+/>
+
+<Snippet file="lock-order.deadlock.go" />
+
+The cure is to pick one order and have everybody follow it. Give each account a number, an ID, and always lock the lower number first, whichever way the money goes:
+
+<Snippet file="lock-order-fixed.go" />
+
+Now both transfers go for `a` first. One gets it, the other waits there with empty hands, and the winner can take `b` without a fight. Somebody still waits, but nobody waits in a circle. That's 2,000 transfers with no deadlock.
+
+## Go only speaks up when everything is stuck
+
+So far Go has told us every time. Here are the two stuck transfers again with one change: `main` no longer sits in `Wait`. It uses `select` to wait for whichever comes first, a transfer finishing or half a second passing. What will Go say?
+
+<Snippet file="lock-order-hang.go" guess />
+
+Nothing. The two transfers are as stuck as before, but `main` can still run, so as far as the runtime is concerned the program is fine. It has no way to complain about *some* goroutines.
+
+In a server, something is nearly always able to run. There the same deadlock shows up as a few requests that never finish.
+
+## Goroutine leaks
+
+That brings us to the quieter problem. A **goroutine leak** is a goroutine left blocked, waiting for something that will never happen, while the rest of the program carries on. It stays in memory, along with everything it refers to, until the program ends. Go never ends a goroutine for you. It has to get to the end of its own function.
+
+To see a leak, you count. `runtime.NumGoroutine()` says how many goroutines exist right now, and `main` is one of them.
+
+Say you keep the same data on three servers. You ask all three and use whichever answers first, which is a very normal way to get a quicker reply. We'll do that five times. How many goroutines are there at the end?
+
+<Snippet file="first-answer.go" guess />
+
+It gave back an answer every time, and it left ten goroutines behind. Here's one call:
+
+<Flow
+  title="The slower answers have nobody to hand to"
+  lanes={['first', 'server a', 'server b', 'server c']}
+  chans={[{ name: 'ch' }]}
+  boxes={[{ name: 'NumGoroutine()' }]}
+  tokens={[{ id: 'a', label: 'a' }, { id: 'b', label: 'b' }, { id: 'c', label: 'c' }]}
+  beats={[
+    { say: '`first` starts three goroutines, one per server, and waits at `<-ch`. With `main` that is four goroutines.',
+      lanes: [['wait', 'return <-ch', 'blocked: receive'], ['run', 'ask a'], ['run', 'ask b'], ['run', 'ask c']],
+      boxes: ['4'] },
+    { say: 'Say b answers first. `first` is waiting to receive, so the answer passes straight across.',
+      lanes: [['wait', 'return <-ch', 'receiving'], ['run', 'ask a'], ['run', 'ch <- answer', 'sending'], ['run', 'ask c']],
+      tokens: { b: 'chan:0' }, boxes: ['4'] },
+    { say: '`first` returns with b\'s answer, and b\'s goroutine finishes. Three left.',
+      lanes: [['done', 'returned'], ['run', 'ask a'], ['done', 'finished'], ['run', 'ask c']],
+      tokens: { b: 'lane:0' }, boxes: ['3'] },
+    { say: 'a and c now try to send their answers. Nobody will ever receive from this channel again, so they stay blocked.',
+      lanes: [['done', 'returned'], ['stuck', 'ch <- answer', 'blocked: send'], ['done', 'finished'], ['stuck', 'ch <- answer', 'blocked: send']],
+      tokens: { a: 'lane:1', c: 'lane:3' }, boxes: [{ v: '3', tone: 'warn' }] },
+    { say: '`main` calls `first` four more times, and each call leaves two more goroutines waiting. Ten stuck, plus `main`.',
+      lanes: [['done', 'called 5 times'], ['stuck', 'ch <- answer', 'blocked: send'], ['done', 'finished'], ['stuck', 'ch <- answer', 'blocked: send']],
+      tokens: { a: 'lane:1', c: 'lane:3' }, boxes: [{ v: '11', tone: 'bad' }] },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order: which server answers first can change. The real run is `first-answer.go`, just above."
+/>
+
+The fix is one extra argument to `make`. Give the channel room for all three answers, and a late goroutine can drop its answer in and leave, whether or not anyone ever reads it:
+
+<Snippet file="first-answer-fixed.go" />
+
+The two unread answers don't matter. Once nothing refers to the channel any more, the **garbage collector**, the part of Go that frees memory you can no longer reach, takes it, answers and all.
+
+<Coming only="java kotlin">
+You'd have noticed this leak. In the folded comparison at the bottom of the page, the Java and Kotlin versions hang and have to be killed. In Go, the program exits when `main` returns and takes every goroutine with it, so a leak makes no noise until a long-running program fills up.
+</Coming>
+
+## A loop whose input never ends
+
+Leaks come in a few shapes. You've seen a missing `close` deadlock a program. When the loop that's waiting isn't in `main`, the same mistake leaks. Here `sum` starts a goroutine that adds up whatever you send it, and the caller sends two numbers and walks away:
+
+<Snippet file="leak-range.go" />
+
+All ten goroutines are sitting in `range in`, waiting for a third number. Close the channel and each loop ends:
+
+<Snippet file="leak-range-fixed.go" />
+
+## A sender left behind
+
+It happens from the other end too. Here a goroutine sends the lines of a file one at a time. `check` reads them, finds a bad one, and returns an error there and then, as any sensible function would. Who's receiving the next line?
+
+<Snippet file="leak-early-return.go" />
+
+Nobody. Ten calls, ten senders stuck for good.
+
+The sender needs a way to hear that the reader has gone. That's a job for `context`: the caller makes a `ctx` and calls `cancel()` when it's finished, and `ctx.Done()` is a channel that gets closed when that happens. The sender uses `select` to try two things at once, sending the line and hearing "stop", and takes whichever is possible first:
+
+<Snippet file="leak-ctx-fixed.go" />
+
+`defer cancel()` runs on every way out of `check`, so the sender always finds out. ([Context](/learn/context/) has the full story.)
+
+<Coming only="python typescript kotlin csharp">
+You may be used to scopes that wait for their tasks, such as `asyncio.TaskGroup`, `coroutineScope` or `await Task.WhenAll`. Go has no built-in scope: a goroutine outlives the function that started it unless that function waits, with a `WaitGroup` for example.
+</Coming>
+
+## Habits that keep you out of trouble
+
+Nearly every problem on this page comes from starting a goroutine without deciding how it gets out. So decide that before you type `go`. The rest you've now seen one by one:
+
+| Habit | Saves you from |
+|---|---|
+| The sender closes the channel, once | `range` loops that never end |
+| A sender that might be abandoned also listens for `<-ctx.Done()` | senders left behind by an early return |
+| A buffer of `n` when `n` goroutines each send one value | late senders blocking for ever |
+| `wg.Go(f)` | a `Wait` that never returns |
+| No locked method calls another locked method | a goroutine waiting for itself |
+| Take several locks in one fixed order | two goroutines waiting for each other |
+| A test that compares `runtime.NumGoroutine()` before and after | leaks reaching your users |
+
+The exercises' tests do that last one with a small helper that waits for the count to settle. [Testing concurrent code](/learn/testing-concurrency/#checking-for-leaks-in-tests) shows another way.
+
+That's the everyday story. The rest of the page is about tracking these down in bigger programs, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## When Go does not detect a deadlock
+
+It's tempting to think of that fatal error as a deadlock detector. It's much simpler than that. The runtime reports it only when **no goroutine can run, no timer is pending, and nothing is waiting on the network or in a system call** (a request to the operating system, such as a read). In other words, there's nothing left that could ever wake anyone.
+
+A **timer** is something set to happen later. Even one is enough to keep Go quiet. Here `main` is stuck from the start, but there's a one-second timer waiting to fire, and the runtime can't know that its function won't send on `ch`. So the report arrives a second late:
+
+<Snippet file="timer-delays.deadlock.go" />
+
+Now add a goroutine that never finishes, such as a heartbeat that wakes every so often, and the report never comes at all. This program also has a second goroutine that gives up after two seconds and prints where every goroutine is, so that the run on this page can end:
+
+<Snippet file="hang.go" />
+
+That list is what you want when something hangs. `goroutine 1 [chan receive]` at `main.go:27` is where `main` is stuck, and `goroutine 7 [sleep]` is the heartbeat.
+
+You can get the same list from a real hanging program without changing its code. Send it the `SIGQUIT` signal (Ctrl-\ in a terminal), and the runtime prints every goroutine's stack, which is its chain of function calls, and exits ([os/signal](https://pkg.go.dev/os/signal#hdr-Default_behavior_of_signals_in_Go_programs)).
+
+## A nil channel blocks for ever
+
+A channel you've declared but never made with `make` is `nil`. Sending to it or receiving from it blocks for ever. It's easy to do by accident with a channel field in a struct. At least the trace says so, `[chan send (nil chan)]`:
+
+<Snippet file="nil-channel.deadlock.go" />
+
+Inside a `select` this is useful, because a case on a nil channel is never chosen, so setting a channel variable to `nil` switches that case off. [Select](/learn/select/) uses that. Anywhere else it's a bug.
+
+## Read locks can deadlock too
+
+A `sync.RWMutex` is a lock with two kinds of key. `RLock` is for reading, and many readers can hold it at once. `Lock` is for writing, and the writer has it alone.
+
+Since readers share, you might expect one goroutine to be able to take `RLock` twice. It usually works. Then one day a writer calls `Lock` between the two. A waiting writer makes new readers queue behind it, so the second `RLock` waits for the writer, while the writer waits for the first `RLock` to be released. The [documentation](https://pkg.go.dev/sync#RWMutex) puts it plainly: this "prohibits recursive read-locking". Because it needs the writer to arrive at just the wrong moment, it's much harder to catch than the plain mutex.
+
+## Finding leaks: goroutine profiles
+
+A count tells you *that* something leaked. To find out *where*, ask for a **goroutine profile**, which is a list of every goroutine, grouped by the line it's on. The `runtime/pprof` package writes one. Here's the early-return leak again:
+
+<Snippet file="goroutine-profile.go" />
+
+The line starting `10 @`, with `main.go:15` under it, means ten goroutines are stopped at line 15, which is the send. In a real program you look for the line with thousands on it. A server can serve the same profile over HTTP with the `net/http/pprof` package, at `/debug/pprof/goroutine?debug=1`.
+
+There's also a profile called **`goroutineleak`** (an experiment in Go 1.26, generally available since [Go 1.27](https://go.dev/doc/go1.27)) that lists only goroutines that can *never* wake up. The garbage collector works this out: if a goroutine is blocked on a channel or lock that no goroutine able to run can get at, nobody is ever coming for it.
+
+<Snippet file="goroutineleak-profile.go" />
+
+It found the ten stuck senders and nothing else. It won't find everything, and the release notes say so: "the runtime may fail to identify leaks caused by blocking on concurrency primitives reachable through global variables or the local variables of runnable goroutines". A channel stored in a global variable, say, can always be reached, so goroutines stuck on it aren't listed.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Time to plug some leaks. Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test`. The tests count goroutines before and after, so a solution that leaks won't get past them.
+
+<Exercise name="first" title="The fastest answer, without leaking the rest">
+You've seen this go wrong, so now write it right. `First(fns...)` runs every function in its own goroutine and returns the first result. Give the channel room for every result, so the slower ones can finish. With no functions, return `""` rather than wait for ever.
+</Exercise>
+
+<Exercise name="generate" title="A generator that stops when the reader does">
+Write `Count(ctx, n)`, which returns a channel that delivers `1` to `n` and is then closed. The goroutine behind it must stop, and close the channel, when `ctx` is cancelled, even if it's in the middle of a send. The tests ask for a million numbers, read three, cancel, and check that no goroutine is left behind.
+</Exercise>
+
+## What you can do now
+
+- Read a `deadlock!` report and find the line each goroutine is stuck on.
+- Say why Go stays quiet when only some goroutines are stuck.
+- Spot the usual leaks before you write them, and count goroutines to check.
+
+Next, [the memory model and atomics](/learn/memory-model-atomics/): what one goroutine is actually allowed to see of another's work.
+
+## Read more
+
+- [The Go specification: send statements](https://go.dev/ref/spec#Send_statements), on when a send blocks, and [close](https://go.dev/ref/spec#Close).
+- [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines), on closing channels and stopping senders.
+- [`sync.WaitGroup`](https://pkg.go.dev/sync#WaitGroup), [`sync.Mutex`](https://pkg.go.dev/sync#Mutex) and [`runtime/pprof`](https://pkg.go.dev/runtime/pprof).

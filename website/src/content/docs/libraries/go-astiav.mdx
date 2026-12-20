@@ -1,0 +1,165 @@
+---
+title: "Decode video and audio in Go with go-astiav"
+description: "Read and decode video and audio files in Go with go-astiav, which wraps FFmpeg's libraries, plus three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "go-astiav"
+lib:
+  name: "go-astiav"
+  job: "work-with-audio-and-video"
+  facts:
+    what: 'astiav is "a Golang library providing C bindings for ffmpeg".'
+    source: "From its README. It only works with FFmpeg n9.0, and it needs cgo."
+    repo: "https://github.com/asticode/go-astiav"
+    version: "v0.43.0"
+    released: "23 Sep 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "29 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You `go get` the library, write four lines, press build, and the compiler complains about a constant called `AV_FRAME_FLAG_LOSSLESS`. You've never heard of it and you didn't write it. What it's saying is "your FFmpeg is too old". Fix that, and you can pull every frame of a video into Go and turn one of them into a PNG in about a hundred lines.
+
+</div>
+
+[go-astiav](https://github.com/asticode/go-astiav) is a set of Go bindings for FFmpeg's libraries, the same code that's inside the `ffmpeg` program. You don't ask FFmpeg to convert a file for you. You open the file yourself, pull packets out of it, hand them to a decoder and get frames back as Go values.
+
+## Why it makes sense
+
+Most of the time you don't need this. If the job is "turn this MOV into an MP4", run the `ffmpeg` program and wait. That needs no cgo, and [ffmpeg-go](#what-else-is-out-there) will build the command line for you.
+
+The bindings are for when you want to be *inside* the file. Say you want every tenth frame as an image, or the sample rate of the audio, or to rewrite timestamps as the packets go by, and you don't want to start a process and parse its output. Go's standard library has image decoders like [`image/png`](https://pkg.go.dev/image/png), but [nothing for video or audio files](https://pkg.go.dev/std). FFmpeg decodes them, and this is the way in.
+
+The price is cgo. Every machine that builds your program needs FFmpeg's development files, and in our build, which used shared libraries, every machine that runs it needs FFmpeg's libraries too.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.43.0, from 23 September 2026, which is also the commit that [added FFmpeg 9 support](https://github.com/asticode/go-astiav/commit/96e0c6dc4bb6935757db3d4a922c3e58acd17033). The default branch is one commit ahead of that tag, a fix to an example from 29 October, which is also the last push. MIT, not archived, no known security advisories. That's as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+Two things to know about the version number. It's still `v0.x`, and the README says plainly that [breaking changes will come without a `v2`](https://github.com/asticode/go-astiav/blob/v0.43.0/README.md?plain=1#L20), with a [list of them](https://github.com/asticode/go-astiav/blob/v0.43.0/BREAKING_CHANGES.md). The newest entries rename things and remove three codec IDs. So pin the exact version.
+
+## A quick example
+
+First you need FFmpeg 9.0 and its headers, which is the first bite below. We built 9.0 from source (that step isn't shown) and checked what we had:
+
+<Session guide="libraries-go-astiav" run="run" only={[6, 7]} />
+
+Then we made a three second test clip with FFmpeg itself, one video stream and one audio stream:
+
+<Session guide="libraries-go-astiav" run="run" only={[8]} />
+
+Now a program that opens it, says what's inside, decodes everything, counts what comes out, and saves frame number 25 as a PNG. How many video frames do you think a three second clip at 25 frames per second holds?
+
+<Files guide="libraries-go-astiav" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-go-astiav" run="run" only={[9]} />
+
+Seventy-five, as you'd hope. The shape is FFmpeg's, not Go's: you `ReadFrame` a packet from the file, `SendPacket` it to a decoder, and then ask `ReceiveFrame` for frames until it stops giving you any. A packet doesn't always make a frame and sometimes makes more than one, as [FFmpeg's decoding docs](https://ffmpeg.org/doxygen/9.0/group__lavc__decoding.html) explain, so there's a loop inside the loop. `GuessImageFormat` and `ToImage` hand you a plain `image.Image`, so `png.Encode` works on it as it is.
+
+That `[aac @ ...]` line isn't ours. FFmpeg writes its own log lines to stderr, and the library lets you [turn them down or catch them](https://github.com/asticode/go-astiav/blob/v0.43.0/log.go#L26-L40) with `SetLogLevel` and `SetLogCallback`.
+
+## What's unusual about it
+
+**The C documentation is the manual.** The README [says so directly](https://github.com/asticode/go-astiav/blob/v0.43.0/README.md?plain=1#L48): every method links to the FFmpeg docs for the C function it calls, and you're meant to follow them. The Go names are tidier (`AllocFrame`, typed flags, ordinary `error` returns), but the way you drive it is FFmpeg's.
+
+**You own the memory.** The README has [a section on it](https://github.com/asticode/go-astiav/blob/v0.43.0/README.md?plain=1#L52): allocate once, `Unref` after each use, `Free` at the end. We searched the source at v0.43.0 for `SetFinalizer` and `AddCleanup` and found neither, so nothing tidies up for you.
+
+**What you read is a copy.** `Packet.Data()` [copies the bytes into Go memory](https://github.com/asticode/go-astiav/blob/v0.43.0/bytes.go#L26-L30), and so does [`FrameData.Bytes`](https://github.com/asticode/go-astiav/blob/v0.43.0/frame_data.go#L257-L277). You can keep them after you `Unref` the frame they came from, and you can't end up holding a slice into memory C has freed.
+
+**Errors are real errors.** `astiav.Error` is an integer with an `Error()` method that asks FFmpeg for the text, and the [constants](https://github.com/asticode/go-astiav/blob/v0.43.0/error.go#L9-L40) work with `errors.Is`, like `ErrEof` and `ErrEagain` in our flush program below.
+
+## Where it bites
+
+<details>
+<summary>Your FFmpeg is the wrong age</summary>
+
+The README's second sentence is [easy to skim](https://github.com/asticode/go-astiav/blob/v0.43.0/README.md?plain=1#L8): "It's only compatible with `ffmpeg` `n9.0`." Let's find out what that feels like. First with no FFmpeg at all, then with the one Debian 13 gives you from `apt`:
+
+<Session guide="libraries-go-astiav" run="run" only={[0, 2, 3]} />
+
+The first failure is plain enough, and the [`#cgo` line](https://github.com/asticode/go-astiav/blob/v0.43.0/astiav.go#L3) in the library is what asks for those seven packages. In the second, Debian's FFmpeg was 7.1.6, and the library uses [a constant](https://github.com/asticode/go-astiav/blob/v0.43.0/frame_flag.go#L14) that its headers don't define. The message names a C constant and says nothing about versions.
+
+The fix is the one in the README: [build FFmpeg from source](https://github.com/asticode/go-astiav/blob/v0.43.0/README.md?plain=1#L79), with the right release. We used 9.0, the one it names. FFmpeg's releases page also had a 9.1 when we looked, and we didn't try it, so we can't say whether it works.
+
+</details>
+
+<details>
+<summary>Stopping at the end of the file drops the last frame</summary>
+
+The natural way to write the loop is to read until `ReadFrame` fails, and stop. That's also what [the library's own `demuxing_decoding` example does](https://github.com/asticode/go-astiav/blob/v0.43.0/examples/demuxing_decoding/main.go#L122-L126). Here's that loop next to the one that tells the decoder the file is over, on a clip with 75 video frames. (We made the clip with `-bf 2`, which asks the encoder for B-frames.)
+
+<Session guide="libraries-go-astiav" run="run" only={[10]} />
+
+One frame went missing, and no error says so. A decoder is allowed to hold frames back, and this one was still holding the last when the packets ran out. Sending a nil packet, `SendPacket(nil)`, says "that's everything", and `ReceiveFrame` then hands over what's left. How many frames you'd lose depends on the codec and how the file was encoded. In this clip it was one.
+
+<Files guide="libraries-go-astiav" dir="ws" files={['flush/main.go']} />
+
+If you're counting frames, or making thumbnails of the last second of a video, you want the second version.
+
+</details>
+
+<details>
+<summary>The garbage collector can't see any of it</summary>
+
+If you've written Go for a while you've stopped thinking about freeing memory. Here are two copies of one program. Each allocates 200 video frames of 1280x720, fills them in, and lets go of them. The second one also calls `Free` on each. Before you look: what do you think the process looks like after `runtime.GC()` in the first one?
+
+<Session guide="libraries-go-astiav" run="run" only={[11, 12]} />
+
+The Go heap barely moved in either run, 1.5 MB or so, so as far as Go's concerned there's nothing to collect. The first process is 279 MB. That's 200 frames at about 1.4 MB each, sitting in memory that `runtime.GC()` never looks at. With `Free` it stays at 14. We forced the problem here by never freeing anything, but the real-life version is a `return` in the middle of a loop that skips an `Unref`.
+
+<Files guide="libraries-go-astiav" dir="ws" files={['leak/main.go']} />
+
+Put `defer frame.Free()` next to every `AllocFrame`, and the `Unref` next to every `ReceiveFrame`. The README's [pattern section](https://github.com/asticode/go-astiav/blob/v0.43.0/README.md?plain=1#L52) shows a small closure for this.
+
+</details>
+
+All three come from how FFmpeg works, and the library passes them straight through.
+
+## What else is out there
+
+These don't all do the same job. Part of choosing is checking that you need to be inside the file at all.
+
+**[ffmpeg-go](/libraries/ffmpeg-go/)** builds `ffmpeg` command lines from Go calls and runs the `ffmpeg` program you already have installed. No cgo, and you get everything FFmpeg's command line does, but you work with whole files, not frames. Its last release was v0.5.0 in August 2023 and its last push was in May 2024.
+
+**[beep](/libraries/beep/)** decodes and plays WAV, MP3, Ogg Vorbis, FLAC and MIDI, and lets you stack effects on the sound. Its README says it supports stereo audio only, to keep the API small. It has no video.
+
+**[mp4ff](/libraries/mp4ff/)** is a Go library for parsing and writing MP4 files, with a focus on fragmented ones as used for streaming. It works at the level of the file's boxes and the codec settings stored in them.
+
+**[tag](/libraries/tag/)** reads title, artist, album and artwork out of MP3, M4A, FLAC and Ogg files. That's all it does. Its last push was in July 2024, which for a reader of a stable format may just mean it's done.
+
+**[gortsplib](/libraries/gortsplib/)** is an RTSP client and server, which is what a lot of IP cameras speak. It moves the stream, and you decode it with something else.
+
+## If an AI writes your go-astiav code
+
+A decode loop copied from the library's own example can have the problems above. These lines go in the file your assistant reads:
+
+```text title="AGENTS.md or CLAUDE.md"
+- go-astiav v0.43.0 only builds against FFmpeg n9.0. Check that `pkg-config --modversion libavcodec` starts with 63 before debugging a C error, and don't suggest the distro's libav*-dev packages without checking their version.
+- Pin the exact go-astiav version in go.mod. The README says breaking changes ship without a v2.
+- After the last ReadFrame, call SendPacket(nil) on each decoder and drain ReceiveFrame, or the final frames are lost. The library's own demuxing_decoding example doesn't do this.
+- Every AllocFrame, AllocPacket, AllocCodecContext and AllocFormatContext needs a matching Free, and every ReadFrame or ReceiveFrame needs an Unref. Go's garbage collector never frees this memory.
+```
+
+## The health check, in full
+
+go-astiav, with the five libraries named above for comparison:
+
+<Session guide="libraries-go-astiav" run="health" />
+
+The GitHub columns say `unknown` because GitHub's rate limit for requests without a token had run out. We asked GitHub directly afterwards (on 18 December): go-astiav is not archived, its last push was 29 October 2026, and it's MIT licensed.
+
+## Related on this site
+
+- [Errors](/learn/errors/), for `errors.Is` and why `astiav.Error` works with it
+- [Defer, panic and recover](/learn/defer-panic-recover/), for the `defer x.Free()` habit this library wants
+- [The garbage collector](/learn/garbage-collector/), for what the collector can and can't see
+- [ffmpeg-go](/libraries/ffmpeg-go/), for the version that runs the `ffmpeg` program instead
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, go-astiav v0.43.0 and FFmpeg 9.0 (built from source) on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The test clip is a made-up one from FFmpeg's own `testsrc` and `sine` sources. The health table and the memory numbers are one run each and change between runs. Not run here: hardware decoding and encoding, filters, and custom I/O, which need a GPU or more setup than a page can show. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

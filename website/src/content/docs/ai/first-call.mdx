@@ -1,0 +1,519 @@
+---
+title: "Your first model call dies mid-sentence"
+description: "Build gohelp's Claude client on net/http alone, and meet the timeout that kills a healthy answer, the retry loop that hammers, and the Ctrl-C that waits."
+sidebar:
+  label: "Your first model call dies mid-sentence"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+import Deadlines from '../../../components/ai/first-call/Deadlines.astro'
+import Phases from '../../../components/ai/first-call/Phases.astro'
+import AiPath from '../../../components/ai/AiPath.astro'
+
+<AiPath id="first-call" />
+
+You did the careful thing and put a timeout on the HTTP client. Then you asked for a long answer, and this happened:
+
+<Session guide="gohelp-1-call" run="opening" only={[2]} />
+
+The program died in the middle of a sentence. The error says `Client.Timeout` and `reading body`, and it doesn't say whose fault it was. (I shrank the numbers so the run takes a few seconds: a 1 second timeout against an answer that takes 4. In real life it's 30 seconds against an answer that takes a minute. The server was sending words the whole time. Nothing was wrong with it.)
+
+The program is **gohelp**, the finished one from the end of this page. The only change is the line every Go service has, `c.HTTP = &http.Client{Timeout: time.Second}`.
+
+<details>
+<summary>The whole diff</summary>
+
+<Session guide="gohelp-1-call" run="opening" only={[3]} />
+
+</details>
+
+Calling a model from Go is an HTTP POST, and everything hard about it comes from what the network does to a POST that takes a minute. We'll build the client in six rungs, and each rung breaks in some real way before we climb to the next: a screen that stays blank for four seconds, a stream that stops halfway and exits with status 0, a retry loop that sends four requests in a row, a Ctrl-C pressed at one second that the program obeys at three, and a cost line that looks right and isn't. Rung 3 explains the death above.
+
+gohelp is the project this page starts: an assistant that lives in your Go repo. Over the five pages of this set it learns to read your code and run your tests, look up real documentation, search your own docs, and finally be talked to. Today it's an empty folder. By the end of this page it's a small Go program, standard library only, that you run like this:
+
+<Session guide="gohelp-1-call" run="finish" only={[5]} />
+
+That answer is canned, and I'll say why in a minute. How it reached your screen is the point: streamed word by word from Claude's Messages API, with timeouts that don't cut a healthy answer short, retries that don't make an outage worse, a Ctrl-C that works, and a cost line.
+
+If you've written an HTTP handler or called `http.Get` in Go, you know enough.
+
+## There's no model on this page
+
+I don't have an API key and I didn't go looking for one. Every run here talks to **fakeclaude**, a small server I wrote that sits on localhost where `api.anthropic.com` would be. It has no model in it. It speaks the Messages API's wire format (JSON replies, server-sent events, the error shape, `retry-after`), fails on request so we can watch gohelp survive a 429, and says the same sentence to every question. Its token counts are made up, roughly the number of bytes divided by four, unless a script sets them.
+
+<Aside type="note" title="What the stand-in does and doesn't prove">
+It proves what **gohelp does** when it gets these replies: it reads the events right, waits as long as `retry-after` says, stops on Ctrl-C, and sends nothing the docs forbid. It can't tell you how the live service behaves: how often you'll see a 529, how fast words arrive, whether a `retry-after` comes with a given 429, how a cancelled request is billed. I made those up, or didn't model them, and where a rung depends on one I say so. Nothing on this page has talked to the real API.
+</Aside>
+
+I checked it against [Anthropic's docs](https://platform.claude.com/docs) on 18 December 2026, and it's strict: a client that sends something the docs forbid fails loudly. The details are folded up, for when you want to check my work.
+
+<details>
+<summary>What fakeclaude was checked against</summary>
+
+- The version header, `anthropic-version: 2026-10-21`, from the [versions page](https://platform.claude.com/docs/en/api/versioning).
+- The model id `claude-sonnet-5-5` and its prices, from the [pricing page](https://platform.claude.com/docs/en/about-claude/pricing), and the event types and error shapes, from the [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) and [errors](https://platform.claude.com/docs/en/api/errors) pages.
+- The key. The [API overview](https://platform.claude.com/docs/en/api/overview) says `Authorization: Bearer`, and calls `x-api-key` a legacy fallback.
+
+How strict: it answers 401 to a request with no credential, 400 to one with no `anthropic-version`, `model` or `max_tokens`, and 400 if `temperature`, `top_p` or `top_k` is present (the docs say that version removed them).
+
+</details>
+
+## Day zero: an empty folder
+
+<Session guide="gohelp-1-call" run="init" />
+
+Here is where the folder ends up, with the file each rung adds:
+
+<Tree guide="gohelp-1-call" dir="work" name="code" title="Your repo at the end of this page"
+  extra={['fakeclaude/']}
+  notes={{
+    'gohelp/': 'the project',
+    'gohelp/cmd/gohelp/main.go': 'rung 1, Ctrl-C wiring in rung 5',
+    'gohelp/cmd/gohelp/ask.go': 'rung 1, grows with every rung',
+    'gohelp/internal/claude/types.go': 'rung 1: messages and blocks',
+    'gohelp/internal/claude/client.go': 'rungs 1, 3, 4, 5: the call',
+    'gohelp/internal/claude/stream.go': 'rung 2: events to a reply',
+    'gohelp/internal/claude/errors.go': 'rungs 2, 4: what to retry',
+    'gohelp/internal/claude/usage.go': 'rung 6: tokens to dollars',
+    'gohelp/internal/sse/sse.go': 'rung 2: server-sent events',
+    'gohelp/go.mod': 'two extra lines for the tests, see the end',
+    'gohelp/cmd/gohelp/ask_test.go': 'tests, see the end',
+    'gohelp/internal/claude/client_test.go': 'tests, see the end',
+    'gohelp/internal/claude/usage_test.go': 'tests, see the end',
+    'gohelp/internal/sse/sse_test.go': 'tests, see the end',
+    'fakeclaude/': 'the stand-in, next to the repo',
+  }}
+  hide={["fakeclaude/fake/fake_test.go","fakeclaude/fake/scenario.go","fakeclaude/fake/scenarios/cut.json","fakeclaude/fake/scenarios/early.json","fakeclaude/fake/scenarios/flaky.json","fakeclaude/fake/scenarios/hello.json","fakeclaude/fake/scenarios/midstream.json","fakeclaude/fake/scenarios/slow-headers.json","fakeclaude/fake/scenarios/slow.json","fakeclaude/fake/scenarios/spend.json","fakeclaude/fake/scenarios/stall.json","fakeclaude/fake/server.go","fakeclaude/fake/stream.go","fakeclaude/go.mod","fakeclaude/main.go","sdk/ask/main.go","sdk/go.mod","sdk/go.sum","sdk/long/main.go"]} />
+
+Everything the model client needs lives in `internal/claude`. Later pages add packages next to it (`internal/agent`, `internal/tools`, and so on) and leave it alone.
+
+The finished version of every file is in a collapsed block under the rung that finishes it, and every run uses the finished code. Where a run is a **first version that I broke on purpose**, it says so, and a `diff` shows what differs.
+
+## Rung 1: one blocking call
+
+The smallest client sends the question and waits for the answer. The API will take a plain string as the content of a message, and for one question that's enough. But by page 2 the conversation holds `tool_use` and `tool_result` blocks that have to go back to the API exactly as they came, so gohelp holds every message as a list of typed blocks from the start:
+
+```go
+type Message struct {
+	Role    Role    `json:"role"`
+	Content []Block `json:"content"`
+}
+```
+
+A block of a type gohelp doesn't know (the API adds new ones) is kept byte for byte and written back unchanged. That's `types.go`. The call itself lives in `client.go`:
+
+```go
+hreq, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL+"/v1/messages", bytes.NewReader(body))
+// ...
+hreq.Header.Set("content-type", "application/json")
+hreq.Header.Set("anthropic-version", Version)
+hreq.Header.Set("authorization", "Bearer "+c.APIKey) // x-api-key still works, as a legacy fallback
+```
+
+The body is JSON with a `model`, a `max_tokens` (the longest reply we'll accept), `stream`, and the `messages`. Then it's an `http.Client`, a status check and a JSON decode. The first `ask.go` is about thirty lines. Here it is next to a fakeclaude that takes four seconds to produce a short answer:
+
+<Session guide="gohelp-1-call" run="blocking" only={[2]} />
+
+Look at the last line. For four seconds that screen was empty. Nothing hung: a blocking call can't show you any of the answer until the last word exists. A real long answer is a long silence, and nobody can tell it from a dead program.
+
+The docs have a second reason not to do this. A long non-streaming request holds one connection open and silent, and [some networks drop idle connections](https://platform.claude.com/docs/en/api/errors#long-requests) after a while. They say to stream long requests, especially ones over ten minutes. The official SDK takes that so seriously that it refuses to send one (you'll see it below).
+
+<details>
+<summary>The whole file: types.go</summary>
+
+<Files guide="gohelp-1-call" dir="work" files={['gohelp/internal/claude/types.go']} />
+
+</details>
+
+## Rung 2: streaming, and what's on the wire
+
+Set `"stream": true` and the status line arrives straight away, and then the body keeps coming, in pieces, until the answer is finished. Before parsing anything, let's look at it. This throwaway program (`cmd/rawstream`, not part of gohelp) copies the response body to the screen:
+
+<Session guide="gohelp-1-call" run="wire" only={[2]} />
+
+That's a **server-sent event** stream, plain text. Each event is a few lines, `event: some_name` and `data: some_json`, and a blank line means the event is complete. The format is [a small web standard](https://html.spec.whatwg.org/multipage/server-sent-events.html), and the [streaming docs](https://platform.claude.com/docs/en/build-with-claude/streaming#event-types) list every card the API can send.
+
+Three things on that screen are worth a second look. The words come in `content_block_delta` events, a few characters at a time. That's the part you print. There's a `ping` near the top and two more further down (the docs say streams "might also include any number of `ping` events"), which rung 3 uses. And `usage` appears twice. In `message_start` it says `"output_tokens":1`. In `message_delta`, near the end, it says `"output_tokens":28`. The first is a placeholder. The docs [say the numbers in `message_delta` are cumulative](https://platform.claude.com/docs/en/build-with-claude/streaming#event-types), so the last one wins.
+
+Parsing this takes about fifty lines, in `internal/sse/sse.go`. `internal/claude/stream.go` turns the events into a reply: text deltas become text, `message_delta` replaces the usage. Here's the real gohelp, with the streaming `ask` this page ends with:
+
+<Session guide="gohelp-1-call" run="streaming" only={[2]} />
+
+Words as they arrive, token counts on stderr. Now fakeclaude breaks the stream after three words. First, the parser as I wrote it the first time, which handles the events in the docs' happy-path example and nothing else:
+
+<Session guide="gohelp-1-call" run="streaming-bad" only={[2]} />
+
+Half a sentence, an exit status of 0, and `1 out`, which was the placeholder, because the real number never came. A script calling this would think everything was fine.
+
+The HTTP status was already 200 before the trouble started, and a server can't take a status line back. So when the service is overloaded mid-answer, it sends the bad news as an event, and the [docs show exactly that](https://platform.claude.com/docs/en/build-with-claude/streaming#error-events): `event: error`, with an `overloaded_error` inside, which "would normally correspond to an HTTP 529 in a non-streaming context". My first parser had no `case "error"`. Here's what the finished file has that the first one lacks:
+
+<Session guide="gohelp-1-call" run="streaming-bad" only={[3]} />
+
+Two guards, and either would have caught this run. The `error` case returns the event as an error. And a stream that ends with no `message_stop` is `ErrIncomplete`, which covers a stream that just ends. The finished one, against the same broken stream:
+
+<Session guide="gohelp-1-call" run="streaming" only={[4]} />
+
+Same stream, and now it says so, and exits with 1. Anything that decides whether a call worked from the status code is wrong for streams, and in rung 4 it matters a lot.
+
+<details>
+<summary>The whole files: sse.go and stream.go</summary>
+
+<Files guide="gohelp-1-call" dir="work" files={['gohelp/internal/sse/sse.go', 'gohelp/internal/claude/stream.go']} />
+
+</details>
+
+## Rung 3: the timeout trap
+
+Back to the program that died in the middle of a sentence.
+
+`http.Client.Timeout` is one timer for the entire exchange. The [net/http docs](https://pkg.go.dev/net/http#Client) say it "includes connection time, any redirects, and reading the response body". A stream *is* the response body, so a 30 second timeout means "no answer may take longer than 30 seconds to finish", however healthy. You chose streaming because answers are long, and then you told Go that long things aren't allowed.
+
+<Deadlines
+  title="The same stream, and two clocks: one kills it, one never needs to"
+  caption="A drawing of the two runs, at a quarter of real speed, with fakeclaude's numbers: 27 words spread over 4 s. Not a recording."
+/>
+
+What we want is a clock for each thing that can go wrong:
+
+<Phases
+  title="One request has phases, and each can stall in its own way"
+  caption="A drawing. The names are the ones in net/http, plus a context."
+/>
+
+- **Getting connected** (`DialContext`, `TLSHandshakeTimeout`). If this takes ten seconds, something is badly wrong.
+- **Waiting for the headers**, counted from when the request is written until the response headers arrive. For a stream the headers should come quickly (fakeclaude sends them straight away, and I haven't verified when the real API does, so be generous). For a blocking call they wait for the whole generation, so gohelp's header clock applies to streams only. (It doesn't use `ResponseHeaderTimeout` either: it's a timer gohelp starts just before the request goes out, so it counts connecting too.)
+- **Reading the stream.** Ask "has it gone quiet?" and leave "has it been long?" alone. gohelp starts a watchdog, a timer that restarts at every event, pings included, and cancels the request if it ever runs out.
+- **The whole call.** A runaway request that never ends is a bug too. It's a context deadline with a number you picked on purpose and `max_tokens` in mind.
+
+The transport carries the first clock, the context carries the ceiling, and the watchdog is a few lines in `client.go`:
+
+```go
+errIdle := fmt.Errorf("%w: nothing arrived for %s", ErrIdle, idle)
+quiet = time.AfterFunc(idle, func() { cancel(errIdle) })
+defer quiet.Stop()
+```
+
+and `quiet.Reset(idle)` at the top of the event handler in `stream.go`. `cancel` comes from `context.WithCancelCause`, so the error can say *why*: a bare `context canceled` would make a stalled stream and a Ctrl-C look the same. All the numbers sit in one struct, with defaults of 10 seconds to connect, 10 for TLS, 30 for headers, 30 of silence and 5 minutes for the whole call.
+
+Now the four-second answer that died in the opening, with an idle limit of the same one second, through the finished gohelp:
+
+<Session guide="gohelp-1-call" run="idle" only={[4]} />
+
+It finishes. One second is plenty, because it only counts silence. Now the case the watchdog is for, a stream that sends a few words and then stops with the connection still open:
+
+<Session guide="gohelp-1-call" run="idle" only={[5]} />
+
+One second after the last word, it gives up and says why. And the header clock, against a server that holds the headers back for three seconds:
+
+<Session guide="gohelp-1-call" run="idle" only={[6]} />
+
+("After 1 attempts" is gohelp's own grammar, a small wart.)
+
+One thing fakeclaude can't tell you: whether a real stream sends `ping`s often enough that a 30 second idle limit is safe through a long think. The docs only say pings may appear. If you pick a short idle limit, test it against the real thing.
+
+## Rung 4: retries
+
+Now the failures that aren't our fault. The API's [error page](https://platform.claude.com/docs/en/api/errors) lists them, and sorting them into "try again" and "don't" is most of the job:
+
+| Status | `error.type` | Try again? |
+| --- | --- | --- |
+| 400, 401, 403, 404, 413 | `invalid_request_error`, `authentication_error`, ... | No. Same request, same answer. |
+| 429 | `rate_limit_error` | Yes, after `retry-after`. Except the spend-cap kind. |
+| 500 | `api_error` | Yes, unless `x-should-retry: false` says not to. |
+| 504 | `timeout_error` | My choice: yes. The docs mostly say to stream long requests instead. |
+| 529 | `overloaded_error` | Yes. It can happen "when the API experiences high traffic across all users". |
+
+The spend-cap 429 is the odd one. When your organization hits its monthly cap, the API answers 429 `rate_limit_error` too, with `error.details.error_code` set to `enforced_spend_limit_reached` and, according to the [rate limits page](https://platform.claude.com/docs/en/api/rate-limits#reaching-your-spend-cap), no `retry-after`. Waiting won't fix it until the first of next month.
+
+The obvious retry loop is "if it failed, ask again". Here is gohelp with exactly that: a first version whose retries don't wait, against a fakeclaude that says 429 with `retry-after: 2` and refuses anything that arrives before those two seconds are up. (Refusing early requests is a rule I gave fakeclaude for this demo. I don't know that the real service does.) Look at what the `trying again in 2s` lines promise and how fast the attempts come:
+
+<Session guide="gohelp-1-call" run="hammer" only={[3]} />
+
+Four attempts one after another, with no wait between them, one 429 each. The message is the finished gohelp's, and the wait behind it is missing. fakeclaude keeps a log of what it received, and it shows what the loop did:
+
+<Session guide="gohelp-1-call" run="hammer" only={[5]} />
+
+(Entries 5 and 6 belong to the careful client below, so ignore them for a moment.) Three of those four requests arrived inside the window, so they were guaranteed failures that cost the server work. Picture a thousand clients doing that at once, all of them started by the same outage. That's how a service recovering from trouble gets knocked straight back down.
+
+A retry has to decide four things.
+
+**Whether to.** The order of the checks is the point: first believe `x-should-retry`, then refuse the spend-cap code, then look at the type. It's `Retryable` in `errors.go`.
+
+**How long to wait.** If there's a `retry-after`, do what it says. If not, back off: wait a random time up to a ceiling that doubles each attempt, so that a crowd of clients spreads out. That randomness is called jitter, and the AWS Architecture Blog's [Exponential Backoff and Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) is the classic write-up.
+
+**How many times.** Four attempts. A retry loop with no limit is an outage amplifier.
+
+**Whether the text is already on the screen.** More on that in a moment.
+
+```go
+case shown: // the text is on the screen; a second attempt would show it all again
+	return resp, fmt.Errorf("%w (not retried: part of the answer was already shown)", err)
+```
+
+Here's the finished gohelp against the same fakeclaude, straight after the hammering. Its first request lands inside the window the other program left behind, so it's refused again:
+
+<Session guide="gohelp-1-call" run="hammer" only={[4]} />
+
+It waits the two seconds it was told to, and then it gets through. Now a fakeclaude that goes 429, then 529, then fine:
+
+<Session guide="gohelp-1-call" run="retries" only={[2]} />
+
+Attempt 1 waited out the `retry-after`. Attempt 2 had none, so it backed off for a random amount (hence "up to" in the line). The third worked. The other cases: the spend cap, then a 500 that says `x-should-retry: false`:
+
+<Session guide="gohelp-1-call" run="retries" only={[3, 4]} />
+
+Neither is retried. And the two streaming cases from rung 2. An error event after three words of text, and then one before any text at all:
+
+<Session guide="gohelp-1-call" run="retries" only={[5, 6]} />
+
+The first isn't retried, because part of the answer is on the screen and asking again would print it twice. The docs [say the same](https://platform.claude.com/docs/en/api/errors#http-errors): the SDK doesn't retry an error in a stream. The second is retried, because nothing had been shown yet.
+
+### A POST that creates something
+
+A retried Messages call costs tokens and nothing else. Plenty of POSTs aren't like that, and the retry loop above would be a mistake for them, because "no answer" can mean the server did the work and the *answer* got lost. This side trip uses a throwaway program (`cmd/things`, not part of gohelp) and a toy endpoint of fakeclaude, **not part of Anthropic's API**, that creates a "thing", and once creates it and then drops the connection without replying:
+
+<Session guide="gohelp-1-call" run="double" only={[2]} />
+
+Attempt 2 got `thing_2`. The log has the other half:
+
+<Session guide="gohelp-1-call" run="double" only={[4]} />
+
+`thing_1` was created and nobody holds it. For a report that's litter, and for a payment a refund request. The usual fix is a key the client invents, sent with the request, so the server can recognise "I've seen this one" and replay the old answer. The usual header is `Idempotency-Key` (an IETF draft, not yet an RFC, as of December 2026). Again with the key (the log above covers both runs):
+
+<Session guide="gohelp-1-call" run="double" only={[3]} />
+
+The log's last line says it: `key "report-1" seen before: replaying thing_3, creating nothing`. I don't know whether any given Anthropic endpoint accepts such a header, and fakeclaude doesn't claim they do. What I can quote is the official Go SDK's [docs](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/go#retries-for-create-methods): for some create methods it retries only on a 429 or when it "can't connect to the API, so it never sends the request", because in both cases "the API hasn't processed the request".
+
+Rule of thumb: before you retry a POST, ask whether the first try might have succeeded. If it might, you need a key, or a way to look.
+
+## Rung 5: Ctrl-C
+
+A good CLI stops when you tell it to. In Go that's `signal.NotifyContext`: Ctrl-C cancels a context, and every request, read and wait that was given it sees that. gohelp already passes `ctx` everywhere, so wiring it up is two lines at the top of `main.go`:
+
+```go
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+```
+
+Here's gohelp with those two lines and a retry wait written the usual way, `time.Sleep`. fakeclaude says 429 with a three second `retry-after`, and `timeout -s INT 1` sends a Ctrl-C one second in:
+
+<Session guide="gohelp-1-call" run="cancelling" only={[5]} />
+
+We pressed Ctrl-C after one second, and the program exited after three. For those three seconds it was politely waiting out the `retry-after` in a `time.Sleep`, and a sleep doesn't listen to anybody. The signal *was* caught, which is exactly why it didn't kill us the way a bare Ctrl-C would have. With a real `retry-after` of thirty seconds, your Ctrl-C would be ignored for thirty seconds.
+
+The finished client makes the wait interruptible:
+
+```go
+select { // a sleep can't be interrupted; this can
+case <-t.C:
+	return nil
+case <-ctx.Done():
+	return context.Cause(ctx)
+}
+```
+
+<Session guide="gohelp-1-call" run="cancelling" only={[6]} />
+
+Now one second. And the other place Ctrl-C matters, in the middle of a stream:
+
+<Session guide="gohelp-1-call" run="cancelling" only={[7]} />
+
+The words we had stay on the screen, and gohelp says what it knows: the input tokens, from `message_start`, and not the output count, which comes in the last event, which a cancelled stream never reaches. Which words got printed varies from run to run. The exit status is 130, the shell's convention for "stopped by Ctrl-C".
+
+What did the server see?
+
+<Session guide="gohelp-1-call" run="cancelling" only={[8]} />
+
+Cancelling the context closed the connection, and fakeclaude noticed. I haven't verified that the real service stops work when a client leaves, or how a request cut off like this is billed, so check before you build anything on it.
+
+## Rung 6: what did that cost?
+
+Every reply says what it cost, in tokens, in the `usage` object. Turning that into dollars is arithmetic, and it has one trap. First, the prices. Here's the row for the model gohelp uses, from the [pricing page](https://platform.claude.com/docs/en/about-claude/pricing) as it read on 18 December 2026:
+
+| Model | Base input | 5-minute cache write | 1-hour cache write | Cache hit | Output |
+| --- | --- | --- | --- | --- | --- |
+| Claude Sonnet 5.5 | $2 / MTok | $2.50 / MTok | $4 / MTok | $0.10 / MTok | $10 / MTok |
+
+MTok is a million tokens. Don't copy this table: prices change, and different models have different rows (the same page lists a higher price for Claude Haiku 5.5 prompts over 100,000 tokens). `usage.go` keeps its copy in one small map with the date next to it, and returns "unknown" for a model it has no price for.
+
+The trap is what `input_tokens` means. With prompt caching, the docs say [total input is `input_tokens` plus `cache_creation_input_tokens` plus `cache_read_input_tokens`](https://platform.claude.com/docs/en/api/rate-limits#cache-aware-itpm), and `input_tokens` is only the part after the last cache breakpoint. The cached parts are separate numbers, and they have their own prices. Here is the cost line as I wrote it first, multiplying `input_tokens` by the input price and `output_tokens` by the output price. The fakeclaude script for this run reports 1,200 input tokens, 800 output tokens and 20,000 read from cache:
+
+<Session guide="gohelp-1-call" run="costs" only={[3]} />
+
+Looks fine. $0.0104. But the script said there were 20,000 tokens read from cache, and this version never mentioned them. The finished one gives each of the four kinds its own price:
+
+<Session guide="gohelp-1-call" run="costs" only={[4]} />
+
+$0.0124. The arithmetic, from the table: 1,200 tokens at $2 per million is $0.0024. 20,000 cached tokens at $0.10 per million is $0.0020. 800 output tokens at $10 per million is $0.0080. Priced as ordinary input, those cached tokens would have cost $0.04 on their own, for a total of $0.0504, so the mistake can go either way. The test that comes with the finished code catches the first version:
+
+<Session guide="gohelp-1-call" run="costs-test" />
+
+The token counts here are numbers I put in the script. fakeclaude has no tokenizer, and those aren't what any model would produce for this prompt. The dollars are real arithmetic on the real price table, and only the tokens are made up. That goes for every `tokens:` line on this page.
+
+`Cost` has gaps. The usage object also carries a `service_tier` and a `speed`, and batch and fast mode are priced differently (batch is half price, fast mode costs more, per the same pricing page). gohelp ignores both, so a batch number comes out too high and a fast-mode number too low. It prices cache writes as the 5-minute kind, so a 1-hour write comes out too low. And it prices the model gohelp asked for, which isn't always the model that answered: the Bifrost section below catches that going wrong.
+
+<details>
+<summary>The whole files: client.go, errors.go and usage.go</summary>
+
+<Files guide="gohelp-1-call" dir="work" files={['gohelp/internal/claude/client.go', 'gohelp/internal/claude/errors.go', 'gohelp/internal/claude/usage.go']} />
+
+</details>
+
+## Put it together
+
+Every file is in place. Before we call it done, the checks any Go repo should pass:
+
+<Session guide="gohelp-1-call" run="finish" only={[0, 1, 2]} />
+
+Those tests are the traps of this page, one each: `TestLongHealthyStreamIsNotKilled`, `TestIdleWatchdogCutsASilentStream`, `TestErrorEventAfterTextIsAnErrorAndIsNotRetried`, `TestCancelDuringBackoffWait`, `TestCostPricesAllFourKindsOfToken`. They talk to fakeclaude, so the repo's `go.mod` has a `replace` line pointing at `../fakeclaude`. The program itself imports only the standard library.
+
+And the last run, from the finished code:
+
+<Session guide="gohelp-1-call" run="finish" only={[5]} />
+
+## What gohelp can do now
+
+The program from the top of this page, the one that died in the middle of a sentence, now finishes that same answer (rung 3 ran it). `gohelp ask "..."` sends one message and prints the reply as it arrives. It doesn't know anything about your repo yet, doesn't remember the last question, and can't run anything. What it does have is a client you can trust to behave on a bad day:
+
+| Setting | In gohelp |
+| --- | --- |
+| Connect and TLS | 10 seconds each |
+| Response headers | 30 seconds, streams only (generous: only a guess for the real service) |
+| Idle stream | 30 seconds of silence, pings count |
+| Whole call | 5 minutes, chosen on purpose |
+| Attempts | 4, jittered backoff, or whatever `retry-after` says |
+| Ctrl-C | a context from `signal.NotifyContext`, and waits that listen to it |
+| Cost | all four kinds of token, a dated price table, "unknown" over a guess (priced for the model it asked for, not the one that answered) |
+
+<Remember>A model call is a long, slow, occasionally failing POST. Time its silence rather than its length, retry only what could not have worked, and price all four kinds of token.</Remember>
+
+Left out: tool use (the next page), prompt caching itself (we only priced it), the batch API, rate limit headers, and running many calls at once. A real service will show you things fakeclaude can't, so log the `request-id` header, which the [docs](https://platform.claude.com/docs/en/api/errors#request-id) say to quote when you ask for support. gohelp already keeps it on every response and error.
+
+The Go underneath is in the lessons on [context](/learn/context/), [net/http](/learn/net-http/), [errors](/learn/errors/), [time](/learn/time/) and [structured shutdown](/learn/shutdown-structured/).
+
+**Next:** [A coding agent is a for loop](/articles/coding-agent-is-a-for-loop/) gives gohelp tools, so it can read your repo, run its tests after asking, and fix a failing one.
+
+## What you'd reach for instead
+
+This section is optional: gohelp is finished without it. Two other things sit where your client does. The vendor's SDK replaces the code you just wrote, and a gateway sits in front of the API and leaves your code alone.
+
+### The official SDK
+
+Anthropic publishes a client of its own, `github.com/anthropics/anthropic-sdk-go`. Its current major version has a `/v2` in the module path (the docs say v2 is the first to use API version `2026-10-21`), and I ran v2.24.0:
+
+<Session guide="gohelp-1-call" run="sdk-version" only={[0]} />
+
+The blocking call from rung 1, written with it:
+
+<Files guide="gohelp-1-call" dir="work" files={['sdk/ask/main.go']} />
+
+Typed requests and replies, no JSON by hand. I pointed it at the same fakeclaude, set up with a 429, a 529, a good answer, and then the spend cap. The program has no retry code at all:
+
+<Session guide="gohelp-1-call" run="sdk" only={[2]} />
+
+It rode out the 429 and the 529 and answered. The log shows the three requests, and what the SDK sends: `auth=bearer`. The default is two retries, three attempts, as the docs say. Now the spend-cap 429, which gohelp stops on at once:
+
+<Session guide="gohelp-1-call" run="sdk" only={[3, 4]} />
+
+The log shows three requests for that one call (entries 4, 5 and 6). That matches the docs: it follows `x-should-retry` if there is one, and otherwise retries 429s, looking at the status and not at the error code. Harmless here, but a place where the hand-written version is the more careful one.
+
+And a blocking call that asks for a very long answer, `MaxTokens: 128000`:
+
+<Session guide="gohelp-1-call" run="sdk-long" only={[1]} />
+
+There's no server in that run. The SDK works out from `MaxTokens` how long the request could take and, past ten minutes, refuses to send it.
+
+What the SDK doesn't give you: a dollar figure (its `Usage` type is token counts and a few labels like `service_tier`, which I checked with `go doc`), and a Ctrl-C of your own (pass it a context from `signal.NotifyContext`). My advice, if you're shipping something: use the SDK. It tracks API changes you'd have to track yourself, and having written the hand-rolled version once tells you what to check when it surprises you. gohelp stays on `net/http` so the whole client fits in your head.
+
+### A gateway in the middle: Bifrost
+
+A gateway is what people suggest when they hear "retries and timeouts", so I ran one in front of the stand-in to see what it does to the client you just wrote. Three results matter most. It dropped the spend-cap error code, so gohelp retried the one 429 it should never retry. With its own retries switched on, one `gohelp ask` became twelve requests. And when it failed over to a cheaper model, gohelp's cost line came out twenty times too high. If you only wanted the client, [Put it together](#put-it-together) was the finish line.
+
+[Bifrost](https://github.com/maximhq/bifrost) is an open-source LLM gateway, written in Go (Apache 2.0, from Maxim AI). You run it as an HTTP server, or import it as a library. It has an Anthropic-style API under `/anthropic`, so gohelp can use it by changing only `ANTHROPIC_BASE_URL`, which it already reads. I ran gateway v2.9.1 (the official Docker image's binary) and library core v1.20.0. Every run below is offline, `--network none`, with fakeclaude as the provider. No real model or provider was involved.
+
+<Session guide="gohelp-1-call" run="bf-start" only={[0, 4, 5]} />
+
+That first command is why I can say it's offline. The config that made it work:
+
+<Files guide="gohelp-1-call" dir="bifrost" files={['config/basic.json']} title="JSON" />
+
+Pointing Bifrost at fakeclaude is one line, `network_config.base_url`. Getting it to start took three more things that aren't in its quickstart. It refuses to start without its price sheets, which it downloads from `getbifrost.ai`, so I fetched them once and pointed `framework.pricing` at the files. It answered every request with `401 virtual key is required` until I wrote `client.enforce_auth_on_inference: false` out: its [config reference](https://docs.getbifrost.ai/deployment-guides/config-json/client) says that defaults to `false`, its [security page](https://docs.getbifrost.ai/deployment-guides/how-to/security-best-practices) says an omitted setting defaults to `true`, and what I saw matches the second. And its Go library didn't build from `go get` alone, because its `go.mod` replaces `mcp-go` with a fork and a dependency's `replace` doesn't carry over to you.
+
+Look at the log: fakeclaude saw `anthropic-version=2023-06-01` and `x-api-key`, where gohelp sent `2026-10-21` and a Bearer token. The gateway makes its own request upstream, which matters if you depend on something the newer version changed. I haven't checked that against the real API.
+
+Streaming still streams. Same slow answer, straight and through Bifrost:
+
+<Session guide="gohelp-1-call" run="bf-stream" only={[4, 5]} />
+
+With Bifrost's defaults (`max_retries` is 0) a 429 goes straight through, and gohelp's own rule handles it. The spend-limit 429 is where the middle shows. Straight to fakeclaude, gohelp stops at once, because the body says `enforced_spend_limit_reached`. Bifrost forwards the 429 and the message but not that `details.error_code`, so gohelp reads an ordinary rate limit and tries four times:
+
+<Session guide="gohelp-1-call" run="bf-spend" only={[4, 5, 6]} />
+
+Turn on Bifrost's own retries (`max_retries: 2`) and they multiply with yours. Its [docs](https://docs.getbifrost.ai/features/retries-and-fallbacks) say a `retry-after` is only a hint to it and its own retries wait by its backoff formula; I didn't test that. Against a server that's down, one `gohelp ask` became twelve requests:
+
+<Session guide="gohelp-1-call" run="bf-retry-x" only={[3, 4]} />
+
+Failover is the job a gateway is for. Two providers, a rule that falls back from the first to `backup/claude-haiku-5-5`, the first one down. gohelp isn't changed:
+
+<Session guide="gohelp-1-call" run="bf-failover" only={[4, 5, 6]} />
+
+gohelp printed an answer and no warning. That it fell back shows up in the `x-bifrost-*` response headers and in the `model` field of the reply, which said `claude-haiku-5-5`. Look at the cost line, too. The token counts in that scenario are made up (20,000 in, 1,000 out), but at Haiku 5.5's prices that is $0.0025, and gohelp printed $0.0500, which is what it would be on Sonnet. That's a bug in gohelp as it stands on this page: `ask` hands `Summary` the model it asked for instead of the model the reply says answered (`resp.Model`). It's harmless when nothing sits in the middle. With a gateway that can switch models, the cost line can be wrong by a factor of twenty and nothing warns you.
+
+What does it add? One measurement, on this machine:
+
+<Session guide="gohelp-1-call" run="bf-latency" only={[3]} />
+
+That is a tiny blocking request over loopback inside one Docker container (Colima, 4 vCPUs, an Apple M5 Max host), fakeclaude answering with no delay, one request at a time. Repeated runs gave a median difference of 230 to 255 µs, and the p99 difference ranged from about 0.3 ms to 1.8 ms. It isn't a load test, a real network, or TLS, and next to an answer that takes seconds it's lost in the noise. Bifrost's README reports much smaller numbers from a different benchmark; those are the vendor's claims, and this run says nothing for or against them.
+
+<details>
+<summary>Bifrost as a library</summary>
+
+As a library, the same call is a program of its own, about fifty lines:
+
+<Files guide="gohelp-1-call" dir="bifrost" files={['lib/main.go']} />
+
+<Session guide="gohelp-1-call" run="bf-lib" only={[3]} />
+
+</details>
+
+### Side by side
+
+| | The official SDK | Bifrost |
+| --- | --- | --- |
+| Lives | in your program | in another server, or as a library in your program |
+| Takes off your plate | request and response types, retries, tracking API changes | provider switching, failover, keys and budgets for many callers, one place to look at traffic; any language through a base URL |
+| Costs you | a dependency, and retry defaults you didn't choose | something to deploy, patch and lock down (by its docs the dashboard has no password until you set one), a second layer of timeouts and retries |
+| You stop seeing | nothing, it's your process | which provider and model answered, error details it doesn't forward, retries that happened behind your back |
+
+Neither wins. With one provider and one program, the SDK or the client you now have is enough. A gateway starts to pay when several programs or teams share keys and budgets, or when you want to move traffic between providers without a deploy.
+
+Others exist, none of them tried here: [LiteLLM](https://github.com/BerriAI/litellm) (a Python SDK and proxy), [OpenRouter](https://openrouter.ai) (a hosted service), [Portkey's gateway](https://github.com/Portkey-AI/gateway) (TypeScript), and [langchaingo](https://github.com/tmc/langchaingo), a Go library.
+
+## Run it yourself
+
+<details>
+<summary>The code and the stand-in</summary>
+
+Everything is in `guides/gohelp-1-call/` in the site's repository: `work/gohelp/` is the repo you just built, `work/fakeclaude/` is the stand-in, and `variants/` holds the first versions I broke on purpose. Build the stand-in, start it, and point gohelp at it:
+
+```sh
+cd fakeclaude && go build -o /usr/local/bin/ .
+cd ../gohelp && go build -o /usr/local/bin/ ./cmd/gohelp
+fakeclaude -scenario builtin:flaky &
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=anything gohelp ask "are you there?"
+```
+
+`go.mod` says `go 1.27`, the version every run here used. The client needs Go 1.22 or newer (`math/rand/v2`), and I haven't tried it on anything older than 1.27.
+
+To try it on the real API, leave `ANTHROPIC_BASE_URL` unset and put a real key in `ANTHROPIC_API_KEY`. I haven't done that, so expect to find something the stand-in didn't tell you. It costs real money, so start with a small `-max-tokens`.
+
+<Files guide="gohelp-1-call" dir="work" files={['fakeclaude/main.go', 'gohelp/cmd/gohelp/main.go', 'gohelp/cmd/gohelp/ask.go']} />
+
+<Session guide="gohelp-1-call" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this page was checked">
+Every terminal output above is a real run, with Go 1.27.5 on Linux (64-bit ARM), on 19 December 2026. No model was involved. Nothing left the machine except the SDK build's module download and, once, the Bifrost fetch (its Docker image, its Go modules and its price sheets, by `fetch.sh` in the guide's `bifrost/` folder); the Bifrost runs themselves had no network. Every reply came from fakeclaude, which I wrote. The wire format, headers, model id, error shapes, retry guidance and prices follow Anthropic's docs as I read them on that date. Nothing was run against the live API. The SDK runs use `github.com/anthropics/anthropic-sdk-go/v2` v2.24.0. Commands are shown without the environment variables that point the programs at fakeclaude, and `timeout -s INT 1` stands in for pressing Ctrl-C; the "exit 130 after 3s" lines come from a small timer wrapped around that command. The first-version runs swap one earlier file (named in each `diff`) into the finished gohelp. Some outputs differ from run to run: the cut-off in the opening, where Ctrl-C lands in a stream, and the timings in the Bifrost section. Times such as "4s" are rounded. Things I didn't verify: how the real service behaves under load, how often it sends pings, when it sends headers for a stream, whether it stops work when a client leaves, and how cancelled requests are billed. Bifrost was only ever run against fakeclaude, never a real provider. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

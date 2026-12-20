@@ -1,0 +1,260 @@
+So far, everything your programs knew was forgotten the moment they ended. Say you're writing a little to-do list. You add "buy milk", the program finishes, and the milk is gone.
+
+A **file** is where things go to stay: a named chunk of data on the disk, still there next time. Go's tools for files live mostly in a package called `os`, short for operating system.
+
+## Save the list, then read it back
+
+For a small file you need two calls. `os.WriteFile` writes the whole thing, and `os.ReadFile` reads the whole thing.
+
+<Snippet file="save.go" />
+
+Files hold **bytes**, small numbers that text is stored as. So `os.WriteFile` asks for a `[]byte`, a slice of bytes, and `[]byte(tasks)` makes one from your string. `os.ReadFile` gives you bytes back, and `string(data)` turns them into text again.
+
+The `0o644` says who may read and write the file: you can do both, everybody else can only read. It's the usual choice for an ordinary file. Keep the `0o` on the front.
+
+Forget the `[]byte` and Go tells you. It won't convert the string by itself:
+
+<Snippet file="write-string.fail.go" />
+
+## When the file isn't there
+
+The first time someone runs your to-do app, there's no list yet. What does reading it do?
+
+<Snippet file="missing.go" />
+
+You get an ordinary `error`, and a good one: it names what Go was doing (`open`) and which file. A missing list isn't really a problem for us, so we ask about that case in particular. `errors.Is(err, fs.ErrNotExist)` means "was it because the file doesn't exist?" (`fs` is the package that holds that error value). Don't compare the message text, ask `errors.Is`.
+
+## Writing again
+
+Now you want a second task on the list. You've got `os.WriteFile`, so you call it again. What's in the file afterwards?
+
+<Snippet file="write-twice.go" guess />
+
+The milk is gone. `os.WriteFile` replaces whatever was there.
+
+To **append**, which means to add at the end, you open the file and say that's what you want:
+
+<Snippet file="append.go" />
+
+`os.OpenFile` hands you `f`, your program's handle on an open file. The two flags joined by `|` mean "add at the end" (`os.O_APPEND`) and "I'm only going to write" (`os.O_WRONLY`). `fmt.Fprintln` is `Println` with a destination: it prints into `f` in place of your screen. And `f.Close()` says you're done with the file.
+
+## Read a line at a time
+
+`os.ReadFile` pulls the whole file into memory. That's fine for a to-do list and a poor idea for a file bigger than your computer's memory. The other way is to open the file and take it one line at a time, using a **scanner** from the `bufio` package:
+
+<Snippet file="lines.go" />
+
+`os.Open` opens a file for reading. `defer f.Close()` means "close it when this function returns", so you can't forget. It goes after the error check, because if opening failed there's nothing to close.
+
+Then the loop. `sc.Scan()` moves to the next line and returns `false` when it has no more to give. `sc.Text()` is the line it's on, without the newline at the end.
+
+<Coming only="python ruby">
+This is your `for line in f` or `File.foreach`, with one difference: those keep the newline on each line, and `Text()` drops it.
+</Coming>
+
+## The line that was too long
+
+Someone pastes something enormous into one task. The file has three lines. How many does our loop count?
+
+<Snippet file="long-line.go" guess />
+
+One. No crash, no message, and the program even ends happily. The scanner gave up on the second line, and `Scan` returned `false`, exactly as it does at the end of a file.
+
+`Scan` can only say "I've stopped". To learn why, you ask `sc.Err()`:
+
+<Snippet file="long-line-why.go" />
+
+A **token** is the scanner's word for one piece it hands you, here one line. By default a token has to fit in about 64 KiB (a KiB is 1024 bytes), and ours was 70,000 bytes. The limit can be raised with `sc.Buffer`:
+
+<Snippet file="long-line-fixed.go" />
+
+`1024*1024` is one MiB, the longest line we'll now accept. The `nil` lets the scanner manage its own memory.
+
+Make this your habit: **after every scanner loop, check `sc.Err()`**. It's `nil` when the file simply ended.
+
+## When lines can be any length
+
+Sometimes you can't guess a limit. A `bufio.Reader` has a method called `ReadString` that reads up to the character you name, however far away it is:
+
+<Snippet file="read-string.go" />
+
+All three lines arrived, newline included, which is why the sizes are one bigger than the text. The last line has no newline, and look at the order inside the loop: we use `line` first and check `err` second. `io.EOF` ("end of file") is the error that means there's nothing more, and it can arrive [together with the last piece](https://pkg.go.dev/bufio#Reader.ReadString). Check the error first and you'd throw that piece away.
+
+For everyday files the scanner is shorter and nicer. Reach for `ReadString` when lines can be huge.
+
+## Writing lots of lines
+
+Writing to a file means asking the operating system to do work, and asking thousands of times for a few bytes each is slow. A `bufio.Writer` collects your writes in memory first. That holding space is called a **buffer**, and it's sent to the file in big lumps.
+
+There's a catch. See if you can spot it:
+
+<Snippet file="forgot-flush.go" guess />
+
+The file is empty. No errors anywhere. Our line was still sitting in the buffer when we closed the file, and the program ended with it there.
+
+`w.Flush()` is what sends the rest. It's also where you hear about trouble: a `bufio.Writer` remembers the first write that failed and [returns that error from `Flush`](https://pkg.go.dev/bufio#Writer).
+
+So here is a function that saves a list properly:
+
+<Snippet file="save-tasks.go" />
+
+There are three things to copy. `Flush`, and check it. Check the error from `Close` too, because some failures only show up [when a file is closed](#why-an-error-can-arrive-at-close). And keep the `defer f.Close()`, for the paths that leave early. On the good path `Close` runs twice, and that's harmless: the second call just [returns an error](https://pkg.go.dev/os#File.Close) that nobody looks at.
+
+<Coming only="java kotlin csharp">
+`defer` stands in for try-with-resources, `use` or `using`, but it runs when the whole **function** returns, not at the end of a block. Open files inside a loop and they all stay open until the function ends ([Defer, panic and recover](/learn/defer-panic-recover/)).
+</Coming>
+
+## Anything you can read from
+
+Here's something lovely. We want to count the lines in a file, and we also want to test that without making files. Watch what the counting function asks for:
+
+<Snippet file="reader.go" />
+
+`count` doesn't ask for a file. It asks for an `io.Reader`, an [interface](/learn/interfaces/) with a single method:
+
+```go
+type Reader interface { Read(p []byte) (n int, err error) }
+```
+
+Anything with that `Read` method will do. An open file has it, and so does `strings.NewReader`, which reads from a string. So do network connections and many other things, and `count` works on all of them without changing. Its partner is `io.Writer`, with one `Write` method, and it's why `fmt.Fprintln` could print into a file.
+
+When you write a function that reads or writes, ask for one of these two, not for a file name. The exercises below do exactly that.
+
+## Words typed after the program
+
+A to-do app should take the task from the command line, as in `todo "buy milk"`. Those words arrive in `os.Args`, a slice of strings. Its first element is the program itself:
+
+<Snippet file="args.go" />
+
+We ran it with nothing after its name, and `os.Args` still has one element. So what happens if you reach for the first task anyway?
+
+<Snippet file="args-index.panic.go" />
+
+The program panics: there is no element number 1. Look at the length first:
+
+<Snippet file="args-check.go" />
+
+<Coming only="java csharp">
+Your `args` holds only what was typed after the program, so your `args[0]` is Go's `os.Args[1]`.
+<Snippet file="args.java" />
+<Snippet file="args.cs" />
+</Coming>
+
+For options such as `-top 3`, the `flag` package does the picking apart for you. You say which options exist, what they default to and what they're for:
+
+<Snippet file="flags.go" />
+
+Each call gives you a [pointer](/learn/pointers/), so `*top` reads the number. `--top=3` and `-top 3` both work. Anything that isn't a flag ends up in `fs.Args()`, and [parsing stops at the first such word](https://pkg.go.dev/flag#hdr-Command_line_flag_syntax). A bad value prints the problem and a usage message you didn't have to write. In a real program you'd call `flag.String`, `flag.Int` and `flag.Parse()`, and a mistake [ends the program with status 2](https://pkg.go.dev/flag#ErrorHandling).
+
+That's enough to build a to-do list that remembers. The rest of the page is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Why an error can arrive at Close
+
+When a write to a file returns, the operating system has your bytes, but it may hold on to them and put them on the disk later. If that later step fails, on a network drive or a full quota say, closing the file may be the first moment you can be told. If the data must survive a power cut, call `f.Sync()` before `Close`: it [asks the system to put the data on disk](https://pkg.go.dev/os#File.Sync) and reports whether it could.
+
+You can watch a delayed error happen. Linux has a pretend device, `/dev/full`, that fails every write as a full disk would (it doesn't exist on macOS or Windows):
+
+<Snippet file="dev-full.go" />
+
+The direct write failed at once. The buffered one "succeeded", because it only copied bytes into memory, and the failure came out of `Flush`.
+
+## Closing a file that never opened
+
+Here are `defer` and the error check in the wrong order:
+
+<Snippet file="defer-before-check.vet.go" />
+
+When `Open` fails, `f` is `nil`, and we've deferred a call on it anyway. This one gets away with it, because `Close` on a nil `*os.File` returns an error. A type whose methods don't check for `nil` would panic. The message above is from **staticcheck**, a tool that reads your code looking for mistakes ([SA5001](https://staticcheck.dev/docs/checks/#SA5001)).
+
+## Calling Read yourself
+
+The scanner, the reader and `io.ReadAll` all call `Read` for you. If you ever call it directly, know this: one call can return some bytes **and** an error at the same time. The [documentation](https://pkg.go.dev/io#Reader) says "Callers should always process the n > 0 bytes returned before considering the error err."
+
+<Snippet file="read-loop.go" />
+
+The first loop lost `efg`. `iotest.DataErrReader` is a testing helper that hands over its last bytes and `io.EOF` in one go, which readers are allowed to do.
+
+## Plugging readers and writers together
+
+Because everything agrees on `Read` and `Write`, small pieces snap together. Here `io.Copy` moves everything from a reader to a writer. `io.MultiWriter` makes one writer out of several. `sha256` computes a fingerprint of the bytes written to it, `gzip` compresses them, and `io.LimitReader` stops after `n` bytes:
+
+<Snippet file="compose.go" />
+
+`upper` is a writer of our own, made with one method. Note the `Close` on the gzip writer: it writes the end of the compressed data, so its error matters.
+
+## Permissions
+
+The number in `os.WriteFile` is three groups of **permissions**: the owner, the group and everyone else. It's written in octal (base 8), which is what `0o` means. What you ask for is filtered by the **umask**, a setting of the running program that takes permissions away:
+
+<Snippet file="permissions.go" />
+
+With a umask of `022`, asking for `0o666` gave `-rw-r--r--`. Your numbers may differ. Notice too that the permissions only apply when a file is **created**: writing `private.txt` again left it alone, and `os.Chmod` changed it. Use `0o600` for anything secret and `0o755` for folders.
+
+And here's what dropping the `o` costs:
+
+<Snippet file="perm-decimal.vet.go" />
+
+Plain `644` is six hundred and forty-four, which makes a file its owner can write but not read. The compiler is happy with any number, and staticcheck is the one that complains ([SA9002](https://staticcheck.dev/docs/checks/#SA9002)).
+
+## Building file paths
+
+A **path** says where a file is, such as `data/notes.txt`. Systems disagree about the slash, so don't glue paths together with `+`. `filepath.Join` does it properly for the system you're on. The `path` package always uses `/`, and is for things like web addresses:
+
+<Snippet file="paths.go" />
+
+`filepath.WalkDir` visits every file and folder under a starting point, and `filepath.Glob` finds names that match a pattern with `*`.
+
+## Other things os can do
+
+`os` has a function for most things you'd do to files by hand. [`os.Stat`](https://pkg.go.dev/os#Stat) tells you about a file without opening it, [`os.Remove`](https://pkg.go.dev/os#Remove) deletes one (or an empty folder) and [`os.RemoveAll`](https://pkg.go.dev/os#RemoveAll) deletes a folder and everything in it, and [`os.CreateTemp`](https://pkg.go.dev/os#CreateTemp) and [`os.MkdirTemp`](https://pkg.go.dev/os#MkdirTemp) make new temporary files and folders with unused names, which you remove when you're done. The [package documentation](https://pkg.go.dev/os) lists them all. When one of these fails on a path, the error is usually a [`*fs.PathError`](https://pkg.go.dev/io/fs#PathError), which keeps the operation and the path as separate fields you can read with [`errors.As`](/learn/errors/#custom-error-types-and-errorsas).
+
+## Input from another program, and exit codes
+
+You can feed a program text from another command. It arrives on `os.Stdin`, **standard input**, which is an `io.Reader` like the rest. When a program ends it also leaves a number behind, its **exit status**: 0 for success, something else for failure. This program runs itself the way a terminal would, so you can see both:
+
+<Snippet file="child.go" />
+
+`os.Exit(1)` ends the program on the spot. Look for `deferred: done`: it's missing from the failed run, because [`os.Exit` doesn't run deferred calls](https://pkg.go.dev/os#Exit). Flush your writers before you call it.
+
+<Coming only="c cpp">
+C's [`exit`](https://en.cppreference.com/w/c/program/exit) flushes `stdout` for you. Go's `os.Exit` flushes nothing, so whatever is still in a `bufio.Writer` is lost.
+</Coming>
+
+<details>
+<summary>Can a scanner give me words in place of lines?</summary>
+
+Yes, with `Split(bufio.ScanWords)`. This also shows that a scanner strips Windows line endings (`\r\n`):
+
+<Snippet file="scanner-modes.go" />
+
+</details>
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise comes as a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test`.
+
+<Exercise name="count-lines" title="Count lines in any reader">
+Write `Count(r)`, which returns how many lines an `io.Reader` holds. A last line without a newline still counts, and an empty input has 0 lines. Lines can be any length, so use `ReadString`, and count what you got before you look at the error. If reading fails, return that error.
+</Exercise>
+
+<Exercise name="grep" title="A small grep">
+`grep` is the command that finds lines containing a word. Write `Grep(w, r, word)`: for each line of `r` that contains `word`, write `3: the line` to `w` (with its line number), and return how many matched. `strings.Contains` does the looking. Return errors from writing (`fmt.Fprintf` gives you one) as well as from reading. The tests pass in a string as the input, and one passes a writer that always fails.
+</Exercise>
+
+## What you can do now
+
+- Save text to a file and read it back, and tell a missing file from other trouble.
+- Read a file line by line, and ask `sc.Err()` why the loop stopped.
+- `Flush` and `Close` a file you've written, and check both.
+
+Next, [encoding/json](/learn/encoding-json/): saving your to-dos as more than lines of text.
+
+## Read more
+
+- [The `os` package](https://pkg.go.dev/os) and [the `io` package](https://pkg.go.dev/io).
+- [`bufio`](https://pkg.go.dev/bufio): `Scanner`, its `Buffer` method, `Reader` and `Writer`.
+- [`flag`](https://pkg.go.dev/flag) and [`path/filepath`](https://pkg.go.dev/path/filepath).

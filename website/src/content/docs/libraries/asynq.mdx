@@ -1,0 +1,185 @@
+---
+title: "Run background jobs on Redis in Go with Asynq"
+description: "What Asynq gives a Go service that already has Redis, a quick example, and five real runs of where it bites: retries, panics, timeouts and kill -9."
+sidebar:
+  label: "Asynq"
+lib:
+  name: "Asynq"
+  job: "do-work-in-the-background"
+  facts:
+    what: 'Asynq is a "Simple, reliable & efficient distributed task queue in Go", backed by Redis.'
+    source: "From its README. It's still a v0, so the API can change before v1.0.0."
+    repo: "https://github.com/hibiken/asynq"
+    version: "v0.26.0"
+    released: "3 Feb 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "11 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Start a worker, give it an email to send, and `kill -9` it a moment after the email goes out. Start a fresh worker and watch the clock. In our run it sat there for 1 minute 41 seconds before it touched the job, and then it sent Ada's welcome email a second time. Nothing was broken: Asynq promises a task runs at least once, not exactly once, and this page is about what that costs.
+
+</div>
+
+[Asynq](https://github.com/hibiken/asynq) is a job queue that keeps its jobs in Redis. Your web server puts a task on a queue ("send Ada a welcome email"), and a worker takes it off and does it. If it fails, Asynq tries again later.
+
+## Why it makes sense
+
+You could write `go sendEmail(user)`, and for something you can afford to lose, that's fine. But the goroutine dies with the process, so a deploy in the middle loses the email. If it matters, write the job down outside your program first.
+
+If you already run Redis, Asynq is a quick way to do that. The [README](https://github.com/hibiken/asynq#features) lists retries, scheduled tasks, priority queues, a CLI and a web UI, and promises that every task runs at least once.
+
+You might not want it if your database and Redis can't share a transaction: save the user, crash, and the email is never enqueued. [River](/libraries/river/) puts the queue inside Postgres to avoid that. And without Redis it's one more server. Asynq wants Redis 4.0 or newer, and the README warns [some of its Lua scripts may not work on Redis Cluster](https://github.com/hibiken/asynq#redis-cluster-compatibility).
+
+## Is anyone still looking after it?
+
+Sort of. We used v0.26.0, released on 3 February 2026. It's MIT, not archived, with no known security advisories, and the last push was on 11 November 2026 (checked 18 December with `gh api`).
+
+Those November pushes were merges of outside fixes, like [`ErrQueueNotFound` from the inspector](https://github.com/hibiken/asynq/commits/master), none in a release yet. The release before v0.26.0 was v0.25.1, in December 2024. The README calls this ["moderate development"](https://github.com/hibiken/asynq#stability-and-compatibility).
+
+The web UI, [asynqmon](https://github.com/hibiken/asynqmon), is a separate project whose newest commit on the default branch is from July 2023. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Two people sign up, and Ada hits the button twice. A task is a type name plus some bytes, and a handler is registered for the type name.
+
+<Files guide="libraries-asynq" dir="ws" files={['app/main.go', 'go.mod']} />
+
+We've put client and server in one program, with `Concurrency: 1` so the order is stable, against a real Redis 8.0.2:
+
+<Session guide="libraries-asynq" run="run" only={[2]} />
+
+`Enqueue` reported 25 retries and a 30 minute timeout, neither of which we asked for. Those are [the defaults](https://github.com/hibiken/asynq/blob/v0.26.0/client.go#L306-L311). The second Ada was refused because `Unique(time.Hour)` allows no second task with the same type, payload and queue until the first succeeds or an hour passes.
+
+## What's unusual about it
+
+**A task is just bytes.** The handler gets `t.Payload()`, and the README encodes it with JSON, as we did. Rename a field while old tasks are still queued and that's yours to solve.
+
+**You can look inside the queue.** An `Inspector` fetches any task by ID and tells you its state (we saw `pending`, `retry`, `archived` and `completed`), its last error and when it runs next. There's [a CLI too](https://github.com/hibiken/asynq/tree/v0.26.0/tools/asynq).
+
+**Queues have weights.** Weights of 6, 3 and 1 mean the queues get picked about 60%, 30% and 10% of the time, [say the docs](https://github.com/hibiken/asynq/blob/v0.26.0/server.go#L132-L159). Delayed (`ProcessIn`) and periodic tasks are in the README too, not run here.
+
+**A graceful stop puts work back.** On shutdown, running tasks get `ShutdownTimeout` (8 seconds by default) to finish, and [any that haven't are pushed back onto the queue](https://github.com/hibiken/asynq/blob/v0.26.0/processor.go#L237-L243).
+
+## Where it bites
+
+<details>
+<summary>kill -9 mid-job: a minute of silence, then the email goes out twice</summary>
+
+The job sends the email (a line in `outbox.txt`), then updates a CRM (a five second sleep). When it says "email sent", we pull the plug:
+
+<Session guide="libraries-asynq" run="crash" only={[3, 4, 5, 6]} />
+
+The email went out, and Redis doesn't know the worker died. We start a new one:
+
+<Session guide="libraries-asynq" run="crash" only={[7, 8]} />
+
+A running task holds a [30 second lease](https://github.com/hibiken/asynq/blob/v0.26.0/internal/rdb/rdb.go#L25-L26) that the worker keeps renewing. When the worker vanishes, the lease runs out. But the recoverer, which looks for dead workers, [only takes tasks whose leases ran out more than 30 seconds ago](https://github.com/hibiken/asynq/blob/v0.26.0/recoverer.go#L89-L92) and [only looks once a minute](https://github.com/hibiken/asynq/blob/v0.26.0/server.go#L561-L568). Then the task goes through the normal retry delay, 15 to 44 seconds the first time. Workers already running might get there sooner, but not much under a minute. We found no setting for any of it.
+
+The second email is "at least once" at work: the task ran again from the top, and the top is "send the email". Treat every task as something that can run twice: give the email provider an idempotency key, and [`asynq.GetTaskID(ctx)`](https://github.com/hibiken/asynq/blob/v0.26.0/context.go#L14-L19) is a good one, since it stays the same across retries.
+
+<Files guide="libraries-asynq" dir="ws" files={['crash/main.go']} />
+
+</details>
+
+<details>
+<summary>A failing task is retried 25 times, and a panic counts as a failure</summary>
+
+One handler returns an error and the other writes to a nil map.
+
+<Session guide="libraries-asynq" run="run" only={[4]} />
+
+Neither crashed the worker: Asynq [recovers the panic](https://github.com/hibiken/asynq/blob/v0.26.0/processor.go#L424-L446) and treats it as an error.
+
+Both will be retried up to 25 times, with a delay from [a formula borrowed from Sidekiq](https://github.com/hibiken/asynq/blob/v0.26.0/server.go#L399-L405): n to the fourth power, plus 15 seconds, plus a bit of random. The 25 delays from `asynq.DefaultRetryDelayFunc` added up to about 20 days, so a typo in your handler fails for weeks.
+
+Set `asynq.MaxRetry(n)` on tasks that shouldn't get that many. When a retry can't help, wrap `asynq.SkipRetry` in the error you return and the task is [archived straight away](https://github.com/hibiken/asynq/blob/v0.26.0/server.go#L622-L637).
+
+<Files guide="libraries-asynq" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+<details>
+<summary>Unique tasks stay locked after they fail for good</summary>
+
+A daily report with `Unique(24*time.Hour)` so nobody queues it twice, and `MaxRetry(0)`, so a failure is final. The database is down, the report fails, and we try again:
+
+<Session guide="libraries-asynq" run="run" only={[6]} />
+
+The first attempt went to `archived`, Asynq's word for "gave up". The second was refused, though nothing is running. The docs release the lock ["Once the task gets processed successfully or once the TTL has expired"](https://github.com/hibiken/asynq/blob/v0.26.0/client.go#L156-L165). Giving up is neither, so the report is stuck until tomorrow. `Inspector.DeleteTask` on the dead task [gives the lock back](https://github.com/hibiken/asynq/blob/v0.26.0/internal/rdb/inspect.go#L1539-L1541), as the last line shows.
+
+<Files guide="libraries-asynq" dir="ws" files={['unique/main.go']} />
+
+</details>
+
+<details>
+<summary>A timeout can't stop your code, only tell it to stop</summary>
+
+A task with `Timeout(time.Second)`, and a handler that takes three seconds and never looks at its context:
+
+<Session guide="libraries-asynq" run="run" only={[8]} />
+
+At two seconds, Asynq had already written the task down as failed and queued a retry, and the handler carried on to the end anyway. Go can't kill a goroutine from outside, so a timeout only cancels the `ctx` you were handed. Pass `ctx` to everything that takes one, as in [the context lesson](/learn/context/).
+
+<Files guide="libraries-asynq" dir="ws" files={['timeout/main.go']} />
+
+</details>
+
+<details>
+<summary>A finished task disappears unless you asked for it to stay</summary>
+
+Two tasks that both succeed. One is enqueued with `Retention(time.Hour)`:
+
+<Session guide="libraries-asynq" run="run" only={[10]} />
+
+Ada's task is gone, so nothing answers "did that email go out?". The [docs for `Retention`](https://github.com/hibiken/asynq/blob/v0.26.0/client.go#L199-L201) say that with the option a finished task is kept as completed. The queue's counters still say two were processed, which is all you get without it.
+
+<Files guide="libraries-asynq" dir="ws" files={['retention/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[River](/libraries/river/)** is the same idea on Postgres, so you can enqueue in the same transaction as your data.
+
+**[Temporal](/libraries/temporal/)** describes itself as an engine for ["asynchronous long-running business logic"](https://github.com/temporalio/sdk-go#readme), for a job that's a whole story: charge the card, wait three days, email if they haven't confirmed. It needs a Temporal server, run by you or someone you pay.
+
+**[Machinery](/libraries/machinery/)** is a task queue with a choice of broker (its README documents AMQP and Redis), with groups, chains and chords for dependent tasks. Its newest release is v2.0.16, from August 2025, and the last push was in November 2025.
+
+**[Watermill](/libraries/watermill/)** is for a stream of events rather than a list of jobs, and works with Kafka, RabbitMQ, HTTP or PostgreSQL.
+
+## If an AI writes your Asynq code
+
+Assistants write Asynq code that works in the demo:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Asynq tasks run at least once and can run twice, for instance after a worker is killed. Anything that leaves the process (email, payment, webhook) needs an idempotency key. Use asynq.GetTaskID(ctx).
+- The default is 25 retries with back-off, which adds up to about 20 days. Set asynq.MaxRetry on every task, and return an error wrapping asynq.SkipRetry when a retry can't help.
+- Asynq.Timeout only cancels the handler's ctx. Pass ctx to every call that takes one, or the handler keeps running after the retry is queued.
+- asynq.Unique is released on success or when its TTL ends, not when a task is archived. Keep the TTL short, and call Inspector.DeleteTask on a dead task.
+- Completed tasks are deleted at once unless you pass asynq.Retention.
+```
+
+## The health check, in full
+
+Asynq and the four libraries above:
+
+<Session guide="libraries-asynq" run="health" />
+
+GitHub's rate limit ran out, so the last two columns say "unknown". From `gh api` on 18 December 2026: none of the five is archived. Last pushes: Asynq 11 November 2026, Temporal's SDK and River 18 December 2026, Watermill 20 November 2026, Machinery 15 November 2025.
+
+## Related on this site
+
+- [River](/libraries/river/), for the same job on Postgres
+- [go-redis](/libraries/go-redis/), for the Redis client Asynq is built on
+- [Job queue, kill -9](/articles/job-queue-kill-9/), a long read where we build a queue and kill it repeatedly
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, Asynq v0.26.0 and Redis 8.0.2 on Linux (arm64). Every program is complete and every output is from a real run, with Redis in the same container. The health table is one run and changes between runs. Not run: the web UI and CLI, delayed and periodic tasks, queue priorities, Redis Cluster, and the other four libraries. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

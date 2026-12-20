@@ -1,0 +1,157 @@
+---
+title: "Handle very many connections in Go with gnet"
+description: "How gnet's event loops differ from net.Listen, a quick example, two places it bites with real runs (a stalled loop, reused bytes), and alternatives."
+sidebar:
+  label: "gnet"
+lib:
+  name: "gnet"
+  job: "do-audio-video-or-low-level-networking"
+  facts:
+    what: 'gnet is "a high-performance, lightweight, non-blocking, event-driven networking framework written in pure Go".'
+    source: "From its repository description. It needs golang.org/x/sys, ants, zap and a few other modules, and runs on Linux and macOS/BSD (epoll and kqueue); the README says the Windows version is for development only."
+    repo: "https://github.com/panjf2000/gnet"
+    version: "v2.10.0"
+    released: "3 Jul 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "9 Jul 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Open 2,000 connections to an echo server written the normal Go way, and it's running about 2,004 goroutines. Open 2,000 to the same echo server written with gnet, and it's running 9. gnet never made them: a connection in gnet is an object that an event loop looks at when bytes show up. That's a very different way to write a server, with its own sharp edges.
+
+</div>
+
+[gnet](https://github.com/panjf2000/gnet) is a networking framework for TCP, UDP and Unix sockets. You don't call `Accept` and `Read`. You hand gnet an object with methods like `OnOpen`, `OnTraffic` and `OnClose`, and it calls them. It's built straight on `epoll` and `kqueue`, and its README names libuv, netty, twisted and tornado as similar tools elsewhere.
+
+## Why it makes sense
+
+Most programs shouldn't use it. The README says so itself: gnet ["is not designed to displace the Go net"](https://github.com/panjf2000/gnet/blob/v2.10.0/README.md#-introduction), and it says building with gnet "can be significantly different from building them with net, and the philosophies can't be reconciled". Go's [`net`](https://pkg.go.dev/net) package, with a goroutine per connection, handles an enormous range of servers and is far easier to write and debug.
+
+gnet is for the other end: a service that holds a huge number of connections open (chat, game servers, a message gateway), or one that speaks its own binary protocol and where you've measured that the standard approach costs too much. Our run only counted goroutines, not memory or speed, and the README's benchmarks were run on [amd64 machines with Go 1.16 to 1.19](https://github.com/panjf2000/gnet/blob/v2.10.0/README.md#-performance), so measure your own workload.
+
+You also give some things up. gnet doesn't do TLS yet: it's [unchecked on the README's roadmap](https://github.com/panjf2000/gnet/blob/v2.10.0/README.md#-roadmap). It gives you bytes and callbacks, not HTTP, and the README says the Windows version is only for development and testing.
+
+## Is anyone still looking after it?
+
+It's alive but quiet. We used v2.10.0, released 3 July 2026. The last commit on the default branch (`dev`) was that same day and the last push was 9 July, about five months before 18 December. Releases come in bursts: the one before v2.10.0 was v2.9.0 in [June 2025](https://github.com/panjf2000/gnet/releases). It's Apache-2.0, not archived, with no known security advisories for v2.10.0, and GitHub shows 6 open issues and pull requests (the last four from `gh api` on 18 December).
+
+In [the health table](#the-health-check-in-full), the [OpenSSF Scorecard](https://scorecard.dev/) for gnet is 2.5, and the others are 5.6 to 7.6. Scorecard grades a repository's habits, not whether the code works, so read it as a reason to look at the repo yourself.
+
+## A quick example
+
+Here's a server that shouts back whatever you send it, plus a client in the same program. gnet's own log line will tell us how many event loops it started when we didn't ask for any.
+
+<Files guide="libraries-gnet" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-gnet" run="run" />
+
+One. `gnet.Run` blocks until the engine stops, so we run it in a goroutine and use `OnBoot` to find out when it's ready. `c.Next(-1)` takes everything that has arrived, and `c.Write` queues the reply.
+
+The single loop is the [default](https://github.com/panjf2000/gnet/blob/v2.10.0/gnet.go#L801-L812): you get more with `WithMulticore(true)` (one per CPU) or `WithNumEventLoop(n)`. The [options docs](https://github.com/panjf2000/gnet/blob/v2.10.0/options.go#L67-L72) warn that with several loops, "you must take care with synchronizing memory between all event callbacks".
+
+## What's unusual about it
+
+**Connections aren't goroutines.** This is the 2,004 against 9. Each program opens 2,000 connections, sends one byte down each and waits for it to come back, then counts goroutines. (This machine has 4 CPUs, so gnet is on 4 event loops here.)
+
+<Session guide="libraries-gnet" run="many" />
+
+The `net` version has about one goroutine per connection. gnet's engine says it's holding all 2,000, and the whole program has 9. We didn't time anything.
+
+<details>
+<summary>The program</summary>
+
+<Files guide="libraries-gnet" dir="ws" files={['many/main.go', 'quiet/quiet.go']} />
+
+</details>
+
+**You get a stream, and cut it up yourself.** TCP has only bytes, and `net` programs paper over this with `bufio.Scanner` or `io.ReadFull`. In gnet, `OnTraffic` fires when bytes arrive, which might be half a message, or a message and a half. The pattern is `c.Peek(-1)` to look without taking, and `c.Next(n)` to take exactly one message. Here's a line protocol where the client sends `get name` in two pieces:
+
+<Session guide="libraries-gnet" run="frame" />
+
+The leftover six bytes stayed in gnet's inbound buffer until the rest came.
+
+<Files guide="libraries-gnet" dir="ws" files={['frame/main.go']} />
+
+## Where it bites
+
+Both are warned about in gnet's own docs, and both are easy when you come from `net`.
+
+<details>
+<summary>One slow request stops every other connection on its loop</summary>
+
+With `net`, a slow handler only holds up its own goroutine. In gnet, the handler runs on the event loop, which its connections share. Here's one loop, a "slow" request that sleeps for half a second (pretend it's a database call), and a "quick" request on another connection that arrives 100 milliseconds later:
+
+<Session guide="libraries-gnet" run="stall" />
+
+The quick request waited for the slow one: it came 100ms after it, so it waited the other 400. The second line does the work in a goroutine and answers with `AsyncWrite`, and the quick request comes back in under 50ms (times are rounded to 100ms, so that's the `0s`). The [`Runnable` docs](https://github.com/panjf2000/gnet/blob/v2.10.0/gnet.go#L376-L380) say the same: no heavy disk or network I/O on the loop. `WithMulticore` spreads connections over more loops, but a slow handler still stalls whichever loop it landed on.
+
+<Files guide="libraries-gnet" dir="ws" files={['stall/main.go']} />
+
+</details>
+
+<details>
+<summary>The bytes from Next are borrowed</summary>
+
+Slow work goes in a goroutine, so you pass it the bytes and later answer with `AsyncWrite`. Here's that with two clients on one loop. Alice sends `alice's data`, 50ms later Bob sends `bobby's data` (same length on purpose), and the worker waits 200ms before it echoes. Who gets what?
+
+<Session guide="libraries-gnet" run="reuse" />
+
+Alice got Bob's data. The slice from `Next` points into a [read buffer that belongs to the event loop](https://github.com/panjf2000/gnet/blob/v2.10.0/eventloop_unix.go#L264-L277), and the loop reads every connection's bytes into that same buffer, so Bob's bytes landed on top of Alice's before her worker woke up. The [doc comment on `Next`](https://github.com/panjf2000/gnet/blob/v2.10.0/gnet.go#L236-L237) says "buf must not be used in a new goroutine. Otherwise, use Read instead." Nothing complains: no panic, no error, just somebody else's data. Copy it first (`bytes.Clone`, or `c.Read` into your own slice), as the second line does.
+
+<Files guide="libraries-gnet" dir="ws" files={['reuse/main.go']} />
+
+</details>
+
+Those are the two I reproduced. I didn't try UDP, gnet's own client or handlers running on several loops, so there may be more. The [`Conn` docs](https://github.com/panjf2000/gnet/blob/v2.10.0/gnet.go#L423-L490) mark which methods are safe to call from other goroutines and which must stay on the loop.
+
+## What else is out there
+
+These solve different problems from gnet, so this is more "what you might have meant" than a ranking.
+
+**[Pion WebRTC](/libraries/pion-webrtc/)** is for audio, video and data channels with browsers and other peers. Its README calls it "a pure Go implementation of the WebRTC API". The table also shows that a v5 release candidate exists, so check which major version the examples you read are using.
+
+**[LiveKit SDK](/libraries/livekit-sdk/)** is the Go side of LiveKit: its README says you use it "to interact with LiveKit server APIs and create access tokens from your Go backend". It needs a LiveKit server to talk to.
+
+**[quic-go](/libraries/quic-go/)** is QUIC (RFC 9000) and HTTP/3 in Go, per its README. Its latest version is v0.66.0, which is before 1.0.
+
+**[fasthttp](/libraries/fasthttp/)** is an HTTP server and client written for throughput. Its README says "for most cases `net/http` is much better" and that its API isn't identical to `net/http`'s. It's what to look at for a faster HTTP server rather than a custom protocol.
+
+**[miekg/dns](/libraries/miekg-dns/)** builds and answers DNS messages, as a server or a client. Its README says a version 2 now lives at [codeberg.org/miekg/dns](https://codeberg.org/miekg/dns), that this repository "will only see specific fixes and nothing else", and that "at some point this repo will be archived".
+
+## If an AI writes your gnet code
+
+These come from the runs above and the docs they quote:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In a gnet EventHandler, never sleep, wait on a channel or do slow I/O inside OnTraffic. It runs on a loop shared by other connections. Hand slow work to a goroutine and reply with c.AsyncWrite.
+- Bytes from c.Next or c.Peek are borrowed from the event loop. Copy them (bytes.Clone) before using them after OnTraffic returns or in another goroutine.
+- OnTraffic can get half a message or two. Use c.Peek to look and c.Next(n) to take exactly one message. Don't assume one call is one message.
+- gnet defaults to one event loop. With WithMulticore or WithNumEventLoop, handlers run on several loops at once, so guard shared state.
+- gnet's README lists TLS as not supported yet, and gnet is not net/http. Don't suggest it for an ordinary HTTP or HTTPS server.
+```
+
+## The health check, in full
+
+gnet with the five libraries above, for comparison:
+
+<Session guide="libraries-gnet" run="health" />
+
+This run's GitHub columns say `unknown` because GitHub's rate limit for unauthenticated requests was used up. The pushed and archived facts for gnet above are from `gh api repos/panjf2000/gnet` on 18 December 2026.
+
+## Related on this site
+
+- [Goroutines](/learn/goroutines/), for why a goroutine per connection is usually fine
+- [Channels](/learn/channels/), for the other way to hand work off a hot path
+- [ants](/libraries/ants/), the goroutine pool by the same author, which powers gnet's built-in pool per its README
+- [net/http](/learn/net-http/), for the HTTP servers that gnet isn't
+- [gorilla/websocket](/libraries/gorilla-websocket/), for WebSockets on top of `net/http`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and gnet v2.10.0 on Linux (arm64, 4 CPUs). Every program is complete and every output is from a real run, with server and client in one process on the loopback address. The goroutine counts, the request times and the health table are one run. Not run here: TLS, Windows and macOS (the runner is Linux), and any large load test. LiveKit and a WebRTC call need a server and a browser, so those libraries were only looked up. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

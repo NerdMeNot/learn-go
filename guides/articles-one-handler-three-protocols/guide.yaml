@@ -1,0 +1,135 @@
+# One handler, three protocols. One Go module, app/:
+#
+# app/users/         the whole service: one function, GetUser.
+# app/main.go        mounts it on an ordinary net/http server on :8080.
+# app/tap/           listens on :9000, runs a command, passes its bytes on to :8080 and prints
+#                    the conversation (HTTP/1.1 as text, HTTP/2 frame by frame).
+# app/logged/        the same service on :8081 behind a status-code logger.
+# app/fixed/         the same service on :8082, logged by a Connect interceptor.
+# app/forgot/        the same service on :8083 without SetUnencryptedHTTP2.
+# app/browser/       the same service over TLS on :8443, and a page for Chromium to load.
+# app/three-calls.sh asks for a user who doesn't exist, in all three protocols.
+#
+# app/gen/ is committed. It was generated in the runner with buf v1.76.0 (`buf generate`),
+# protoc-gen-go v1.36.12 and protoc-gen-connect-go v2.2.0.
+name: users
+sessions:
+  wire:
+    dir: app
+    steps:
+      # 0: grpcurl at a pinned version, and the tap on the PATH. Not shown.
+      - cmd: |-
+          curl -sSfL https://github.com/fullstorydev/grpcurl/releases/download/v1.9.4/grpcurl_1.9.4_linux_arm64.tar.gz | tar -xz -C /usr/local/bin grpcurl && go build -o /usr/local/bin/tap ./tap && grpcurl --version
+      # 1-3: the opening.
+      - cmd: go build -o server . && exec ./server
+        show: "$ go run ."
+        background: true
+        ready: listening
+      - cmd: |-
+          curl -s -w '\n' localhost:8080/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/json' -d '{"id": 42}'
+      - cmd: |-
+          grpcurl -plaintext -proto user.proto -d '{"id": 42}' \
+            localhost:8080 user.v1.UserService/GetUser
+      # 4: what curl said.
+      - cmd: |-
+          tap curl localhost:9000/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/json' -d '{"id": 42}'
+      # 5: a language it doesn't speak.
+      - cmd: |-
+          curl -sS -i localhost:8080/user.v1.UserService/GetUser \
+            -H 'Content-Type: text/plain' -d 'who is 42?' | tr -d '\r' | grep -E '^(HTTP|Accept-Post)' | sed 's/, /\n             /g'
+        show: |-
+          $ curl -i localhost:8080/user.v1.UserService/GetUser \
+              -H 'Content-Type: text/plain' -d 'who is 42?'
+      # 6: the same call in protobuf.
+      - cmd: |-
+          printf '\x08\x2a' | curl -s localhost:8080/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/proto' --data-binary @- | od -A n -t x1
+      # 7: what grpcurl said.
+      - cmd: |-
+          tap grpcurl -plaintext -proto user.proto -d '{"id": 42}' \
+            localhost:9000 user.v1.UserService/GetUser
+      # 8-9: being grpcurl, by hand, in two goes.
+      - cmd: |-
+          printf '\x08\x2a' | tap curl localhost:9000/user.v1.UserService/GetUser \
+            --http2-prior-knowledge \
+            -H 'Content-Type: application/grpc' -H 'TE: trailers' --data-binary @-
+      - cmd: |-
+          printf '\x00\x00\x00\x00\x02\x08\x2a' | tap curl localhost:9000/user.v1.UserService/GetUser \
+            --http2-prior-knowledge \
+            -H 'Content-Type: application/grpc' -H 'TE: trailers' --data-binary @-
+      # 10: gRPC-Web.
+      - cmd: |-
+          printf '\x00\x00\x00\x00\x02\x08\x2a' | tap curl localhost:9000/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/grpc-web+proto' --data-binary @-
+      # 11-13: user 7 doesn't exist.
+      - cmd: |-
+          tap curl localhost:9000/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/json' -d '{"id": 7}'
+      - cmd: |-
+          tap grpcurl -plaintext -proto user.proto -d '{"id": 7}' \
+            localhost:9000 user.v1.UserService/GetUser
+      - cmd: |-
+          printf '\x00\x00\x00\x00\x02\x08\x07' | tap curl localhost:9000/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/grpc-web+proto' --data-binary @-
+      # 14-19: the same three failures, logged twice.
+      - cmd: go build -o logged-bin ./logged && ./logged-bin | tee logged.txt
+        show: "$ go run ./logged"
+        background: true
+        ready: listening
+      - cmd: bash three-calls.sh 8081
+        show: "$ ./three-calls.sh 8081"
+      - cmd: sleep 0.5; cat logged.txt
+        show: "$ # meanwhile, in the server's terminal"
+      - cmd: go build -o fixed-bin ./fixed && ./fixed-bin | tee fixed.txt
+        show: "$ go run ./fixed"
+        background: true
+        ready: listening
+      - cmd: bash three-calls.sh 8082
+        show: "$ ./three-calls.sh 8082"
+      - cmd: sleep 0.5; cat fixed.txt
+        show: "$ # meanwhile, in the server's terminal"
+      # 20-22: the line we were told to leave alone.
+      - cmd: go build -o forgot-bin ./forgot && exec ./forgot-bin
+        show: "$ go run ./forgot"
+        background: true
+        ready: listening
+      - cmd: |-
+          curl -s -w '\n' localhost:8083/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/json' -d '{"id": 42}'
+      - cmd: |-
+          grpcurl -plaintext -proto user.proto -d '{"id": 42}' \
+            localhost:8083 user.v1.UserService/GetUser
+        expect: fail
+      - cmd: go version
+
+  browser:
+    dir: app
+    steps:
+      # 0: Debian's Chromium. Not shown.
+      - cmd: apt-get update -qq && apt-get install -y -qq --no-install-recommends chromium >/dev/null 2>&1 && chromium --version
+        timeout: 600
+        varies: true
+      - cmd: go build -o browser-bin ./browser && exec ./browser-bin
+        show: "$ go run ./browser"
+        background: true
+        ready: listening
+      - cmd: |-
+          printf '\x00\x00\x00\x00\x02\x08\x07' | curl -sk --http2 https://localhost:8443/user.v1.UserService/GetUser \
+            -H 'Content-Type: application/grpc' --data-binary @- -D - -o /dev/null | tr -d '\r' | grep -E '^(HTTP|content-type|grpc-status|grpc-message)'
+        show: |-
+          $ printf '\x00\x00\x00\x00\x02\x08\x07' | curl -k https://localhost:8443/user.v1.UserService/GetUser \
+              -H 'Content-Type: application/grpc' --data-binary @- -D - -o /dev/null
+      - cmd: |-
+          chromium --headless --no-sandbox --disable-gpu --ignore-certificate-errors --virtual-time-budget=10000 --dump-dom 'https://localhost:8443/?speak=grpc&id=7' 2>/dev/null | sed -n '/<pre/,/<\/pre>/p' | sed -e 's/<[^>]*>//g'
+        show: |-
+          $ chromium --headless --dump-dom 'https://localhost:8443/?speak=grpc&id=7'
+      - cmd: |-
+          chromium --headless --no-sandbox --disable-gpu --ignore-certificate-errors --virtual-time-budget=10000 --dump-dom 'https://localhost:8443/?speak=grpc&id=42' 2>/dev/null | sed -n '/<pre/,/<\/pre>/p' | sed -e 's/<[^>]*>//g'
+        show: |-
+          $ chromium --headless --dump-dom 'https://localhost:8443/?speak=grpc&id=42'
+      - cmd: |-
+          chromium --headless --no-sandbox --disable-gpu --ignore-certificate-errors --virtual-time-budget=10000 --dump-dom 'https://localhost:8443/?speak=grpc-web%2Bproto&id=42' 2>/dev/null | sed -n '/<pre/,/<\/pre>/p' | sed -e 's/<[^>]*>//g'
+        show: |-
+          $ chromium --headless --dump-dom 'https://localhost:8443/?speak=grpc-web%2Bproto&id=42'

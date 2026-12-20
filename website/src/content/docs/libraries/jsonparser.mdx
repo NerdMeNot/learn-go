@@ -1,0 +1,144 @@
+---
+title: "Read JSON fields from raw bytes in Go with jsonparser"
+description: "Read JSON fields in Go from raw bytes with jsonparser, no structs needed: a quick example, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "jsonparser"
+lib:
+  name: "jsonparser"
+  job: "serialization"
+  facts:
+    what: 'jsonparser lets you "read and update individual JSON fields in Go without defining a struct".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/buger/jsonparser"
+    version: "v1.7.0"
+    released: "14 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You read three user names from three lines of JSON and save each one. You print the list and it says `cyd cyd cyd`. Ada and Bob have vanished, and no error was reported anywhere. jsonparser did exactly what it promised: it handed you a window into your own buffer, and then you wrote over the buffer. It's a sharp tool, and it's worth knowing which end to hold.
+
+</div>
+
+[jsonparser](https://github.com/buger/jsonparser) finds a field in a `[]byte` of JSON and gives you the bytes of its value. You say where to look, one key per step: `"order", "customer", "email"`. No struct, no `map[string]any`, no decoding of the parts you didn't ask about. It depends on nothing outside the standard library.
+
+## Why it makes sense
+
+You may well not need it. A struct with only the fields you care about, decoded by [`encoding/json`](https://pkg.go.dev/encoding/json), skips the rest, checks the whole document and gives you real types. If that's fast enough for your program, and it usually is, stop there.
+
+jsonparser is for the other case. You've profiled, JSON decoding is near the top, and all you wanted was a couple of fields: routing messages by their `type`, filtering a firehose of events, pulling an ID out of a payload you're about to forward untouched. Or the shape isn't known ahead of time and you'd like to walk it without building a tree of maps first.
+
+The price is that you do the bookkeeping: errors on every field, and some thought about who owns the bytes.
+
+## Is anyone still looking after it?
+
+Yes, busily. We used v1.7.0, released on 14 December 2026, which is also when the repository was last pushed to. It's MIT licensed and not archived. That release [fixed cases](https://github.com/buger/jsonparser/blob/v1.7.0/CHANGELOG.md) where an update could hit the wrong field, so if you change JSON with it, don't stay on an older one.
+
+v1.7.0 has no known advisories. Older versions had three ways to be knocked over by bad input: an [infinite loop before 1.0.0](https://osv.dev/vulnerability/GO-2021-0089), a [panic before 1.1.1](https://osv.dev/vulnerability/GO-2021-0057), and a [panic in `Delete` before 1.1.2](https://osv.dev/vulnerability/GO-2026-4514), published in March 2026. Check your `go.mod`, including indirect lines, for anything below 1.1.2. (All as of 19 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+An order webhook comes in. We want the customer's email, a total across the items, and a coupon that may not be there:
+
+<Files guide="libraries-jsonparser" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-jsonparser" run="run" />
+
+`ArrayEach` calls your function once per item, and each `item` is again a slice of the same JSON, so you ask it for `qty` and `price` the same way. The missing coupon comes back as an ordinary error you can test with `errors.Is`, which is a nice thing to have.
+
+## What's unusual about it
+
+**It stops reading once it has your answer.** That's where the savings come from, and it also means nobody checked the rest. Here are two bodies that were cut off on the way:
+
+<Session guide="libraries-jsonparser" run="lazy" />
+
+The first one is broken but the total is right. The second one is broken and the total is *wrong*, with a nil error. For input you don't control, run [`json.Valid`](https://pkg.go.dev/encoding/json#Valid) over it first, and count that cost when you decide whether jsonparser is still worth it.
+
+**It reads from a stream too.** [`NewReaderParser`](https://github.com/buger/jsonparser/blob/v1.7.0/README.md#streaming) takes an `io.Reader`, for documents you'd rather not hold in memory.
+
+**It can edit in place of a decode and re-encode.** `Set` and `Delete` hand you back the document with one thing changed, without you declaring the rest of it. The README still [calls them experimental](https://github.com/buger/jsonparser/blob/v1.7.0/README.md#set).
+
+## Where it bites
+
+<details>
+<summary>The bytes you get back are your buffer</summary>
+
+This is the story from the top. `Get` returns a slice that [shares memory with the input](https://github.com/buger/jsonparser/blob/v1.7.0/README.md#get), and lots of Go code reads one message after another into the same buffer. `bufio.Scanner.Bytes` does, [and says so](https://pkg.go.dev/bufio#Scanner.Bytes).
+
+<Session guide="libraries-jsonparser" run="bite1" />
+
+All three kept slices point at the same memory, which now holds Cyd. `GetString` makes you a real string, so it survives. If you want to keep what `Get` gave you, copy it with `bytes.Clone`. And don't let the similar name fool you: [`GetUnsafeString`](https://github.com/buger/jsonparser/blob/v1.7.0/parser.go#L1564-L1574) shares the memory too, and doesn't decode escapes either.
+
+<Files guide="libraries-jsonparser" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>EachKey says nothing about a missing field</summary>
+
+`EachKey` looks up several paths in one pass, which is the natural thing to reach for when you have a few required fields. Here we ask for three, and the payment has two:
+
+<Session guide="libraries-jsonparser" run="bite2" />
+
+There's no third callback, not even one carrying an error. If your validation lives inside the callback, the missing field is never validated. Mark each index as you see it and check the list afterwards.
+
+<Files guide="libraries-jsonparser" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Set writes your bytes exactly as they are</summary>
+
+You want to change a name to `grace`, so you pass `grace`:
+
+<Session guide="libraries-jsonparser" run="bite3" />
+
+`Set` expects a complete JSON value, quotes and all. It pasted in a bare word, returned a nil error, and left you something that isn't JSON any more. The next service to decode it gets to find out. For strings use `SetString`, which quotes and escapes. That matters most when the value came from a user.
+
+<Files guide="libraries-jsonparser" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[encoding/json and json/v2](/libraries/encoding-json/)** are built in, with json/v2 for stricter decoding. Start there.
+
+**[gjson](/libraries/gjson/)** also reads without structs. You give it one dotted path, with queries, and it returns a value with no error to check.
+
+**[fastjson](/libraries/fastjson/)** parses and validates the whole document into values you can walk, without structs or code generation.
+
+**[sonic](/libraries/sonic/)** and **[go-json](/libraries/goccy-go-json/)** are for keeping your structs and changing what decodes into them.
+
+## If an AI writes your jsonparser code
+
+Assistants tend to write jsonparser as if it were a regular decoder. Paste this into their instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Run json.Valid on input from outside the program before reading it with jsonparser.
+- Copy any []byte from jsonparser.Get or ArrayEach (bytes.Clone) before storing it. Do not use GetUnsafeString for values that are kept.
+- After jsonparser.EachKey, check that every required path was seen. Missing paths get no callback.
+- Set strings with jsonparser.SetString, never by passing unquoted bytes to jsonparser.Set.
+```
+
+## The health check, in full
+
+jsonparser, with gjson and fastjson for comparison:
+
+<Session guide="libraries-jsonparser" run="health" />
+
+## Related on this site
+
+- [JSON with encoding/json](/learn/encoding-json/), for the struct way, from the start
+- [Slices in depth](/learn/slices-in-depth/), for why two slices can share one array
+- [Serialization libraries compared](/libraries/serialization/), for JSON next to the binary formats
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and jsonparser v1.7.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run, stamped in UTC, and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

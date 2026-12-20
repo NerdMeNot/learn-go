@@ -1,0 +1,225 @@
+---
+title: "The go command in depth: build, list, caches, ldflags, cross-compiling, GOTOOLCHAIN"
+description: "go build, run, install and list with -f and -json, go env and GOFLAGS, build and test caches, version stamping, -trimpath, GOOS/GOARCH, build tags, GOTOOLCHAIN."
+sidebar:
+  label: "The go command in depth"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+
+Sooner or later you run your tests, they pass in no time, and Go tells you `(cached)`. Did they even run? This page is for that kind of question. [Your first Go project](/start/first-project/) has `go run`, `go build`, `go vet`, `gofmt` and `go test` for day one, and [Modules and dependencies](/start/modules/) has `go.mod`, `go get` and `go mod tidy`. Here we'll look at what `go list` can tell a script, where settings live, how a binary knows its own version, how to build the same bytes on two machines, and what happens when `go.mod` asks for a newer Go than the one you have. Every command ran with **Go 1.27.5**, and the output under it is that run's.
+
+<Remember>The `go` command remembers things in three places: the environment (and `go env -w`), `go.mod`, and the build cache. When it surprises you, it's usually one of those three.</Remember>
+
+## The project
+
+We need something to poke at. It's one module with two packages. `main.go` prints a greeting, or if you pass it `version`, tells you how it was built. Two files pick an edition with build tags, and two more pick a platform name (one of them using nothing but its file name):
+
+<Tree guide="tooling-go-command" dir="hello" name="hello" notes={{ 'edition_free.go': '//go:build !pro', 'edition_pro.go': '//go:build pro', 'platform_windows.go': 'only GOOS=windows sees it', 'platform_other.go': '//go:build !windows', 'greet/greet_test.go': 'reads a file and an environment variable' }} />
+
+<Files guide="tooling-go-command" dir="hello" files={['main.go', 'edition_free.go', 'edition_pro.go', 'platform_windows.go', 'platform_other.go']} />
+
+## build, run, install
+
+<Session guide="tooling-go-command" run="build" />
+
+- `go run .` builds into a temporary directory and runs what comes out. Anything after the package goes to your program (`version` here).
+- `go build -o bin/hello .` lets you name the output. Leave out `-o` and building one `main` package writes a binary named after the last element of the package's import path (for a `main` package at the module root, that's the module's last path element). `go build ./...` with several packages compiles them all and writes nothing, which is confusing the first time you go looking for your binary: "When compiling multiple packages or a single non-main package, build compiles the packages but discards the resulting object, serving only as a check that the packages can be built" ([`go build`](https://pkg.go.dev/cmd/go#hdr-Compile_packages_and_dependencies)).
+- `go install` puts the binary in `GOBIN`, which "defaults to $GOPATH/bin or $HOME/go/bin if the GOPATH environment variable is not set" (`go help install`). Put that directory on your `PATH` and you can run the program by name, like `hello` here.
+
+Since Go 1.24, `go build` and `go install` take `-json`, which "reports build output and failures as structured JSON output on standard output" ([Go 1.24 release notes](https://go.dev/doc/go1.24#go-command)). Let's feed it a copy of `greet.go` with two compile errors in it:
+
+<Files guide="tooling-go-command" dir="snippet-broken" files={['greet.go']} />
+
+<Session guide="tooling-go-command" run="buildjson" />
+
+You get one event per line, each tagged with the package it belongs to. So a CI job or an editor can read them without trying to pick apart compiler text.
+
+## go list: the build graph, for scripts
+
+If you've ever been tempted to work out what's in a Go project with `find` and `grep`, don't. `go list` will tell you what the `go` command already knows about your packages, without building them. `-f` takes a [text/template](https://pkg.go.dev/text/template) over the [`Package` struct described in `go help list`](https://pkg.go.dev/cmd/go#hdr-List_packages_or_modules), and `-json` prints the struct itself (`-json=Field,Field` keeps only the fields you name):
+
+<Session guide="tooling-go-command" run="list" />
+
+- `GoFiles` are the files this build uses. `IgnoredGoFiles` are the ones that build constraints left out, which is the quickest answer to "why is my function undefined on Windows?".
+- `-deps` lists every package the build needs, standard library included (63 here, for a hello world), and the template filters out the `.Standard` ones. In a module with dependencies, that same template shows you which third-party packages a binary really pulls in.
+- `go list -m` is the module view. `-m -json` describes the main module, and `go list -m all` (used on the [go tool page](/tooling/go-tool/)) lists every module in the build.
+- We asked for `Imports` and didn't get it, though `TestGoFiles` is there. That's because `greet.go` imports nothing, and `-json` leaves out empty fields.
+
+## go env, GOENV and GOFLAGS
+
+<Session guide="tooling-go-command" run="env" />
+
+- `go env NAME...` prints the values actually in effect. `-changed` "prints only those settings whose effective value differs from the default value" (`go help env`). In the runner image those are `CGO_ENABLED=0` and `GOTOOLCHAIN=local`, set by the image on purpose. On a typical machine the list is empty.
+- `go env -w` writes to the file that `GOENV` names (here `/root/.config/go/env`: a `go` folder in [`os.UserConfigDir`](https://pkg.go.dev/os#UserConfigDir), which on macOS is `~/Library/Application Support`), and `go env -u` takes the setting back out. `GOENV` itself "Cannot be set using 'go env -w'", and `GOENV=off` turns the file off ([environment variables](https://pkg.go.dev/cmd/go#hdr-Environment_variables)).
+- `GOFLAGS` is "A space-separated list of -flag=value settings to apply to go commands by default, when the given flag is known by the current command". So once we'd set `-tags=pro`, a plain `go run` started building the pro edition. You can still get out of it, because "Flags listed on the command line are applied after this list and therefore override it": `go run -tags= .` put the tags back to none.
+- Who wins? The process environment first, then the `go env -w` file, then `$GOROOT/go.env`, which ships the defaults for the module proxy, the checksum database and `GOTOOLCHAIN=auto` ([toolchain docs](https://go.dev/doc/toolchain#GOTOOLCHAIN)).
+
+A `GOFLAGS` you set once and forgot about in the env file applies to every project on the machine. So when a build behaves differently on exactly one laptop, run `go env -changed` before anything else.
+
+## The build cache
+
+"The go command caches build outputs for reuse in future builds" (`go help cache`). The cache key covers "Go source files, compilers, compiler options, and so on", so "cleaning the cache explicitly should not be necessary in typical use". You normally can't see any of this happening, but `-v` prints each package as it's compiled, so let's watch:
+
+<Session guide="tooling-go-command" run="buildcache" />
+
+Straight after `go clean -cache`, this little two-package program compiled 61 packages, nearly all of them the standard library. The second build compiled nothing at all. Then we added a comment to `greet.go`. That's new source, so `greet` got compiled again. But look, `-v` didn't list `example.com/hello`. A comment doesn't change what `greet` exports, so the package that imports it could be reused.
+
+There's one thing the cache can't see: "the build cache does not detect changes to C libraries imported with cgo". If you've upgraded a system C library, use `go clean -cache` or `go build -a`. `GOCACHE` moves the cache, and a CI job can save and restore that directory between runs to keep it warm.
+
+## The test cache, and what invalidates it
+
+So, `(cached)`. "In package list mode only, go test caches successful package test results" and "prints '(cached)' in place of the elapsed time" ([`go test`](https://pkg.go.dev/cmd/go#hdr-Test_packages)). Package list mode means you named a package (`./greet`, `./...`). A bare `go test` in a folder never caches. Our test reads a file, `testdata/prefix.txt`, and an environment variable, `GREET_NAME`. If you change one of those, does Go notice?
+
+<Files guide="tooling-go-command" dir="hello" files={['greet/greet_test.go']} />
+
+<Session guide="tooling-go-command" run="cache" />
+
+- When it says cached, it means it. The test binary didn't run at all.
+- Setting `GREET_NAME` re-ran the test, and that result got its own place in the cache: "Tests that open files within the package's module or that consult environment variables only match future runs in which the files and environment variables are unchanged."
+- `-count=1` is "The idiomatic way to disable test caching explicitly". Any flag outside the cacheable list (`-benchtime, -coverprofile, -cpu, -failfast, -fullpath, -list, -outputdir, -parallel, -run, -short, -skip, -timeout and -v`) disables caching too.
+- `-v` is on that list. The cached `-v` run replayed the saved output, `=== RUN` lines and all.
+- `touch` alone re-ran the test, without a byte of the file changing. The `go` command doesn't hash a file the test reads. It records its size and modification time.
+- A file changed in the last two seconds stops the result from being cached at all, and `GODEBUG=gocachetest=1` will tell you so ("file used as input is too new"). The worry is that such a recent file might be written again without its modification time changing ([`cmd/go/internal/test/test.go`](https://cs.opensource.google/go/go/+/refs/tags/go1.27.4:src/cmd/go/internal/test/test.go), `modTimeCutoff`). So if a script writes a file just before `go test` and your test reads it, you'll never see `(cached)`.
+
+What the cache doesn't know about: files outside the module, the network and the clock. A test that depends on one of them can pass from the cache after the thing it checks has changed, and `-count=1` in CI is the usual answer. `go clean -testcache` "removes all cached test results (but not cached build results)".
+
+## Version stamping
+
+### -ldflags -X
+
+It's 2am, something's broken in production, and the first question is which version is even running. You can write that into the binary as you build it. `-ldflags` passes flags to the linker, and the linker's `-X importpath.name=value` sets a package-level string variable ([`cmd/link`](https://pkg.go.dev/cmd/link)). `go version -m` reads back what was recorded:
+
+<Session guide="tooling-go-command" run="stamp" />
+
+Look closely at the last build. It asked for `main.Version`, with a capital V. The variable is `main.version`. So nothing was set, nothing complained, and the program cheerfully says `dev`. A name that matches nothing is skipped without a word. The linker's docs add one more limit: "This is only effective if the variable is declared in the source code either uninitialized or initialized to a constant string expression. -X will not work if the initializer makes a function call or refers to other variables." A release check that runs the built binary and compares its version will catch both mistakes.
+
+### Automatic VCS stamping, and Go 1.24's module version
+
+You get a lot of this without asking. `runtime/debug.ReadBuildInfo` returns what the `go` command embedded. By default ("auto"), "version control information is stamped into a binary if the main package, the main module containing it, and the current directory are all in the same repository" (`go help build`, `-buildvcs`). And since Go 1.24, `go build` also "sets the main module's version in the compiled binary based on the version control system tag and/or commit. A `+dirty` suffix will be appended if there are uncommitted changes" ([Go 1.24 release notes](https://go.dev/doc/go1.24#go-command)).
+
+The session installs git first (the image has none, so that's the `git --version` step) and commits with a fixed name and date, so the hash is the same on every run:
+
+<Session guide="tooling-go-command" run="vcs" />
+
+- **The second build is identical to the first, and it says `v1.4.0+dirty`.** We didn't edit anything! But the first build left the `hello` binary in the repository, `git status` lists it as untracked, and the `go` command counts any output from `git status` as a modification. Ignore your build outputs (a `.gitignore` entry, or `-o` to a directory outside the repository), or every local build is marked dirty.
+- One commit after the tag, the version becomes a pseudo-version, `v1.4.1-0.20261128110000-f66297668cd3`: the next patch version, the commit time and twelve characters of the hash. It's the same form `go get` uses for untagged commits ([pseudo-versions](https://go.dev/ref/mod#pseudo-versions)).
+- `-X main.version=$(git describe --tags)` is still common when the program has to print the version from a variable.
+- `-buildvcs=false` leaves all of it out, and you're back to a module version of `(devel)`.
+- If the repository is owned by another user (as in a container that mounts a CI checkout), git refuses with "dubious ownership". The build then fails with `error obtaining VCS status: exit status 128`. With no git at all, "auto" stamps nothing and says nothing. Only `-buildvcs=true` turns that into an error:
+
+<Session guide="tooling-go-command" run="nogit" />
+
+## -trimpath and reproducible builds
+
+By default, your binary knows where on your disk the source code was. Those absolute paths show up in stack traces, and they mean the same source built in two directories comes out as different bytes. `-trimpath` makes "the recorded file names" "begin either a module path@version (when using modules), or a plain import path" (`go help build`):
+
+<Session guide="tooling-go-command" run="trimpath" />
+
+The first pair of builds, from two directories, got different hashes. The `-trimpath` pair are the same, byte for byte. Go does this for itself too, and Russ Cox's [Perfectly Reproducible, Verified Go Toolchains](https://go.dev/blog/rebuild) (28 August 2023) explains how: "Go 1.21.0 is the first Go toolchain with perfectly reproducible builds."
+
+If you want that for your own programs, you need the same Go version, the same `GOOS`/`GOARCH` and flags, the same dependency versions (which `go.sum` guarantees), `CGO_ENABLED=0` or an identical C toolchain, and the same VCS state, since revision and time are stamped in. Put `-trimpath` in `GOFLAGS` and it applies to every build on the machine.
+
+## Cross-compiling
+
+The first page built for Windows and macOS once, and it may have seemed suspiciously easy. It really is just two environment variables. `go tool dist list` prints every target the toolchain knows:
+
+<Session guide="tooling-go-command" run="cross" />
+
+- There are 47 `GOOS/GOARCH` pairs in Go 1.27.5, including `js/wasm` and `wasip1/wasm` for WebAssembly.
+- With `-o`, Windows gets no `.exe` unless you write it. Without `-o`, `go build` adds it for you (`hello.exe`).
+- The file name `platform_windows.go` is a build constraint all by itself: "If a file's name, after stripping the extension and a possible _test suffix, matches any of the following patterns: *_GOOS, *_GOARCH, *_GOOS_GOARCH ... then the file is considered to have an implicit build constraint" (`go help buildconstraint`). You can see the swap happen with `GOOS=windows go list`. Which also means that if you innocently name a file `config_linux.go`, it's silently left out of every other build.
+- The binary records `GOAMD64=v1`: "For GOARCH=amd64, the microarchitecture level for which to compile. Valid values are v1 (default), v2, v3, v4" (`go help environment`). A higher level lets the compiler use newer instructions, so the binary needs a CPU that has them ([Go minimum requirements](https://go.dev/wiki/MinimumRequirements#amd64)).
+
+## Build tags and //go:build
+
+There's no `#ifdef` in Go. You include or leave out whole files. "A build constraint, also known as a build tag, is a condition under which a file should be included in the package." The line has to come before the `package` clause, "preceded only by blank lines and other comments", and be followed by a blank line. You combine tags with `||`, `&&` and `!` (`go help buildconstraint`):
+
+<Session guide="tooling-go-command" run="tags" />
+
+The tags that are true for a build are the target `GOOS` and `GOARCH`, `unix` on Unix-like systems, the compiler (`gc`), `cgo` when cgo is on, `go1.1` through the current release (`go1.27`), and whatever `-tags` adds. The `//go:build` form arrived in Go 1.17, which "prefers them over `// +build` lines", and that release's `gofmt` added a `//go:build` line to files that had only the old form ([Go 1.17 notes](https://go.dev/doc/go1.17#gofmt)). Old files may still carry both.
+
+**A space after `//` turns the constraint into a comment.** You've spent years putting a space after `//`, so in `edition_pro.go` you write `// go:build pro`:
+
+<Files guide="tooling-go-command" dir="snippet-badtag" files={['edition_pro.go']} />
+
+<Session guide="tooling-go-command" run="badtag" />
+
+Now the file builds every time, so `edition` is declared twice. And we got lucky: the duplicate made it fail loudly. If nothing in the file happened to clash with another file, it would be silently compiled into every build. When you want to know what a tag really excludes, check with `go list -f '{{.IgnoredGoFiles}}'`.
+
+## CGO_ENABLED
+
+cgo lets Go call C. A file that imports `"C"` carries an implicit `cgo` constraint, so if you turn cgo off, this package has no files at all:
+
+<Files guide="tooling-go-command" dir="cgo" files={['main.go']} />
+
+<Session guide="tooling-go-command" run="cgo" />
+
+- Whether it's on can change under you. "The cgo tool is enabled by default for native builds on systems where it is expected to work. It is disabled by default when cross-compiling as well as when the CC environment variable is unset and the default C compiler (typically gcc or clang) cannot be found on the system PATH" ([cgo](https://pkg.go.dev/cmd/cgo)). With the image's `CGO_ENABLED=0` unset and gcc installed, `go env CGO_ENABLED` says 1 for a native build and 0 for `GOOS=windows`. So the same program can build with cgo on your laptop and without it in a slim CI image that has no C compiler.
+- A cgo binary links the C library dynamically (`ldd` lists `libc.so.6`), so the machine it runs on needs a compatible libc. A binary built on a recent distribution may not start on an older one, or on Alpine's musl.
+
+Here's the sneaky part: you can have cgo in your program without ever writing `import "C"`. The standard library's `net` and `os/user` packages use C when cgo is on, to ask the system's resolver and user database:
+
+<Files guide="tooling-go-command" dir="snippet-net" files={['main.go']} />
+
+<Session guide="tooling-go-command" run="cgonet" />
+
+All that program does is parse an IP address, and it's dynamically linked with cgo on and fully static with it off. On Unix, `net` has "a pure Go resolver that sends DNS requests directly to the servers listed in /etc/resolv.conf" and "a cgo-based resolver that calls C library routines such as getaddrinfo". The pure Go one is preferred, but the cgo one is linked in when cgo is available ([`net`: name resolution](https://pkg.go.dev/net#hdr-Name_Resolution)). `CGO_ENABLED=0` is how Go container images usually get a binary that runs on `scratch` or a distroless base.
+
+## GOTOOLCHAIN and the toolchain line
+
+Your `go` command can decide it's the wrong version of Go and go and fetch another one. "Starting in Go 1.21, the Go distribution consists of a go command and a bundled Go toolchain", and "The choice of Go toolchain being used depends on the GOTOOLCHAIN environment setting and the go and toolchain lines in the main module's go.mod file" ([Go toolchains](https://go.dev/doc/toolchain)). Let's ask for the impossible. This module wants `go 1.28.0`, which hadn't been released on the day of the run:
+
+<Files guide="tooling-go-command" dir="newer" files={['go.mod']} />
+
+<Session guide="tooling-go-command" run="toolchain" />
+
+With `GOTOOLCHAIN=local` (the runner image's setting), Go refuses and says why. With `auto` (the default in `$GOROOT/go.env`, which we saw earlier) it goes off to download Go 1.28.0 and fails, because there's no such release yet. Once there is, the same command downloads it and builds. That last line is the one output on this page that will change.
+
+It's more fun when the toolchain exists. The image also has Go 1.21.13, from Go 1.21, the first release series with toolchain switching. Let's run that old Go in the `hello` module, which says `go 1.27.5`:
+
+<Session guide="tooling-go-command" run="switch" />
+
+- With `local`, Go 1.21.13 refuses: "Go toolchains refuse to run in workspaces or modules that require newer Go versions."
+- With `auto`, it downloaded Go 1.27.5 and handed over to it. We ran `go1.21.13 version` and it printed `go1.27.5`! Toolchains are downloaded as the module `golang.org/toolchain` through `GOPROXY` and checked against the checksum database. They "fail for lack of verification if GOSUMDB=off".
+- `go get go@1.26.0 toolchain@go1.27.5` did two things. It lowered the minimum (`go 1.26.0`: what users of the module need) and recorded a suggested toolchain (`toolchain go1.27.5`: what to build with when the installed Go is older). "If the toolchain line is omitted, the module or workspace is considered to have an implicit toolchain goV line, where V is the Go version from the go line." Since Go 1.25, raising the `go` line no longer adds a toolchain line on its own ([Go 1.25 notes](https://go.dev/doc/go1.25#go-command)).
+
+Only the main module's (or the workspace's) `go` and `toolchain` lines choose the toolchain at startup. Your dependencies get a say through `go get`: "The go get and go mod tidy commands maintain the go line to be greater than or equal to the go line of any required dependency module". So you upgrade a dependency that needs a newer Go, that raises your `go` line, and with `auto` you've switched toolchain on the spot. A `git pull` that raises the `go` line makes your next `go build` download a toolchain. If a build machine must not download anything, set `GOTOOLCHAIN=local`, and it'll fail with the clear error above.
+
+## go work in practice
+
+[Modules and dependencies](/start/modules/#several-modules-at-once-workspaces-and-replace) shows `go work init`. Day to day, you grow a workspace with `go work use`, and `GOWORK` decides whether it applies:
+
+<Session guide="tooling-go-command" run="work" />
+
+- `go list -m` in a workspace lists every main module.
+- `go env GOWORK` shows which `go.work` is in force. The `go` command looks for one in the current directory and its parents, so it applies from `app/` too.
+- `GOWORK=off` builds the module alone, the way CI and everybody else will. And here `app` can't find `example.com/greet`. There was a `require` missing the whole time, and the workspace was hiding it. Running CI with `GOWORK=off`, or without committing `go.work`, stops you publishing that mistake.
+- `go work edit -json` prints the file for scripts, as `go mod edit -json` does for `go.mod`. `go work sync` copies the workspace's chosen versions back into each module's `go.mod` ([`go work sync`](https://go.dev/ref/mod#go-work-sync)).
+
+## go fix and go mod edit
+
+You come back to some old code and it's full of things nobody writes any more. Go 1.26 rewrote `go fix` as "the home of Go's modernizers", built "atop the exact same Go analysis framework as go vet" ([Go 1.26 notes](https://go.dev/doc/go1.26#go-command)). Here's a file written the way Go 1.17 needed:
+
+<Files guide="tooling-go-command" dir="modern" files={['main.go']} />
+
+<Session guide="tooling-go-command" run="fix" />
+
+`go vet` has nothing to say about it, because the code is correct. It's just old. `go fix -diff` prints the patch and exits non-zero when there is one, so it works as a CI check, and `go fix ./...` applies it. And the output is the same after the fix. The rewrites depend on the `go` line: a module that still says `go 1.21` doesn't get `for i := range 3`, which needs Go 1.22. Go 1.27 added four more modernizers ([Go 1.27 notes](https://go.dev/doc/go1.27#go-command)).
+
+`go mod edit` is the blunt instrument. It changes `go.mod` from scripts without loading the module graph, so it doesn't download anything or check that the versions exist:
+
+<Session guide="tooling-go-command" run="modedit" />
+
+It happily wrote a `require` for a module nothing imports (the next `go mod tidy` would remove it again). `-json` prints the file in a fixed form for tools, and `-replace` and `-dropreplace` are the ones most scripts use ([`go mod edit`](https://go.dev/ref/mod#go-mod-edit)).
+
+## Where next
+
+- [go tool](/tooling/go-tool/): the tools that ship with Go, and tool dependencies in `go.mod` since Go 1.24.
+- [Code generation](/tooling/generate/): `go generate`, generated-file markers and `//go:embed`.
+- [Your first Go project](/start/first-project/) and [Modules and dependencies](/start/modules/), if you skipped them.
+
+<Aside type="note" title="How this page was checked">
+Every session ran on 19 December 2026 in the site's runner image (Debian trixie, linux/arm64) with Go 1.27.5 and, for the toolchain section, Go 1.21.13, which downloaded Go 1.27.5 from proxy.golang.org. The image has no git, so the version-stamping session installs Debian's git 2.47.3 first and commits with a fixed author, committer and date. The runner writes every file just before a session starts, and Go won't cache a test result while a file the test read is under two seconds old, so the test-cache session waits three seconds before its first step. The `GOTOOLCHAIN=auto` step for Go 1.28.0 reflects the day of the run: no Go 1.28 existed. Quotations are from `go help` in Go 1.27.4 (the same text as [pkg.go.dev/cmd/go](https://pkg.go.dev/cmd/go)), the [toolchain documentation](https://go.dev/doc/toolchain), the linked release notes and the Go 1.27.4 source, all read on 28–29 November 2026.
+</Aside>

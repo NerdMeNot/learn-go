@@ -1,0 +1,259 @@
+---
+title: "Go in-memory caches compared: map, golang-lru, ristretto, otter, bigcache"
+description: "Go caches run side by side: a map with a mutex, golang-lru, ristretto, otter and bigcache, with measured hit rates, allocations, gotchas and dependency counts."
+sidebar:
+  label: "Caching"
+library:
+  order: 6
+  group: "Work with data"
+  need: "Cache something"
+  libs:
+    - { name: "otter", at: "the-pick-otter-v2", about: "Size limits, expiry, and one load when a hundred callers miss at once." }
+    - { name: "golang-lru", at: "golang-lru-v2", about: "A plain LRU. Drops whatever was used longest ago." }
+    - { name: "ristretto", at: "ristretto-v2", about: "Decides what is worth admitting at all. Built for high contention." }
+    - { name: "bigcache", at: "bigcache-v3", about: "Millions of entries stored as bytes, to stay out of the garbage collector's way." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+A cache saves you from asking the same slow question twice: a database row, an HTTP response, a parsed template. Here you'll build one small cache five ways, starting with a map and a mutex from the standard library, then the four libraries Go developers compare most: golang-lru, ristretto, otter and bigcache. Each one gets the same eight lookups, then the same million-request workload with room for 1,000 entries. That shows you which one remembers the right things, what it allocates, where it surprises you, and what it adds to your build. Every library is at its newest release on 28 November 2026 (the versions are in the note at the end).
+
+<Remember>A map with a mutex is a cache until it has to forget something. When it must be bounded, use otter for a service (size, expiry and one load per missing key), or golang-lru for a plain LRU with nothing else attached.</Remember>
+
+## The lookups every version makes
+
+`loadUser` stands in for a database query and counts how often it is called. Every program makes the same eight requests, for users 1, 2, 1, 3, 1, 4, 2 and 1, and asks the cache first. Each miss costs one load:
+
+<Files guide="libraries-caching" dir="shared" files={['users.go']} />
+
+The library versions get room for only **2** entries, so the eight requests show what each one chooses to forget.
+
+## The standard library first: a map and a mutex
+
+A Go map is not safe for concurrent writes, so a cache shared by handlers needs a lock around it ([the sync lesson](/learn/sync/) covers mutexes). With generics this is a type of your own in about twenty lines:
+
+<Files guide="libraries-caching" dir="std" files={['main.go']} />
+<Session guide="libraries-caching" run="std" only={[0]} />
+
+Four loads for eight requests: every user was loaded once and then found. The second part uses [`sync.Map`](https://pkg.go.dev/sync#Map), which needs no type of your own but stores `any`, so the value comes back as `any` and needs a type assertion. Its documentation says when to use it: "The Map type is specialized. Most code should use a plain Go map instead, with separate locking or coordination", and "The Map type is optimized for two common use cases: (1) when the entry for a given key is only ever written once but read many times, as in caches that only grow, or (2) when multiple goroutines read, write, and overwrite entries for disjoint sets of keys." The [sync.Pool, Cond and Map lesson](/learn/pool-cond-map/#syncmap-two-cases-measured) measures both cases, and shows that `LoadOrStore` builds its argument even when the key is already there.
+
+### Gotcha: a map never forgets
+
+"Caches that only grow" is the catch. This is the same map cache given four million requests over ten million possible keys, a Zipf distribution (a few keys asked for very often, most rarely), with a 1 KiB value per entry:
+
+<Files guide="libraries-caching" dir="snippet-std-grow" files={['main.go']} run="std-grow" />
+
+The hit rate climbs to 83%, and so does everything else: 678,893 entries and 733 MiB of heap after four million requests, still growing by about 130 MiB per million. Nothing in the program is wrong, and no error will ever tell you. The process grows until the container's memory limit stops it. If your keys are user ids, URLs or search terms, a map cache is a slow memory leak.
+
+### When a map is enough
+
+A map with a mutex, or `sync.Map`, is the right cache when the set of keys is small and known in advance: configuration per tenant, parsed templates, compiled regular expressions per pattern in your own code, the handful of currencies or countries a service knows. Add expiry by storing a time next to each value and checking it on `Get`. What it does not do, and what the libraries below exist for, is **forget**: keep at most *n* entries and choose which ones to drop. The simplest bound to write by hand, emptying the map when it is full, is in [the comparison below](#hit-rates-and-allocations-measured): it scored the lowest hit rate of all.
+
+## The pick: otter v2
+
+Otter "is designed to provide an excellent developer experience while maintaining high performance" and "incorporates design principles from high-performance libraries in other languages (such as [Caffeine](https://github.com/ben-manes/caffeine))", Java's standard cache ([otter README, v2.4.0](https://github.com/maypok86/otter/blob/v2.4.0/README.md)). It's the pick for three reasons, each shown below by a run:
+
+- It had the highest hit rate of the four on the same workload.
+- Its `Get` takes a loader and calls it once per missing key, however many goroutines ask. That's the job people otherwise add `singleflight` for.
+- Size bounds, expiry, refresh and statistics are all options of one `Options` struct, with generic keys and values.
+
+Here are the same eight requests, with room for 2:
+
+<Files guide="libraries-caching" dir="otter" files={['main.go']} />
+<Session guide="libraries-caching" run="otter" only={[0]} />
+
+Four loads, as many as the unbounded map, with room for only two entries. Otter's eviction is W-TinyLFU: it counts how often each key is asked for, and a new key only displaces an old one if it is likely to be asked for again. Users 1 and 2 had been asked for more often than 3 and 4, so 3 and 4 were the 2 evictions, and the later requests for 1 and 2 were hits. An LRU, [below](#golang-lru-v2), forgot 1 and 2 instead and loaded six times.
+
+### One load for a hundred callers
+
+When a popular key expires, or isn't cached yet, every request that arrives before the first load finishes misses too. Each one goes to the database. That's a cache stampede. Here 100 goroutines ask for the same missing key at once, first with the usual `Get`, load, `Add` written around golang-lru, then with otter's `Get` and a loader:
+
+<Files guide="libraries-caching" dir="snippet-stampede" files={['main.go']} run="stampede" />
+
+A hundred queries against one. The [otter.Cache.Get](https://pkg.go.dev/github.com/maypok86/otter/v2#Cache.Get) doc: "If another call to Get is currently loading the value for key, simply waits for that goroutine to finish and returns its loaded value." The same doc gives the condition that comes with it: "For any given key, every loader used with it should compute the same value", because a caller may get the result of another caller's loader. With any other cache on this page, [`singleflight`](/concurrency/x-sync/#singleflight-one-call-for-many-callers) from golang.org/x/sync does this job. That page covers it, including how errors are shared between callers.
+
+### Gotcha: no MaximumSize, no limit
+
+Every option is optional, and that includes the limit. The [Options](https://pkg.go.dev/github.com/maypok86/otter/v2#Options) doc: "By default, cache instances created using [Options] will not perform any type of eviction."
+
+<Files guide="libraries-caching" dir="snippet-otter-size" files={['main.go']} run="otter-size" />
+
+An `Options` without `MaximumSize` (or `MaximumWeight`, or an expiry) is the map from the top of this page with more code around it: 100,000 sets, 100,000 entries. The second part shows the limit is not exact either. After a new key the cache held 101 entries until maintenance ran (`CleanUp`, or the next writes), as the `MaximumSize` doc warns: the cache may "temporarily exceed the threshold while evicting".
+
+### What to weigh before choosing otter
+
+- **Adoption is small.** pkg.go.dev listed 107 known modules importing `otter/v2` on 28 November 2026, against 1,365 for `golang-lru/v2` and 271 for `ristretto/v2` ([Imported by](https://pkg.go.dev/github.com/maypok86/otter/v2?tab=importedby)).
+- **It follows Go closely.** The README: "Note that otter only supports the two most recent minor versions of Go." A program stuck on an old Go stays on an old otter.
+- **It was not the fastest per request here.** On this page's workload, golang-lru took less time per request on one goroutine and on four ([the numbers](#hit-rates-and-allocations-measured)). A higher hit rate saves loads, and a load costs far more than the difference, but measure your own workload.
+
+## The alternatives
+
+### golang-lru v2
+
+HashiCorp's golang-lru "implements a fixed-size thread safe LRU cache. It is based on the cache in Groupcache" ([golang-lru README, v2.0.7](https://github.com/hashicorp/golang-lru/blob/v2.0.7/README.md)). v2 added generics, and its `expirable` package adds a TTL to every entry. It is the most imported of the four libraries, and the plainest: `New(size)`, `Get`, `Add`, an eviction callback, and one mutex inside.
+
+<Files guide="libraries-caching" dir="lru" files={['main.go']} />
+<Session guide="libraries-caching" run="lru" only={[0]} />
+
+The callback shows least-recently-used at work. Adding user 3 evicted user 2, the one used longest ago, and adding user 4 then evicted user 1, the most requested key so far, because 3 had been used more recently. The last two requests missed, so it took 6 loads where otter took 4. The expirable LRU forgot its entry after its 50 ms TTL.
+
+Choose golang-lru when you want an LRU and nothing else. It compiles only itself into the program, adds 0.2 MB, and does exactly what its name says. Two things to know:
+
+- **It releases rarely.** The newest release is from September 2023. The repository is maintained (pushed to in November 2026), but new tags are rare.
+- **Its licence is MPL-2.0**, not MIT or Apache. That's a file-level copyleft licence. If you distribute the program, the source of golang-lru's files, with any changes you made to them, must be available under the MPL. Your own files can be under any licence ([MPL 2.0 FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)). Some companies' licence policies require a review for it.
+
+#### Gotcha: every expirable LRU starts a goroutine that never stops
+
+`expirable.NewLRU` with a TTL starts a goroutine to delete expired entries. Its source says: "Important: done channel is never closed, so deleteExpired() goroutine will never exit, it's decided to add functionality to close it in the version later than v2" ([expirable_lru.go, v2.0.7](https://github.com/hashicorp/golang-lru/blob/v2.0.7/expirable/expirable_lru.go)). A cache made per request, per tenant or per test leaks one goroutine each time:
+
+<Files guide="libraries-caching" dir="snippet-lru-leak" files={['main.go']} run="lru-leak" />
+
+A thousand `lru.New` caches left no goroutines behind. A thousand expirable ones left a thousand, each holding its cache in memory, because the goroutine keeps a reference to it. Make an expirable LRU once, at start-up, and share it.
+
+### ristretto v2
+
+Ristretto, from Dgraph, is "a fast, concurrent cache library built with a focus on performance and correctness", with "Admission: TinyLFU" and "Eviction: SampledLFU", and "Cost-Based Eviction - any large new item deemed valuable can evict multiple smaller items" ([ristretto README, v2.4.2](https://github.com/dgraph-io/ristretto/blob/v2.4.2/README.md)). v2 is the generic version, and the README recommends it for new programs. Capacity is a `MaxCost` in units you choose: entries, bytes, anything, as long as each `Set` passes a cost in the same unit.
+
+<Files guide="libraries-caching" dir="ristretto" files={['main.go']} />
+<Session guide="libraries-caching" run="ristretto" only={[0]} />
+
+Six loads in this run, and four keys evicted. Eviction samples a few entries at random and drops the least used of the sample, so with room for 2 the evicted key differs between runs; this is one run. Ristretto is built for caches holding millions of entries under heavy concurrency, as in Dgraph and Badger, the two projects its README names as users. At that scale the sampling works well; with two entries it is a coin toss.
+
+#### Gotcha: Set is a request, not a write
+
+The program above calls `c.Wait()` after every `Set`. Without it, three things a map's assignment never does happen:
+
+<Files guide="libraries-caching" dir="snippet-ristretto-async" files={['main.go']} run="ristretto-async" />
+
+1. **Set returns before the value is there.** `Set` returned `true`, and a `Get` straight after it found nothing. `Set` puts the item in a buffer, and a goroutine of ristretto's applies it later. The [Wait](https://pkg.go.dev/github.com/dgraph-io/ristretto/v2#Cache.Wait) doc: "Wait blocks until all buffered writes have been applied. This ensures a call to Set() will be visible to future calls to Get()."
+2. **The cost is not what you passed.** With `MaxCost` 100 and a cost of 1 per entry, the cache kept **1** of 100 entries. Unless `IgnoreInternalCost` is `true`, ristretto adds the size of its own record for each item to the cost you pass (`i.Cost += itemSize` in [cache.go](https://github.com/dgraph-io/ristretto/blob/v2.4.2/cache.go)). A `MaxCost` counted in entries needs `IgnoreInternalCost: true`; a `MaxCost` in bytes is what the default expects.
+3. **Sets are dropped when the buffer is full.** A hundred thousand `Set` calls in a loop, into a cache with room for all of them: about half returned `false` and were never stored. The number changes from run to run, with how fast ristretto's goroutine empties the buffer. The [Set](https://pkg.go.dev/github.com/dgraph-io/ristretto/v2#Cache.Set) doc allows it: "If it returns false, then the Set was dropped and the key-value item isn't added to the cache." And when it returns true, "there's still a chance it could be dropped by the policy".
+
+For a cache this is a fair trade. A dropped `Set` costs one more load later, and the buffers are what let ristretto avoid lock contention. But if your code sets a value and reads it back at once, as tests often do, it must call `Wait`. And don't treat ristretto as a store.
+
+Choose ristretto for a large, cost-weighted cache (values of very different sizes, a byte budget) under many goroutines, and accept its asynchronous writes. It compiles four modules besides your own, the most on this page ([below](#dependencies)).
+
+### bigcache v3
+
+Allegro's bigcache is a "Fast, concurrent, evicting in-memory cache written to keep big number of entries without impact on performance". It "keeps entries on heap but omits GC for them. To achieve that, operations on byte slices take place, therefore entries (de)serialization in front of the cache will be needed in most use cases" ([bigcache README, v3.2.0](https://github.com/allegro/bigcache/blob/v3.2.0/README.md)). Keys are strings and values are `[]byte`; the entries live in a few large byte slices, so the garbage collector has only those slices to scan, not millions of pointers.
+
+<Files guide="libraries-caching" dir="bigcache" files={['main.go']} />
+<Session guide="libraries-caching" run="bigcache" only={[0]} />
+
+Four loads and four entries: bigcache has no limit in entries. Its limit is `HardMaxCacheSize`, in megabytes (0, the default, means none), and an entry expires after `LifeWindow`. When the space is full it overwrites the oldest entries, first in, first out. That's why it scored lowest of the libraries in the [hit-rate comparison](#hit-rates-and-allocations-measured).
+
+Choose bigcache when you have millions of entries that are already bytes (serialised responses, protobuf messages) and GC pause times are the problem you measured. For anything else, the encoding on every `Set` and the copy on every `Get` cost more than they save.
+
+#### Gotcha: DefaultConfig takes 300 MiB before the first Set
+
+`DefaultConfig` is what the README's first example uses. It sets 1,024 shards, `MaxEntriesInWindow` 600,000 and `MaxEntrySize` 500 bytes, and bigcache allocates room for that up front:
+
+<Files guide="libraries-caching" dir="snippet-bigcache-memory" files={['main.go']} run="bigcache-memory" />
+
+An empty cache made with `DefaultConfig` holds 307 MiB of heap. Set `Shards`, `MaxEntriesInWindow` and `MaxEntrySize` to what the service expects, and the empty cache takes 2 MiB. It still grows when it needs to. Size the config, or a small service gets killed for memory it never used.
+
+#### Gotcha: LifeWindow does not stop Get returning an entry
+
+`LifeWindow` is "a time. After that time, an entry can be called dead but not deleted", and `CleanWindow` is when "all the dead entries will be deleted" (the README). With no clean-up, an entry two and a half seconds past its one-second life is still returned:
+
+<Files guide="libraries-caching" dir="snippet-bigcache-expiry" files={['main.go']} run="bigcache-expiry" />
+
+`Get` returned the dead entry with no error. `GetWithInfo` returned it too, with `EntryStatus` set to `Expired`. Only the clean-up goroutine (`CleanWindow`, one second in `DefaultConfig`) removed it. If a value must not be served after its time, check `GetWithInfo`, or store an expiry time inside the value.
+
+The README also warns: "BigCache does not handle collisions. When new item is inserted and it's hash collides with previously stored item, new item overwrites previously stored value." A colliding `Get` returns "not found" rather than the wrong value (the `Collisions` counter in the first program counts these), so a collision costs a miss.
+
+### Not on the shortlist
+
+- **patrickmn/go-cache** is the most imported cache of all (5,729 known importing modules on pkg.go.dev on 28 November 2026). It is a map with a mutex and per-item expiry, values are `interface{}`, and it has no size limit. Its newest release is from 2017 ([the table below](#health-as-of-the-run)). The map from this page does the same with types.
+- **dgraph-io/ristretto** without `/v2` is the pre-generics version (v0.2.0, 2023), which older tutorials import. The health check notes that v2 exists.
+- **golang/groupcache** is a distributed cache: peers share the keys and fill each other's misses. It is a different job from an in-process cache, and it has no tagged releases.
+
+## Hit rates and allocations, measured
+
+One program puts the same workload through every cache: one million requests for 100,000 possible keys, Zipf-distributed with a fixed seed, so every cache sees the same sequence. Each cache has room for 1,000 entries. Each request is a `Get`, then a `Set` if the `Get` missed. The value is 1,000 bytes, so bigcache's 1 MB limit holds about as many entries as the others' 1,000. The two map rows are the map and mutex with no limit, and the same map emptied whenever it reaches 1,000 entries:
+
+<Files guide="libraries-caching" dir="shared" files={['workload.go']} />
+<Files guide="libraries-caching" dir="compare" files={['main.go']} />
+<Session guide="libraries-caching" run="compare" only={[0]} />
+
+The unbounded map shows the ceiling for this sequence. With room for 1,000 entries, the order comes down to what each one chooses to forget:
+
+- **otter** kept the most hot keys. Its frequency counts let it refuse keys that are asked for once.
+- **ristretto** came next, with the same idea (TinyLFU admission) and random sampling for eviction.
+- **golang-lru** lets one-off keys push out popular ones, because least-recently-used only knows what was asked for last.
+- **bigcache** came next, as first in, first out.
+- **The map emptied when full** came last: every reset throws away the hot keys with the cold.
+
+The map, golang-lru and bigcache rows are the same on every run. Ristretto and otter apply their bookkeeping through buffers drained by other goroutines, so their rates move by a point or so between runs. This is one run.
+
+Allocations and time per request, on one goroutine, from [`testing.Benchmark`](https://pkg.go.dev/testing#Benchmark):
+
+<Session guide="libraries-caching" run="compare" only={[1]} />
+
+Allocations are averaged over all requests, hits and misses. golang-lru's come from a list element per `Set`. bigcache allocates the most: the key is turned into a string, and every `Get` copies the 1,000-byte value out of its shards. That copy is what keeps the entries out of the garbage collector's way, and it's why bigcache only pays off for very many entries. With every CPU making requests at once:
+
+<Session guide="libraries-caching" run="compare" only={[2]} />
+
+Timings depend on the machine and the moment. These are one run on the runner (Linux arm64 in a virtual machine, 4 CPUs), and the order of the middle rows changed between runs while this page was written. On this workload a third of the requests are misses, and each miss is a `Set`, the expensive operation in every library. The libraries' own throughput benchmarks use read-heavy workloads, where the lock-free read paths of otter and ristretto matter more. Measure with your own key distribution before you choose for speed. On hit rate, the order above did not change.
+
+## Dependencies
+
+Each library session ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts). The takeaway: every cache here is light, and golang-lru, otter and bigcache compile nothing but themselves. For the map:
+
+<Session guide="libraries-caching" run="std" only={[1, 2, 3, 4]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| map + sync.Mutex | 2,350,732 | 2 | 1 | 1 |
+| golang-lru v2.0.7 | 2,538,837 | 3 | 2 | 2 |
+| ristretto v2.4.2 | 3,406,679 | 16 | 10 | 5 |
+| otter v2.4.0 | 4,712,518 | 6 | 4 | 2 |
+| bigcache v3.2.0 | 2,550,764 | 4 | 2 | 2 |
+
+<Session guide="libraries-caching" run="lru" only={[1, 2, 3, 4]} title="golang-lru" />
+<Session guide="libraries-caching" run="ristretto" only={[1, 2, 3, 4]} title="ristretto" />
+<Session guide="libraries-caching" run="otter" only={[1, 2, 3, 4]} title="otter" />
+<Session guide="libraries-caching" run="bigcache" only={[1, 2, 3, 4]} title="bigcache" />
+
+Otter's program is the largest, 2.4 MB more than the map's: its one package holds every feature (expiry, refresh, loading, statistics, saving to a file), and they are compiled in whether a program uses them or not. Ristretto compiles four modules from outside:
+
+<Session guide="libraries-caching" run="ristretto" only={[5]} title="ristretto" />
+
+`xxhash` hashes the keys. `go-humanize` and `golang.org/x/sys` come in through ristretto's `z` package of helpers: `go-humanize` formats sizes in its histograms and allocator, and `golang.org/x/sys` is used for memory-mapping files.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for the modules this page uses, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run). golang.org/x/sync is there for `singleflight`:
+
+<Session guide="libraries-caching" run="health" />
+
+No advisories, nothing archived, and all four libraries are at v2 or v3. golang-lru hasn't released in more than three years, though its repository had been pushed to that week. Check the licences: they differ more than on other pages, and golang-lru's is MPL-2.0 ([above](#golang-lru-v2)). Otter's OpenSSF Scorecard was the lowest. That score measures project practices such as branch protection, signed releases and code review, not the code.
+
+The modules named above only to say what to use instead, checked without `-strict`:
+
+<Session guide="libraries-caching" run="health-old" />
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| A cache over a small, known set of keys | A map with a `sync.Mutex`, or `sync.Map` for keys written once |
+| A bounded cache for a service, with expiry and one load per missing key | otter v2, with `MaximumSize` set |
+| A plain LRU, the fewest moving parts, nothing compiled in but itself | golang-lru v2 (one shared `expirable.NewLRU`, not one per request) |
+| A large cache with a byte budget for values of very different sizes, under heavy concurrency | ristretto v2, with `IgnoreInternalCost` set to match your cost unit, and `Wait` where a read must see a write |
+| Millions of entries that are already bytes, with measured GC pauses | bigcache v3, with its `Config` sized |
+| Many callers waiting on the same missing key, with any cache | [`singleflight`](/concurrency/x-sync/#singleflight-one-call-for-many-callers), or otter's `Get` with a loader |
+
+The community is split between "a map and a mutex is enough" and "use a real cache", and both are right for different services. The hand-written versions fall short once the cache has to be bounded: the one that empties itself had the worst hit rate measured here. Among the libraries, golang-lru is the safe default that many projects already use. Otter is the pick because it remembered the most useful keys on the same workload and builds stampede protection into `Get`, though far fewer projects use it.
+
+## Read more
+
+- [sync.Map](https://pkg.go.dev/sync#Map), [the sync lesson](/learn/sync/), and [sync.Pool, Cond and Map](/learn/pool-cond-map/) for when `sync.Map` beats a mutex.
+- [otter v2](https://pkg.go.dev/github.com/maypok86/otter/v2) and its [user guide](https://maypok86.github.io/otter/user-guide/v2/getting-started/), [golang-lru v2](https://pkg.go.dev/github.com/hashicorp/golang-lru/v2), [ristretto v2](https://pkg.go.dev/github.com/dgraph-io/ristretto/v2), [bigcache v3](https://pkg.go.dev/github.com/allegro/bigcache/v3).
+- [singleflight, errgroup, semaphore and rate](/concurrency/x-sync/) from golang.org/x.
+- [How this section picks libraries](/libraries/how-we-pick/) and the [command line and configuration page](/libraries/cli-config/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 (UTC) in the site's runner image, with Go 1.27.5 (linux/arm64), against the newest releases on proxy.golang.org on 28 November 2026: golang-lru v2.0.7, ristretto v2.4.2, otter v2.4.0, bigcache v3.2.0 and golang.org/x/sync v0.25.0. The versions are pinned in each folder's `go.mod` and `go.sum`, and every output is from those runs. The ristretto programs, the hit rates, the allocation and timing tables and the health tables change between runs; each is one run. Quotations are from each project's README and source at the pinned tag, and from the package docs at those versions. The "Imported by" counts are from pkg.go.dev on the same day. The health tables are re-run weekly. A newer release may change a detail here; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

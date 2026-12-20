@@ -1,0 +1,158 @@
+---
+title: "Faster JSON in Go with sonic"
+description: "What sonic is like next to encoding/json in Go, timed on arm64, and three places it bites with real runs: passwords in errors, held memory, invalid UTF-8."
+sidebar:
+  label: "sonic"
+lib:
+  name: "sonic"
+  job: "serialization"
+  facts:
+    what: 'sonic is "a blazingly fast JSON serializing & deserializing library".'
+    source: "From its repository description. It has its own code for amd64 and arm64, and uses encoding/json everywhere else."
+    repo: "https://github.com/bytedance/sonic"
+    version: "v1.16.0"
+    released: "4 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "8 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You swap `encoding/json` for a faster JSON library. It takes five minutes and everything still works. A week later someone signs up and their age comes through as `"36"` instead of `36`. Your code logs the error, like it always has. You open the logs, and there's their password: `"password":"hunter2"`. sonic puts a bit of the JSON into its error messages! It's a good library. You just really want to know that first.
+
+</div>
+
+[sonic](https://github.com/bytedance/sonic) is a JSON library from ByteDance, the TikTok people. It has the same `Marshal` and `Unmarshal` you already use, with your same structs and your same tags. It's fast because it cheats in clever ways, like getting your CPU to read a whole chunk of JSON at once instead of one character at a time.
+
+## Why it makes sense
+
+You probably don't need it, and I mean that nicely. If a request spends 40 milliseconds waiting for Postgres and half a millisecond on JSON, making the JSON faster does nothing anybody will ever notice. Stick with [`encoding/json`](https://pkg.go.dev/encoding/json).
+
+sonic is for when you've measured it and JSON really is the problem, like a service that chews through big events off a queue all day. And even then, check which *direction* is your problem. On our arm64 machine, reading was up to nearly three times as fast and writing was no faster at all. (The numbers are [just below](#a-quick-example).)
+
+The README has much more exciting benchmarks, [run on an amd64 machine](https://github.com/bytedance/sonic/blob/v1.16.0/README.md#benchmarks). We don't have one, so we're not going to quote you numbers we haven't seen for ourselves.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.16.0, from 4 December 2026, and the last push was on 8 December. Apache-2.0, not archived, no known security advisories as of 17 December. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Let's read one product in, then write it back out three ways: with the standard library, with sonic in its well-behaved mode, and with plain `sonic.Marshal`. See if you can spot the difference.
+
+<Files guide="libraries-sonic" dir="ws" files={['app/main.go', 'app/go.mod']} run="run" />
+
+The first two are identical. The third didn't escape the `&`, and it wrote the map keys in a random order. That's because plain `sonic.Marshal` uses a setup called [`ConfigDefault`](https://github.com/bytedance/sonic/blob/v1.16.0/api.go), which skips both of those jobs to go faster, while `ConfigStd` means "behave like the standard library". If you're swapping sonic into code that already works, you want `ConfigStd`.
+
+Okay, but is it fast? Here's `ConfigStd` against `encoding/json`, reading and writing four different things. One run, on a shared 4-CPU arm64 Linux VM:
+
+<Session guide="libraries-sonic" run="bench" />
+
+So, reading the big ones: 1.4 to 2.8 times as fast. Lovely. Writing: slower or about the same, on every single row. I did not expect that. Please put your own struct in there before you decide anything.
+
+<details>
+<summary>The benchmark program</summary>
+
+<Files guide="libraries-sonic" dir="ws" files={['app/bench/main.go']} />
+
+</details>
+
+## What's unusual about it
+
+**It's secretly a different library depending on your CPU.** The really clever stuff in the README is for amd64. On arm64 you get [a different decoder](https://github.com/bytedance/sonic/blob/v1.16.0/internal/decoder/api/decoder_arm64.go). And on anything else, you get `encoding/json` wearing a sonic costume. Watch, same program built twice, the second time for riscv64:
+
+<Session guide="libraries-sonic" run="fallback" only={[1, 2]} />
+
+It compiled and it ran, it printed a little warning, and even the map ordering changed, because it was a whole different encoder doing the writing. If you ever want to know which one you got, ask `sonic.APIKind`.
+
+**Upgrading Go can switch it off.** sonic pokes around inside the Go runtime, so it has to know which versions of Go it's safe on. The [first line of `sonic.go`](https://github.com/bytedance/sonic/blob/v1.16.0/sonic.go#L1) in v1.16.0 ends in `!go1.28`. We're on Go 1.27.5, so we got the real thing. Move to 1.28 without upgrading sonic and that line puts you in the costume version.
+
+**The safe one is the one you have to ask for.** You'll type `sonic.` and your editor will suggest `sonic.Marshal`, and that's the one that behaves differently. I'd put `var json = sonic.ConfigStd` at the top of the package and call that.
+
+## Where it bites
+
+All three compile, `go vet` has no opinion on any of them, and the first one is my favourite bug of the lot.
+
+<details>
+<summary>Decoding errors quote the input, passwords included</summary>
+
+This is the password one. Someone signs up, one field has the wrong type, and here's the error message from each decoder:
+
+<Session guide="libraries-sonic" run="leak" />
+
+Read that error again. It says "the problem is *here*", and to show you where here is, it [includes the JSON on either side](https://github.com/bytedance/sonic/blob/v1.16.0/internal/decoder/errors/errors.go). Which is a genuinely nice error message! It's just that the thing next to the problem was a password, and your next line of code is `log.Println(err)`. `ConfigStd` does it too.
+
+So don't log a sonic error as it is, and definitely don't send it back in a response. The error knows the position of the problem, so log that. There's a little function called `safe` at the bottom of the program that does it.
+
+<Files guide="libraries-sonic" dir="ws" files={['app/leak/main.go']} />
+
+</details>
+
+<details>
+<summary>Keep one short string and the whole document stays in memory</summary>
+
+You read a hundred orders, about 1 MB each. All you keep from each one is its ID, like `order-000`, so you don't process it twice. So how much memory should a hundred short strings take up?
+
+<Session guide="libraries-sonic" run="hold" />
+
+A hundred and one megabytes. To save time, sonic doesn't copy your strings out of the JSON. It gives you a finger pointing *at* them, inside the original. So as long as you're holding that nine-character ID, Go can't throw away the 1 MB document it's sitting in. It's like keeping an entire newspaper because you liked one word. (It [is in the README](https://github.com/bytedance/sonic/blob/v1.16.0/README.md#copy-string), quite a long way down.)
+
+If you're going to hang on to anything you decoded, in a cache or a map or a channel, turn on `CopyString: true`. `ConfigStd` already has it.
+
+<Files guide="libraries-sonic" dir="ws" files={['app/hold/main.go']} />
+
+</details>
+
+<details>
+<summary>sonic.Marshal will write JSON that isn't valid UTF-8</summary>
+
+You have a customer called Renée, imported years ago from some ancient spreadsheet, so the é in your database is stored in an old encoding and isn't valid UTF-8. It happens to everybody eventually. You send them out in an API response:
+
+<Session guide="libraries-sonic" run="utf8" />
+
+`encoding/json` swaps the broken character for a �, which is ugly, but it's still valid JSON. `sonic.Marshal` passes the broken byte straight through and returns no error. So your service is happy, and the team reading your API gets to find out. `ConfigStd` checks for this.
+
+<Files guide="libraries-sonic" dir="ws" files={['app/utf8/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[encoding/json, and encoding/json/v2](/libraries/encoding-json/)** are where to start, and where most of us should stay. v2 is in Go 1.27, and it's the one to look at if what you want is *stricter* more than *faster*.
+
+**[goccy/go-json](/libraries/goccy-go-json/)** is the other fast drop-in. Try it if writing speed matters to you, or if you just want it to behave like `encoding/json` without choosing a config. We've timed the two side by side on the comparison page. It's still v0.
+
+**[gjson](/libraries/gjson/)** is for when you have a huge blob of JSON and you want exactly one thing out of it. You ask for `order.customer.email` and it goes and gets it. No structs at all.
+
+## If an AI writes your sonic code
+
+If you ask an AI assistant to "switch this to sonic", you'll get a tiny, clean diff that looks completely safe. You know better now, so tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Use sonic.ConfigStd for Marshal and Unmarshal unless a benchmark in this repo justifies ConfigDefault.
+- Never log or return a sonic decoding error as is: the message contains part of the input. Log the position instead.
+- If strings decoded by sonic are kept after the request (caches, maps, channels), the config must have CopyString: true.
+- After changing the Go version, check that sonic.APIKind == sonic.UseSonicJSON. sonic falls back to encoding/json on versions it doesn't support.
+```
+
+## The health check, in full
+
+sonic, with go-json and gjson for comparison:
+
+<Session guide="libraries-sonic" run="health" />
+
+## Related on this site
+
+- [encoding/json](/learn/encoding-json/), for tags, streaming and v1 against v2
+- [Benchmarks and profiles](/learn/benchmarks-profiles/), for finding out whether JSON is your problem at all
+- [The garbage collector](/learn/garbage-collector/), for why one small string can keep a big buffer alive
+- [Serialization](/libraries/serialization/), for JSON, YAML and TOML libraries side by side
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and sonic v1.16.0 on Linux (arm64, a shared 4-CPU VM). Every program on the page is complete and every output is from a real run of it. The riscv64 run was a cross-compiled binary under qemu-user on the same VM. The claim about Go 1.28 is read from the build constraint in the linked source; we didn't run Go 1.28, and we ran nothing on x86. The timings, the memory figures and the health table are one run each and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

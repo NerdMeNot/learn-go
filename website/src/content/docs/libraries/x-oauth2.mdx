@@ -1,0 +1,126 @@
+---
+title: "Call OAuth2 APIs in Go with x/oauth2"
+description: "What golang.org/x/oauth2 gives a Go client: client credentials, authorization code with PKCE, two real gotchas with runs, and where the alternatives fit."
+sidebar:
+  label: "x/oauth2"
+lib:
+  name: "x/oauth2"
+  job: "auth-tokens"
+  facts:
+    what: 'x/oauth2 is a "client implementation for OAuth 2.0 spec" from the Go project.'
+    source: "From its README. The program on this page builds with x/oauth2 and the standard library only."
+    repo: "https://github.com/golang/oauth2"
+    version: "v0.38.0"
+    released: "6 Nov 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "9 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You build an API client inside a request handler and give it `r.Context()`, because that's the context you have in your hand. It works. The tests pass. Then a request finishes, and the next call fails with `context canceled`, pointing at a token URL you never called yourself. The client kept your context, and it's trying to refresh its token with a context that died a minute ago.
+
+</div>
+
+[x/oauth2](https://pkg.go.dev/golang.org/x/oauth2) is the Go project's OAuth2 *client*. OAuth2 is how your program gets a token from an identity provider and then shows it to an API. This library does the asking, remembers the token and refreshes it when it runs out. It doesn't check anyone else's tokens. For that you want a JWT library, and there's one further down.
+
+## Why it makes sense
+
+The standard library has no OAuth2 package. You can do a client-credentials call by hand in about twenty lines of `net/http`: POST a form, read the JSON. If you have one service calling one API, and you're happy to cache the token yourself, do that and skip the dependency.
+
+The twenty lines turn into two hundred when you add token reuse, refresh, error codes from the server, and a user signing in through a browser. That's the work x/oauth2 has already done. It hands you an ordinary `*http.Client` that adds the token to every request, so the rest of your code doesn't know OAuth2 exists.
+
+You also don't need it if your service only *receives* tokens and checks them. That's a different job, and a different library.
+
+## Is anyone still looking after it?
+
+Yes. v0.38.0 came out on 6 November 2026 and is still the newest release as of 18 December. The GitHub repository got a push on 9 November, it's BSD-3-Clause licensed and not archived, and deps.dev lists no advisories for v0.38.0. The real home is [go.googlesource.com/oauth2](https://go.googlesource.com/oauth2), and GitHub is where [the README](https://github.com/golang/oauth2/blob/v0.38.0/README.md) sends your issues. It's v0, like most `golang.org/x` modules, so an upgrade is allowed to change an API. Read the release notes first. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This program runs a tiny authorization server inside itself, so you can watch both flows without an account anywhere. First a service calls an API as itself (client credentials). Then a user signs in through a browser (authorization code, with PKCE):
+
+<Files guide="libraries-auth-tokens" dir="oauth2" files={['main.go', 'go.mod']} />
+
+The two interesting spots are `cc.Client(ctx)`, which gives back that ready-made `*http.Client`, and the three PKCE helpers in the second half. Here's what it printed:
+
+<Session guide="libraries-auth-tokens" run="oauth2" only={[0]} />
+
+Three API calls and one token request, so the client held on to the token. The wrong secret came back as an error you can print and read, with the server's own code and description in it. In the second half, the browser was sent to `/authorize` with a `code_challenge`, and the exchange worked with the right verifier. The same flow with any other verifier got `invalid_grant`, which is the point of PKCE: a stolen code is useless without the secret your app kept.
+
+## What's unusual about it
+
+**Two packages for two situations.** `oauth2` is for a user signing in. [`clientcredentials`](https://pkg.go.dev/golang.org/x/oauth2/clientcredentials) is for a service calling an API as itself. They look alike, and both end in a `Client` method.
+
+**PKCE is three small functions.** [`GenerateVerifier`](https://pkg.go.dev/golang.org/x/oauth2#GenerateVerifier) makes the secret, `S256ChallengeOption` sends its hash on the way out, and `VerifierOption` proves it on the way back. [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700) says public clients must use PKCE and recommends it for the rest, so just use it every time.
+
+**The state value is yours to check.** `AuthCodeURL` puts it in the URL, but `Exchange` has no `state` parameter, so the library can't compare anything. In the program above, the `signIn` function does that check by hand. Skip it and a forged callback gets through.
+
+## Where it bites
+
+Two things, both from real runs. Neither is a bug, but neither is written on the method you call.
+
+<details>
+<summary>The context you give to Client is kept for every refresh</summary>
+
+[`Config.Client(ctx)`](https://pkg.go.dev/golang.org/x/oauth2#Config.Client) says the context "optionally controls which HTTP client is returned". It doesn't say that the same context is also used for every later token request. This program builds the client from a context we can cancel, the way a handler's `r.Context()` ends when its request does:
+
+<Files guide="libraries-auth-tokens" dir="snippet-oauth2-ctx" files={['main.go']} />
+
+<Session guide="libraries-auth-tokens" run="oauth2-ctx" />
+
+After the cancel, the call failed with `Post "<server>/token": context canceled`. That's the refresh, not the API call. The last line shows the fix: build the client once, at start-up, from a context that lives as long as the program. Give each request its own context with `http.NewRequestWithContext`, and leave `Client` out of it.
+
+</details>
+
+<details>
+<summary>A short-lived token is fetched again on every call</summary>
+
+Look at the first line of that same run: `3 API calls, token requests: 3`. The test server in it hands out tokens that last 5 seconds, and the client asked for a new one each time. That's the opposite of the quick example, where an hour-long token was fetched once.
+
+The reason is in the source. A token counts as expired 10 seconds before it really is ([`defaultExpiryDelta = 10 * time.Second`](https://github.com/golang/oauth2/blob/v0.38.0/token.go#L22)), so a token that lives for less than that is never reused. Real providers rarely hand out tokens this short, but if you test against a fake server with a tiny `expires_in`, you'll see a lot of token requests and wonder what you broke.
+
+</details>
+
+## What else is out there
+
+x/oauth2 is a client, and the other two libraries on [the comparison page](/libraries/auth-tokens/) do a different job. We didn't compare it with another OAuth2 client library, so there's no side-by-side here.
+
+**[golang-jwt](/libraries/golang-jwt/)** signs and verifies JWTs, and not much else. If your service receives a token and has to decide whether to trust it, that's the job.
+
+**[jwx](/libraries/jwx/)** covers JWTs plus the rest of the family: JWK key sets, JWS and JWE. Pick it when you verify tokens against an identity provider's published keys.
+
+The usual setup is x/oauth2 to get a token for calling out, and one of those two to check the tokens coming in.
+
+## If an AI writes your x/oauth2 code
+
+An assistant will happily write `cc.Client(r.Context())` in a handler, and it looks perfectly reasonable in a diff. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Build x/oauth2 clients (Config.Client) once at start-up from a long-lived context, never from r.Context(). Give each request its own context with http.NewRequestWithContext.
+- Use PKCE for every authorization-code flow: oauth2.GenerateVerifier, S256ChallengeOption on AuthCodeURL, VerifierOption on Exchange, and a fresh verifier each time.
+- Generate a new state value per sign-in and compare it yourself when the browser comes back. Exchange does not check it.
+- x/oauth2 treats a token as expired 10 seconds early. A fake server with a very short expires_in will cause a token request on every call.
+```
+
+## The health check, in full
+
+x/oauth2 next to the two other libraries on the comparison page. This is the run recorded for that page on 29 November; the version it used is still the newest on 18 December.
+
+<Session guide="libraries-auth-tokens" run="health" />
+
+## Related on this site
+
+- [JWTs and OAuth2 compared](/libraries/auth-tokens/), the same runs next to golang-jwt and jwx
+- [Security](/libraries/security/), for random secrets, TLS and password hashing
+- [net/http](/learn/net-http/), for clients, servers and timeouts
+- [Context and cancellation](/learn/context/), for what a request's context is tied to
+
+<Aside type="note" title="How this page was checked">
+The programs and outputs are real runs from 19 December 2026 with Go 1.27.5 and x/oauth2 v0.38.0 on Linux (arm64), recorded for the comparison page. The authorization server is a stand-in written for the program; no real identity provider was called. Version, date and licence were re-checked on 18 December 2026. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

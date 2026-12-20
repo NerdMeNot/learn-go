@@ -1,0 +1,499 @@
+{
+ "id": "articles-finding-the-slow-line",
+ "files": {
+  "app": {
+   "catalog.go": "package shop\n\nimport (\n\t\"fmt\"\n\t\"math/rand/v2\"\n\t\"sync\"\n)\n\n// Product is one item in the catalogue.\ntype Product struct {\n\tID          int     `json:\"id\"`\n\tName        string  `json:\"name\"`\n\tCategory    string  `json:\"category\"`\n\tPrice       float64 `json:\"price\"`\n\tRating      float64 `json:\"rating\"`\n\tStock       int     `json:\"stock\"`\n\tDescription string  `json:\"description\"`\n}\n\n// Store holds the catalogue in memory. Prices change now and then (SetPrice),\n// so every access takes the lock.\ntype Store struct {\n\tmu       sync.Mutex\n\tproducts []Product\n}\n\nvar (\n\tadjectives = []string{\"Compact\", \"Classic\", \"Heavy-Duty\", \"Folding\", \"Vintage\", \"Modern\", \"Rustic\", \"Slim\"}\n\tmaterials  = []string{\"Oak\", \"Steel\", \"Brass\", \"Ceramic\", \"Bamboo\", \"Glass\", \"Walnut\", \"Copper\"}\n\tcategories = map[string][]string{\n\t\t\"kitchen\": {\"Kettle\", \"Pan\", \"Knife Set\", \"Cutting Board\", \"Mug\"},\n\t\t\"garden\":  {\"Planter\", \"Trowel\", \"Hose Reel\", \"Bench\", \"Lantern\"},\n\t\t\"office\":  {\"Desk Lamp\", \"Shelf\", \"Pen Holder\", \"Monitor Stand\", \"Chair\"},\n\t\t\"tools\":   {\"Hammer\", \"Wrench Set\", \"Toolbox\", \"Saw\", \"Drill Case\"},\n\t}\n\tcategoryOrder = []string{\"kitchen\", \"garden\", \"office\", \"tools\"}\n)\n\n// NewStore makes a catalogue of n products. The seed is fixed, so every run\n// gets the same catalogue.\nfunc NewStore(n int) *Store {\n\tr := rand.New(rand.NewPCG(1, 2))\n\ts := &Store{products: make([]Product, n)}\n\tfor i := range s.products {\n\t\tcat := categoryOrder[r.IntN(len(categoryOrder))]\n\t\tnouns := categories[cat]\n\t\tname := fmt.Sprintf(\"%s %s %s\", adjectives[r.IntN(len(adjectives))],\n\t\t\tmaterials[r.IntN(len(materials))], nouns[r.IntN(len(nouns))])\n\t\ts.products[i] = Product{\n\t\t\tID:          i + 1,\n\t\t\tName:        name,\n\t\t\tCategory:    cat,\n\t\t\tPrice:       float64(100+r.IntN(19900)) / 100,\n\t\t\tRating:      float64(10+r.IntN(41)) / 10,\n\t\t\tStock:       r.IntN(500),\n\t\t\tDescription: fmt.Sprintf(\"A %s for everyday use. Item %d of our %s range.\", name, i+1, cat),\n\t\t}\n\t}\n\treturn s\n}\n\n// SetPrice changes one product's price.\nfunc (s *Store) SetPrice(id int, price float64) bool {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tif id < 1 || id > len(s.products) {\n\t\treturn false\n\t}\n\ts.products[id-1].Price = price\n\treturn true\n}\n",
+   "cmd/load/main.go": "// Command load sends a fixed number of requests at a fixed concurrency and\n// reports throughput and latency percentiles. Give it one or more servers as\n// name=url; with several, it runs their rounds in turn (A B A B ...) so that\n// whatever else the machine is doing hits them all alike.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"os\"\n\t\"slices\"\n\t\"strings\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n)\n\nvar queries = []string{\n\t\"q=lamp&sort=price\",\n\t\"category=garden&max_price=40&sort=rating\",\n\t\"q=steel&min_rating=4&sort=price\",\n\t\"category=kitchen&sort=name&limit=50\",\n\t\"q=oak\",\n\t\"max_price=15&sort=rating\",\n\t\"category=tools&q=set&sort=price\",\n\t\"min_rating=4.5&sort=rating&limit=10\",\n}\n\ntype target struct{ name, url string }\n\ntype round struct {\n\trps           float64\n\tp50, p90, p99 time.Duration\n\terrors        int\n}\n\nvar client = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1000}}\n\nfunc get(url string) error {\n\tresp, err := client.Get(url)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer resp.Body.Close()\n\tif _, err := io.Copy(io.Discard, resp.Body); err != nil {\n\t\treturn err\n\t}\n\tif resp.StatusCode != http.StatusOK {\n\t\treturn fmt.Errorf(\"status %d\", resp.StatusCode)\n\t}\n\treturn nil\n}\n\n// run sends n requests from c workers and times each one.\nfunc run(base string, n, c int) round {\n\tlat := make([]time.Duration, n)\n\tvar next, errs atomic.Int64\n\tvar wg sync.WaitGroup\n\tstart := time.Now()\n\tfor range c {\n\t\twg.Go(func() {\n\t\t\tfor {\n\t\t\t\ti := int(next.Add(1)) - 1\n\t\t\t\tif i >= n {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tt := time.Now()\n\t\t\t\tif err := get(base + \"/search?\" + queries[i%len(queries)]); err != nil {\n\t\t\t\t\terrs.Add(1)\n\t\t\t\t}\n\t\t\t\tlat[i] = time.Since(t)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\telapsed := time.Since(start)\n\tslices.Sort(lat)\n\tat := func(p float64) time.Duration { return lat[int(p*float64(n-1))] }\n\treturn round{rps: float64(n) / elapsed.Seconds(), p50: at(0.50), p90: at(0.90), p99: at(0.99), errors: int(errs.Load())}\n}\n\ntype stats struct {\n\tGCCycles     uint64  `json:\"gc_cycles\"`\n\tAllocBytes   uint64  `json:\"alloc_bytes\"`\n\tAllocObjects uint64  `json:\"alloc_objects\"`\n\tGCCPU        float64 `json:\"gc_cpu_seconds\"`\n\tTotalCPU     float64 `json:\"total_cpu_seconds\"`\n\tIdleCPU      float64 `json:\"idle_cpu_seconds\"`\n\tMaxRSS       int64   `json:\"max_rss_bytes\"`\n}\n\nfunc readStats(base string) stats {\n\tvar s stats\n\tresp, err := client.Get(base + \"/debug/runtime\")\n\tif err != nil {\n\t\tfmt.Fprintln(os.Stderr, \"stats:\", err)\n\t\tos.Exit(1)\n\t}\n\tdefer resp.Body.Close()\n\tjson.NewDecoder(resp.Body).Decode(&s)\n\treturn s\n}\n\n// profile keeps c workers busy while it downloads a CPU profile and a mutex\n// profile covering the same seconds.\nfunc profile(base string, c, seconds int, cpuFile, mutexFile string) {\n\tdone := make(chan struct{})\n\tvar wg sync.WaitGroup\n\tfor range c {\n\t\twg.Go(func() {\n\t\t\tfor i := 0; ; i++ {\n\t\t\t\tselect {\n\t\t\t\tcase <-done:\n\t\t\t\t\treturn\n\t\t\t\tdefault:\n\t\t\t\t\tget(base + \"/search?\" + queries[i%len(queries)])\n\t\t\t\t}\n\t\t\t}\n\t\t})\n\t}\n\tvar pw sync.WaitGroup\n\tsave := func(path, file string) {\n\t\tif file == \"\" {\n\t\t\treturn\n\t\t}\n\t\tpw.Go(func() {\n\t\t\tresp, err := client.Get(fmt.Sprintf(\"%s/debug/pprof/%s?seconds=%d\", base, path, seconds))\n\t\t\tif err != nil {\n\t\t\t\tfmt.Fprintln(os.Stderr, \"profile:\", err)\n\t\t\t\tos.Exit(1)\n\t\t\t}\n\t\t\tdefer resp.Body.Close()\n\t\t\tf, _ := os.Create(file)\n\t\t\tio.Copy(f, resp.Body)\n\t\t\tf.Close()\n\t\t})\n\t}\n\tsave(\"profile\", cpuFile)\n\tsave(\"mutex\", mutexFile)\n\tpw.Wait()\n\tclose(done)\n\twg.Wait()\n\tfmt.Printf(\"profiled %s for %ds under load (%d workers)\\n\", base, seconds, c)\n}\n\nfunc ms(d time.Duration) string { return fmt.Sprintf(\"%.1fms\", float64(d.Microseconds())/1000) }\n\nfunc main() {\n\tn := flag.Int(\"n\", 2000, \"requests per round\")\n\tc := flag.Int(\"c\", 50, \"concurrent workers\")\n\trounds := flag.Int(\"rounds\", 1, \"rounds per server\")\n\twarmup := flag.Int(\"warmup\", 200, \"requests sent to each server first, not counted\")\n\tshowStats := flag.Bool(\"stats\", false, \"report the server's runtime counters per 10,000 requests\")\n\tcpuFile := flag.String(\"cpuprofile\", \"\", \"write the server's CPU profile under load to this file\")\n\tmutexFile := flag.String(\"mutexprofile\", \"\", \"write the server's mutex profile under load to this file\")\n\tseconds := flag.Int(\"seconds\", 3, \"how long to profile for\")\n\tflag.Parse()\n\n\tvar targets []target\n\tfor _, a := range flag.Args() {\n\t\tname, url, ok := strings.Cut(a, \"=\")\n\t\tif !ok {\n\t\t\tname, url = a, a\n\t\t}\n\t\ttargets = append(targets, target{name, url})\n\t}\n\tif len(targets) == 0 {\n\t\tfmt.Fprintln(os.Stderr, \"usage: load [flags] name=http://host:port ...\")\n\t\tos.Exit(2)\n\t}\n\n\tfor _, t := range targets {\n\t\trun(t.url, *warmup, *c)\n\t}\n\tif *cpuFile != \"\" || *mutexFile != \"\" {\n\t\tprofile(targets[0].url, *c, *seconds, *cpuFile, *mutexFile)\n\t}\n\tif *rounds == 0 {\n\t\treturn\n\t}\n\tresults := make([][]round, len(targets))\n\ttotals := make([]stats, len(targets))\n\telapsed := make([]time.Duration, len(targets))\n\tfmt.Printf(\"%d requests per round, %d workers\\n\", *n, *c)\n\tfmt.Printf(\"%-8s %5s %8s %8s %8s %8s %6s\\n\", \"server\", \"round\", \"req/s\", \"p50\", \"p90\", \"p99\", \"errors\")\n\tfor r := range *rounds {\n\t\tfor i, t := range targets {\n\t\t\tbefore := readStats(t.url)\n\t\t\tstart := time.Now()\n\t\t\tres := run(t.url, *n, *c)\n\t\t\telapsed[i] += time.Since(start)\n\t\t\tafter := readStats(t.url)\n\t\t\tresults[i] = append(results[i], res)\n\t\t\ttotals[i].GCCycles += after.GCCycles - before.GCCycles\n\t\t\ttotals[i].AllocBytes += after.AllocBytes - before.AllocBytes\n\t\t\ttotals[i].AllocObjects += after.AllocObjects - before.AllocObjects\n\t\t\ttotals[i].GCCPU += after.GCCPU - before.GCCPU\n\t\t\ttotals[i].TotalCPU += after.TotalCPU - before.TotalCPU\n\t\t\ttotals[i].IdleCPU += after.IdleCPU - before.IdleCPU\n\t\t\ttotals[i].MaxRSS = after.MaxRSS\n\t\t\tfmt.Printf(\"%-8s %5d %8.0f %8s %8s %8s %6d\\n\", t.name, r+1, res.rps, ms(res.p50), ms(res.p90), ms(res.p99), res.errors)\n\t\t}\n\t}\n\n\tif *showStats {\n\t\tfmt.Println()\n\t\tfmt.Println(\"server counters (from /debug/runtime), all rounds:\")\n\t\tfmt.Printf(\"%-8s %10s %8s %11s %7s %12s %9s\\n\", \"server\", \"allocs/req\", \"KiB/req\", \"GC/10k req\", \"GC CPU\", \"alloc MiB/s\", \"max RSS\")\n\t\tfor i, t := range targets {\n\t\t\ttotal := float64(*n * *rounds)\n\t\t\ts := totals[i]\n\t\t\tfmt.Printf(\"%-8s %10.0f %8.1f %11.0f %6.1f%% %12.0f %5d MiB\\n\", t.name,\n\t\t\t\tfloat64(s.AllocObjects)/total, float64(s.AllocBytes)/total/1024,\n\t\t\t\tfloat64(s.GCCycles)/total*10000, 100*s.GCCPU/(s.TotalCPU-s.IdleCPU),\n\t\t\t\tfloat64(s.AllocBytes)/elapsed[i].Seconds()/(1<<20), s.MaxRSS>>20)\n\t\t}\n\t}\n\n\t// With more than one server, compare each to the first, round by round.\n\tfor i := 1; i < len(targets); i++ {\n\t\tvar rps, p99 []float64\n\t\tfor r := range *rounds {\n\t\t\trps = append(rps, results[i][r].rps/results[0][r].rps)\n\t\t\tp99 = append(p99, float64(results[i][r].p99)/float64(results[0][r].p99))\n\t\t}\n\t\tfmt.Printf(\"\\n%s vs %s, %d rounds each:\\n\", targets[i].name, targets[0].name, *rounds)\n\t\tfmt.Printf(\"  throughput  x%.2f  (rounds ranged x%.2f to x%.2f)\\n\", median(rps), slices.Min(rps), slices.Max(rps))\n\t\tfmt.Printf(\"  p99 latency x%.2f  (rounds ranged x%.2f to x%.2f)\\n\", median(p99), slices.Min(p99), slices.Max(p99))\n\t}\n}\n\nfunc median(v []float64) float64 {\n\ts := slices.Sorted(slices.Values(v))\n\tif len(s)%2 == 1 {\n\t\treturn s[len(s)/2]\n\t}\n\treturn (s[len(s)/2-1] + s[len(s)/2]) / 2\n}\n",
+   "cmd/server/main.go": "package main\n\nimport (\n\t\"flag\"\n\t\"log/slog\"\n\t\"net\"\n\t\"net/http\"\n\t\"os\"\n\t\"runtime\"\n\n\t\"example.com/shop\"\n)\n\nfunc main() {\n\taddr := flag.String(\"addr\", \"127.0.0.1:8080\", \"address to listen on\")\n\tsize := flag.Int(\"products\", 5000, \"catalogue size\")\n\tflag.Parse()\n\n\t// Off by default: record every mutex contention and blocking event, so\n\t// /debug/pprof/mutex and /debug/pprof/block have something to show.\n\truntime.SetMutexProfileFraction(1)\n\n\tlog := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))\n\tln, err := net.Listen(\"tcp\", *addr)\n\tif err != nil {\n\t\tlog.Error(\"listen\", \"err\", err)\n\t\tos.Exit(1)\n\t}\n\tlog.Info(\"listening\", \"addr\", ln.Addr().String(), \"products\", *size)\n\thttp.Serve(ln, shop.NewServer(shop.NewStore(*size), log))\n}\n",
+   "debug.go": "package shop\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"runtime\"\n\t\"runtime/metrics\"\n\t\"syscall\"\n)\n\n// RuntimeStats is what /debug/runtime returns: counters from runtime/metrics,\n// which only go up, so a client can subtract two readings.\ntype RuntimeStats struct {\n\tGCCycles     uint64  `json:\"gc_cycles\"`\n\tAllocBytes   uint64  `json:\"alloc_bytes\"`\n\tAllocObjects uint64  `json:\"alloc_objects\"`\n\tGCCPU        float64 `json:\"gc_cpu_seconds\"`\n\tTotalCPU     float64 `json:\"total_cpu_seconds\"`\n\tIdleCPU      float64 `json:\"idle_cpu_seconds\"`\n\tMaxRSS       int64   `json:\"max_rss_bytes\"`\n}\n\nvar names = []string{\n\t\"/gc/cycles/total:gc-cycles\",\n\t\"/gc/heap/allocs:bytes\",\n\t\"/gc/heap/allocs:objects\",\n\t\"/cpu/classes/gc/total:cpu-seconds\",\n\t\"/cpu/classes/total:cpu-seconds\",\n\t\"/cpu/classes/idle:cpu-seconds\",\n}\n\nfunc runtimeStats(w http.ResponseWriter, r *http.Request) {\n\tsamples := make([]metrics.Sample, len(names))\n\tfor i, n := range names {\n\t\tsamples[i].Name = n\n\t}\n\tmetrics.Read(samples)\n\tvar ru syscall.Rusage\n\tsyscall.Getrusage(syscall.RUSAGE_SELF, &ru)\n\tmaxRSS := ru.Maxrss * 1024 // Linux reports kilobytes\n\tif runtime.GOOS == \"darwin\" {\n\t\tmaxRSS = ru.Maxrss // macOS reports bytes\n\t}\n\tjson.NewEncoder(w).Encode(RuntimeStats{\n\t\tGCCycles:     samples[0].Value.Uint64(),\n\t\tAllocBytes:   samples[1].Value.Uint64(),\n\t\tAllocObjects: samples[2].Value.Uint64(),\n\t\tGCCPU:        samples[3].Value.Float64(),\n\t\tTotalCPU:     samples[4].Value.Float64(),\n\t\tIdleCPU:      samples[5].Value.Float64(),\n\t\tMaxRSS:       maxRSS,\n\t})\n}\n",
+   "go.mod": "module example.com/shop\n\ngo 1.27\n",
+   "middleware.go": "package shop\n\nimport (\n\t\"fmt\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"sort\"\n\t\"sync\"\n\t\"time\"\n)\n\n// Metrics counts requests and their total time, by method, path and status.\ntype Metrics struct {\n\tmu     sync.Mutex\n\tcounts map[string]int\n\ttotal  map[string]time.Duration\n}\n\nfunc NewMetrics() *Metrics {\n\treturn &Metrics{counts: map[string]int{}, total: map[string]time.Duration{}}\n}\n\nfunc (m *Metrics) Record(method, path string, status int, d time.Duration) {\n\tm.mu.Lock()\n\tdefer m.mu.Unlock()\n\tkey := fmt.Sprintf(\"%s %s %d\", method, path, status)\n\tm.counts[key]++\n\tm.total[key] += d\n}\n\n// ServeHTTP writes the metrics as text, one line per key.\nfunc (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {\n\tm.mu.Lock()\n\tdefer m.mu.Unlock()\n\tkeys := make([]string, 0, len(m.counts))\n\tfor k := range m.counts {\n\t\tkeys = append(keys, k)\n\t}\n\tsort.Strings(keys)\n\tfor _, k := range keys {\n\t\tfmt.Fprintf(w, \"%s count=%d total=%v\\n\", k, m.counts[k], m.total[k])\n\t}\n}\n\ntype statusWriter struct {\n\thttp.ResponseWriter\n\tstatus int\n}\n\nfunc (w *statusWriter) WriteHeader(code int) {\n\tw.status = code\n\tw.ResponseWriter.WriteHeader(code)\n}\n\n// Observe logs every request at debug level and records it in m.\nfunc Observe(log *slog.Logger, m *Metrics, next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tstart := time.Now()\n\t\tsw := &statusWriter{ResponseWriter: w, status: http.StatusOK}\n\t\tnext.ServeHTTP(sw, r)\n\t\td := time.Since(start)\n\t\tlog.Debug(fmt.Sprintf(\"%s %s?%s -> %d in %v\", r.Method, r.URL.Path, r.URL.RawQuery, sw.status, d))\n\t\tm.Record(r.Method, r.URL.Path, sw.status, d)\n\t})\n}\n",
+   "search.go": "package shop\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"regexp\"\n\t\"sort\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// Result is what /search returns.\ntype Result struct {\n\tCount int       `json:\"count\"`\n\tItems []Product `json:\"items\"`\n}\n\n// Search handles GET /search?q=&category=&max_price=&min_rating=&sort=&limit=\nfunc (s *Store) Search(w http.ResponseWriter, r *http.Request) {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\n\tq := r.URL.Query()\n\tterm := strings.ToLower(q.Get(\"q\"))\n\tif !regexp.MustCompile(`^[a-z0-9 -]{0,40}$`).MatchString(term) {\n\t\thttp.Error(w, \"bad query\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tcategory := q.Get(\"category\")\n\tmaxPrice, err := strconv.ParseFloat(q.Get(\"max_price\"), 64)\n\tif err != nil {\n\t\tmaxPrice = 1e9\n\t}\n\tminRating, _ := strconv.ParseFloat(q.Get(\"min_rating\"), 64)\n\tlimit, err := strconv.Atoi(q.Get(\"limit\"))\n\tif err != nil || limit <= 0 || limit > 100 {\n\t\tlimit = 20\n\t}\n\n\t// Sort a copy of the catalogue, then take the first matches.\n\titems := make([]Product, len(s.products))\n\tcopy(items, s.products)\n\tsort.Slice(items, func(i, j int) bool { return less(&items[i], &items[j], q.Get(\"sort\")) })\n\n\tres := Result{Items: []Product{}}\n\tfor _, p := range items {\n\t\tif category != \"\" && p.Category != category {\n\t\t\tcontinue\n\t\t}\n\t\tif p.Price > maxPrice || p.Rating < minRating {\n\t\t\tcontinue\n\t\t}\n\t\tif term != \"\" && !strings.Contains(strings.ToLower(p.Name), term) {\n\t\t\tcontinue\n\t\t}\n\t\tres.Count++\n\t\tif len(res.Items) < limit {\n\t\t\tres.Items = append(res.Items, p)\n\t\t}\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(res)\n}\n\nfunc less(a, b *Product, by string) bool {\n\tswitch by {\n\tcase \"price\":\n\t\tif a.Price != b.Price {\n\t\t\treturn a.Price < b.Price\n\t\t}\n\tcase \"rating\":\n\t\tif a.Rating != b.Rating {\n\t\t\treturn a.Rating > b.Rating\n\t\t}\n\tcase \"name\":\n\t\tif a.Name != b.Name {\n\t\t\treturn a.Name < b.Name\n\t\t}\n\t}\n\treturn a.ID < b.ID\n}\n",
+   "search_test.go": "package shop\n\nimport (\n\t\"crypto/sha256\"\n\t\"flag\"\n\t\"fmt\"\n\t\"io\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n)\n\nvar queries = []string{\n\t\"q=lamp&sort=price\",\n\t\"category=garden&max_price=40&sort=rating\",\n\t\"q=steel&min_rating=4&sort=price\",\n\t\"category=kitchen&sort=name&limit=50\",\n\t\"q=oak\",\n\t\"max_price=15&sort=rating\",\n\t\"category=tools&q=set&sort=price\",\n\t\"min_rating=4.5&sort=rating&limit=10\",\n}\n\nfunc newTestServer() http.Handler {\n\tlog := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo}))\n\treturn NewServer(NewStore(5000), log)\n}\n\nfunc serve(h http.Handler, query string) []byte {\n\tw := httptest.NewRecorder()\n\th.ServeHTTP(w, httptest.NewRequest(\"GET\", \"/search?\"+query, nil))\n\tif w.Code != http.StatusOK {\n\t\tpanic(w.Code)\n\t}\n\treturn w.Body.Bytes()\n}\n\nvar update = flag.Bool(\"update\", false, \"rewrite testdata/answers.txt\")\n\n// TestSameAnswers checks every query's response, byte for byte, against the\n// SHA-256 sums the first version of the server gave. A faster server that\n// answers differently is not a fix.\nfunc TestSameAnswers(t *testing.T) {\n\th := newTestServer()\n\tvar got strings.Builder\n\tfor _, q := range queries {\n\t\tfmt.Fprintf(&got, \"%x %s\\n\", sha256.Sum256(serve(h, q)), q)\n\t}\n\tif *update {\n\t\tos.WriteFile(\"testdata/answers.txt\", []byte(got.String()), 0o644)\n\t}\n\twant, err := os.ReadFile(\"testdata/answers.txt\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif got.String() != string(want) {\n\t\tt.Errorf(\"answers changed:\\n%s\\nwant:\\n%s\", got.String(), want)\n\t}\n}\n\n// BenchmarkSearch sends the load generator's eight queries through the whole\n// server: routing, middleware, search and JSON. One op is all eight.\nfunc BenchmarkSearch(b *testing.B) {\n\th := newTestServer()\n\tfor b.Loop() {\n\t\tfor _, q := range queries {\n\t\t\tserve(h, q)\n\t\t}\n\t}\n}\n\n// TestAllocsPerRequest counts heap allocations per request, query by query.\n// The count is the same on every run.\nfunc TestAllocsPerRequest(t *testing.T) {\n\th := newTestServer()\n\ttotal := 0.0\n\tfor _, q := range queries {\n\t\tn := testing.AllocsPerRun(50, func() { serve(h, q) })\n\t\tt.Logf(\"%-40s %6.0f allocs\", q, n)\n\t\ttotal += n\n\t}\n\tt.Logf(\"%-40s %6.0f allocs\", \"mean per request\", total/float64(len(queries)))\n}\n",
+   "server.go": "package shop\n\nimport (\n\t\"log/slog\"\n\t\"net/http\"\n\t\"net/http/pprof\"\n)\n\n// NewServer wires the API: /search and /metrics, plus /debug/ for profiling.\nfunc NewServer(s *Store, log *slog.Logger) http.Handler {\n\tm := NewMetrics()\n\tmux := http.NewServeMux()\n\tmux.Handle(\"GET /search\", Observe(log, m, http.HandlerFunc(s.Search)))\n\tmux.Handle(\"GET /metrics\", m)\n\tmux.HandleFunc(\"GET /debug/pprof/\", pprof.Index)\n\tmux.HandleFunc(\"GET /debug/pprof/profile\", pprof.Profile)\n\tmux.HandleFunc(\"GET /debug/runtime\", runtimeStats)\n\treturn mux\n}\n",
+   "testdata/answers.txt": "060ca136e8a40f8809e5af9646788392eefef4698267f1d6f325eaf99d8d63f8 q=lamp&sort=price\ne32d8bc4b7f380b37ea34b5e38c6960cee8cf99855e540210fdc30199c49a4b5 category=garden&max_price=40&sort=rating\n3dd58fb30b7414b9e86508a22aac7fe94802e63a812eba8830ced5112447885a q=steel&min_rating=4&sort=price\n810c8be5f1b5a89f43d12bbbe7d4cbdf014749d8c59ac3fc8ea466605772ecc2 category=kitchen&sort=name&limit=50\nbfc7f8d1af77bb916f166d1cf8853ec861e0d71ada441aac8faf27f80f8d2421 q=oak\ne37fdda5a41f3c111c44398250102c073acb1dbfde7c5511bebfec8adaa10aaa max_price=15&sort=rating\n1c3aac2288e2c9253f07f9d74360c2812b5eaac0cec22ec2a62f05b3f06af354 category=tools&q=set&sort=price\nffe0597b3a5fd513a97401134601968e53d4cdb0b6a7f11747b523a681a503a5 min_rating=4.5&sort=rating&limit=10\n"
+  },
+  "fix-allocs": {
+   "catalog.go": "package shop\n\nimport (\n\t\"fmt\"\n\t\"math/rand/v2\"\n\t\"strings\"\n\t\"sync\"\n)\n\n// Product is one item in the catalogue.\ntype Product struct {\n\tID          int     `json:\"id\"`\n\tName        string  `json:\"name\"`\n\tCategory    string  `json:\"category\"`\n\tPrice       float64 `json:\"price\"`\n\tRating      float64 `json:\"rating\"`\n\tStock       int     `json:\"stock\"`\n\tDescription string  `json:\"description\"`\n\n\tlowerName string // Name in lower case, for search; not in the JSON\n}\n\n// Store holds the catalogue in memory. Prices change now and then (SetPrice):\n// readers share the lock, and a writer has it alone.\ntype Store struct {\n\tmu       sync.RWMutex\n\tproducts []Product\n}\n\nvar (\n\tadjectives = []string{\"Compact\", \"Classic\", \"Heavy-Duty\", \"Folding\", \"Vintage\", \"Modern\", \"Rustic\", \"Slim\"}\n\tmaterials  = []string{\"Oak\", \"Steel\", \"Brass\", \"Ceramic\", \"Bamboo\", \"Glass\", \"Walnut\", \"Copper\"}\n\tcategories = map[string][]string{\n\t\t\"kitchen\": {\"Kettle\", \"Pan\", \"Knife Set\", \"Cutting Board\", \"Mug\"},\n\t\t\"garden\":  {\"Planter\", \"Trowel\", \"Hose Reel\", \"Bench\", \"Lantern\"},\n\t\t\"office\":  {\"Desk Lamp\", \"Shelf\", \"Pen Holder\", \"Monitor Stand\", \"Chair\"},\n\t\t\"tools\":   {\"Hammer\", \"Wrench Set\", \"Toolbox\", \"Saw\", \"Drill Case\"},\n\t}\n\tcategoryOrder = []string{\"kitchen\", \"garden\", \"office\", \"tools\"}\n)\n\n// NewStore makes a catalogue of n products. The seed is fixed, so every run\n// gets the same catalogue.\nfunc NewStore(n int) *Store {\n\tr := rand.New(rand.NewPCG(1, 2))\n\ts := &Store{products: make([]Product, n)}\n\tfor i := range s.products {\n\t\tcat := categoryOrder[r.IntN(len(categoryOrder))]\n\t\tnouns := categories[cat]\n\t\tname := fmt.Sprintf(\"%s %s %s\", adjectives[r.IntN(len(adjectives))],\n\t\t\tmaterials[r.IntN(len(materials))], nouns[r.IntN(len(nouns))])\n\t\ts.products[i] = Product{\n\t\t\tID:          i + 1,\n\t\t\tName:        name,\n\t\t\tCategory:    cat,\n\t\t\tPrice:       float64(100+r.IntN(19900)) / 100,\n\t\t\tRating:      float64(10+r.IntN(41)) / 10,\n\t\t\tStock:       r.IntN(500),\n\t\t\tDescription: fmt.Sprintf(\"A %s for everyday use. Item %d of our %s range.\", name, i+1, cat),\n\t\t\tlowerName:   strings.ToLower(name),\n\t\t}\n\t}\n\treturn s\n}\n\n// SetPrice changes one product's price.\nfunc (s *Store) SetPrice(id int, price float64) bool {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tif id < 1 || id > len(s.products) {\n\t\treturn false\n\t}\n\ts.products[id-1].Price = price\n\treturn true\n}\n",
+   "search.go": "package shop\n\nimport (\n\t\"cmp\"\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"regexp\"\n\t\"slices\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// Result is what /search returns.\ntype Result struct {\n\tCount int       `json:\"count\"`\n\tItems []Product `json:\"items\"`\n}\n\n// Compiled once, when the program starts.\nvar validTerm = regexp.MustCompile(`^[a-z0-9 -]{0,40}$`)\n\n// Search handles GET /search?q=&category=&max_price=&min_rating=&sort=&limit=\nfunc (s *Store) Search(w http.ResponseWriter, r *http.Request) {\n\tq := r.URL.Query()\n\tterm := strings.ToLower(q.Get(\"q\"))\n\tif !validTerm.MatchString(term) {\n\t\thttp.Error(w, \"bad query\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tcategory := q.Get(\"category\")\n\tmaxPrice, err := strconv.ParseFloat(q.Get(\"max_price\"), 64)\n\tif err != nil {\n\t\tmaxPrice = 1e9\n\t}\n\tminRating, _ := strconv.ParseFloat(q.Get(\"min_rating\"), 64)\n\tlimit, err := strconv.Atoi(q.Get(\"limit\"))\n\tif err != nil || limit <= 0 || limit > 100 {\n\t\tlimit = 20\n\t}\n\n\t// Filter and sort pointers, under the read lock, then copy out only the\n\t// products the response needs.\n\tvar matches []*Product\n\tby := q.Get(\"sort\")\n\ts.mu.RLock()\n\tfor i := range s.products {\n\t\tp := &s.products[i]\n\t\tif category != \"\" && p.Category != category {\n\t\t\tcontinue\n\t\t}\n\t\tif p.Price > maxPrice || p.Rating < minRating {\n\t\t\tcontinue\n\t\t}\n\t\tif term != \"\" && !strings.Contains(p.lowerName, term) {\n\t\t\tcontinue\n\t\t}\n\t\tmatches = append(matches, p)\n\t}\n\tslices.SortFunc(matches, func(a, b *Product) int { return compare(a, b, by) })\n\tres := Result{Count: len(matches), Items: make([]Product, min(limit, len(matches)))}\n\tfor i := range res.Items {\n\t\tres.Items[i] = *matches[i]\n\t}\n\ts.mu.RUnlock()\n\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(res)\n}\n\nfunc compare(a, b *Product, by string) int {\n\tvar c int\n\tswitch by {\n\tcase \"price\":\n\t\tc = cmp.Compare(a.Price, b.Price)\n\tcase \"rating\":\n\t\tc = cmp.Compare(b.Rating, a.Rating)\n\tcase \"name\":\n\t\tc = strings.Compare(a.Name, b.Name)\n\t}\n\tif c != 0 {\n\t\treturn c\n\t}\n\treturn cmp.Compare(a.ID, b.ID)\n}\n"
+  },
+  "fix-lock": {
+   "catalog.go": "package shop\n\nimport (\n\t\"fmt\"\n\t\"math/rand/v2\"\n\t\"sync\"\n)\n\n// Product is one item in the catalogue.\ntype Product struct {\n\tID          int     `json:\"id\"`\n\tName        string  `json:\"name\"`\n\tCategory    string  `json:\"category\"`\n\tPrice       float64 `json:\"price\"`\n\tRating      float64 `json:\"rating\"`\n\tStock       int     `json:\"stock\"`\n\tDescription string  `json:\"description\"`\n}\n\n// Store holds the catalogue in memory. Prices change now and then (SetPrice):\n// readers share the lock, and a writer has it alone.\ntype Store struct {\n\tmu       sync.RWMutex\n\tproducts []Product\n}\n\nvar (\n\tadjectives = []string{\"Compact\", \"Classic\", \"Heavy-Duty\", \"Folding\", \"Vintage\", \"Modern\", \"Rustic\", \"Slim\"}\n\tmaterials  = []string{\"Oak\", \"Steel\", \"Brass\", \"Ceramic\", \"Bamboo\", \"Glass\", \"Walnut\", \"Copper\"}\n\tcategories = map[string][]string{\n\t\t\"kitchen\": {\"Kettle\", \"Pan\", \"Knife Set\", \"Cutting Board\", \"Mug\"},\n\t\t\"garden\":  {\"Planter\", \"Trowel\", \"Hose Reel\", \"Bench\", \"Lantern\"},\n\t\t\"office\":  {\"Desk Lamp\", \"Shelf\", \"Pen Holder\", \"Monitor Stand\", \"Chair\"},\n\t\t\"tools\":   {\"Hammer\", \"Wrench Set\", \"Toolbox\", \"Saw\", \"Drill Case\"},\n\t}\n\tcategoryOrder = []string{\"kitchen\", \"garden\", \"office\", \"tools\"}\n)\n\n// NewStore makes a catalogue of n products. The seed is fixed, so every run\n// gets the same catalogue.\nfunc NewStore(n int) *Store {\n\tr := rand.New(rand.NewPCG(1, 2))\n\ts := &Store{products: make([]Product, n)}\n\tfor i := range s.products {\n\t\tcat := categoryOrder[r.IntN(len(categoryOrder))]\n\t\tnouns := categories[cat]\n\t\tname := fmt.Sprintf(\"%s %s %s\", adjectives[r.IntN(len(adjectives))],\n\t\t\tmaterials[r.IntN(len(materials))], nouns[r.IntN(len(nouns))])\n\t\ts.products[i] = Product{\n\t\t\tID:          i + 1,\n\t\t\tName:        name,\n\t\t\tCategory:    cat,\n\t\t\tPrice:       float64(100+r.IntN(19900)) / 100,\n\t\t\tRating:      float64(10+r.IntN(41)) / 10,\n\t\t\tStock:       r.IntN(500),\n\t\t\tDescription: fmt.Sprintf(\"A %s for everyday use. Item %d of our %s range.\", name, i+1, cat),\n\t\t}\n\t}\n\treturn s\n}\n\n// SetPrice changes one product's price.\nfunc (s *Store) SetPrice(id int, price float64) bool {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tif id < 1 || id > len(s.products) {\n\t\treturn false\n\t}\n\ts.products[id-1].Price = price\n\treturn true\n}\n",
+   "search.go": "package shop\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"regexp\"\n\t\"sort\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// Result is what /search returns.\ntype Result struct {\n\tCount int       `json:\"count\"`\n\tItems []Product `json:\"items\"`\n}\n\n// Search handles GET /search?q=&category=&max_price=&min_rating=&sort=&limit=\nfunc (s *Store) Search(w http.ResponseWriter, r *http.Request) {\n\tq := r.URL.Query()\n\tterm := strings.ToLower(q.Get(\"q\"))\n\tif !regexp.MustCompile(`^[a-z0-9 -]{0,40}$`).MatchString(term) {\n\t\thttp.Error(w, \"bad query\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tcategory := q.Get(\"category\")\n\tmaxPrice, err := strconv.ParseFloat(q.Get(\"max_price\"), 64)\n\tif err != nil {\n\t\tmaxPrice = 1e9\n\t}\n\tminRating, _ := strconv.ParseFloat(q.Get(\"min_rating\"), 64)\n\tlimit, err := strconv.Atoi(q.Get(\"limit\"))\n\tif err != nil || limit <= 0 || limit > 100 {\n\t\tlimit = 20\n\t}\n\n\t// Sort a copy of the catalogue, then take the first matches.\n\ts.mu.RLock()\n\titems := make([]Product, len(s.products))\n\tcopy(items, s.products)\n\ts.mu.RUnlock()\n\tsort.Slice(items, func(i, j int) bool { return less(&items[i], &items[j], q.Get(\"sort\")) })\n\n\tres := Result{Items: []Product{}}\n\tfor _, p := range items {\n\t\tif category != \"\" && p.Category != category {\n\t\t\tcontinue\n\t\t}\n\t\tif p.Price > maxPrice || p.Rating < minRating {\n\t\t\tcontinue\n\t\t}\n\t\tif term != \"\" && !strings.Contains(strings.ToLower(p.Name), term) {\n\t\t\tcontinue\n\t\t}\n\t\tres.Count++\n\t\tif len(res.Items) < limit {\n\t\t\tres.Items = append(res.Items, p)\n\t\t}\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(res)\n}\n\nfunc less(a, b *Product, by string) bool {\n\tswitch by {\n\tcase \"price\":\n\t\tif a.Price != b.Price {\n\t\t\treturn a.Price < b.Price\n\t\t}\n\tcase \"rating\":\n\t\tif a.Rating != b.Rating {\n\t\t\treturn a.Rating > b.Rating\n\t\t}\n\tcase \"name\":\n\t\tif a.Name != b.Name {\n\t\t\treturn a.Name < b.Name\n\t\t}\n\t}\n\treturn a.ID < b.ID\n}\n"
+  },
+  "fix-log": {
+   "middleware.go": "package shop\n\nimport (\n\t\"fmt\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"slices\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n)\n\n// Metrics counts requests and their total time, by method, path and status.\ntype Metrics struct {\n\tmu     sync.Mutex\n\tcounts map[metricKey]int\n\ttotal  map[metricKey]time.Duration\n}\n\ntype metricKey struct {\n\tmethod, path string\n\tstatus       int\n}\n\nfunc (k metricKey) String() string { return fmt.Sprintf(\"%s %s %d\", k.method, k.path, k.status) }\n\nfunc NewMetrics() *Metrics {\n\treturn &Metrics{counts: map[metricKey]int{}, total: map[metricKey]time.Duration{}}\n}\n\nfunc (m *Metrics) Record(method, path string, status int, d time.Duration) {\n\tkey := metricKey{method, path, status}\n\tm.mu.Lock()\n\tm.counts[key]++\n\tm.total[key] += d\n\tm.mu.Unlock()\n}\n\n// ServeHTTP writes the metrics as text, one line per key.\nfunc (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {\n\tm.mu.Lock()\n\tdefer m.mu.Unlock()\n\tkeys := make([]metricKey, 0, len(m.counts))\n\tfor k := range m.counts {\n\t\tkeys = append(keys, k)\n\t}\n\tslices.SortFunc(keys, func(a, b metricKey) int { return strings.Compare(a.String(), b.String()) })\n\tfor _, k := range keys {\n\t\tfmt.Fprintf(w, \"%s count=%d total=%v\\n\", k, m.counts[k], m.total[k])\n\t}\n}\n\ntype statusWriter struct {\n\thttp.ResponseWriter\n\tstatus int\n}\n\nfunc (w *statusWriter) WriteHeader(code int) {\n\tw.status = code\n\tw.ResponseWriter.WriteHeader(code)\n}\n\n// Observe logs every request at debug level and records it in m.\nfunc Observe(log *slog.Logger, m *Metrics, next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tstart := time.Now()\n\t\tsw := &statusWriter{ResponseWriter: w, status: http.StatusOK}\n\t\tnext.ServeHTTP(sw, r)\n\t\td := time.Since(start)\n\t\tif log.Enabled(r.Context(), slog.LevelDebug) {\n\t\t\tlog.Debug(fmt.Sprintf(\"%s %s?%s -> %d in %v\", r.Method, r.URL.Path, r.URL.RawQuery, sw.status, d))\n\t\t}\n\t\tm.Record(r.Method, r.URL.Path, sw.status, d)\n\t})\n}\n"
+  },
+  "fix-sort": {
+   "search.go": "package shop\n\nimport (\n\t\"cmp\"\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"regexp\"\n\t\"slices\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// Result is what /search returns.\ntype Result struct {\n\tCount int       `json:\"count\"`\n\tItems []Product `json:\"items\"`\n}\n\n// Search handles GET /search?q=&category=&max_price=&min_rating=&sort=&limit=\nfunc (s *Store) Search(w http.ResponseWriter, r *http.Request) {\n\tq := r.URL.Query()\n\tterm := strings.ToLower(q.Get(\"q\"))\n\tif !regexp.MustCompile(`^[a-z0-9 -]{0,40}$`).MatchString(term) {\n\t\thttp.Error(w, \"bad query\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tcategory := q.Get(\"category\")\n\tmaxPrice, err := strconv.ParseFloat(q.Get(\"max_price\"), 64)\n\tif err != nil {\n\t\tmaxPrice = 1e9\n\t}\n\tminRating, _ := strconv.ParseFloat(q.Get(\"min_rating\"), 64)\n\tlimit, err := strconv.Atoi(q.Get(\"limit\"))\n\tif err != nil || limit <= 0 || limit > 100 {\n\t\tlimit = 20\n\t}\n\n\t// Filter first, then sort only what matched.\n\tmatches := []Product{}\n\ts.mu.RLock()\n\tfor _, p := range s.products {\n\t\tif category != \"\" && p.Category != category {\n\t\t\tcontinue\n\t\t}\n\t\tif p.Price > maxPrice || p.Rating < minRating {\n\t\t\tcontinue\n\t\t}\n\t\tif term != \"\" && !strings.Contains(strings.ToLower(p.Name), term) {\n\t\t\tcontinue\n\t\t}\n\t\tmatches = append(matches, p)\n\t}\n\ts.mu.RUnlock()\n\tby := q.Get(\"sort\")\n\tslices.SortFunc(matches, func(a, b Product) int { return compare(&a, &b, by) })\n\n\tres := Result{Count: len(matches), Items: matches[:min(limit, len(matches))]}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(res)\n}\n\nfunc compare(a, b *Product, by string) int {\n\tvar c int\n\tswitch by {\n\tcase \"price\":\n\t\tc = cmp.Compare(a.Price, b.Price)\n\tcase \"rating\":\n\t\tc = cmp.Compare(b.Rating, a.Rating)\n\tcase \"name\":\n\t\tc = strings.Compare(a.Name, b.Name)\n\t}\n\tif c != 0 {\n\t\treturn c\n\t}\n\treturn cmp.Compare(a.ID, b.ID)\n}\n"
+  },
+  "try-parallel": {
+   "search.go": "package shop\n\nimport (\n\t\"cmp\"\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"regexp\"\n\t\"runtime\"\n\t\"slices\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n)\n\n// Result is what /search returns.\ntype Result struct {\n\tCount int       `json:\"count\"`\n\tItems []Product `json:\"items\"`\n}\n\n// Compiled once, when the program starts.\nvar validTerm = regexp.MustCompile(`^[a-z0-9 -]{0,40}$`)\n\n// Search handles GET /search?q=&category=&max_price=&min_rating=&sort=&limit=\nfunc (s *Store) Search(w http.ResponseWriter, r *http.Request) {\n\tq := r.URL.Query()\n\tterm := strings.ToLower(q.Get(\"q\"))\n\tif !validTerm.MatchString(term) {\n\t\thttp.Error(w, \"bad query\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tcategory := q.Get(\"category\")\n\tmaxPrice, err := strconv.ParseFloat(q.Get(\"max_price\"), 64)\n\tif err != nil {\n\t\tmaxPrice = 1e9\n\t}\n\tminRating, _ := strconv.ParseFloat(q.Get(\"min_rating\"), 64)\n\tlimit, err := strconv.Atoi(q.Get(\"limit\"))\n\tif err != nil || limit <= 0 || limit > 100 {\n\t\tlimit = 20\n\t}\n\n\t// Filter in parallel: one goroutine per CPU, each scanning its own part of\n\t// the catalogue, then join their matches.\n\tby := q.Get(\"sort\")\n\ts.mu.RLock()\n\tparts := runtime.GOMAXPROCS(0)\n\tfound := make([][]*Product, parts)\n\tvar wg sync.WaitGroup\n\tfor k := range parts {\n\t\tlo, hi := k*len(s.products)/parts, (k+1)*len(s.products)/parts\n\t\twg.Go(func() {\n\t\t\tfor i := lo; i < hi; i++ {\n\t\t\t\tp := &s.products[i]\n\t\t\t\tif category != \"\" && p.Category != category {\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tif p.Price > maxPrice || p.Rating < minRating {\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tif term != \"\" && !strings.Contains(p.lowerName, term) {\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tfound[k] = append(found[k], p)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tmatches := slices.Concat(found...)\n\tslices.SortFunc(matches, func(a, b *Product) int { return compare(a, b, by) })\n\tres := Result{Count: len(matches), Items: make([]Product, min(limit, len(matches)))}\n\tfor i := range res.Items {\n\t\tres.Items[i] = *matches[i]\n\t}\n\ts.mu.RUnlock()\n\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(res)\n}\n\nfunc compare(a, b *Product, by string) int {\n\tvar c int\n\tswitch by {\n\tcase \"price\":\n\t\tc = cmp.Compare(a.Price, b.Price)\n\tcase \"rating\":\n\t\tc = cmp.Compare(b.Rating, a.Rating)\n\tcase \"name\":\n\t\tc = strings.Compare(a.Name, b.Name)\n\t}\n\tif c != 0 {\n\t\treturn c\n\t}\n\treturn cmp.Compare(a.ID, b.ID)\n}\n"
+  }
+ },
+ "sessions": {
+  "first": [
+   {
+    "show": "$ go build -o server ./cmd/server",
+    "cmd": "go build -o server ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./server",
+    "cmd": "./server",
+    "out": "time=2026-12-19T15:03:54.652Z level=INFO msg=listening addr=127.0.0.1:8080 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ curl -s 'http://127.0.0.1:8080/search?q=lamp&sort=price&limit=2'",
+    "cmd": "curl -s 'http://127.0.0.1:8080/search?q=lamp&sort=price&limit=2'",
+    "out": "{\"count\":260,\"items\":[{\"id\":1712,\"name\":\"Heavy-Duty Ceramic Desk Lamp\",\"category\":\"office\",\"price\":1.29,\"rating\":4.5,\"stock\":317,\"description\":\"A Heavy-Duty Ceramic Desk Lamp for everyday use. Item 1712 of our office range.\"},{\"id\":2491,\"name\":\"Modern Glass Desk Lamp\",\"category\":\"office\",\"price\":1.98,\"rating\":4,\"stock\":326,\"description\":\"A Modern Glass Desk Lamp for everyday use. Item 2491 of our office range.\"}]}\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./cmd/load -c 1 -n 500 shop=http://127.0.0.1:8080",
+    "cmd": "go run ./cmd/load -c 1 -n 500 shop=http://127.0.0.1:8080",
+    "out": "500 requests per round, 1 workers\nserver   round    req/s      p50      p90      p99 errors\nshop         1      582    1.5ms    2.4ms    4.6ms      0\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./cmd/load -c 50 shop=http://127.0.0.1:8080",
+    "cmd": "go run ./cmd/load -c 50 shop=http://127.0.0.1:8080",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\nshop         1      483   92.1ms  155.6ms  197.2ms      0\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "noise": [
+   {
+    "show": "$ go build -o server ./cmd/server",
+    "cmd": "go build -o server ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./server -addr 127.0.0.1:8081",
+    "cmd": "./server -addr 127.0.0.1:8081",
+    "out": "time=2026-12-19T15:03:59.471Z level=INFO msg=listening addr=127.0.0.1:8081 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./server -addr 127.0.0.1:8082",
+    "cmd": "./server -addr 127.0.0.1:8082",
+    "out": "time=2026-12-19T15:03:59.672Z level=INFO msg=listening addr=127.0.0.1:8082 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats a=http://127.0.0.1:8081 b=http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 5 -stats a=http://127.0.0.1:8081 b=http://127.0.0.1:8082",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\na            1      504   95.0ms  120.2ms  159.8ms      0\nb            1      541   90.3ms  103.1ms  115.9ms      0\na            2      540   90.7ms  105.0ms  129.0ms      0\nb            2      530   90.9ms  113.5ms  123.9ms      0\na            3      451  104.1ms  142.3ms  162.9ms      0\nb            3      409   95.1ms  207.8ms  450.3ms      0\na            4      510   95.1ms  115.7ms  144.6ms      0\nb            4      511   96.9ms  103.4ms  112.7ms      0\na            5      518   96.6ms  103.9ms  112.2ms      0\nb            5      538   92.9ms   96.4ms  100.0ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\na              2044    484.3        2294   12.4%          238    17 MiB\nb              2044    484.0        2211   13.5%          236    16 MiB\n\nb vs a, 5 rounds each:\n  throughput  x1.00  (rounds ranged x0.91 to x1.07)\n  p99 latency x0.89  (rounds ranged x0.73 to x2.76)\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "profile": [
+   {
+    "show": "$ go build -o server ./cmd/server",
+    "cmd": "go build -o server ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./server",
+    "cmd": "./server",
+    "out": "time=2026-12-19T15:04:29.942Z level=INFO msg=listening addr=127.0.0.1:8080 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof -mutexprofile mutex.pprof http://127.0.0.1:8080",
+    "cmd": "go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof -mutexprofile mutex.pprof http://127.0.0.1:8080",
+    "out": "profiled http://127.0.0.1:8080 for 3s under load (50 workers)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -top -nodecount 12 cpu.pprof",
+    "cmd": "go tool pprof -top -nodecount 12 cpu.pprof",
+    "out": "File: server\nBuild ID: 86774071e1671a1f31ff2ef78219dddb90dc4103\nType: cpu\nTime: 2026-11-29 07:09:45 UTC\nDuration: 3s, Total samples = 3580ms (119.29%)\nShowing nodes accounting for 2200ms, 61.45% of 3580ms total\nDropped 115 nodes (cum <= 17.90ms)\nShowing top 12 nodes out of 201\n      flat  flat%   sum%        cum   cum%\n     420ms 11.73% 11.73%     1770ms 49.44%  sort.partition_func\n     240ms  6.70% 18.44%     1390ms 38.83%  example.com/shop.(*Store).Search.func1\n     230ms  6.42% 24.86%      230ms  6.42%  internal/runtime/maps.memHashAES\n     220ms  6.15% 31.01%      620ms 17.32%  internal/runtime/maps.(*Map).getWithoutKeySmallFastStr\n     220ms  6.15% 37.15%      220ms  6.15%  runtime.memequal\n     190ms  5.31% 42.46%      280ms  7.82%  example.com/shop.less (inline)\n     140ms  3.91% 46.37%      140ms  3.91%  runtime.memmove\n     130ms  3.63% 50.00%      130ms  3.63%  internal/runtime/syscall/linux.Syscall6\n     120ms  3.35% 53.35%      870ms 24.30%  net/url.Values.Get\n     110ms  3.07% 56.42%      180ms  5.03%  strings.ToLower\n      90ms  2.51% 58.94%       90ms  2.51%  runtime.futex\n      90ms  2.51% 61.45%      400ms 11.17%  sort.insertionSort_func\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -top -cum -show 'shop|encoding/json' cpu.pprof",
+    "cmd": "go tool pprof -top -cum -show 'shop|encoding/json' cpu.pprof",
+    "out": "File: server\nBuild ID: 86774071e1671a1f31ff2ef78219dddb90dc4103\nType: cpu\nTime: 2026-11-29 07:09:45 UTC\nDuration: 3s, Total samples = 3.58s (119.29%)\nActive filters:\n   show=shop|encoding/json\nShowing nodes accounting for 2.90s, 81.01% of 3.58s total\nDropped 2 nodes (cum <= 0.02s)\n      flat  flat%   sum%        cum   cum%\n     0.03s  0.84%  0.84%      2.91s 81.28%  example.com/shop.Observe.func1\n     1.43s 39.94% 40.78%      2.88s 80.45%  example.com/shop.(*Store).Search\n     1.11s 31.01% 71.79%      1.39s 38.83%  example.com/shop.(*Store).Search.func1\n     0.28s  7.82% 79.61%      0.28s  7.82%  example.com/shop.less (inline)\n         0     0% 79.61%      0.06s  1.68%  encoding/json.(*Encoder).Encode\n         0     0% 79.61%      0.05s  1.40%  encoding/json/v2.MarshalEncode\n         0     0% 79.61%      0.05s  1.40%  encoding/json/v2.makeSliceArshaler.func2\n     0.02s  0.56% 80.17%      0.05s  1.40%  encoding/json/v2.makeStructArshaler.func2\n         0     0% 80.17%      0.05s  1.40%  encoding/json/v2.marshalEncode\n     0.03s  0.84% 81.01%      0.03s  0.84%  encoding/json/internal/jsonwire.AppendFloat\n         0     0% 81.01%      0.03s  0.84%  encoding/json/v2.makeFloatArshaler.func1\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -top -nodecount 4 mutex.pprof",
+    "cmd": "go tool pprof -top -nodecount 4 mutex.pprof",
+    "out": "File: server\nBuild ID: 86774071e1671a1f31ff2ef78219dddb90dc4103\nType: delay\nTime: 2026-11-29 07:09:48 UTC\nDuration: 3s, Total samples = 135.91s (4525.94%)\nShowing nodes accounting for 135.89s, 100% of 135.91s total\nDropped 121 nodes (cum <= 0.68s)\nShowing top 4 nodes out of 9\n      flat  flat%   sum%        cum   cum%\n   135.89s   100%   100%    135.89s   100%  sync.(*Mutex).Unlock\n         0     0%   100%    135.89s   100%  example.com/shop.(*Store).Search\n         0     0%   100%    135.89s   100%  example.com/shop.(*Store).Search-fm\n         0     0%   100%    135.89s   100%  example.com/shop.Observe.func1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "lock": [
+   {
+    "show": "$ go build -o before ./cmd/server",
+    "cmd": "go build -o before ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o after ./cmd/server",
+    "cmd": "cp _next/*.go . && go build -o after ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./before -addr 127.0.0.1:8081",
+    "cmd": "./before -addr 127.0.0.1:8081",
+    "out": "time=2026-12-19T15:04:35.668Z level=INFO msg=listening addr=127.0.0.1:8081 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./after -addr 127.0.0.1:8082",
+    "cmd": "./after -addr 127.0.0.1:8082",
+    "out": "time=2026-12-19T15:04:35.868Z level=INFO msg=listening addr=127.0.0.1:8082 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats before=http://127.0.0.1:8081 after=http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 5 -stats before=http://127.0.0.1:8081 after=http://127.0.0.1:8082",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\nbefore       1      404  110.1ms  163.0ms  263.6ms      0\nafter        1      941   17.3ms  144.3ms  412.7ms      0\nbefore       2      477   99.0ms  124.9ms  132.0ms      0\nafter        2     1489   14.0ms   86.1ms  207.4ms      0\nbefore       3      464  106.8ms  116.2ms  123.8ms      0\nafter        3     1646   14.7ms   74.0ms  202.4ms      0\nbefore       4      501   98.3ms  107.5ms  112.7ms      0\nafter        4     1489   16.9ms   91.3ms  179.9ms      0\nbefore       5      451  108.0ms  125.0ms  179.1ms      0\nafter        5      961   18.0ms  151.1ms  356.5ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\nbefore         2045    484.9        2336   13.3%          216    17 MiB\nafter          2037    478.0         535    9.8%          576    45 MiB\n\nafter vs before, 5 rounds each:\n  throughput  x2.97  (rounds ranged x2.13 to x3.55)\n  p99 latency x1.60  (rounds ranged x1.57 to x1.99)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof -mutexprofile mutex.pprof http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof -mutexprofile mutex.pprof http://127.0.0.1:8082",
+    "out": "profiled http://127.0.0.1:8082 for 3s under load (50 workers)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -top -nodecount 4 mutex.pprof",
+    "cmd": "go tool pprof -top -nodecount 4 mutex.pprof",
+    "out": "File: after\nBuild ID: 5e09b0b58ed9511dc8168800a0cef88b3411c245\nType: delay\nTime: 2026-11-29 07:10:29 UTC\nDuration: 3.36s, Total samples = 22ms ( 0.65%)\nShowing nodes accounting for 22ms, 100% of 22ms total\nDropped 70 nodes (cum <= 0.11ms)\nShowing top 4 nodes out of 82\n      flat  flat%   sum%        cum   cum%\n   19.07ms 86.69% 86.69%    19.07ms 86.69%  runtime.unlock\n    2.93ms 13.31%   100%     2.93ms 13.31%  sync.(*Mutex).Unlock\n         0     0%   100%     6.64ms 30.20%  example.com/shop.(*Store).Search\n         0     0%   100%     6.65ms 30.21%  example.com/shop.Observe.func1\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -top -nodecount 12 cpu.pprof",
+    "cmd": "go tool pprof -top -nodecount 12 cpu.pprof",
+    "out": "File: after\nBuild ID: 5e09b0b58ed9511dc8168800a0cef88b3411c245\nType: cpu\nTime: 2026-11-29 07:10:26 UTC\nDuration: 3s, Total samples = 7450ms (248.24%)\nShowing nodes accounting for 4830ms, 64.83% of 7450ms total\nDropped 215 nodes (cum <= 37.25ms)\nShowing top 12 nodes out of 117\n      flat  flat%   sum%        cum   cum%\n    1470ms 19.73% 19.73%     1470ms 19.73%  runtime.memmove\n     560ms  7.52% 27.25%     2880ms 38.66%  sort.partition_func\n     530ms  7.11% 34.36%      730ms  9.80%  runtime.tryDeferToSpanScan\n     370ms  4.97% 39.33%      960ms 12.89%  internal/runtime/maps.(*Map).getWithoutKeySmallFastStr\n     370ms  4.97% 44.30%      370ms  4.97%  runtime.memequal\n     300ms  4.03% 48.32%      330ms  4.43%  runtime.typePointers.next\n     240ms  3.22% 51.54%      240ms  3.22%  internal/runtime/maps.memHashAES\n     220ms  2.95% 54.50%     1260ms 16.91%  sort.insertionSort_func\n     210ms  2.82% 57.32%      300ms  4.03%  example.com/shop.less (inline)\n     210ms  2.82% 60.13%     1220ms 16.38%  runtime.mapaccess2_faststr\n     190ms  2.55% 62.68%      440ms  5.91%  strings.ToLower\n     160ms  2.15% 64.83%     1940ms 26.04%  example.com/shop.(*Store).Search.func1\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -list 'Store..Search' cpu.pprof",
+    "cmd": "go tool pprof -list 'Store..Search' cpu.pprof",
+    "out": "Total: 7.45s\nROUTINE ======================== example.com/shop.(*Store).Search in /home/you/shop/search.go\n      40ms      6.92s (flat, cum) 92.89% of Total\n         .          .     19:func (s *Store) Search(w http.ResponseWriter, r *http.Request) {\n         .          .     20:\tq := r.URL.Query()\n         .          .     21:\tterm := strings.ToLower(q.Get(\"q\"))\n         .      210ms     22:\tif !regexp.MustCompile(`^[a-z0-9 -]{0,40}$`).MatchString(term) {\n         .          .     23:\t\thttp.Error(w, \"bad query\", http.StatusBadRequest)\n         .          .     24:\t\treturn\n         .          .     25:\t}\n         .          .     26:\tcategory := q.Get(\"category\")\n         .          .     27:\tmaxPrice, err := strconv.ParseFloat(q.Get(\"max_price\"), 64)\n         .          .     28:\tif err != nil {\n         .          .     29:\t\tmaxPrice = 1e9\n         .          .     30:\t}\n         .          .     31:\tminRating, _ := strconv.ParseFloat(q.Get(\"min_rating\"), 64)\n         .          .     32:\tlimit, err := strconv.Atoi(q.Get(\"limit\"))\n         .          .     33:\tif err != nil || limit <= 0 || limit > 100 {\n         .          .     34:\t\tlimit = 20\n         .          .     35:\t}\n         .          .     36:\n         .          .     37:\t// Sort a copy of the catalogue, then take the first matches.\n         .          .     38:\ts.mu.RLock()\n         .      210ms     39:\titems := make([]Product, len(s.products))\n         .      1.40s     40:\tcopy(items, s.products)\n         .          .     41:\ts.mu.RUnlock()\n         .      4.41s     42:\tsort.Slice(items, func(i, j int) bool { return less(&items[i], &items[j], q.Get(\"sort\")) })\n         .          .     43:\n         .          .     44:\tres := Result{Items: []Product{}}\n      30ms       30ms     45:\tfor _, p := range items {\n         .          .     46:\t\tif category != \"\" && p.Category != category {\n         .          .     47:\t\t\tcontinue\n         .          .     48:\t\t}\n         .          .     49:\t\tif p.Price > maxPrice || p.Rating < minRating {\n         .          .     50:\t\t\tcontinue\n         .          .     51:\t\t}\n      10ms      560ms     52:\t\tif term != \"\" && !strings.Contains(strings.ToLower(p.Name), term) {\n         .          .     53:\t\t\tcontinue\n         .          .     54:\t\t}\n         .          .     55:\t\tres.Count++\n         .          .     56:\t\tif len(res.Items) < limit {\n         .       40ms     57:\t\t\tres.Items = append(res.Items, p)\n         .          .     58:\t\t}\n         .          .     59:\t}\n         .       20ms     60:\tw.Header().Set(\"Content-Type\", \"application/json\")\n         .       40ms     61:\tjson.NewEncoder(w).Encode(res)\n         .          .     62:}\n         .          .     63:\n         .          .     64:func less(a, b *Product, by string) bool {\n         .          .     65:\tswitch by {\n         .          .     66:\tcase \"price\":\nROUTINE ======================== example.com/shop.(*Store).Search.func1 in /home/you/shop/search.go\n     160ms      1.94s (flat, cum) 26.04% of Total\n     160ms      1.94s     42:\tsort.Slice(items, func(i, j int) bool { return less(&items[i], &items[j], q.Get(\"sort\")) })\n         .          .     43:\n         .          .     44:\tres := Result{Items: []Product{}}\n         .          .     45:\tfor _, p := range items {\n         .          .     46:\t\tif category != \"\" && p.Category != category {\n         .          .     47:\t\t\tcontinue\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "sort": [
+   {
+    "show": "$ go build -o before ./cmd/server",
+    "cmd": "go build -o before ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o after ./cmd/server",
+    "cmd": "cp _next/*.go . && go build -o after ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./before -addr 127.0.0.1:8081",
+    "cmd": "./before -addr 127.0.0.1:8081",
+    "out": "time=2026-12-19T15:05:04.814Z level=INFO msg=listening addr=127.0.0.1:8081 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./after -addr 127.0.0.1:8082",
+    "cmd": "./after -addr 127.0.0.1:8082",
+    "out": "time=2026-12-19T15:05:05.018Z level=INFO msg=listening addr=127.0.0.1:8082 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats before=http://127.0.0.1:8081 after=http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 5 -stats before=http://127.0.0.1:8081 after=http://127.0.0.1:8082",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\nbefore       1     1210   16.7ms  112.7ms  323.9ms      0\nafter        1     3881    5.1ms   33.4ms   72.5ms      0\nbefore       2      863   17.0ms  166.7ms  460.8ms      0\nafter        2     3377    5.9ms   39.3ms   77.0ms      0\nbefore       3     1403   12.0ms  112.1ms  222.1ms      0\nafter        3     4820    4.5ms   25.9ms   58.8ms      0\nbefore       4     1872   15.4ms   68.5ms  147.8ms      0\nafter        4     4588    4.1ms   29.9ms   55.4ms      0\nbefore       5     1039   18.4ms  123.3ms  342.1ms      0\nafter        5     3020    7.2ms   41.1ms   89.6ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\nbefore         2037    477.8         498    8.1%          556    49 MiB\nafter          2037    187.5         557   14.1%          698    22 MiB\n\nafter vs before, 5 rounds each:\n  throughput  x3.21  (rounds ranged x2.45 to x3.91)\n  p99 latency x0.26  (rounds ranged x0.17 to x0.37)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof http://127.0.0.1:8082",
+    "out": "profiled http://127.0.0.1:8082 for 3s under load (50 workers)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -top -nodecount 14 cpu.pprof",
+    "cmd": "go tool pprof -top -nodecount 14 cpu.pprof",
+    "out": "File: after\nBuild ID: 8b1dd48036e494ad5d858892febfbd3a08e5b73f\nType: cpu\nTime: 2026-11-29 07:10:45 UTC\nDuration: 3s, Total samples = 8340ms (277.88%)\nShowing nodes accounting for 4720ms, 56.59% of 8340ms total\nDropped 300 nodes (cum <= 41.70ms)\nShowing top 14 nodes out of 196\n      flat  flat%   sum%        cum   cum%\n    1220ms 14.63% 14.63%     2090ms 25.06%  strings.ToLower\n     440ms  5.28% 19.90%     6640ms 79.62%  example.com/shop.(*Store).Search\n     400ms  4.80% 24.70%      400ms  4.80%  internal/runtime/syscall/linux.Syscall6\n     330ms  3.96% 28.66%      330ms  3.96%  internal/bytealg.IndexByteString\n     310ms  3.72% 32.37%      310ms  3.72%  runtime.memmove\n     310ms  3.72% 36.09%      380ms  4.56%  runtime.tryDeferToSpanScan\n     290ms  3.48% 39.57%      290ms  3.48%  cmpbody\n     260ms  3.12% 42.69%      800ms  9.59%  example.com/shop.compare\n     250ms  3.00% 45.68%      600ms  7.19%  internal/stringslite.Index\n     210ms  2.52% 48.20%      220ms  2.64%  cmp.Compare[go.shape.float64] (inline)\n     190ms  2.28% 50.48%     1050ms 12.59%  slices.partitionCmpFunc[go.shape.struct { ID int \"json:\\\"id\\\"\"; Name string \"json:\\\"name\\\"\"; Category string \"json:\\\"category\\\"\"; Price float64 \"json:\\\"price\\\"\"; Rating float64 \"json:\\\"rating\\\"\"; Stock int \"json:\\\"stock\\\"\"; Description string \"json:\\\"description\\\"\" }]\n     170ms  2.04% 52.52%      170ms  2.04%  runtime.futex\n     170ms  2.04% 54.56%      190ms  2.28%  runtime.typePointers.next\n     170ms  2.04% 56.59%      560ms  6.71%  slices.insertionSortCmpFunc[go.shape.struct { ID int \"json:\\\"id\\\"\"; Name string \"json:\\\"name\\\"\"; Category string \"json:\\\"category\\\"\"; Price float64 \"json:\\\"price\\\"\"; Rating float64 \"json:\\\"rating\\\"\"; Stock int \"json:\\\"stock\\\"\"; Description string \"json:\\\"description\\\"\" }] (inline)\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "tune": [
+   {
+    "show": "$ go build -o server ./cmd/server",
+    "cmd": "go build -o server ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./server -addr 127.0.0.1:8081",
+    "cmd": "./server -addr 127.0.0.1:8081",
+    "out": "time=2026-12-19T15:05:18.313Z level=INFO msg=listening addr=127.0.0.1:8081 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ GOGC=400 ./server -addr 127.0.0.1:8082",
+    "cmd": "GOGC=400 ./server -addr 127.0.0.1:8082",
+    "out": "time=2026-12-19T15:05:18.513Z level=INFO msg=listening addr=127.0.0.1:8082 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ GOGC=off GOMEMLIMIT=64MiB ./server -addr 127.0.0.1:8083",
+    "cmd": "GOGC=off GOMEMLIMIT=64MiB ./server -addr 127.0.0.1:8083",
+    "out": "time=2026-12-19T15:05:18.711Z level=INFO msg=listening addr=127.0.0.1:8083 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats gogc100=http://127.0.0.1:8081 gogc400=http://127.0.0.1:8082 limit64=http://127.0.0.1:8083",
+    "cmd": "go run ./cmd/load -rounds 5 -stats gogc100=http://127.0.0.1:8081 gogc400=http://127.0.0.1:8082 limit64=http://127.0.0.1:8083",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\ngogc100      1     3494    5.6ms   36.7ms   69.0ms      0\ngogc400      1     7506    5.3ms   13.5ms   34.4ms      0\nlimit64      1     8660    5.0ms   11.6ms   18.8ms      0\ngogc100      2     4536    5.7ms   27.9ms   56.4ms      0\ngogc400      2     7516    5.5ms   13.8ms   28.2ms      0\nlimit64      2     9097    4.5ms   11.7ms   18.8ms      0\ngogc100      3     4047    5.6ms   29.4ms   63.6ms      0\ngogc400      3     7335    5.8ms   13.5ms   25.1ms      0\nlimit64      3     8388    4.4ms   12.9ms   21.4ms      0\ngogc100      4     4228    5.2ms   29.7ms   54.3ms      0\ngogc400      4     7512    5.0ms   13.9ms   25.6ms      0\nlimit64      4     8297    5.1ms   11.8ms   20.8ms      0\ngogc100      5     3728    6.9ms   33.2ms   68.8ms      0\ngogc400      5     7198    5.6ms   14.1ms   30.1ms      0\nlimit64      5     8665    4.8ms   11.9ms   18.8ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\ngogc100        2037    187.4         564   12.8%          727    27 MiB\ngogc400        2035    185.9         145    5.9%         1345    38 MiB\nlimit64        2035    185.5          41    2.2%         1560    64 MiB\n\ngogc400 vs gogc100, 5 rounds each:\n  throughput  x1.81  (rounds ranged x1.66 to x2.15)\n  p99 latency x0.47  (rounds ranged x0.39 to x0.50)\n\nlimit64 vs gogc100, 5 rounds each:\n  throughput  x2.07  (rounds ranged x1.96 to x2.48)\n  p99 latency x0.33  (rounds ranged x0.27 to x0.38)\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "allocs-before": [
+   {
+    "show": "$ go test -run AllocsPerRequest -v -memprofile mem.out -memprofilerate 1 .",
+    "cmd": "go test -run AllocsPerRequest -v -memprofile mem.out -memprofilerate 1 .",
+    "out": "=== RUN   TestAllocsPerRequest\n    search_test.go:82: q=lamp&sort=price                          5522 allocs\n    search_test.go:82: category=garden&max_price=40&sort=rating    523 allocs\n    search_test.go:82: q=steel&min_rating=4&sort=price            1862 allocs\n    search_test.go:82: category=kitchen&sort=name&limit=50         527 allocs\n    search_test.go:82: q=oak                                      5522 allocs\n    search_test.go:82: max_price=15&sort=rating                    522 allocs\n    search_test.go:82: category=tools&q=set&sort=price            1759 allocs\n    search_test.go:82: min_rating=4.5&sort=rating&limit=10         524 allocs\n    search_test.go:85: mean per request                           2095 allocs\n--- PASS: TestAllocsPerRequest (2.36s)\nPASS\nok  \texample.com/shop\t2.386s\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -sample_index alloc_objects -top -cum -focus Search -nodecount 16 mem.out",
+    "cmd": "go tool pprof -sample_index alloc_objects -top -cum -focus Search -nodecount 16 mem.out",
+    "out": "File: shop.test\nBuild ID: 59f86e3b4a50c69736015af75ad6e29a7ead2be0\nType: alloc_objects\nTime: 2026-11-29 07:11:00 UTC\nActive filters:\n   focus=Search\nShowing nodes accounting for 646123, 74.45% of 867909 total\nDropped 102 nodes (cum <= 4339)\nShowing top 16 nodes out of 25\n      flat  flat%   sum%        cum   cum%\n      4438  0.51%  0.51%     820892 94.58%  example.com/shop.(*Store).Search\n         0     0%  0.51%     820892 94.58%  example.com/shop.Observe.func1\n         0     0%  0.51%     820892 94.58%  example.com/shop.TestAllocsPerRequest\n         0     0%  0.51%     820892 94.58%  example.com/shop.TestAllocsPerRequest.func1\n         0     0%  0.51%     820892 94.58%  example.com/shop.serve\n         0     0%  0.51%     820892 94.58%  net/http.(*ServeMux).ServeHTTP\n         0     0%  0.51%     820892 94.58%  net/http.HandlerFunc.ServeHTTP\n         0     0%  0.51%     820892 94.58%  testing.AllocsPerRun\n         0     0%  0.51%     820892 94.58%  testing.tRunner\n    641277 73.89% 74.40%     641277 73.89%  internal/bytealg.MakeNoZero\n         0     0% 74.40%     641277 73.89%  strings.(*Builder).Grow\n         0     0% 74.40%     641277 73.89%  strings.(*Builder).grow\n         0     0% 74.40%     641277 73.89%  strings.ToLower\n         0     0% 74.40%     169336 19.51%  regexp.Compile (inline)\n         0     0% 74.40%     169336 19.51%  regexp.MustCompile\n       408 0.047% 74.45%     169336 19.51%  regexp.compile\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "allocs": [
+   {
+    "show": "$ go build -o before ./cmd/server",
+    "cmd": "go build -o before ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o after ./cmd/server",
+    "cmd": "cp _next/*.go . && go build -o after ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go test -run AllocsPerRequest -v -memprofile mem.out -memprofilerate 1 .",
+    "cmd": "go test -run AllocsPerRequest -v -memprofile mem.out -memprofilerate 1 .",
+    "out": "=== RUN   TestAllocsPerRequest\n    search_test.go:82: q=lamp&sort=price                            44 allocs\n    search_test.go:82: category=garden&max_price=40&sort=rating     45 allocs\n    search_test.go:82: q=steel&min_rating=4&sort=price              45 allocs\n    search_test.go:82: category=kitchen&sort=name&limit=50          48 allocs\n    search_test.go:82: q=oak                                        44 allocs\n    search_test.go:82: max_price=15&sort=rating                     44 allocs\n    search_test.go:82: category=tools&q=set&sort=price              46 allocs\n    search_test.go:82: min_rating=4.5&sort=rating&limit=10          46 allocs\n    search_test.go:85: mean per request                             45 allocs\n--- PASS: TestAllocsPerRequest (0.18s)\nPASS\nok  \texample.com/shop\t0.204s\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go tool pprof -sample_index alloc_objects -top -focus Observe -nodecount 12 mem.out",
+    "cmd": "go tool pprof -sample_index alloc_objects -top -focus Observe -nodecount 12 mem.out",
+    "out": "File: shop.test\nBuild ID: 1aa615cf1b0307263d813c3fe2ee840591d875d0\nType: alloc_objects\nTime: 2026-11-29 07:11:02 UTC\nActive filters:\n   focus=Observe\nShowing nodes accounting for 13108, 21.46% of 61072 total\nDropped 65 nodes (cum <= 305)\nShowing top 12 nodes out of 41\n      flat  flat%   sum%        cum   cum%\n      3624  5.93%  5.93%       9368 15.34%  example.com/shop.(*Store).Search\n      1834  3.00%  8.94%      13253 21.70%  example.com/shop.Observe.func1\n      1428  2.34% 11.28%       1431  2.34%  net/url.parseQuery\n      1224  2.00% 13.28%       1224  2.00%  net/http.Header.Clone (inline)\n       918  1.50% 14.78%        918  1.50%  strconv.syntaxError (inline)\n       818  1.34% 16.12%       1226  2.01%  example.com/shop.(*Metrics).Record\n       816  1.34% 17.46%       1233  2.02%  fmt.Sprintf\n       816  1.34% 18.79%        816  1.34%  net/textproto.MIMEHeader.Set (inline)\n       408  0.67% 19.46%        408  0.67%  bytes.growSlice\n       408  0.67% 20.13%       1839  3.01%  net/url.ParseQuery (inline)\n       408  0.67% 20.80%        408  0.67%  reflect.unsafe_New\n       406  0.66% 21.46%        406  0.66%  time.Duration.String\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ ./before -addr 127.0.0.1:8081",
+    "cmd": "./before -addr 127.0.0.1:8081",
+    "out": "time=2026-12-19T15:05:27.666Z level=INFO msg=listening addr=127.0.0.1:8081 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ GOGC=400 ./before -addr 127.0.0.1:8082",
+    "cmd": "GOGC=400 ./before -addr 127.0.0.1:8082",
+    "out": "time=2026-12-19T15:05:27.868Z level=INFO msg=listening addr=127.0.0.1:8082 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ GOGC=off GOMEMLIMIT=64MiB ./before -addr 127.0.0.1:8083",
+    "cmd": "GOGC=off GOMEMLIMIT=64MiB ./before -addr 127.0.0.1:8083",
+    "out": "time=2026-12-19T15:05:28.066Z level=INFO msg=listening addr=127.0.0.1:8083 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./after -addr 127.0.0.1:8084",
+    "cmd": "./after -addr 127.0.0.1:8084",
+    "out": "time=2026-12-19T15:05:28.275Z level=INFO msg=listening addr=127.0.0.1:8084 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats gogc100=http://127.0.0.1:8081 gogc400=http://127.0.0.1:8082 limit64=http://127.0.0.1:8083 allocs=http://127.0.0.1:8084",
+    "cmd": "go run ./cmd/load -rounds 5 -stats gogc100=http://127.0.0.1:8081 gogc400=http://127.0.0.1:8082 limit64=http://127.0.0.1:8083 allocs=http://127.0.0.1:8084",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\ngogc100      1     4277    4.6ms   29.0ms   58.4ms      0\ngogc400      1     6750    5.7ms   15.0ms   32.4ms      0\nlimit64      1     7378    4.9ms   14.4ms   27.4ms      0\nallocs       1    12729    3.2ms    8.1ms   13.6ms      0\ngogc100      2     4057    5.1ms   32.4ms   60.3ms      0\ngogc400      2     6840    5.9ms   15.4ms   27.9ms      0\nlimit64      2     7355    4.9ms   14.6ms   31.7ms      0\nallocs       2    12135    2.9ms    8.4ms   21.7ms      0\ngogc100      3     3231    7.1ms   36.8ms   93.2ms      0\ngogc400      3     6360    5.5ms   17.3ms   38.3ms      0\nlimit64      3     7950    4.5ms   12.6ms   29.4ms      0\nallocs       3    11614    3.2ms    9.7ms   16.2ms      0\ngogc100      4     3841    7.0ms   31.2ms   63.2ms      0\ngogc400      4     6544    5.9ms   16.2ms   27.3ms      0\nlimit64      4     7582    5.8ms   13.2ms   22.3ms      0\nallocs       4    10548    3.0ms   10.5ms   33.4ms      0\ngogc100      5     3386    6.2ms   36.9ms   77.6ms      0\ngogc400      5     6547    5.3ms   16.7ms   32.2ms      0\nlimit64      5     7564    4.9ms   13.7ms   33.7ms      0\nallocs       5    11276    3.0ms   10.3ms   17.9ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\ngogc100        2037    187.7         583   13.6%          681    23 MiB\ngogc400        2036    185.9         140    5.8%         1198    45 MiB\nlimit64        2035    185.5          40    1.9%         1369    65 MiB\nallocs           46     15.9          88    7.3%          181    16 MiB\n\ngogc400 vs gogc100, 5 rounds each:\n  throughput  x1.70  (rounds ranged x1.58 to x1.97)\n  p99 latency x0.43  (rounds ranged x0.41 to x0.55)\n\nlimit64 vs gogc100, 5 rounds each:\n  throughput  x1.97  (rounds ranged x1.72 to x2.46)\n  p99 latency x0.43  (rounds ranged x0.32 to x0.53)\n\nallocs vs gogc100, 5 rounds each:\n  throughput  x2.99  (rounds ranged x2.75 to x3.59)\n  p99 latency x0.23  (rounds ranged x0.17 to x0.53)\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "parallel": [
+   {
+    "show": "$ go build -o allocs ./cmd/server",
+    "cmd": "go build -o allocs ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o logfix ./cmd/server",
+    "cmd": "cp _log/*.go . && go build -o logfix ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go test -run AllocsPerRequest -v .",
+    "cmd": "go test -run AllocsPerRequest -v .",
+    "out": "=== RUN   TestAllocsPerRequest\n    search_test.go:82: q=lamp&sort=price                            35 allocs\n    search_test.go:82: category=garden&max_price=40&sort=rating     36 allocs\n    search_test.go:82: q=steel&min_rating=4&sort=price              36 allocs\n    search_test.go:82: category=kitchen&sort=name&limit=50          39 allocs\n    search_test.go:82: q=oak                                        35 allocs\n    search_test.go:82: max_price=15&sort=rating                     35 allocs\n    search_test.go:82: category=tools&q=set&sort=price              37 allocs\n    search_test.go:82: min_rating=4.5&sort=rating&limit=10          37 allocs\n    search_test.go:85: mean per request                             36 allocs\n--- PASS: TestAllocsPerRequest (0.06s)\nPASS\nok  \texample.com/shop\t0.062s\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go test -run '^$' -bench . -benchmem -count 3 .",
+    "cmd": "go test -run '^$' -bench . -benchmem -count 3 .",
+    "out": "goos: linux\ngoarch: arm64\npkg: example.com/shop\nBenchmarkSearch-4   \t     916\t   1165740 ns/op\t  196159 B/op\t     292 allocs/op\nBenchmarkSearch-4   \t     988\t   1358246 ns/op\t  196207 B/op\t     292 allocs/op\nBenchmarkSearch-4   \t    1130\t   1076636 ns/op\t  195733 B/op\t     292 allocs/op\nPASS\nok  \texample.com/shop\t3.644s\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go build -o parallel ./cmd/server",
+    "cmd": "cp _par/*.go . && go build -o parallel ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go test -run AllocsPerRequest -v .",
+    "cmd": "go test -run AllocsPerRequest -v .",
+    "out": "=== RUN   TestAllocsPerRequest\n    search_test.go:82: q=lamp&sort=price                            44 allocs\n    search_test.go:82: category=garden&max_price=40&sort=rating     45 allocs\n    search_test.go:82: q=steel&min_rating=4&sort=price              45 allocs\n    search_test.go:82: category=kitchen&sort=name&limit=50          48 allocs\n    search_test.go:82: q=oak                                        44 allocs\n    search_test.go:82: max_price=15&sort=rating                     44 allocs\n    search_test.go:82: category=tools&q=set&sort=price              46 allocs\n    search_test.go:82: min_rating=4.5&sort=rating&limit=10          46 allocs\n    search_test.go:85: mean per request                             45 allocs\n--- PASS: TestAllocsPerRequest (0.05s)\nPASS\nok  \texample.com/shop\t0.058s\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go test -run '^$' -bench . -benchmem -count 3 .",
+    "cmd": "go test -run '^$' -bench . -benchmem -count 3 .",
+    "out": "goos: linux\ngoarch: arm64\npkg: example.com/shop\nBenchmarkSearch-4   \t    1326\t    941343 ns/op\t  248698 B/op\t     592 allocs/op\nBenchmarkSearch-4   \t    1046\t   1128909 ns/op\t  248168 B/op\t     592 allocs/op\nBenchmarkSearch-4   \t     894\t   1199148 ns/op\t  249155 B/op\t     592 allocs/op\nPASS\nok  \texample.com/shop\t3.519s\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ ./allocs -addr 127.0.0.1:8081",
+    "cmd": "./allocs -addr 127.0.0.1:8081",
+    "out": "time=2026-12-19T15:05:42.267Z level=INFO msg=listening addr=127.0.0.1:8081 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./logfix -addr 127.0.0.1:8082",
+    "cmd": "./logfix -addr 127.0.0.1:8082",
+    "out": "time=2026-12-19T15:05:42.467Z level=INFO msg=listening addr=127.0.0.1:8082 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./parallel -addr 127.0.0.1:8083",
+    "cmd": "./parallel -addr 127.0.0.1:8083",
+    "out": "time=2026-12-19T15:05:42.670Z level=INFO msg=listening addr=127.0.0.1:8083 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats allocs=http://127.0.0.1:8081 logfix=http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 5 -stats allocs=http://127.0.0.1:8081 logfix=http://127.0.0.1:8082",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\nallocs       1     1483    5.9ms   83.9ms  434.8ms      0\nlogfix       1     5211    5.9ms   20.6ms   66.1ms      0\nallocs       2     9898    3.6ms   10.3ms   19.6ms      0\nlogfix       2     7940    3.9ms   15.6ms   27.7ms      0\nallocs       3    10644    3.4ms    9.9ms   20.2ms      0\nlogfix       3    10241    3.3ms   10.9ms   18.8ms      0\nallocs       4     8566    3.6ms   13.5ms   27.2ms      0\nlogfix       4     9039    3.7ms   12.7ms   19.6ms      0\nallocs       5     3570    5.8ms   35.1ms  123.1ms      0\nlogfix       5     4552    6.2ms   29.3ms   55.4ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\nallocs           46     16.0          89   18.2%           62    16 MiB\nlogfix           38     15.7          83   10.9%          102    16 MiB\n\nlogfix vs allocs, 5 rounds each:\n  throughput  x1.06  (rounds ranged x0.80 to x3.51)\n  p99 latency x0.72  (rounds ranged x0.15 to x1.41)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats logfix=http://127.0.0.1:8082 parallel=http://127.0.0.1:8083",
+    "cmd": "go run ./cmd/load -rounds 5 -stats logfix=http://127.0.0.1:8082 parallel=http://127.0.0.1:8083",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\nlogfix       1     8013    3.6ms   13.5ms   37.5ms      0\nparallel     1     5753    6.4ms   17.3ms   42.2ms      0\nlogfix       2     7168    4.6ms   15.9ms   27.9ms      0\nparallel     2     3581    7.4ms   24.5ms  184.9ms      0\nlogfix       3     6110    4.0ms   18.2ms   39.9ms      0\nparallel     3     5339    6.6ms   20.3ms   48.6ms      0\nlogfix       4     9054    3.7ms   11.5ms   21.9ms      0\nparallel     4     5357    6.3ms   20.6ms   39.8ms      0\nlogfix       5     4921    4.8ms   20.5ms   79.0ms      0\nparallel     5     6646    6.6ms   14.7ms   23.1ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\nlogfix           38     15.6          83   10.0%          103    17 MiB\nparallel         75     22.6         129   12.1%          113    16 MiB\n\nparallel vs logfix, 5 rounds each:\n  throughput  x0.72  (rounds ranged x0.50 to x1.35)\n  p99 latency x1.22  (rounds ranged x0.29 to x6.63)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -c 1 -n 500 logfix=http://127.0.0.1:8082 parallel=http://127.0.0.1:8083",
+    "cmd": "go run ./cmd/load -rounds 5 -c 1 -n 500 logfix=http://127.0.0.1:8082 parallel=http://127.0.0.1:8083",
+    "out": "500 requests per round, 1 workers\nserver   round    req/s      p50      p90      p99 errors\nlogfix       1     1885    0.5ms    0.8ms    1.5ms      0\nparallel     1     2125    0.4ms    0.7ms    1.1ms      0\nlogfix       2     2042    0.5ms    0.7ms    1.1ms      0\nparallel     2     1795    0.5ms    0.8ms    1.9ms      0\nlogfix       3     1510    0.4ms    1.4ms    4.1ms      0\nparallel     3     1965    0.4ms    0.8ms    2.2ms      0\nlogfix       4     2214    0.4ms    0.6ms    0.9ms      0\nparallel     4     2206    0.4ms    0.7ms    1.1ms      0\nlogfix       5     2146    0.4ms    0.7ms    1.1ms      0\nparallel     5     1908    0.5ms    0.8ms    1.1ms      0\n\nparallel vs logfix, 5 rounds each:\n  throughput  x1.00  (rounds ranged x0.88 to x1.30)\n  p99 latency x0.97  (rounds ranged x0.54 to x1.72)\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "final": [
+   {
+    "show": "$ go build -o original ./cmd/server",
+    "cmd": "go build -o original ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o final ./cmd/server",
+    "cmd": "cp _next/*.go . && go build -o final ./cmd/server",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./... && go test .",
+    "cmd": "go vet ./... && go test .",
+    "out": "ok  \texample.com/shop\t0.040s\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./original -addr 127.0.0.1:8081",
+    "cmd": "./original -addr 127.0.0.1:8081",
+    "out": "time=2026-12-19T15:05:48.471Z level=INFO msg=listening addr=127.0.0.1:8081 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./final -addr 127.0.0.1:8082",
+    "cmd": "./final -addr 127.0.0.1:8082",
+    "out": "time=2026-12-19T15:05:48.674Z level=INFO msg=listening addr=127.0.0.1:8082 products=5000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 5 -stats original=http://127.0.0.1:8081 final=http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 5 -stats original=http://127.0.0.1:8081 final=http://127.0.0.1:8082",
+    "out": "2000 requests per round, 50 workers\nserver   round    req/s      p50      p90      p99 errors\noriginal     1      853   58.6ms   62.1ms   64.9ms      0\nfinal        1    26873    1.5ms    3.7ms    8.2ms      0\noriginal     2      747   64.8ms   76.4ms   91.3ms      0\nfinal        2    21983    1.6ms    5.3ms    8.8ms      0\noriginal     3      496   92.5ms  134.9ms  149.0ms      0\nfinal        3    15588    2.2ms    7.5ms   13.8ms      0\noriginal     4      544   91.5ms   98.3ms  106.3ms      0\nfinal        4    16795    2.3ms    6.0ms   11.5ms      0\noriginal     5      566   89.0ms   97.9ms  101.5ms      0\nfinal        5    21921    1.7ms    5.0ms   10.2ms      0\n\nserver counters (from /debug/runtime), all rounds:\nserver   allocs/req  KiB/req  GC/10k req  GC CPU  alloc MiB/s   max RSS\noriginal       2045    485.0        2345   11.3%          291    17 MiB\nfinal            38     15.7          91    7.3%          304    16 MiB\n\nfinal vs original, 5 rounds each:\n  throughput  x31.42  (rounds ranged x29.44 to x38.70)\n  p99 latency x0.10  (rounds ranged x0.09 to x0.13)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./cmd/load -c 1 -n 500 final=http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -c 1 -n 500 final=http://127.0.0.1:8082",
+    "out": "500 requests per round, 1 workers\nserver   round    req/s      p50      p90      p99 errors\nfinal        1     3530    0.3ms    0.4ms    0.6ms      0\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof http://127.0.0.1:8082",
+    "cmd": "go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof http://127.0.0.1:8082",
+    "out": "profiled http://127.0.0.1:8082 for 3s under load (50 workers)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go tool pprof -top -nodecount 12 cpu.pprof",
+    "cmd": "go tool pprof -top -nodecount 12 cpu.pprof",
+    "out": "File: final\nBuild ID: 4108a4815c884a87d91ec4350530c4db5611fed8\nType: cpu\nTime: 2026-11-29 07:11:45 UTC\nDuration: 3s, Total samples = 8270ms (275.63%)\nShowing nodes accounting for 5570ms, 67.35% of 8270ms total\nDropped 294 nodes (cum <= 41.35ms)\nShowing top 12 nodes out of 155\n      flat  flat%   sum%        cum   cum%\n    1010ms 12.21% 12.21%     1010ms 12.21%  internal/bytealg.IndexByteString\n     850ms 10.28% 22.49%     6530ms 78.96%  example.com/shop.(*Store).Search\n     830ms 10.04% 32.53%     1940ms 23.46%  internal/stringslite.Index\n     680ms  8.22% 40.75%      680ms  8.22%  internal/runtime/syscall/linux.Syscall6\n     500ms  6.05% 46.80%     1370ms 16.57%  example.com/shop.compare\n     430ms  5.20% 52.00%     1520ms 18.38%  slices.partitionCmpFunc[go.shape.*uint8]\n     390ms  4.72% 56.71%      390ms  4.72%  cmpbody\n     330ms  3.99% 60.70%      330ms  3.99%  cmp.Compare[go.shape.float64] (inline)\n     150ms  1.81% 62.52%      150ms  1.81%  cmp.Compare[go.shape.int] (inline)\n     150ms  1.81% 64.33%      150ms  1.81%  runtime.memequal\n     130ms  1.57% 65.90%     1500ms 18.14%  example.com/shop.(*Store).Search.func1\n     120ms  1.45% 67.35%      130ms  1.57%  encoding/json/internal/jsonwire.AppendQuote\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

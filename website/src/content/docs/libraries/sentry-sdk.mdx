@@ -1,0 +1,151 @@
+---
+title: "Report errors and panics in Go with the Sentry SDK"
+description: "What the Sentry SDK for Go does for a net/http service, a quick example with a panic and a tagged error, three real gotchas, and what else is out there."
+sidebar:
+  label: "Sentry SDK"
+lib:
+  name: "Sentry SDK"
+  job: "keep-a-service-up"
+  facts:
+    what: '"The official Go SDK for Sentry (sentry.io)", from the repository description. It sends errors and panics to a Sentry server.'
+    source: "From the repository description, its README and its source at v0.50.1."
+    repo: "https://github.com/getsentry/sentry-go"
+    version: "v0.50.1"
+    released: "10 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your service panics at three in the morning, in a handler nobody has touched in a year. Go catches the panic, writes one line to the log and carries on with the next request. The line is somewhere in forty thousand others, and the first person to see it is whoever scrolls past it on Monday. The Sentry SDK is the bit of your program that makes sure a person finds out sooner than that.
+
+</div>
+
+[Sentry](https://sentry.io/) is a service that collects errors, groups the repeats and tells someone. The SDK is the Go library that lives in your program and posts to it. When something panics, or when you hand it an error, it sends along the stack trace, the request and any tags you added. The SDK is open source; the server it talks to is Sentry's, hosted or self-hosted.
+
+## Why it makes sense
+
+You might not need it. A `recover` middleware plus [`log/slog`](https://pkg.go.dev/log/slog) gets every panic into your logs, and if you already search and alert on those, you're most of the way there. What the SDK adds is the other half: the same error from a thousand requests becomes one entry, with the request that triggered it attached, and somebody gets told.
+
+It's small to add: `Init`, one middleware and a `Flush` is about ten lines. If you'd rather keep errors with your traces, [OpenTelemetry](/libraries/opentelemetry/) can carry them.
+
+We have no Sentry account, so nothing here went to a real Sentry server. A small stand-in, labelled below, takes its place.
+
+## Is anyone still looking after it?
+
+Very much so. We used v0.50.1, released on 10 December 2026, and someone pushed to the repository on 17 December. It's MIT licensed, not archived, and deps.dev lists no advisories. Its [`go.mod`](https://github.com/getsentry/sentry-go/blob/v0.50.1/go.mod) asks for Go 1.26, and the README says it supports the two newest Go releases. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+A small shop service. Order 7 has a declined card, and `/boom` has a bug. The SDK wants a DSN, which is the address of your Sentry project, so it reads one from the environment.
+
+<Files guide="libraries-sentry-sdk" dir="ws" files={['app/main.go']} />
+
+`sentryhttp.New(...).Handle(mux)` wraps the whole mux. It puts a hub on every request (more on that in a moment) and reports any panic. Inside the `/orders/{id}` handler we ask the request for its hub, add a tag in a temporary scope and capture the error.
+
+To run it we need something listening. That's `collector`, about eighty lines that accept what the SDK posts and list what arrived. It is a stand-in, not Sentry; its code is below the run.
+
+<Session guide="libraries-sentry-sdk" run="run" />
+
+`/orders/3` is fine, `/orders/7` answers 402, and `/boom` drops the connection (that's `Repanic: true`, covered under the bites). Then the collector lists two events. The first carries the path and the `order=7` tag, so whoever opens it knows which order. The second is the nil map panic, with its request.
+
+<Files guide="libraries-sentry-sdk" dir="ws" files={['collector/main.go', 'go.mod']} />
+
+## What's unusual about it
+
+**Every request gets its own hub.** A hub is the SDK's bundle of a client and a scope: the tags, the user, the breadcrumbs. The package-level functions like `sentry.CaptureException` use one global hub. `sentryhttp` [clones it](https://github.com/getsentry/sentry-go/blob/v0.50.1/hub.go#L114) for each request and puts the copy in the request's context, where `sentry.GetHubFromContext(r.Context())` finds it. That keeps requests' tags apart, as long as you use the copy.
+
+**A wrapped error becomes a chain.** The event in the run above lists `card declined` first and the `fmt.Errorf("...: %w", ...)` wrapper after it. The SDK walks `Unwrap` for you, so use `%w` and the whole story arrives.
+
+**No DSN is allowed.** If `Dsn` is empty and `SENTRY_DSN` isn't set, the SDK [swaps in a transport that sends nothing](https://github.com/getsentry/sentry-go/blob/v0.50.1/client.go#L498) and `Init` returns no error. Your laptop needs no config. But a typo in the variable's name in production is silent too, so cause an error on purpose after your first deploy.
+
+## Where it bites
+
+Three things that will get you. All of them compile, and `go vet` is happy with all of them.
+
+<details>
+<summary>Exit without Flush and the events never leave</summary>
+
+`CaptureException` doesn't send anything. It puts the event on a queue, and a background goroutine posts it. That keeps your requests fast, and loses events in a program that ends right after. Here's a batch job that reports twenty bad rows and then quits, once without waiting and once with `sentry.Flush`:
+
+<Session guide="libraries-sentry-sdk" run="flush" />
+
+Without the flush the collector, a full second later, had received none of the twenty. With it, all twenty. In an earlier try we captured one event, logged a line and exited, and that one did arrive, so the loss depends on how fast the process gets out. `os.Exit` and `log.Fatal` skip deferred calls, so a `defer sentry.Flush(...)` in `main` won't save you. The SDK's own [`Flush` docs](https://github.com/getsentry/sentry-go/blob/v0.50.1/hub.go#L371) say to call it before terminating, and mention `HTTPSyncTransport` for places like serverless where the process is frozen after each request.
+
+<Files guide="libraries-sentry-sdk" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>With Repanic off, a panicking handler answers 200</summary>
+
+`sentryhttp` recovers the panic so it can report it. Then what? The option [`Repanic`](https://github.com/getsentry/sentry-go/blob/v0.50.1/http/sentryhttp.go#L28) decides whether it panics again so that `net/http` can do its usual thing. Same handler, both settings, with a real client:
+
+<Session guide="libraries-sentry-sdk" run="repanic" />
+
+With `Repanic: false` the panic was swallowed, nobody wrote a response, and `net/http` answered `200` with an empty body. Your health check and your status-code graph both call that a success, while Sentry shows an error. With `true`, the client sees the connection closed, which is what Go does with a panicking handler anyway. (The port changes on every run.) This run has no DSN, so nothing is sent; the SDK recovers either way.
+
+<Files guide="libraries-sentry-sdk" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>The package-level ConfigureScope leaks into other requests</summary>
+
+You want to know who hit the error, so in a handler you call `sentry.ConfigureScope` and set the user. Looks right. But the package-level function changes the global hub, and every request cloned after that starts with that user. The program sets a user on the request's own hub for `bob`, then fails a request that has no user. Then it does the same with the global function for `alice`:
+
+<Session guide="libraries-sentry-sdk" run="scope" />
+
+The first error has no user, correct. The second says `alice`, and she wasn't there. We sent requests one at a time, so this shows the leak, not what a busy server would mix up. The fix is the first handler: configure the hub from the request's context.
+
+<Files guide="libraries-sentry-sdk" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+These solve different problems. They share a group with Sentry on the [libraries index](/libraries/).
+
+**[OpenFeature](/libraries/openfeature/)** is for feature flags without tying your code to one vendor. Version 1.20.1 came out on 5 December 2026 and it's Apache-2.0.
+
+**[httprate](/libraries/httprate/)** is rate limiting as `net/http` middleware. Version 0.16.1 is from 8 October 2026, MIT, and the repository was last pushed to the same day.
+
+**[automaxprocs](/libraries/automaxprocs/)** sets `GOMAXPROCS` to match a container's CPU limit. Go 1.25 and later do much of this themselves, so check before adding it. Its last release is v1.6.0 from September 2024, and the last push was in November 2025. Quiet, not archived.
+
+**[gofakeit](/libraries/gofakeit/)** makes realistic fake data for tests, seeds and load tests. Version 7.19.0 is from 16 December 2026, and the module path ends in `/v7`.
+
+## If an AI writes your Sentry code
+
+An assistant will wire up Sentry happily, and it can make all three of those mistakes in code that reads fine. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Call sentry.Flush(2 * time.Second) explicitly before os.Exit or log.Fatal. A deferred Flush does not run on those paths, and queued events are lost.
+- Wrap handlers with sentryhttp.New(sentryhttp.Options{Repanic: true}). With Repanic false a panicking handler answers 200 with an empty body.
+- Inside a handler use sentry.GetHubFromContext(r.Context()) for tags, users and captures. Package-level sentry.ConfigureScope changes the global hub and leaks into other requests.
+- An empty DSN makes the SDK send nothing and Init returns no error, so do not treat a clean start as proof it is configured.
+```
+
+## The health check, in full
+
+Sentry SDK, with the four libraries named above:
+
+<Session guide="libraries-sentry-sdk" run="health" />
+
+GitHub's rate limit stopped the program before the last two columns, which is why they say `unknown`. We looked ourselves with GitHub's API on 18 December: none of the five repositories is archived, and the last pushes were sentry-go 17 December, OpenFeature 18 December, gofakeit 16 December, httprate 8 October and automaxprocs 2 November 2025.
+
+## Related on this site
+
+- [Defer, panic and recover](/learn/defer-panic-recover/), for what the middleware is catching
+- [net/http](/learn/net-http/), for handlers and servers from the start
+- [Errors](/learn/errors/), for `%w` and the chains the SDK unwraps
+- [Logging and observability](/libraries/logging-observability/), for the other ways to see what a service is doing
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and sentry-go v0.50.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. There is no Sentry server in these runs: the collector is our own stand-in, so grouping, alerts and the Sentry website were not tried. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

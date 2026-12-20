@@ -1,0 +1,498 @@
+---
+title: "The life of one HTTP request"
+description: "Follow one curl through a Go web server, from net.Listen to keep-alive, and find out why a handler that says hello and then sleeps makes you wait for hello."
+sidebar:
+  label: "The life of one HTTP request"
+read:
+  order: 17
+  shelf: "The basics, done properly"
+  dek: "A handler says hello, then takes a five second nap. You curl it. Guess which of those two things happens first."
+  cover: "$ ./timed-curl localhost:8080\n0s  (you hit enter)\n5s  hello\n5s  (curl is finished)"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Buckets from '../../../components/read/life-of-an-http-request/Buckets.astro'
+import Reuse from '../../../components/read/life-of-an-http-request/Reuse.astro'
+import Trip from '../../../components/read/life-of-an-http-request/Trip.astro'
+
+Here's a web server.
+
+```go
+func hello(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "hello")    // say hello
+	time.Sleep(5 * time.Second) // then have a little nap
+}
+
+func main() {
+	http.HandleFunc("/", hello)
+	http.ListenAndServe(":8080", nil)
+}
+```
+
+It says hello, and *then* it sleeps for five seconds. In that order.
+
+You run it, you open another terminal, you type `curl localhost:8080` and you hit enter. How long until the word `hello` is on your screen?
+
+Actually pick an answer. "Straight away, and then curl sits there for a bit" or "nothing for five seconds, and then hello". I have a tiny script called `timed-curl`, which is curl with a stopwatch. It prints each line curl gets, and how many seconds in it got it.
+
+<details>
+<summary>Picked one? Open this</summary>
+
+<Session guide="articles-life-of-an-http-request" run="bet" />
+
+</details>
+
+Five seconds.
+
+The hello is on the line *before* the nap. Your program said hello, then went to sleep, and the person it was saying hello to heard nothing until it woke up.
+
+And there's a second odd thing, which you only notice if you ask curl to show you the headers, the few lines a server sends ahead of the actual content. That's `-i`:
+
+<Session guide="articles-life-of-an-http-request" run="clue" />
+
+Third line. `Content-Length: 6`. That's the server announcing that the content is six bytes long, which it is: five letters and a newline.
+
+But you never wrote a 6. And look where it is. It's *above* the hello. Something wrote down how long your message was going to be, and put that in front of your message. How did it know?
+
+These are the same mystery, and we're going to solve it by following that one request all the way down and back up. We'll take `ListenAndServe` away, replace it with the thing underneath, run that, and keep going. By the end you'll be able to write a web server from scratch that has this exact bug in it, which I think is the best way to understand a bug.
+
+If you know what a function, a loop and a map are in Go, you know enough.
+
+## Okay, what's in ListenAndServe?
+
+Go's standard library is written in Go, so we can just go and look. `http.ListenAndServe` makes a `Server` and calls a method on it, and [the interesting part of that method](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3485) is this:
+
+```go
+ln, err := net.Listen("tcp", addr)
+if err != nil {
+	return err
+}
+return s.Serve(ln)
+```
+
+So there's a layer below `http`, it's called `net`, and it doesn't know what a web page is. It does three things that we care about.
+
+`net.Listen("tcp", ":8080")` fits a doorbell to your program and writes 8080 on it.
+
+`ln.Accept()` is you, sitting by the door, waiting for it to ring. The line of code just stops there until somebody turns up.
+
+And when somebody does, `Accept` hands you a **connection**, which is that somebody, standing in the open doorway. You can listen to them with `conn.Read` and you can talk to them with `conn.Write`. That's the whole interface. Bytes in, bytes out.
+
+So let's answer the door and see what curl actually says to us. No `net/http` at all:
+
+```go
+ln, _ := net.Listen("tcp", ":8080")
+
+conn, _ := ln.Accept() // wait for the doorbell
+
+buf := make([]byte, 4096)
+n, _ := conn.Read(buf) // wait for them to say something
+printEachLine(buf[:n]) // write down exactly what they said
+
+conn.Close() // and shut the door in their face
+```
+
+<Session guide="articles-life-of-an-http-request" run="read" />
+
+curl is a bit hurt (`Empty reply from server`), which is fair. But look at the bottom half, because that's what it sent.
+
+That's an HTTP request. That's *all* of it, 78 bytes. I think most of us vaguely imagine something more technical, and it's five lines of text.
+
+The first line is the actual question: `GET` me the thing at `/`, and by the way I speak `HTTP/1.1`. The next three are **headers**, little `Name: value` notes about the request. And the last line is empty. The `\r\n` on the end of each one is how HTTP spells "new line", so a line with *only* `\r\n` on it is a blank line, and a blank line means "that's everything, over to you".
+
+So a web server is a program that reads that, and then writes some text back. We can do that.
+
+## Fine, let's say hello back
+
+They asked for something. We have a `conn.Write`. I don't want to overthink this.
+
+```go
+conn.Read(make([]byte, 4096)) // read the request, and ignore it
+
+conn.Write([]byte("hello\n"))
+conn.Close()
+```
+
+<Session guide="articles-life-of-an-http-request" run="bare" />
+
+`Received HTTP/0.9 when not allowed`.
+
+We've been accused of being from 1991. The very first version of HTTP really did work like this, the server just sent the page and hung up, and curl [refuses to accept that by default](https://curl.se/docs/manpage.html#--http09) now. A modern response has the same shape as the request we just read: a first line, then headers, then a blank line, and only then the content, which is called the **body**.
+
+So let's be polite. A first line that says it went well, no headers because we can't think of any, the blank line, and then our hello. I'll also leave the connection open afterwards, since hanging up on people seemed rude.
+
+```go
+conn.Write([]byte("HTTP/1.1 200 OK\r\n" +
+	"\r\n" +
+	"hello\n"))
+
+time.Sleep(time.Hour) // and leave the connection open
+```
+
+Have a guess at what curl does with this. I'll give it ten seconds before it's allowed to give up.
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="articles-life-of-an-http-request" run="nolength" />
+
+</details>
+
+It got the hello instantly. And then it sat there for ten seconds until we made it stop.
+
+This is completely reasonable of curl, once you look at it from curl's side. If I text you "the door code is 48", do you go and type in 48? Or do you wait, because the next text might say "27"?
+
+That's curl's problem. It has six bytes and an open connection, and no way of knowing whether six bytes is the whole answer or the first six of a million. The two look identical. So it waits.
+
+The fix is to tell it how long the message is, before the message. There's a header for that, and you've already seen it:
+
+```diff lang="go"
+  conn.Write([]byte("HTTP/1.1 200 OK\r\n" +
++ 	"Content-Length: 6\r\n" +
+  	"\r\n" +
+  	"hello\n"))
+```
+
+<Session guide="articles-life-of-an-http-request" run="byhand" />
+
+Done before the stopwatch got to one. And notice that we still haven't hung up. That program is sitting in its hour-long sleep with the connection wide open. curl read the 6, counted six bytes, said "lovely, that's all of it" and left of its own accord.
+
+So that's what `Content-Length` is *for*. It's how the other side knows you've finished talking.
+
+One thing before we move on. I typed that 6. I counted the letters in hello, added one for the newline, and put the answer in a header above it. I could do that because I knew what I was going to say before I started saying it.
+
+Just keep that in your pocket.
+
+## There's somebody else at the door
+
+Our server answers one person and then it's over. A real one keeps going, so we'll put the answering part in a function called `serve` and put `Accept` in a loop. Answer the door, deal with them, go back to the door.
+
+```go
+for {
+	conn, _ := ln.Accept()
+	serve(conn) // read their request, say hello, hang up
+}
+```
+
+I'm going to curl it once, to check it works. Then I'm going to run a second little script that connects to the server and says nothing at all. It rings the doorbell, the door opens, and it just stands there, breathing. Then I'll curl it again.
+
+<Session guide="articles-life-of-an-http-request" run="loop" />
+
+The first curl is fine. The last one waited ten seconds and got `0 bytes`.
+
+Nothing crashed, and nothing is slow. Read the loop again and ask where the program is. It accepted our quiet friend, it called `serve`, and `serve` called `conn.Read`, which waits for them to say something. They are never going to say something. So we never get back round to `Accept`, and curl is outside ringing the bell while we stare at a mute person in the hallway.
+
+One person who does nothing has taken down our website.
+
+The fix is two letters long.
+
+```diff lang="go"
+  for {
+  	conn, _ := ln.Accept()
+- 	serve(conn)
++ 	go serve(conn)
+  }
+```
+
+`go` in front of a function call means "start this, and don't wait for it to finish". It runs as a **goroutine**, which for today you can read as "a helper". Somebody rings, we hand them to a new helper, and we go straight back to the door.
+
+<Session guide="articles-life-of-an-http-request" run="gofix" />
+
+Same quiet friend, still standing there. They've got a helper to themselves now, who is welcome to wait with them forever, and curl gets its hello.
+
+And this is, almost character for character, what `net/http` does. Here's [the end of its accept loop](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3606):
+
+```go
+c := s.newConn(rw)
+c.setState(c.rwc, StateNew, runHooks) // before Serve can return
+go c.serve(connCtx)
+```
+
+`go c.serve`. Every connection to every `net/http` server you've ever written got its own goroutine right there, and your handler has been running inside it. You never had to ask.
+
+## Reading the question
+
+We've been answering "hello" to everything without reading what we were asked, like somebody nodding along at a very loud party. Let's read the first line.
+
+I assumed this would be the fiddly part, with a proper parser. The first line is three words with spaces between them:
+
+```go
+line, _ := r.ReadString('\n')        // "GET /first HTTP/1.1\r\n"
+_, rest, _ := strings.Cut(line, " ") // drop the "GET"
+path, _, _ := strings.Cut(rest, " ") // keep what's before " HTTP/1.1"
+```
+
+(`r` is a `bufio.Reader` wrapped around the connection, which lets us read it a line at a time. After this we read lines and throw them away until we hit the blank one, to get past the headers.)
+
+You might suspect I'm simplifying for the article. Here is [how `net/http` does it](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/request.go#1037):
+
+```go
+method, rest, ok1 := strings.Cut(line, " ")
+requestURI, proto, ok2 := strings.Cut(rest, " ")
+```
+
+Two calls to `strings.Cut`. It checks things afterwards that we won't, but that's the parser.
+
+Now we can have the server tell us who asked for what. I'll number the connections as they come in, and print a line for every request. Then one curl command, with two URLs in it, so it makes two requests one after the other.
+
+<Session guide="articles-life-of-an-http-request" run="parse" />
+
+Look at the last two lines. **Connection 1**, then **connection 2**.
+
+One curl, asking the same server two things a moment apart, and it had to connect twice. Which means the doorbell, the `Accept`, a new goroutine, and before any of that the back-and-forth the two computers do just to open a TCP connection. All of it again, for the second question.
+
+Why? Because `serve` answers one request and returns, and returning hangs up.
+
+But we don't have to hang up any more, do we? We have `Content-Length`. curl knows where our first answer ended, so it knows where a second one would begin. So let's not leave. After we reply, go back to the top and see if they have anything else to say:
+
+```diff lang="go"
++ for {
+  	path, err := readRequest(r)
+  	if err != nil {
+- 		return
++ 		return // they hung up
+  	}
+  	fmt.Printf("connection %d asked for %s\n", id, path)
+  	conn.Write(hello)
++ }
+```
+
+<Session guide="articles-life-of-an-http-request" run="keep" />
+
+Connection 1, and connection 1. Same server, same curl command, and the second request walked in through a door that was already open.
+
+That's **keep-alive**. It sounds like a feature somebody had to build, and it's a `for` loop. `net/http` has [the same `for`](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2078), and at the bottom of it, [a line that waits for the next request to start arriving](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2197).
+
+<Reuse
+  title="The second request skips the first half of the trip"
+  caption="A drawing of the run above. TCP's own handshake happens in the operating system, before Accept returns."
+/>
+
+## Now let somebody else write the hello
+
+We have a web server that can only say one thing. The last piece is handlers: you write a function, you say which path it's for, and the server calls it.
+
+Choosing the function is the easy half. It's a map from paths to functions:
+
+```go
+var routes = map[string]func(w io.Writer){
+	"/": hello,
+}
+```
+
+A request comes in for `/`, we look up `/`, we get `hello`. Nothing in the map? Call a function that says 404. That's a **mux**, or a router. The real one [is cleverer about matching](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2925), with methods and wildcards, but its job is the same: path in, function out. (And that `nil` you've been passing to `ListenAndServe` all this time? It means ["use the default mux"](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3433), the one `http.HandleFunc` adds things to.)
+
+The other half is where it gets good. The handler is going to write its answer into `w`. We have to supply the `w`.
+
+And I'd like you to try to design this, for about thirty seconds, because you have everything you need. Here are the constraints:
+
+1. The handler writes whatever it likes into `w`, in as many pieces as it likes. We don't know what.
+2. On the wire, the headers go **before** the body.
+3. One of those headers has to be `Content-Length`, or curl sits there.
+
+What do you pass in as `w`?
+
+The obvious answer is `conn` itself. But then the handler's hello goes out first, with nothing in front of it, and we're from 1991 again. Okay, so write the headers first and *then* call the handler? Sure. `Content-Length:` what? The handler hasn't run. Before, I could type the 6 because I knew what I was going to say. Now somebody else is deciding what to say, and they haven't said it yet.
+
+Have a think, then open this.
+
+<details>
+<summary>I think I've got it</summary>
+
+You don't give them the connection. You give them a bag to put their words in.
+
+```go
+var body bytes.Buffer // an empty bag
+handler(&body)        // say whatever you like, into the bag. take your time
+
+// They've finished. NOW we can count it.
+fmt.Fprintf(conn, "HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n", status, body.Len())
+conn.Write(body.Bytes()) // and send the bag
+```
+
+A `bytes.Buffer` is memory you can write into. The handler can't tell the difference. We let it finish, we measure what it left behind, we write the headers with the real number in them, and then we send the body.
+
+</details>
+
+If you got there yourself, you just invented a decent chunk of `net/http`. Let's run it. A path that isn't in the map first, to see the mux and the counting both work:
+
+<Session guide="articles-life-of-an-http-request" run="ours" only={[0, 1]} />
+
+A 404, with `Content-Length: 19`, which nobody typed. We never counted that. The buffer did.
+
+Now I'm going to put one handler into that map. I think you've met.
+
+```go
+func hello(w io.Writer) {
+	fmt.Fprintln(w, "hello")
+	time.Sleep(5 * time.Second)
+}
+```
+
+This is our server. We wrote every line of it, there's no `net/http` anywhere in it, and it's about eighty lines long. I'm going to curl it with the stopwatch.
+
+You know what's going to happen.
+
+<Session guide="articles-life-of-an-http-request" run="ours" only={[2]} />
+
+**Five seconds!**
+
+We wrote the bug. We didn't try to. We wanted a number in a header, and the only way to know the number was to wait until the handler had finished talking, and the handler's idea of finishing includes a nap.
+
+So `fmt.Fprintln(w, "hello")` never sent anything to anyone. It put six bytes in a bag, in our server's memory, and then we went to sleep on top of the bag.
+
+<Trip
+  scene="wait"
+  title="Where hello spent those five seconds"
+  caption="A drawing of the run above, with the fast parts slowed right down so you can see them."
+/>
+
+And that's also where the 6 came from. Both clues, one answer. The server knew how long your message was because it waited until you'd finished saying it.
+
+<Remember>w.Write doesn't send anything. It puts your words in a buffer, and for a small response they leave when your handler returns.</Remember>
+
+## Hang on, is that really what net/http does?
+
+It's a suspiciously tidy story, and I built the server that proves it. So let's check the real one.
+
+When your handler calls `w.Write`, the bytes go [into a `bufio.Writer`](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#1712). That's the bag. And inside that keep-alive `for` loop, these two calls are a few lines apart ([2161](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2161) and [2168](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2168)):
+
+```go
+serverHandler{c.server}.ServeHTTP(w, w.req) // your handler. nap included
+// ...
+w.finishRequest()                           // flush the bag
+```
+
+And when the headers finally get written, [there's an `if`](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#1382). Trimmed down, it says:
+
+```go
+if w.handlerDone.Load() && !header.has("Content-Length") {
+	// the handler is finished, and never gave us a length.
+	// we're holding everything it wrote. so count it
+	w.contentLength = int64(len(p))
+}
+```
+
+That's our `body.Len()`. It's even [in the documentation for `Write`](https://pkg.go.dev/net/http#ResponseWriter), in a sentence I had read past for years:
+
+> if the total size of all written data is under a few KB and there are no Flush calls, the Content-Length header is added automatically.
+
+## So how do I actually say hello?
+
+Read the end of that quote again. "And there are no Flush calls."
+
+If you want your words to leave *now*, you say so. It's one line, between the hello and the nap:
+
+```diff lang="go"
+  func hello(w http.ResponseWriter, r *http.Request) {
+  	fmt.Fprintln(w, "hello")
++ 	http.NewResponseController(w).Flush()
+  	time.Sleep(5 * time.Second)
+  }
+```
+
+[`Flush`](https://pkg.go.dev/net/http#ResponseController.Flush) means "send whatever's in the bag". This is our opening server again, real `net/http`, with that line added:
+
+<Session guide="articles-life-of-an-http-request" run="flush" only={[0, 1]} />
+
+There it is. **hello at 0 seconds.** And look at the last line: curl still isn't finished until 5. It got the hello, and then it stayed on to see if there was more.
+
+But wait. If Go sent the hello before the handler was done, then it sent the *headers* before the handler was done. So what on earth did it put for `Content-Length`?
+
+<Session guide="articles-life-of-an-http-request" run="flush" only={[2]} />
+
+Nothing! It's gone. In its place there's `Transfer-Encoding: chunked`, which is HTTP's answer to the door code problem. It means "I don't know how long this is going to be, so I'll send it in pieces, and each piece will have its own length on the front". When the handler returns, Go sends [one last piece with a length of zero](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#413), which means *that's all*. (curl puts the pieces back together for you, which is why you only see hello.)
+
+So here's the same handler again, with the one extra line.
+
+<Trip
+  scene="flush"
+  title="The same nap, with a Flush in front of it"
+  caption="A drawing of the run above. Same handler, one line added."
+/>
+
+## What if I just say more?
+
+One more bet, and it's my favourite.
+
+A bag has a size. This one [holds 2,048 bytes](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#342). So you'd think that if a handler writes more than that, it can't all wait, and some of it has to leave before the nap, Flush or no Flush.
+
+Here's a handler that writes however many bytes we ask for, in one go, and then naps for five seconds. We'll ask for 6, 2,000, 3,000 and 5,000, and each time we'll time how long curl waits for the *very first byte*. 6 and 2,000 fit in the bag, so those should take five seconds. What about 3,000?
+
+<details>
+<summary>Place your bet, then open this</summary>
+
+<Session guide="articles-life-of-an-http-request" run="sizes" />
+
+</details>
+
+3,000 bytes waited the full five seconds. It's bigger than the bag and it *still* didn't leave.
+
+Because there are two bags. The 2,048-byte one belongs to the response. When that overflows, the bytes drop into a second one, which belongs to the connection and [holds 4,096](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2060). 3,000 bytes and some headers fit in that one with room to spare, so there they sat. 5,000 didn't fit, and that's the first time anything reached curl while the handler was asleep.
+
+<Buckets
+  title="Where your bytes are when the nap starts"
+  caption="A drawing of the run above, with the buffer sizes from the Go 1.27.5 source. The headers, and the few bytes of chunk framing, share the second bag with your body."
+/>
+
+I love this one because of the afternoon it'll save somebody. You write an endpoint that reports progress as it works. You test it, and nothing shows up until the end, so it looks broken. Then you test it with more data and it starts streaming, so it looks fixed. The code was identical both times. If you want something to arrive now, call `Flush`, and don't try to work it out from the size.
+
+## The whole trip
+
+So let's go back to the top and do it properly. You typed `curl localhost:8080` and hit enter. Here's your afternoon.
+
+1. curl rang the doorbell on 8080. `ListenAndServe` had put it there [with `net.Listen`](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3485).
+2. A loop that had been waiting [in `Accept`](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3578) got your connection, [gave it a goroutine of its own](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3608), and went back to the door.
+3. That goroutine [read your 78 bytes](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2079), and [cut the first line into three](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/request.go#1037).
+4. You'd passed `nil`, so it [asked the default mux](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3433) who handles `/`. That was `hello`.
+5. It [called `hello`](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2161). You wrote six bytes into a buffer.
+6. You went to sleep. For five seconds, the answer to the request existed, completely, in your server's memory, and nobody told curl.
+7. You returned. Go [counted the six bytes](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#1382), wrote `Content-Length: 6` above them, and [sent the lot](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#1728).
+8. curl read the 6, counted to six, knew that was everything, and printed `hello`.
+9. And your goroutine went [back round its `for` loop](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2197), to see if you had anything else to ask.
+
+## What I'd keep
+
+If all of this has evaporated by next month, I'd like three things to survive.
+
+**HTTP is text on a connection.** A first line, some headers, a blank line, a body. When something is strange, `curl -i` shows you the response, and it's usually just sitting there in the headers.
+
+**The other side has to be told where your message ends.** Either with a length up front, or in chunks with a "that's all" at the end. That one requirement is behind the buffering, the header you never wrote, and why one connection can carry many requests.
+
+**Writing is not sending.** `w.Write` fills a buffer. Returning sends it. If somebody needs to see something before your handler is done, `Flush`.
+
+There's plenty this request didn't run into: a request with a body, HTTPS, HTTP/2. And there's one thing I'd want you to go and check today. Remember our quiet friend, who connected and never spoke? `net/http` gives them a goroutine, so they can't block anybody. But `ListenAndServe` creates its server [with no timeouts at all](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#3839), so it will wait for them indefinitely, and for the next ten thousand like them. For anything facing the internet, make your own [`http.Server`](https://pkg.go.dev/net/http#Server) and set at least `ReadHeaderTimeout`.
+
+If you want the pieces at a calmer pace, there are lessons on [net/http](/learn/net-http/), [goroutines](/learn/goroutines/) and [reading and writing with `io`](/learn/os-io/).
+
+I knew how this article ended when you started reading it, by the way.
+
+I just hadn't returned yet.
+
+## Run it yourself
+
+<details>
+<summary>Every server in this article, and the scripts</summary>
+
+One module, standard library only. Each folder is one server and they all listen on :8080, so run one at a time: `go run ./hello` in one terminal, curl in another. Where the article says `./timed-curl`, run `bash timed-curl.sh` (it needs bash 5, so on a Mac, `brew install bash`). `./say-nothing` is `bash say-nothing.sh`, and `./sizes.sh` is `bash sizes.sh`.
+
+The opening server, and the same one with `Flush`:
+
+<Files guide="articles-life-of-an-http-request" dir="web" files={['hello/main.go', 'flush/main.go', 'go.mod']} />
+
+Built up from `net.Listen`, in the order we wrote them:
+
+<Files guide="articles-life-of-an-http-request" dir="web" files={['read/main.go', 'bare/main.go', 'nolength/main.go', 'byhand/main.go', 'loop/main.go', 'gofix/main.go', 'parse/main.go', 'keep/main.go', 'ours/main.go']} />
+
+The two bags, and the scripts:
+
+<Files guide="articles-life-of-an-http-request" dir="web" files={['sizes/main.go', 'sizes.sh', 'timed-curl.sh', 'say-nothing.sh']} />
+
+<Session guide="articles-life-of-an-http-request" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 and curl 8.14.1 on Linux (64-bit ARM), on 19 December 2026. Client and server were on the same machine, and the stopwatch rounds to the nearest second. Links into `net/http` point at the source for Go 1.27.4; line numbers and buffer sizes can change in other versions, and everything here is HTTP/1.1 without TLS. A few code snippets are shortened, drop error handling or have comments added to explain them. The animations and diagrams are drawings of what the code does, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

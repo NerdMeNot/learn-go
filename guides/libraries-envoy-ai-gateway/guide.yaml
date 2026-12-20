@@ -1,0 +1,150 @@
+# The Envoy AI Gateway library page (/libraries/envoy-ai-gateway/). ws/ is one Go module (standard library only):
+#   fake/               a pretend OpenAI-compatible provider that can hang or crash; GET /last shows the last request it got
+#   ask/                a small client: one question to the gateway on :1975, one readable answer
+#   failover/           config.yaml (two backends, the second only used when the first fails) and fix.yaml (the same, with the two fixes)
+# The gateway itself is the project's own prebuilt aigw v1.3.0 (linux/arm64), downloaded by the first step of the
+# session and checked against its sha256. aigw then downloads Envoy 1.40.2 (it does that itself). No keys, no real
+# providers, no Kubernetes: this is aigw's standalone mode. The "demo" session is one long run of one container,
+# because the 288 MB download is slow; the page shows slices of it with only={[...]}.
+name: gateway-demo
+sessions:
+  demo:
+    dir: ws
+    steps:
+      # 0: the pinned aigw and its Envoy. Not shown.
+      - cmd: &setup |-
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&
+          curl --http1.1 --retry 5 --retry-all-errors -fsSL -o /usr/local/bin/aigw https://github.com/theagentrouter/agent-router/releases/download/v1.3.0/aigw-linux-arm64 &&
+          echo '767c1f0fffc0e4b9d02e7f3e42fc09352f0b9f5ab39627746f38564e9dcbb002  /usr/local/bin/aigw' | sha256sum -c - &&
+          chmod +x /usr/local/bin/aigw &&
+          aigw download-envoy >/dev/null 2>&1 &&
+          aigw version
+        timeout: 1200
+      # 1-6: the quick example, with no config file at all
+      - cmd: go run ./fake -name primary -port 9101
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: OPENAI_API_KEY=unused OPENAI_BASE_URL=http://localhost:9101/v1 aigw run
+        background: true
+        ready: Envoy AI Gateway listening
+        varies: true
+      - cmd: go run ./ask gpt-4o-mini
+      - cmd: go run ./ask -stream gpt-4o-mini
+      - cmd: curl -s localhost:9101/last; echo
+      - cmd: go run ./ask some-model-nobody-has
+      # 7: stop everything. Not shown.
+      - cmd: &stop "pkill -x aigw; pkill -x envoy; pkill -9 -f 'fake -name [p]rimary'; sleep 2; rm -rf ~/.local/state/aigw /tmp/envoy-runs"
+        show: "$ # stop everything"
+      # 8-15: two providers behind one route, and the primary dies
+      - cmd: go run ./fake -name backup -port 9102
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./fake -name primary -port 9101
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: aigw run config.yaml
+        cwd: failover
+        background: true
+        ready: Envoy AI Gateway listening
+        varies: true
+      - cmd: go run ./ask small
+      - cmd: "pkill -9 -f 'fake -name [p]rimary'; sleep 1"
+        show: "$ pkill -9 -f 'fake -name primary'"
+      - cmd: go run ./ask small
+      - cmd: go run ./ask medium
+      # Envoy writes its access log in batches, a few seconds late.
+      - cmd: &log sleep 11; cat ~/.local/state/aigw/envoy-runs/*/stdout.log
+        show: "$ cat ~/.local/state/aigw/envoy-runs/*/stdout.log"
+        varies: true
+      # 16-21: a primary that hangs, and the two settings that fix it
+      - cmd: go run ./fake -name primary -port 9101 -hang
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./ask small
+        timeout: 200
+      - cmd: pkill -x aigw; pkill -x envoy; sleep 2
+        show: "$ pkill aigw"
+      - cmd: diff -u --label config.yaml --label fix.yaml config.yaml fix.yaml
+        cwd: failover
+        expect: any
+      - cmd: aigw run fix.yaml
+        cwd: failover
+        background: true
+        ready: Envoy AI Gateway listening
+        varies: true
+      - cmd: go run ./ask small
+        timeout: 200
+      # 22: stop everything. Not shown.
+      - cmd: *stop
+        show: "$ # stop everything"
+      # 23-28: a primary that dies in the middle of an answer, then one that reports no token counts
+      - cmd: go run ./fake -name primary -port 9101 -die-after 3
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: aigw run config.yaml
+        cwd: failover
+        background: true
+        ready: Envoy AI Gateway listening
+        varies: true
+      - cmd: go run ./ask -stream small
+      - cmd: go run ./fake -name primary -port 9101 -no-usage
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./ask small
+      - cmd: *log
+        show: "$ cat ~/.local/state/aigw/envoy-runs/*/stdout.log"
+        varies: true
+  offline:
+    dir: ws
+    steps:
+      - cmd: *setup
+        timeout: 1200
+      - cmd: echo '127.0.0.1 archive.tetratelabs.io' >> /etc/hosts
+      - cmd: AIGW_DATA_HOME=/tmp/fresh aigw run config.yaml 2>&1 | grep 'exiting on'
+        cwd: failover
+        timeout: 120
+        varies: true
+      - cmd: grep -v archive.tetratelabs.io /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts
+        show: "$ # network back on"
+      - cmd: AIGW_DATA_HOME=/tmp/fresh aigw download-envoy
+        timeout: 300
+        varies: true
+      - cmd: echo '127.0.0.1 archive.tetratelabs.io' >> /etc/hosts
+        show: "$ # network off again"
+      - cmd: go run ./fake -name backup -port 9102
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./fake -name primary -port 9101
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: AIGW_DATA_HOME=/tmp/fresh aigw run config.yaml
+        cwd: failover
+        background: true
+        ready: Envoy AI Gateway listening
+        varies: true
+      - cmd: go run ./ask small
+      # Not shown. The sessions of one extract run share a container, so put /etc/hosts back.
+      - cmd: grep -v archive.tetratelabs.io /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts
+  fmt:
+    dir: ws
+    steps:
+      - cmd: gofmt -l .
+      - cmd: go vet ./...
+  health:
+    dir: empty
+    overlay:
+      go.mod: ../libraries-health/health/go.mod
+      main.go: ../libraries-health/health/main.go
+    steps:
+      - cmd: go run . -strict github.com/envoyproxy/ai-gateway@v1.3.0 github.com/alibaba/higress/v2 github.com/songquanpeng/one-api github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2
+        show: "$ go run ./health -strict github.com/envoyproxy/ai-gateway@v1.3.0 github.com/alibaba/higress/v2 github.com/songquanpeng/one-api github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2"
+        expect: any
+        varies: true

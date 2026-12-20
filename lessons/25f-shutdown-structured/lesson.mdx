@@ -1,0 +1,292 @@
+It's mid-afternoon, you're releasing a new version of your service, and somebody is halfway through placing an order. The old copy of the program is told to stop. What happens to their order?
+
+It depends on what you wrote. This lesson builds a program that hears "please stop", finishes what it's doing, and only then leaves. It's how a restaurant closes: lock the door, let the people at the tables finish, then turn off the lights.
+
+The programs here send the stop request to themselves, or to a copy they start, so you can run each one and watch. The outputs are from Linux.
+
+## Told to stop, with no warning
+
+The operating system can tap a running program on the shoulder. The tap is called a **signal**. Two matter here:
+
+- **SIGINT** is what your terminal sends when you press Ctrl-C.
+- **SIGTERM** is what `kill`, `docker stop` and Kubernetes (a system that runs programs on servers) send to ask a program to stop.
+
+So what does a Go program do if you've written nothing about signals? This one starts a copy of itself as a pretend service, and sends it SIGTERM halfway through saving an order. You only need to read `service`. Which of its lines will you see?
+
+<Snippet file="no-handler.go" guess />
+
+One line. The program ended on the spot. The order wasn't saved, and even the `defer` didn't run. That's the default: these signals [make the program exit](https://pkg.go.dev/os/signal#hdr-Default_behavior_of_signals_in_Go_programs).
+
+## Hear it instead
+
+We'd rather be asked than switched off. `signal.NotifyContext` gives you a [context](/learn/context/) that gets cancelled when a signal arrives. Until you call the `stop` function it also returns, those signals [no longer end your program](https://pkg.go.dev/os/signal#NotifyContext).
+
+<Snippet file="hear.go" />
+
+This time the signal only cancelled the context. The program carried on, printed why it was stopping, returned from `main` the normal way, and the `defer` ran.
+
+`context.Cause(ctx)` names the signal, which is [new in Go 1.26](https://go.dev/doc/go1.26).
+
+<Coming only="java kotlin csharp">
+Where you'd register a shutdown hook, Go turns the signal into a cancelled context. Shutting down is then ordinary code in `main`, written in the order you want it to happen.
+</Coming>
+
+## Finish what you're holding
+
+Now give the program real work: a worker saving orders that arrive on a channel. The signal shows up while the third order is half saved.
+
+<Snippet file="finish.go" />
+
+Order 3 was saved, then the worker stopped. Two things did that.
+
+The worker only looks at `ctx.Done()` **between** orders. A cancelled context never interrupts anything, so the order in hand gets finished by itself.
+
+And `main` waits, with `wg.Wait()`. Remember that a program ends the moment `main` returns, taking every goroutine with it, half-done order and all.
+
+<Coming only="python kotlin">
+Cancelling a task in `asyncio` [raises an exception inside it](https://docs.python.org/3/library/asyncio-task.html#task-cancellation), and a cancelled coroutine's [`delay` throws one](https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines/delay.html) too. Go's context throws nothing into a goroutine. It stops only where your code checks.
+</Coming>
+
+## Every goroutine has an owner
+
+That second point grows into the one rule to remember: **a function that starts goroutines doesn't return until they've all finished.** Whoever starts one owns it, and waits for it. People call this **structured concurrency**.
+
+Here are two functions. `startTicker` starts a goroutine and forgets it. `runTicker` starts three, and waits for them.
+
+<Snippet file="owner.go" />
+
+`startTicker` left a goroutine behind that nothing can stop and nothing waits for. `runTicker` left zero. Its deferred `wg.Wait()` means it can't return early.
+
+Build your program from functions shaped like `runTicker`, and shutting down becomes two steps: cancel the context in `main`, and wait. The cancel travels down to every goroutine, and each function returns once everything it started has returned.
+
+For several long-running parts (a web server, some workers, a ticker), start each one with the [cancel-on-first-error](/learn/worker-pools-pipelines/#the-first-error-cancels-the-rest) pattern, or `errgroup`, and wait once. The [ordered parallel map](/learn/worker-pools-pipelines/#an-ordered-parallel-map-with-a-limit-and-a-context) keeps the same owner rule inside a `for` loop.
+
+<Coming only="kotlin">
+A [`coroutineScope`](https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines/coroutine-scope.html) won't return before its children have finished. Nothing in Go enforces that, so you write the `Wait` yourself.
+</Coming>
+
+## Shutting down an http.Server
+
+Most services are web servers. A **server** waits for requests to arrive over the network, and runs a function of yours, the **handler**, for each one. (The [web server lesson](/learn/net-http/#shutting-down-gracefully-in-outline) comes later. You don't need it yet.)
+
+Go's server has a method for closing the restaurant. `srv.Shutdown` stops letting new requests in, then [waits for the ones being handled](https://pkg.go.dev/net/http#Server.Shutdown). `srv.Serve`, the call that runs the server, returns too.
+
+Below, an order is inside its handler when SIGTERM arrives. `main` sits in `Serve`, and prints "server stopped" after it. What will the client, the one who sent the order, see?
+
+<Snippet file="serve-early.go" guess />
+
+Nothing. The client never heard back. `Serve` returned the moment the shutdown **started**, `main` reached its end, and the handler was cut off halfway.
+
+`Shutdown` is the one that returns when the shutdown has **finished**. So `main` has to wait for it:
+
+<Snippet file="serve-wait.go" />
+
+The order was saved and the client got its answer. (`clientDone` is only there so this demo prints the client's line before the program ends.)
+
+<Flow
+  title="Serve returns at the start of a shutdown, Shutdown at the end"
+  lanes={['main', 'Shutdown goroutine', 'handler']}
+  boxes={[{ name: 'the client got' }]}
+  beats={[
+    { say: 'An order is inside its handler when SIGTERM arrives, and a goroutine calls `srv.Shutdown`. `main` is inside `srv.Serve`.',
+      lanes: [['wait', 'srv.Serve(ln)', 'serving'], ['run', 'srv.Shutdown(ctx)'], ['run', 'time.Sleep(200ms)  // saving the order']], boxes: [''] },
+    { say: '`Shutdown` closes the listener, and `Serve` returns `ErrServerClosed` straight away. The order is still in its handler, and `Shutdown` waits for it.',
+      lanes: [['run', 'Serve returned: http: Server closed'], ['wait', 'waiting for the request', 'waiting'], ['run', 'time.Sleep(200ms)  // saving the order']], boxes: [''] },
+    { say: '`main` takes that as the end, prints "server stopped" and returns. A Go program ends when `main` does, so the handler is cut off mid-request.',
+      lanes: [['done', 'fmt.Println("server stopped")', 'returned'], ['stuck', 'waiting for the request', 'cut off'], ['stuck', 'time.Sleep(200ms)  // saving the order', 'cut off']], boxes: [{ v: 'nothing', tone: 'bad' }] },
+    { part: 'The fix', say: 'The fix, back at the moment `Serve` returned: `main` waits for `Shutdown`\'s result instead. The handler finishes and writes its answer.',
+      lanes: [['wait', 'err := <-shutdownDone', 'waiting for Shutdown'], ['wait', 'waiting for the request', 'waiting'], ['done', 'fmt.Fprint(w, "your order is saved")']], boxes: [{ v: 'your order is saved', tone: 'ok' }] },
+    { say: 'With no request left, `Shutdown` returns `nil`, and now `main` can return.',
+      lanes: [['run', 'fmt.Println("server stopped")'], ['done', 'returned nil'], ['done', ' ']], boxes: [{ v: 'your order is saved', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, not measured. The real runs are the two programs in this section."
+/>
+
+## Don't wait forever
+
+That context isn't optional. Leave it out and the program won't build:
+
+<Snippet file="shutdown-noctx.fail.go" />
+
+`Shutdown` waits as long as its context allows. One handler stuck on a slow database, and it waits forever. So give it a time limit. If the limit passes, `srv.Close` [cuts every remaining connection](https://pkg.go.dev/net/http#Server.Close).
+
+This handler needs two seconds, and we only allow a tenth of one:
+
+<Snippet file="shutdown-timeout.go" />
+
+`Shutdown` gave up, `Close` ended the connection, and the client got an error (`EOF`, "end of file") instead of waiting.
+
+Look at which context we passed: a fresh one, made from `context.Background()`. The signal context is sitting right there and it's tempting, but it's already cancelled by now. Pass it in and `Shutdown` gives up at once, with requests still running.
+
+That's the core: hear the signal, wait for your goroutines, let requests finish, and set a limit. You can stop here and head to [the exercises](#your-turn).
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## The signal you can't catch
+
+There's a third signal, **SIGKILL**, and it isn't asking. "The signals SIGKILL and SIGSTOP may not be caught by a program" ([os/signal](https://pkg.go.dev/os/signal#hdr-Types_of_signals)). Here are all three endings side by side:
+
+<Snippet file="child.go" />
+
+With no handler, SIGTERM ended the copy on the spot. With one, it tidied up. SIGKILL ended it even though it had a handler. Everything polite you're going to do has to happen before the SIGKILL.
+
+## Press Ctrl-C again to force it
+
+You press Ctrl-C, the program says it's shutting down, and then it sits there. A second Ctrl-C should kill it. Calling `stop()` as soon as the first signal has arrived puts the default behaviour back:
+
+<Snippet file="second-signal.go" />
+
+## signal.Notify needs a buffered channel
+
+You'll also see `signal.Notify`, which sends signals to a channel you make. The package "will not block sending to c" ([Notify](https://pkg.go.dev/os/signal#Notify)), so if the channel has no room and nobody is receiving at that instant, the signal is dropped. `go vet` catches it:
+
+<Snippet file="notify-unbuffered.vet.go" />
+
+It worked on this run, because `main` reached the receive in time. That was luck. `make(chan os.Signal, 1)` is the fix.
+
+## Several requests at once
+
+Here are three requests inside their handlers when `Shutdown` starts, and a fourth turning up late:
+
+<Snippet file="shutdown-inflight.go" />
+
+The latecomer was refused outright (`ECONNREFUSED`, "connection refused"), because the server had stopped listening. The other three all got answers, and `Shutdown` returned only after that.
+
+## Handlers don't hear the signal
+
+Each request has a context, `r.Context()`. `Shutdown` doesn't cancel it: it ends when the client goes away or the handler returns. That's on purpose, since we're trying to let the work finish.
+
+You can tie every request to your signal context with the server's `BaseContext` field. See what that does:
+
+<Snippet file="base-context.go" />
+
+Tied to the signal context, the request was abandoned the moment the signal arrived. If you want to cancel stragglers, use a second context that you cancel only after the time limit has passed.
+
+## Connections that never go quiet
+
+`Shutdown` waits for connections to become idle. A live feed, where the server keeps sending updates down one request, is never idle. (`Shutdown` also "does not attempt to close nor wait for" WebSockets, a two-way kind of connection.) You have to tell those handlers yourself, with [`RegisterOnShutdown`](https://pkg.go.dev/net/http#Server.RegisterOnShutdown):
+
+<Snippet file="on-shutdown.go" />
+
+The function you register runs when `Shutdown` starts, and here it closes a channel that every feed watches. Without it, `Shutdown` would wait out its whole time limit.
+
+## A handler that stops the server
+
+You add an admin address that stops the server, and its handler calls `Shutdown`. Now, `Shutdown` waits for every active request. Can you name one that's active right now?
+
+<Snippet file="shutdown-in-handler.go" />
+
+It was waiting for itself, until its time ran out. Let the handler only ask for the shutdown, for instance by cancelling `main`'s context, and return. A bare `go srv.Shutdown(ctx)` also avoids waiting for itself, but then nobody waits for that `Shutdown`, and you're back to losing requests.
+
+## Emptying a queue of jobs
+
+Say jobs wait in a buffered channel. When it's time to stop you can **drain** (finish everything queued) or **abandon** (finish only the jobs already in workers' hands):
+
+<Snippet file="drain.go" />
+
+Neither cut a job in half, because the check happens between jobs. Which you want depends on whether the queued jobs are safe somewhere else.
+
+"Take nothing new" is where it goes wrong. You close the channel so the workers' `range` loops end, but a request is still running, and it submits one more job:
+
+<Snippet file="queue-closed.panic.go" />
+
+One fix is to stop whoever sends before closing. The other is to make sending and closing share a lock:
+
+<Snippet file="queue.racefree.go" />
+
+`Submit` takes a read lock (many can hold it at once), and `Close` takes the write lock (only one, with no readers). So `Close` waits until every `Submit` already inside has finished its send, and later ones are told the queue is closed. If the queue is full, a `Submit` holds its lock while it waits for room, so `Close` waits for that too. See [RWMutex](https://pkg.go.dev/sync#RWMutex).
+
+## The whole shutdown, with one budget
+
+A service shuts down in the reverse of the order work flows through it: stop new work arriving, finish the work in hand, then close what that work used. All the steps share **one** context with a time limit, so a slow step eats into the later ones instead of making the total longer.
+
+<Snippet file="budget.go" />
+
+1. **Say you're not ready.** `/readyz` is an address that other machines ask, "can I send you requests?". It now answers 503, meaning no, and the server keeps serving for a moment while they notice.
+2. **Shut down the server.** The order in flight finishes and queues its confirmation email.
+3. **Close the queue and drain it**, now that no handler is left to add to it.
+4. **Close shared things**, such as the database, last.
+
+The budget is a little shorter than the time the program is given, which leaves room for step 4. And `stop()` is called as soon as the signal arrives, so a second one ends the program at once.
+
+<Flow
+  title="One budget for every step, so a slow step eats into the later ones"
+  lanes={['main', 'order handler', 'email worker']}
+  boxes={[{ name: '/readyz' }, { name: 'budget left' }]}
+  beats={[
+    { say: 'SIGTERM arrives with an order in flight. `main` starts one 800ms budget for the whole shutdown, inside the 1s grace period.',
+      lanes: [['run', 'got: terminated signal received'], ['run', 'saving the order'], ['wait', 'for j := range jobs', 'queue empty']], boxes: ['200', '800ms'] },
+    { say: 'Step 1, lock the door: `/readyz` answers 503, and the server keeps serving for 100ms while load balancers stop sending.',
+      lanes: [['wait', 'time.Sleep(readinessDelay)', 'keep serving'], ['run', 'saving the order'], ['wait', 'for j := range jobs', 'queue empty']], boxes: [{ v: '503', tone: 'warn' }, 'about 700ms'] },
+    { say: 'Step 2: `Shutdown(budget)` closes the listener and waits for the order. It finishes, puts the confirmation email in the queue, and answers `order saved`.',
+      lanes: [['wait', 'srv.Shutdown(budget)', 'waiting'], ['done', 'jobs <- "confirmation email"'], ['run', 'sending the email']], boxes: [{ v: '503', tone: 'warn' }, 'about 550ms'] },
+    { say: 'Step 3: no handler is left to submit, so `main` closes the queue and waits for the drain, on the same budget.',
+      lanes: [['wait', 'close(jobs); workers.Wait()', 'waiting'], ['done', ' '], ['done', 'range jobs ended']], boxes: [{ v: '503', tone: 'warn' }, 'about 400ms'] },
+    { say: 'Step 4, lights off: close the database last, since every step before might have used it. Finished inside the budget, well before any SIGKILL.',
+      lanes: [['run', 'closing the database'], ['done', ' '], ['done', ' ']], boxes: [{ v: '503', tone: 'warn' }, { v: 'about 400ms', tone: 'ok' }] },
+    { say: 'What if the handler had been stuck? `Shutdown` uses up the budget and returns `context deadline exceeded`, the drain gets no time, and the shutdown still ends on time, before SIGKILL.',
+      lanes: [['run', 'Shutdown: context deadline exceeded'], ['stuck', 'waiting on a slow database', 'stuck'], ['wait', 'for j := range jobs', 'never drained']], boxes: [{ v: '503', tone: 'warn' }, { v: '0', tone: 'bad' }] },
+  ]}
+  caption="Drawn from a script, not measured: the times are rough and the last step is a what-if. The real run is `budget.go` above, with a 1s grace period, an 800ms budget and a 100ms readiness delay."
+/>
+
+## On Kubernetes, there's a clock
+
+Kubernetes stops a container (your program, packaged with what it needs) by sending SIGTERM with a **grace period**. "The default `terminationGracePeriodSeconds` setting is 30 seconds", and when it runs out, SIGKILL follows ([Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/)). So:
+
+- **Finish inside the grace period**, with some margin. With the default 30 seconds, a budget of 20 to 25 is common. If your queue needs longer, raise the setting. A `preStop` hook (a command Kubernetes runs before the signal) uses up part of the same period.
+- **Expect requests after SIGTERM.** Kubernetes works out whether to stop sending traffic to you "at the same time" as it starts the shutdown. That's why the program above keeps serving for a short while.
+- **Be the program that gets the signal.** With the shell form of Docker's `ENTRYPOINT`, your program runs under `/bin/sh -c`, "which does not pass signals" ([Dockerfile reference](https://docs.docker.com/reference/dockerfile/#entrypoint)). Use `ENTRYPOINT ["/app/server"]`.
+
+On Linux, since Go 1.25, the default `GOMAXPROCS` (how many goroutines run at the same instant) also follows the container's CPU limit. [The scheduler](/learn/scheduler/#gomaxprocs-how-many-ps) has the details.
+
+The "not ready" flag is written by one goroutine and read by many handlers. A plain `bool` is a data race:
+
+<Snippet file="ready-flag.race.go" />
+
+An `atomic.Bool` fixes it:
+
+<Snippet file="ready-flag.racefree.go" />
+
+## A checklist
+
+| Step | In code | Without it |
+|---|---|---|
+| Every goroutine has an owner | a deferred `wg.Wait()` | work cut off when `main` returns |
+| Signals cancel one context | `signal.NotifyContext` | the program just exits |
+| Say "not ready" first | an `atomic.Bool` | requests arrive at a closed door |
+| Shut down with a limit | `Shutdown(ctx)`, then `Close` | a stuck handler holds you until SIGKILL |
+| Wait for `Shutdown`, not `Serve` | its result on a channel | requests lost |
+| Tell live feeds to stop | `RegisterOnShutdown` | the whole budget is spent waiting |
+| Close queues after senders stop | close after `Shutdown`, or a lock | `send on closed channel` |
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then run `go test` (add `-race` too).
+
+<Exercise name="wait-timeout" title="Wait for a WaitGroup, but not forever">
+`WaitGroup` has no time limit of its own. Write `WaitTimeout(wg, d)`, which reports whether `wg` finished within `d`. Call `wg.Wait()` in a new goroutine that closes a channel afterwards, and `select` on that channel and a timer. That goroutine must still end once the group does.
+</Exercise>
+
+<Exercise name="serve" title="Serve until cancelled, then shut down">
+Write `Serve(ctx, srv, ln, grace)`. It serves on `ln` (a **listener**, the thing that accepts connections) until `ctx` is done, then shuts down, allowing `grace` for requests in flight. If they take longer, close the server and return `context.DeadlineExceeded`. Don't return before all of that is over. If serving fails for another reason, return that error.
+</Exercise>
+
+<Exercise name="pool" title="A job pool that drains on Close">
+This one uses the lock from [emptying a queue of jobs](#emptying-a-queue-of-jobs). Write `New(n)`, `Submit(job)` and `Close(ctx)`. A `Submit` after `Close` returns `ErrClosed` and never panics, even when the two happen together. `Close` lets queued and running jobs finish, but returns `ctx.Err()` if the context ends first.
+</Exercise>
+
+## What you can do now
+
+You can hear a stop request, finish the work in hand, close a web server without dropping the request inside it, and put a limit on the whole thing.
+
+Next up: [fmt, strings and strconv](/learn/fmt-strings-strconv/), for working with text.
+
+## Read more
+
+- [`os/signal`](https://pkg.go.dev/os/signal), for `NotifyContext`, `Notify` and what each signal does.
+- [`http.Server.Shutdown`](https://pkg.go.dev/net/http#Server.Shutdown) and [`Close`](https://pkg.go.dev/net/http#Server.Close).
+- [Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) in the Kubernetes documentation.
+- [errgroup and golang.org/x/sync](/concurrency/x-sync/), for a group of goroutines that cancels on the first error.

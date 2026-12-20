@@ -1,0 +1,138 @@
+---
+title: "Call your own services over gRPC in Go with gRPC-Go"
+description: "What gRPC-Go gives you over net/http in Go: a quick unary and streaming example, two places it bites with real runs, and when Connect or NATS fits better."
+sidebar:
+  label: "gRPC-Go"
+lib:
+  name: "gRPC-Go"
+  job: "messaging-rpc"
+  facts:
+    what: 'gRPC-Go is "the Go implementation of gRPC: A high performance, open source, general RPC framework that puts mobile and HTTP/2 first".'
+    source: "From its README at v1.85.0. It comes with the generated code from your .proto file, and brings its own HTTP/2 server and client."
+    repo: "https://github.com/grpc/grpc-go"
+    version: "v1.85.0"
+    released: "27 Oct 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your new service starts, logs "ready" and passes its health check. Then the first real request comes in, and it fails with `Unavailable: name resolver error: produced zero addresses`. The address was fine, the server was up, and the code that made the client didn't return an error. You've hit the way gRPC-Go builds a client: it doesn't touch the network until you make a call.
+
+</div>
+
+[gRPC-Go](https://github.com/grpc/grpc-go) is the Go implementation of gRPC. You describe your service in a `.proto` file, a generator writes the Go types and the client and server code, and then one service calls a method on another as if it were a local function. If you've never seen a `.proto` file, [Protocol Buffers](/libraries/protocol-buffers/) covers them.
+
+## Why it makes sense
+
+You might not need it. For a handful of calls between services you own, JSON over `net/http` does the job, and `curl` works for debugging. The standard library has no schema and no streaming story, but it also has no generator to install.
+
+gRPC-Go earns its place when you already have gRPC around you: other teams' services, a service mesh, or clients in other languages that expect the real thing. It also has parts that its main rival leaves out on purpose. [Connect's README](https://github.com/connectrpc/connect-go/blob/v2.0.2/README.md) says it has "no new name resolution or load balancing APIs", and gRPC-Go does have them. It also ships an [`xds` package](https://github.com/grpc/grpc-go/blob/v1.85.0/xds/xds.go), for talking to the control plane of a service mesh.
+
+The price is that it brings its own HTTP/2 server. Your gRPC server isn't an `http.Handler` and doesn't sit next to your other routes on a `net/http` mux.
+
+## Is anyone still looking after it?
+
+Yes. We ran v1.85.0, released on 27 October 2026. As of 18 December there's a newer one, v1.86.0 from 11 December, which we didn't re-run, and the repository was pushed to on 17 December. It's Apache-2.0, not archived, with no advisories on either version in deps.dev. When we ran the shared health check on 28 November, its OpenSSF Scorecard was 8.5, the highest of the eight modules we checked. ([The full table is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+A small greeter with one plain call and one that streams. The server and client are in one program, joined by [`bufconn`](https://pkg.go.dev/google.golang.org/grpc/test/bufconn), an in-memory pipe, so no port gets opened:
+
+<Files guide="libraries-messaging-rpc" dir="grpc" files={['main.go']} />
+
+The `greetv1` package was generated from a schema by [buf](https://buf.build/docs/), and [the comparison page](/libraries/messaging-rpc/#protocol-buffers-the-schema-both-rpc-libraries-use) shows that step. In `main`, `grpc.NewServer` and `RegisterGreetServiceServer` are the server, and `grpc.NewClient` is the client. Here's the run:
+
+<Session guide="libraries-messaging-rpc" run="grpc" only={[0]} />
+
+The last four lines are the streaming call, and they arrive one at a time. Errors are a code plus a message, built with `status.Error` and read back with `status.Code`. Look at the 50 ms deadline line: it prints only `DeadlineExceeded`, not the text after it. In two runs, while the page this one is based on was being written, the text differed: once it was "context deadline exceeded" and once "stream terminated by RST_STREAM with error code: CANCEL", depending on which side noticed first. Test for the code, never the message.
+
+## What's unusual about it
+
+**The server struct has to embed a generated type.** Look at `UnimplementedGreetServiceServer` in the example. The generated file says it ["must be embedded to have forward compatible implementations"](https://github.com/grpc/grpc-go/blob/cmd/protoc-gen-go-grpc/v1.6.2/cmd/protoc-gen-go-grpc/grpc.go#L87-L88). Add a method to the schema next month and your server still builds, and callers of the new method get `Unimplemented`. That's safe, and also a reason to have a test that calls every method.
+
+**The deadline goes with the call.** Give the client's `ctx` a timeout and the server's `ctx` is cancelled when it runs out, which is why the slow handler selects on `ctx.Done()`. If you've read [Context and cancellation](/learn/context/), this is the same idea stretched across a network.
+
+**It won't send plaintext by accident.** Leave out the credentials option and `NewClient` refuses. You have to write `insecure.NewCredentials()` yourself, and that's easy to spot in a code review.
+
+## Where it bites
+
+Two things that will get you. Both compile and pass `go vet`.
+
+<details>
+<summary>The client can't tell you the address is wrong until the first call</summary>
+
+The doc for [`NewClient`](https://github.com/grpc/grpc-go/blob/v1.85.0/clientconn.go#L157-L168) starts "No I/O is performed", and ends with "The default resolver is "dns"". Put those together and an address that isn't a real DNS name isn't an error at startup. Three small failures in one program:
+
+<Files guide="libraries-messaging-rpc" dir="snippet-grpc-dial" files={['main.go']} run="grpc-dial" />
+
+What the run says:
+
+- **No credentials** is an error from `NewClient`, with a message that tells you what to add.
+- **`"bufnet"`** went through `NewClient` without complaint. The first call failed with `Unavailable` and "name resolver error: produced zero addresses", because `bufnet` was looked up as a host name in DNS. Writing `passthrough:///bufnet` hands the name to the dialer untouched.
+- **A method the server doesn't implement** answers `Unimplemented`, from the embedded struct above.
+
+The older `grpc.Dial` used "passthrough" as its default [for backward compatibility](https://pkg.go.dev/google.golang.org/grpc#DialContext), so tests copied from old code can break when you move them to `NewClient`. If a service should fail at startup when its dependency is misconfigured, make a cheap call on boot, or call `conn.Connect()` and wait for the state to change.
+
+</details>
+
+<details>
+<summary>It only talks HTTP/2, so a plain HTTP/1.1 server can't be its backend</summary>
+
+gRPC is [gRPC carried over HTTP/2 framing](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md), and gRPC-Go's client really does need HTTP/2. This program starts a Connect server twice, once speaking HTTP/2 without TLS (h2c) and once on an ordinary test server that only speaks HTTP/1.1, and calls both with a gRPC-Go client:
+
+<Files guide="libraries-messaging-rpc" dir="interop" files={['main.go']} run="interop" />
+
+The h2c call worked. The HTTP/1.1 one failed with `Unavailable` and "frame too large, note that the frame header looked like an HTTP/1.1 header". The client sent HTTP/2 frames, and the server answered in HTTP/1.1 text. The third line shows Connect's own client getting through the same server in gRPC mode, because Connect implements both ends and doesn't have to agree with anybody else. Don't count on that with other clients. If gRPC clients are going to call you, serve TLS with HTTP/2 or h2c. That matters most behind a proxy: check it's passing HTTP/2 all the way to your server.
+
+</details>
+
+I looked through the comparison page's runs for a third bite and found only these two that failed in a real run, so there are two.
+
+## What else is out there
+
+**[Connect](/libraries/connect/)** is RPC on plain `net/http`. It speaks gRPC, gRPC-Web and its own protocol, so a browser can call it, and it mounts on the mux you already have. Its README says it adds no name resolution or load balancing APIs.
+
+**[NATS](/libraries/nats/)** is lightweight publish and subscribe, plus request and reply. It's small enough to embed in a test.
+
+**[franz-go](/libraries/franz-go/)** is a pure Go Kafka client with very full protocol support.
+
+**[kafka-go](/libraries/kafka-go/)** is a pure Go Kafka client with a simple reader and writer API.
+
+**confluent-kafka-go** is Confluent's client, built on librdkafka, so it needs cgo. [Its section on the comparison page](/libraries/confluent-kafka-go/) has the details.
+
+The Kafka and NATS clients are for messages you don't wait on, and gRPC is for a call you do wait on, so you'd often use both. [The side-by-side](/libraries/messaging-rpc/) has the build sizes and dependency counts for all of them. gRPC-Go's is the biggest RPC build there: 40 modules in the build list, 7 compiled in, a 15 MB program.
+
+## If an AI writes your gRPC-Go code
+
+An assistant will write a gRPC-Go client that compiles and looks tidy. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- grpc.NewClient does no I/O. Its address is not checked until the first RPC, so use an explicit scheme ("dns:///host:443" or "passthrough:///...") and make one cheap call at startup to fail early.
+- Never compare gRPC error text. Compare status.Code(err); the message after DeadlineExceeded differs between runs.
+- Embed the generated Unimplemented...Server in every server struct, and test every method you add.
+- gRPC-Go needs HTTP/2 end to end. Never point a gRPC client at an HTTP/1.1-only server or proxy.
+```
+
+## The health check, in full
+
+This is the shared health check, recorded on 28 November 2026 for all eight modules on the comparison page. The gRPC-Go row is the one to read; the version it checked has been replaced by v1.86.0 since, and the table changes between runs:
+
+<Session guide="libraries-messaging-rpc" run="health" />
+
+## Related on this site
+
+- [Messaging and RPC compared](/libraries/messaging-rpc/), for gRPC-Go next to Connect, NATS and the Kafka clients
+- [Protocol Buffers](/libraries/protocol-buffers/), for the schema language and the generated code
+- [Context and cancellation](/learn/context/), for what the deadline is made of
+- [net/http](/learn/net-http/), for the standard library's side of the comparison
+
+<Aside type="note" title="How this page was checked">
+Facts were read on 18 December 2026 from proxy.golang.org, the GitHub API and deps.dev. The programs and runs on the page were recorded on 19 December 2026 with Go 1.27.5 and gRPC-Go v1.85.0 on Linux (arm64), by the comparison page's guide, and were not re-run for v1.86.0. Every output is from a real run. Nothing needed a real server, account or key. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

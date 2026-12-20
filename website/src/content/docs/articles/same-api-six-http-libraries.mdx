@@ -1,0 +1,613 @@
+---
+title: "I wrote the same API in six HTTP libraries"
+description: "One Go API written in net/http, chi, Gin, Echo, Fiber and Huma, then poked with the same curl. Where they differ, with real runs, and which one is yours."
+sidebar:
+  label: "Same API, six libraries"
+read:
+  order: 19
+  shelf: "The ones with opinions"
+  dek: "You googled “best Go web framework” and lost an afternoon. So let’s write one small API six times, send all six the same curl, and see what comes back."
+  cover: "Dune is yours, alice\nDune is with alice\nno books about pasta\nDune is with pasta"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Buffer from '../../../components/read/same-api-six-http-libraries/Buffer.astro'
+import Cut from '../../../components/read/same-api-six-http-libraries/Cut.astro'
+import Logger from '../../../components/read/same-api-six-http-libraries/Logger.astro'
+import Meanwhile from '../../../components/read/same-api-six-http-libraries/Meanwhile.astro'
+import Pokes from '../../../components/read/same-api-six-http-libraries/Pokes.astro'
+
+You've got an API with one endpoint. Ask it for a book and it gives you the book:
+
+<Session guide="articles-same-api-six-http-libraries" run="slash" only={[4]} />
+
+Now somebody types one slash too many.
+
+```bash
+curl localhost:8080/books/Dune/
+```
+
+What comes back?
+
+I wrote that API six times, in six different Go libraries, and ran all six at once. `./ask` is a little script that sends one curl to each of them in turn. Here's that extra slash:
+
+<Session guide="articles-same-api-six-http-libraries" run="slash" only={[3]} />
+
+One of them says there's no such page. One says "you want the place next door" and points at it. One shrugs and hands over Dune. And Echo went to the shelves, looked very carefully for a book whose title is `Dune/`, and came back to report that we don't stock it.
+
+Same request, same book, and nobody here has a bug. Every one of those is that library doing what it was designed to do, with every setting left alone.
+
+I think this is a much better way to choose between them than the way most of us do it, which is to google "best Go web framework", open fourteen tabs, read a Reddit argument from three years ago, look up from the laptop to find it's dark outside, and still not have created a file called `main.go`.
+
+So let's do this instead. We'll poke all six in the places where APIs actually get poked, and watch what they do. By the end you'll know why each line of that output says what it says, you'll have seen one of them give a library book to a plate of pasta, and I think you'll know which of the six is yours.
+
+If you can write a function and a struct in Go, you know enough. I'll explain the web bits as we get to them.
+
+## Meet the six
+
+A web server is a loop that waits for requests. A request arrives saying something like `GET /books/Dune`: a **method** (`GET`, "I'd like to read something") and a **path** (`/books/Dune`, "this thing"). Something has to look at those two and decide which of your functions to call. That something is called a **router**, the function it calls is a **handler**, and when you get right down to it, these six libraries are six opinions about routers and handlers.
+
+Here are the six, and the same handler in each. It takes the title out of the path and goes to look for the book. Don't study these. Just let your eyes run down them and notice which ones feel nice.
+
+**net/http** is the standard library. You already have it. [Since Go 1.22](https://go.dev/blog/routing-enhancements) its router understands methods and `{placeholders}`, which used to be the main reason people installed anything.
+
+```go
+// mux.HandleFunc("GET /books/{title}", getBook)
+
+func getBook(w http.ResponseWriter, r *http.Request) {
+	title := r.PathValue("title")
+	b, ok := books.Find(title)
+	if !ok {
+		http.Error(w, "no book called '"+title+"'", http.StatusNotFound)
+		return
+	}
+	// ...
+```
+
+`w` is where you write the answer and `r` is the question. That pair is the whole standard library interface, and it'll matter later.
+
+**[chi](https://github.com/go-chi/chi)** is a router and nothing else. Look how much of this you just read:
+
+```go
+// r.Get("/books/{title}", getBook)
+
+func getBook(w http.ResponseWriter, r *http.Request) {
+	title := chi.URLParam(r, "title") // this is the only line that changed
+	b, ok := books.Find(title)
+	if !ok {
+		http.Error(w, "no book called '"+title+"'", http.StatusNotFound)
+		return
+	}
+	// ...
+```
+
+It's the same function. chi keeps the standard library's handlers and replaces the thing that picks between them.
+
+**[Gin](https://github.com/gin-gonic/gin)** is the famous one. It puts the question and the answer together into one object, `c`, with a helper for nearly everything hanging off it:
+
+```go
+// r.GET("/books/:title", getBook)
+
+func getBook(c *gin.Context) {
+	title := c.Param("title")
+	b, ok := books.Find(title)
+	if !ok {
+		c.String(http.StatusNotFound, "no book called '"+title+"'")
+		return
+	}
+	c.JSON(http.StatusOK, books.Book{Title: b.Title, Author: b.Author})
+}
+```
+
+**[Echo](https://github.com/labstack/echo)** looks a lot like Gin with one difference that changes how it feels to work in: the handler returns an `error`. You don't write the 404. You return it, and Echo writes it for you.
+
+```go
+// e.GET("/books/:title", getBook)
+
+func getBook(c *echo.Context) error {
+	title := c.Param("title")
+	b, ok := books.Find(title)
+	if !ok {
+		return echo.NewHTTPError(http.StatusNotFound, "no book called '"+title+"'")
+	}
+	return c.JSON(http.StatusOK, books.Book{Title: b.Title, Author: b.Author})
+}
+```
+
+**[Fiber](https://github.com/gofiber/fiber)** is modelled on Express, so if you've come from Node this one will feel like home. It looks almost identical to Echo. Underneath it isn't, at all, because Fiber doesn't use Go's HTTP server. It runs on a different one called [fasthttp](https://github.com/valyala/fasthttp). Hold that thought for about half the article.
+
+```go
+// app.Get("/books/:title", getBook)
+
+func getBook(c fiber.Ctx) error {
+	title := c.Params("title")
+	b, ok := books.Find(title)
+	if !ok {
+		return fiber.NewError(fiber.StatusNotFound, "no book called '"+title+"'")
+	}
+	return c.JSON(books.Book{Title: b.Title, Author: b.Author})
+}
+```
+
+And the sixth seat went to **[Huma](https://huma.rocks)**. The obvious candidates for it were more routers, and a sixth router would mostly have agreed with one of the five above. Huma is a different idea. You describe what goes in and what comes out as structs, and it does the parsing, the validation and the API documentation from that description. (It sits on top of a router. We've put it on the standard library's.)
+
+```go
+// huma.Get(api, "/books/{title}", getBook)
+
+type getInput struct {
+	Title string `path:"title"` // "there's a title in the path. fetch it for me"
+}
+
+type getOutput struct {
+	Body books.Book // "and I'll be replying with one of these"
+}
+
+func getBook(ctx context.Context, in *getInput) (*getOutput, error) {
+	b, ok := books.Find(in.Title)
+	if !ok {
+		return nil, huma.Error404NotFound("no book called '" + in.Title + "'")
+	}
+	return &getOutput{Body: books.Book{Title: b.Title, Author: b.Author}}, nil
+}
+```
+
+There's no request anywhere in that function. No response writer, no status code on the happy path. It's a function from one struct to another.
+
+Each one is a complete little program on its own port, about fifty lines, and they all share the same bookshelf: a map with four books in it. There's a second endpoint, `POST /books`, which reads a book out of some JSON and says what it saved. That's the whole API.
+
+<details>
+<summary>All six programs, whole, and the bookshelf</summary>
+
+<Files guide="articles-same-api-six-http-libraries" dir="six" files={['books/books.go', 'cmd/nethttp/main.go', 'cmd/chi/main.go', 'cmd/gin/main.go', 'cmd/echo/main.go', 'cmd/fiber/main.go', 'cmd/huma/main.go']} />
+
+You'll see `LOG` and `RECOVER` in each `main`. They're switches for two experiments further down. Until we flip them, every one of these is the plain constructor with nothing added: `http.NewServeMux()`, `chi.NewRouter()`, `gin.New()`, `echo.New()`, `fiber.New()`. (Gin's README starts you on `gin.Default()`, which is `gin.New()` plus a logger and panic recovery.)
+
+</details>
+
+Let's start them, and ask a polite question first:
+
+<Session guide="articles-same-api-six-http-libraries" run="slash" only={[1, 2]} />
+
+Six for six, the same answer. This is worth sitting with for a second, because it's what every tutorial shows you, and it's why choosing between them feels impossible. On the happy path there's nothing to choose.
+
+So let's leave the happy path.
+
+## Poke 1: the slash
+
+We can explain the opening now.
+
+A router has to decide whether `/books/Dune` and `/books/Dune/` are the same place, and there are four respectable answers.
+
+- **net/http, chi and Huma say no.** You registered a route without a slash, so it matches without a slash. 404. (Huma's answer is net/http's answer here, because net/http's router is the one doing the deciding. That'll happen a few times.)
+- **Gin says no, but I know where you meant.** It answers 301, "moved permanently", with the right address in a `Location` header. That's a setting called [`RedirectTrailingSlash`](https://pkg.go.dev/github.com/gin-gonic/gin@v1.12.0#Engine), and it's on by default. A browser follows that without you ever noticing. curl doesn't unless you pass `-L`, and nor do all API clients.
+- **Fiber says yes, obviously.** Its [`StrictRouting`](https://pkg.go.dev/github.com/gofiber/fiber/v3@v3.8.0#Config) setting is off by default, so it ignores the slash and serves the book.
+- **Echo says yes, but the slash is part of the title.** This is the sneaky one. It *did* match the route. Our handler ran. It's just that the value of `:title` was `Dune/`, slash included, so the 404 you're looking at was written by our code and not by the router. Echo has a [`RemoveTrailingSlash`](https://pkg.go.dev/github.com/labstack/echo/v5@v5.5.0/middleware#RemoveTrailingSlash) middleware for when you'd rather it didn't.
+
+You can tell those last two kinds of 404 apart from across the room, by the way. `404 page not found` is a router saying "I don't have that route". `no book called` is us saying "I don't have that book". When something 404s and you can't see why, check which of the two you got. It halves the search.
+
+None of these is correct. If your API is called by a mobile app you wrote, a strict 404 catches your typo on the day you make it. If it's called by four hundred customers who build URLs by gluing strings together, Fiber's shrug is going to save you a lot of email.
+
+## Poke 2: the wrong verb
+
+Next. Somebody tries to delete Dune, and we never wrote a delete endpoint.
+
+HTTP has two different ways of saying no here. **404** means "there's nothing at this address". **405** means "there *is* something at this address, but you can't do that to it", and it comes with an `Allow` header listing what you can do.
+
+Before you open it: we registered one `GET` on this path and nothing else. How many of the six know to say 405?
+
+<details>
+<summary>Got a number? Open this</summary>
+
+<Session guide="articles-same-api-six-http-libraries" run="method" only={[2]} />
+
+</details>
+
+Five. Gin says the page doesn't exist, which is a slightly unsettling thing to hear about a page you were reading a moment ago. It can do 405, but [`HandleMethodNotAllowed`](https://pkg.go.dev/github.com/gin-gonic/gin@v1.12.0#Engine) is off until you turn it on.
+
+And then look at what the other five put in `Allow`. chi says `GET`. Echo says `OPTIONS, GET`, because it'll answer `OPTIONS` for you without being asked. net/http, Fiber and Huma say `GET, HEAD`.
+
+Where did `HEAD` come from? We never wrote that either.
+
+`HEAD` is `GET` without the body. "Would you have given me this? Don't actually send it." Link checkers use it, and so can uptime monitors, the little robots that visit your site every minute and wake you up if it's down. Some of these libraries assume that if you can GET a thing you can HEAD it. Some of them don't:
+
+<Session guide="articles-same-api-six-http-libraries" run="method" only={[3]} />
+
+(`-I` is curl for "send a HEAD".)
+
+Three say 200. So if you deploy this API on chi, Gin or Echo and point a monitor at it that happens to use HEAD, your phone goes off at 3am to tell you that a perfectly healthy server is down. Each of them will let you fix it, by registering `HEAD` yourself or, in chi, with one line of [middleware called `GetHead`](https://pkg.go.dev/github.com/go-chi/chi/v5@v5.5.0/middleware#GetHead). You just have to know.
+
+## Poke 3: a book with a slash in its name
+
+There are four books on our shelf, and one of them was chosen to cause problems. Søren Kierkegaard wrote a book called *Either/Or*.
+
+You can't put that in a URL as it is, because a slash in a path means "next part". URLs have an escape for this: you write the slash as `%2F`, which means "a slash, but I mean the character". So a well-behaved client asks for:
+
+```
+/books/Either%2FOr
+```
+
+That's a completely legal request for a book we definitely own. Who finds it?
+
+<Session guide="articles-same-api-six-http-libraries" run="either" />
+
+Two out of six!
+
+And it failed in two different ways. chi, Echo and Fiber went looking for a book literally called `Either%2FOr`, percent sign and all. Gin said there's no such route.
+
+The reason is one of my favourite kinds of bug, where two reasonable steps are done in a different order. To match a path, a router has to do two things to it: **cut** it into pieces at the slashes, and **decode** it, which means turning `%2F` back into `/`. Now look what the order does.
+
+<Cut
+  title="It all depends on whether you cut first or decode first"
+  caption="A drawing of what each router does with the request in the run above."
+/>
+
+net/http cuts first, so it gets two pieces, and then decodes each one. Gin, by default, matches against the path after Go has already decoded it, so by the time it starts cutting there are three pieces, and we don't have a route shaped like `/books/something/something`. And chi, Echo and Fiber cut the raw path and then hand you the piece as it arrived. (You can see chi make that choice [in five lines of its source](https://github.com/go-chi/chi/blob/v5.5.0/mux.go#L462-L466).)
+
+All of them have a way to change this, whether that's a config field or calling [`url.PathUnescape`](https://pkg.go.dev/net/url#PathUnescape) on the value yourself. The trap is that you won't go looking for it, because every test you write will use a book called Dune. Then one day somebody adds a biography of AC/DC and it's a long afternoon.
+
+If your paths carry anything a human typed, put one ugly value in your tests on day one.
+
+## Poke 4: two books for the price of one
+
+Let's post some JSON. A client somewhere has a bug, and it has sent two books in a single request, one straight after the other:
+
+```json
+{"title":"Dune"}{"title":"Emma"}
+```
+
+That isn't valid JSON. It's two valid JSONs standing very close together. I can see three reasonable things to do with it: refuse it, save both, or fall over.
+
+<Session guide="articles-same-api-six-http-libraries" run="json" only={[2]} />
+
+Look at the top three, because they found a fourth option. **201 Created. Saved Dune.** They read the first book, said thank you very much, and dropped Emma on the floor.
+
+The client got a success code. It will never retry. Nothing is in your error logs. In six months somebody will ask why some of the books are missing, and there will be absolutely no trace of why.
+
+This isn't really a framework bug. `json.NewDecoder` is built to read a *stream*, and [`Decode` reads the next value from it](https://pkg.go.dev/encoding/json#Decoder.Decode). One value. Whether there's anything after it is a question you didn't ask. net/http and chi don't parse JSON for you at all, so that's our code doing it, and Gin's `ShouldBindJSON` does the same thing on our behalf.
+
+If you're writing it yourself, the fix is to ask the question:
+
+```go
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// is there anything left? the only right answer is "no, that was the end"
+	if _, err := dec.Token(); err != io.EOF {
+		http.Error(w, "one book at a time, please", http.StatusBadRequest)
+		return
+	}
+```
+
+<Session guide="articles-same-api-six-http-libraries" run="one-value" only={[2]} />
+
+Now, the other three refused it from the start, which is great. But have a look at *how* Fiber refused it. **500.** A 500 means "I, the server, have broken". It does the same for the most ordinary bad input there is, a body that got cut off halfway:
+
+<Session guide="articles-same-api-six-http-libraries" run="json" only={[3]} />
+
+The client made a typo and Fiber took the blame. That sounds polite until you have an alert on your 500s, and then anyone on the internet can page you with a missing curly bracket. The bind error is an ordinary error, we returned it, and [Fiber answers 500 for any error it doesn't recognise](https://github.com/gofiber/fiber/blob/v3.8.0/app.go#L737-L753). Check the error and return `fiber.ErrBadRequest` and it's a 400.
+
+This run is also a nice little portrait of how chatty each one is. net/http, chi and Gin printed whatever Go's JSON package said, because that's what our handler does with the error. Echo told the client `Bad Request` and not one word more, which is the safe choice and a maddening one if you're the client. Huma wrote a couple of hundred bytes. We'll see what it writes in a moment, because it's rather good.
+
+## Poke 5: the field that wasn't there
+
+This time the JSON is perfectly valid. It's one object, properly closed. Somebody has typed `titel`.
+
+<Session guide="articles-same-api-six-http-libraries" run="typo" only={[2]} />
+
+Five libraries just saved a book called nothing.
+
+That's standard Go behaviour. When you decode JSON into a struct, a key that matches no field [is ignored](https://pkg.go.dev/encoding/json#Unmarshal), and a field that matches no key keeps its zero value, which for a string is `""`. Nothing went wrong as far as anyone can tell. In five of these you now write a line that says `if in.Title == "" { ... }`, and then another one for the next field, and that's called validation.
+
+And the sixth? Here's that 422 in full:
+
+<Session guide="articles-same-api-six-http-libraries" run="typo" only={[3]} />
+
+I want you to imagine being the frontend developer who receives that. It says what's missing, it says what it got instead, and it points at the typo. We didn't write any of it. Our entire contribution was this:
+
+```go
+type addInput struct {
+	Body struct {
+		Title string `json:"title"`
+	}
+}
+```
+
+This is the trade Huma offers. You describe the shape once, in types, and [fields are required and unknown ones refused](https://huma.rocks/features/request-validation/) without you asking. And because it has that description, it can also write your API docs. There's nothing about documentation anywhere in our program, and yet:
+
+<Session guide="articles-same-api-six-http-libraries" run="openapi" only={[2]} />
+
+That's OpenAPI, the format that documentation sites and client generators read, served by our fifty-line program. If you've ever maintained a wiki page called "API endpoints (CURRENT)" you may need a moment.
+
+## Poke 6: the longest book title in the world
+
+One more POST. This one is valid JSON with the right field name. The title is just ten million letters long.
+
+<Session guide="articles-same-api-six-http-libraries" run="big" only={[2, 3]} />
+
+(The number in brackets is how big the reply was, because `ask` refuses to print ten megabytes of the letter a.)
+
+Four of them read all of it into memory, parsed it, saved it, and read it back to us. Nothing was going to stop them if it had been a hundred million. How much memory your server uses for one request is, at this moment, up to whoever is sending the request.
+
+The two that said 413, "too large", came with a limit already on. Fiber's [`BodyLimit`](https://pkg.go.dev/github.com/gofiber/fiber/v3@v3.8.0#Config) is 4 MB unless you change it, and Huma's [`MaxBodyBytes`](https://pkg.go.dev/github.com/danielgtaylor/huma/v2@v2.41.0#Operation) is 1 MB, as it says right there in the reply.
+
+For the other four this is a day-one line. In net/http, chi or Gin it's [`http.MaxBytesReader`](https://pkg.go.dev/net/http#MaxBytesReader) around the body, and Echo has a [`BodyLimit` middleware](https://pkg.go.dev/github.com/labstack/echo/v5@v5.5.0/middleware#BodyLimit).
+
+<Remember>The defaults are where these libraries disagree, and nobody reads defaults. Whichever one you pick, spend ten minutes sending it a wrong method, a bad body and a huge body before anyone else does.</Remember>
+
+## Poke 7: the Necronomicon
+
+I mentioned there are four books on the shelf. You've met Dune and *Either/Or*. Here's the whole shelf:
+
+```go
+var shelf = map[string]*Book{
+	"Dune":         {"Dune", "Frank Herbert"},
+	"Either/Or":    {"Either/Or", "Søren Kierkegaard"},
+	"Ulysses":      {"Ulysses", "James Joyce"},
+	"Necronomicon": nil, // it's in the catalogue. nobody was willing to type in the details
+}
+```
+
+Every handler looks the book up, checks that it was found, and then reads `b.Title`. For the Necronomicon it *is* found, and `b` is `nil`, so reading `b.Title` will panic. A **panic** is Go hitting something it can't continue from and starting to tear down the program.
+
+This is the most ordinary bug in the world, a nil you didn't expect, and it's in all six servers identically. So what happens when somebody asks for that book?
+
+<Session guide="articles-same-api-six-http-libraries" run="panic" only={[2]} />
+
+Huh. For once they agree completely. Six handlers panicked, six clients got nothing back. I guess that's one poke where it doesn't matter which you pick.
+
+Let's just check that Dune still works.
+
+<Session guide="articles-same-api-six-http-libraries" run="panic" only={[3]} />
+
+Read the fifth line.
+
+Fiber is gone. That isn't an error from Fiber. There is no Fiber. Nothing is listening on that port any more, because one request for one book ended the entire program. Its log has the last words:
+
+<Session guide="articles-same-api-six-http-libraries" run="panic" only={[4]} />
+
+The other five are built on Go's own HTTP server, and Go's server does something for you here that's easy to never find out about. It wraps every request in a safety net. [From the docs](https://pkg.go.dev/net/http#Handler):
+
+> If ServeHTTP panics, the server (the caller of ServeHTTP) assumes that the effect of the panic was isolated to the active request. It recovers the panic, logs a stack trace to the server error log, and either closes the network connection or sends an HTTP/2 RST_STREAM, depending on the HTTP protocol.
+
+So on net/http, a panic costs you one request. Fiber runs on fasthttp, fasthttp is a different server, and with a plain `fiber.New()` nobody is holding that net.
+
+It's worse than "the next person gets an error", too. Think about who else is being served at the moment it happens. That's what Ulysses is for. I put a three-second sleep in front of it (it's a long book), and wrote one more script. For each server it has Ada ask for Ulysses, waits a second, and has Bob ask the same server for the Necronomicon.
+
+Ada has done nothing wrong. Does Ada get the book?
+
+<Session guide="articles-same-api-six-http-libraries" run="meanwhile" only={[2]} />
+
+Look at Ada under `fiber`.
+
+<Meanwhile
+  title="One person's bad request, two different servers"
+  caption="A drawing of the run above, for two of the six, slowed down. chi, Gin, Echo and Huma did what net/http did."
+/>
+
+If you use Fiber, this is the one thing from this article to do before lunch. It ships the net, you just have to hang it: [`app.Use(recover.New())`](https://docs.gofiber.io/middleware/recover). In fact every one of these has something better to say about a panic than hanging up, so let's flip the `RECOVER` switch, which adds each library's own recovery middleware (and a ten-line one of ours for net/http and Huma, which don't have one):
+
+<Session guide="articles-same-api-six-http-libraries" run="recover" only={[1, 2]} />
+
+Six proper 500s, and nobody died. But read Fiber's.
+
+It sent the panic message to the client. A recovered panic becomes an ordinary error, and we saw in poke 4 what Fiber's default error handler does with an ordinary error: it prints it into the response. "Nil pointer dereference" is only embarrassing. A panic message with a file path or a database address in it is worse than embarrassing, so if you go this way, give Fiber an `ErrorHandler` of your own too.
+
+## Poke 8: bring your own middleware
+
+**Middleware** is code that stands in front of your handlers and sees every request on its way in and every response on its way out. Logging, auth, metrics, tracing. You'll have some within a week, and a lot of it you won't write yourself, because in Go it has a standard shape: a function that takes a handler and returns a handler.
+
+Here's about the smallest useful one. It prints one line per request with the status code. To know the code, it slips its own `ResponseWriter` in between the handler and the client, and writes down the number as it goes past:
+
+```go
+func Log(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &recorder{ResponseWriter: w, status: http.StatusOK} // 200 until we hear otherwise
+		next.ServeHTTP(rec, r)                                     // let the handler answer, through us
+		fmt.Printf("%s %s -> %d\n", r.Method, r.URL.Path, rec.status)
+	})
+}
+```
+
+This has never heard of Gin or Echo or anybody. So can we use it in all six? We can, and each one takes about a line:
+
+```go
+h = mw.Log(mux)                               // net/http, and Huma
+r.Use(mw.Log)                                 // chi
+e.Use(echo.WrapMiddleware(mw.Log))            // Echo has an adapter
+app.Use(adaptor.HTTPMiddleware(mw.Log))       // Fiber has an adaptor
+r.Use(wrap(mw.Log))                           // Gin doesn't, but it's a few lines to write one
+```
+
+It compiles six times. Let's ask all six for a book we don't have, and then read what each of them wrote in its log.
+
+<Session guide="articles-same-api-six-http-libraries" run="log" only={[1, 2, 3]} />
+
+The clients all got a 404. Three of the logs say 200.
+
+I find this one properly scary, more than the panic. The panic announced itself. This would sit in production for a year, with a dashboard showing a flat, beautiful, 0% error rate while your API 404s all day.
+
+And it's three different bugs that happen to print the same number.
+
+<Logger
+  title="Three ways to log a 404 as a 200"
+  caption="A drawing of the run above, one row per explanation. Steps happen left to right."
+/>
+
+In **Echo**, remember, you don't write the 404, you return it. Echo turns that error into a response [after all the middleware has finished](https://github.com/labstack/echo/blob/v5.5.0/echo.go#L886-L888). So our logger looked at its recorder before there was anything in it.
+
+In **Gin**, the handler writes through `c`, and `c` has its own writer. My little adapter dutifully handed Gin our recorder and Gin never touched it.
+
+In **Fiber**, there's no `net/http` response to wrap, because there's no `net/http`. The adaptor runs our middleware from start to finish against a stand-in, and [calls your handler after the middleware has returned](https://github.com/gofiber/fiber/blob/v3.8.0/middleware/adaptor/adaptor.go#L1017-L1019). The log line was printed before the handler had even started.
+
+Two of these have a very satisfying fix. A Gin router is an `http.Handler`, and so is an Echo app. So don't put the logger *in* them. Put it *around* them:
+
+```diff lang="go"
+-	r.Use(wrap(mw.Log))
+-	log.Fatal(r.Run(":8003"))
++	log.Fatal(http.ListenAndServe(":8003", mw.Log(r)))
+```
+
+Same change for Echo. Let's run it again:
+
+<Session guide="articles-same-api-six-http-libraries" run="log-outside" only={[1, 2, 3]} />
+
+Gin and Echo tell the truth now. Fiber still says 200, because there's no outside to put it on. A Fiber app isn't an `http.Handler`, and on Fiber the answer is to use Fiber's [own logger](https://docs.gofiber.io/middleware/logger).
+
+The rule underneath all three: with chi, the whole Go ecosystem of middleware simply works, because chi never changed the shape of a handler. The further a library moves from `w` and `r`, the more carefully you have to check anything you borrow.
+
+## Poke 9: who has Dune?
+
+Last one. I said to hold a thought about Fiber running on something else, and you've been very patient.
+
+fasthttp is fast largely because it's stingy with memory. A normal server makes fresh strings for every request, for the path and so on. fasthttp keeps a buffer, writes each request into it, and reuses the same buffer for the next one. Fiber's README [warns you about what that means](https://github.com/gofiber/fiber/blob/v3.8.0/README.md#zero-allocation). I'd like to show you.
+
+Our library has one copy of Dune, and three endpoints: borrow it, ask who's got it, and search.
+
+```go
+var borrower = "nobody"
+
+app.Post("/borrow/:name", func(c fiber.Ctx) error {
+	borrower = c.Params("name") // remember who took it
+	return c.SendString("Dune is yours, " + borrower + "\n")
+})
+
+app.Get("/who", func(c fiber.Ctx) error {
+	return c.SendString("Dune is with " + borrower + "\n")
+})
+
+app.Get("/search/:words", func(c fiber.Ctx) error {
+	return c.SendString("no books about " + c.Params("words") + "\n")
+})
+```
+
+Read it carefully. `borrower` is assigned on exactly one line. Searching doesn't touch it.
+
+Alice borrows Dune. We check who has it. Somebody searches for frankenstein. We check again. (`--next` is curl for "and then, on the same connection". `GOMAXPROCS=1` runs the server on one core, so that it reuses the same buffer every single time and we don't need luck. We'll take that away in a minute.)
+
+<Session guide="articles-same-api-six-http-libraries" run="loans" only={[1, 2]} />
+
+Perfect. Alice borrowed it, Alice has it, a search happened, Alice still has it. You would write this up as a test and the test would be green and you would go home.
+
+Same program, restarted, same four requests. One change: this time the person searches for pasta.
+
+What does the last line say?
+
+<details>
+<summary>I really do want you to guess first</summary>
+
+<Session guide="articles-same-api-six-http-libraries" run="loans-pasta" only={[1, 2]} />
+
+</details>
+
+**Dune is with pasta.**
+
+The library has lent its only copy of Dune to pasta. No code assigned that. No error was printed. A stranger typed a word into a search box and it changed a variable in our program.
+
+A Go string is two things: the address where some letters start, and how many letters there are. Normally nobody can change the letters, which is why you never think about it. But `c.Params("name")` doesn't copy `alice` anywhere. It hands you a string whose address is *inside Fiber's buffer*. We put that in `borrower`, which means `borrower` was never "alice". It was "whatever the five bytes at this spot happen to say".
+
+<Buffer
+  title="borrower is five letters' worth of somebody else's memory"
+  caption="A drawing of the run above. The buffer really does have room for sixteen bytes here. It's slowed down, and only the path is shown."
+/>
+
+`/borrow/` and `/search/` are both eight characters long. `alice` and `pasta` are both five. That's the whole coincidence.
+
+And it explains why frankenstein was fine. `/search/frankenstein` is twenty bytes, the buffer had room for sixteen, so [Fiber got itself a bigger one](https://github.com/gofiber/fiber/blob/v3.8.0/helpers.go#L245) and wrote the search in there, leaving alice alone in the old one. Whether this bug happens depends on *how long a word a stranger types*. I would like you to imagine debugging that.
+
+And in case you're hoping it was the one-core thing, here are the same four requests, three hundred times, with the server on all four cores of this machine, counting what the last line said:
+
+<Session guide="articles-same-api-six-http-libraries" run="cores" only={[2]} />
+
+Dune went to pasta 290 times out of 300. The other ten are there so that when you try to reproduce it, you can convince yourself you imagined it.
+
+The fix is to take a copy of anything you want to keep after the handler returns:
+
+```diff lang="go"
+-	borrower = c.Params("name")
++	borrower = strings.Clone(c.Params("name"))
+```
+
+<Session guide="articles-same-api-six-http-libraries" run="loans-clone" only={[1, 2]} />
+
+Dune is with Alice, where it belongs. You can also create the app with [`fiber.Config{Immutable: true}`](https://pkg.go.dev/github.com/gofiber/fiber/v3@v3.8.0#Config) and have Fiber copy everything for you, giving up some of the speed you came for.
+
+I don't want this to read as "don't use Fiber". It's a deliberate trade, it's documented, and people serve a lot of traffic with it. But what you're trading is *how Go strings behave*, which is a much bigger thing than which helper functions you get, so make it on purpose.
+
+## All of it, on one page
+
+That's everything we threw at them.
+
+<Pokes
+  title="The same requests, six libraries, every setting left alone"
+  caption="From the runs above. A tinted cell is an answer that differs from net/http's. Different doesn't mean worse: read a row and decide which answer you'd have wanted."
+/>
+
+## So which one is yours?
+
+I can't find a winning column in that grid. So here's a paragraph on each, and I suspect one of them is going to sound a lot like you.
+
+**net/http is yours if you don't like owning things you didn't choose.** No dependency to update, no framework version to migrate, and very sensible answers to most of those pokes. You'll write some small helpers yourself, a JSON one, a recovery one, and you'll need a body limit. If you're learning Go, or you can't yet say what you'd need a framework *for*, it's this.
+
+**chi is yours if you've started drawing boxes around your routes.** "These twelve need a login, these three don't." It gives you that and changes nothing else, so every net/http middleware works and leaving later is cheap. Add `GetHead` on day one. There's [a whole page on it here](/libraries/chi/), including the places it bites.
+
+**Gin is yours if you want the answer to already be on Stack Overflow.** It's the one with [the most users](/libraries/gin/), the most examples and very likely the codebase at your next job, and that's a real feature when it's 6pm and something's broken. Start from `gin.Default()`, turn on `HandleMethodNotAllowed`, and put borrowed middleware around the outside. Know that it [brings a lot of dependencies with it](/libraries/gin/).
+
+**Echo is yours if `if err != nil { return err }` feels like home.** Returning errors and handling them in one place is a lovely way to write an API, and once it clicks, writing status codes by hand feels like doing your own plumbing. Just remember that a returned error doesn't become a response until your middleware has finished. (You want v5. A lot of tutorials are v4.)
+
+**Fiber is yours if you're coming from Express, or you've measured your service and the HTTP layer is the slow part.** It's very pleasant to write. Go in knowing it's a different server from the one the rest of Go assumes. Day one: `recover.New()`, your own `ErrorHandler`, and `strings.Clone` on anything you keep.
+
+**Huma is yours if somebody else is going to call this API.** A frontend team, customers, a mobile app. The moment another person is going to ask you "what does this endpoint take?", getting validation, useful errors and accurate docs from the same struct is worth a great deal. You pay for it by writing your handlers Huma's way.
+
+If two of those sounded like you, pick either. Honestly. You'll lose less by picking the "wrong" one today than you'd lose by spending another evening on it. For the unglamorous side, dependency counts and how actively each is maintained, see [chi](/libraries/chi/), [Echo](/libraries/echo/), [Gin](/libraries/gin/) and [Fiber](/libraries/fiber/).
+
+## Back to that slash
+
+So, one more time, with what you know now:
+
+<Session guide="articles-same-api-six-http-libraries" run="slash" only={[3]} />
+
+You can read this now. That's two routers being strict, and Huma letting one of them decide. That's `RedirectTrailingSlash`. That's `StrictRouting` being off. And that's Echo, which matched the route perfectly, passed `Dune/` to our handler, and let us do the looking.
+
+If three things stay with you from all this, I'd like them to be:
+
+**The differences live off the happy path.** Every one of these returns Dune. Judge them by what they do with a slash, a typo, a huge body and a panic, because that's what you'll be living with.
+
+**Anything built on net/http gets net/http's safety and net/http's middleware.** chi gets all of both. Gin and Echo get there with some care at the seams. Fiber gets neither unless you add it.
+
+<Remember>Pick the set of defaults you'd be least surprised by at 3am. Then go and check them anyway.</Remember>
+
+We left plenty out. There's nothing here about timeouts, graceful shutdown, websockets or auth, and nothing about speed, on purpose. A requests-per-second chart would have told you which of these returns `"hello"` fastest, and your handler is going to be waiting for a database.
+
+If you want the foundations under all six of them, we have lessons on [net/http](/learn/net-http/), [JSON](/learn/encoding-json/), [panic and recover](/learn/defer-panic-recover/) and [strings and bytes](/learn/strings-bytes-runes/), which will make that last bug feel almost reasonable.
+
+Now close the tabs. All fourteen. Go and create `main.go`.
+
+And if anyone asks, pasta has Dune until the 31st.
+
+## Run it yourself
+
+<details>
+<summary>The scripts, and the rest of the code</summary>
+
+The six programs are up in [Meet the six](#meet-the-six). These are the three scripts. Save them next to the module, `chmod +x` them, run `./start` in one terminal and `./ask` in another.
+
+<Files guide="articles-same-api-six-http-libraries" dir="six" files={['start', 'ask', 'meanwhile', 'go.mod']} />
+
+The logging and recovery middleware:
+
+<Files guide="articles-same-api-six-http-libraries" dir="six" files={['mw/mw.go']} />
+
+And the lending library. `GOMAXPROCS=1 go run ./cmd/loans` to make it lend things to pasta.
+
+<Files guide="articles-same-api-six-http-libraries" dir="six" files={['cmd/loans/main.go']} />
+
+<Session guide="articles-same-api-six-http-libraries" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code on 19 December 2026, with Go 1.27.5 on Linux (64-bit ARM), chi v5.5.0, Gin v1.12.0, Echo v5.5.0, Fiber v3.8.0 (on fasthttp v1.83.0) and Huma v2.41.0. The curl at the very top is the net/http version, shown on port 8080. Defaults change between releases, so a newer version may answer some of these differently. "Every setting left alone" means the constructors listed under Meet the six, plus Gin's release mode (to quiet its logs), Fiber's startup banner switched off and Huma's `$schema` links switched off, none of which affects the pokes. The Fiber lending bug was run with `GOMAXPROCS=1` so that it happens every time, and the count on all four cores is one run and changes between runs. The animations and diagrams are drawings of what the code does. No pasta was charged a late fee. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

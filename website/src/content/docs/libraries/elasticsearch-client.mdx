@@ -1,0 +1,139 @@
+---
+title: "Search your data in Go with the Elasticsearch client"
+description: "What go-elasticsearch gives a Go program, a quick example with the typed client, two places it bites (a silent not found, the product check), and options."
+sidebar:
+  label: "Elasticsearch client"
+lib:
+  name: "Elasticsearch client"
+  job: "talk-to-redis-search-or-object-storage"
+  facts:
+    what: 'go-elasticsearch is "the official Go client for Elasticsearch".'
+    source: "From its README. The example on this page also pulls in elastic-transport-go and a handful of small logging and OpenTelemetry modules."
+    repo: "https://github.com/elastic/go-elasticsearch"
+    version: "v9.6.0"
+    released: "7 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You misspell an index name. `nots` instead of `notes`. You ask for document 99, the client comes back with no error at all, and your code carries on as if it had just checked a real index and found nothing in it. That's the kind of thing this client does, and it's worth knowing about before it's three in the afternoon and you're wondering why search is "working" but empty.
+
+</div>
+
+[go-elasticsearch](https://github.com/elastic/go-elasticsearch) is the Go client Elastic publishes for Elasticsearch, a search server you talk to over HTTP. You hand it a document and it indexes it. You hand it a word and it gives you back the documents that contain it, best match first. The client builds the requests, sends them, retries the ones that deserve it and decodes what comes back.
+
+## Why it makes sense
+
+You might not need a search server. If your data is already in Postgres, its built-in full-text search will do a surprising amount, and [Databases](/libraries/databases/) covers talking to Postgres from Go. If you only need to search a few thousand things inside one program, [Bleve](/libraries/bleve/) is a search index you link in as a library, with no second server to run.
+
+Elasticsearch earns its place when search is the main event: lots of documents, filters and ranking you want to tune, and a team that can run the thing (or pay Elastic Cloud to). Then you want the official client. It's [forward compatible](https://github.com/elastic/go-elasticsearch/blob/v9.6.0/README.md#elasticsearch), which means a client can talk to a server of the same or a newer minor version.
+
+## Is anyone still looking after it?
+
+Yes. We used v9.6.0, which came out on 7 December 2026, and someone pushed to the repository on 12 December. It's Apache-2.0 licensed, not archived and has no known security advisories. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's index two notes and search them. There's no Elasticsearch server on the machine that built this page, so the program starts a small stand-in server of ours (the second file below). It answers the three calls we make and does no real searching: it checks whether a word appears in a field. What's real is the client, which is the library on this page.
+
+<Files guide="libraries-elasticsearch-client" dir="ws" files={['app/main.go', 'internal/fakees/fakees.go', 'go.mod']} />
+
+Skip down to `main`. `NewTypedClient` gives you the typed API, where a request is a struct and a response is a struct. `es.Index("notes").Id(...).Document(...)` reads like the sentence it is, and `Do(ctx)` sends it. Here's a run:
+
+<Session guide="libraries-elasticsearch-client" run="run" />
+
+Two notes indexed, one fetched by id, and a search for "kettle" found the tea note. Your own document comes back as raw JSON in `Source_`, so you decode it into your own struct. The client doesn't know what a `Note` is, and that's fine.
+
+## What's unusual about it
+
+**There are two clients in one package.** [`NewClient`](https://pkg.go.dev/github.com/elastic/go-elasticsearch/v9#NewClient) is the low-level one: you write the JSON body yourself and get back an `*esapi.Response`. [`NewTypedClient`](https://pkg.go.dev/github.com/elastic/go-elasticsearch/v9#NewTypedClient) is the one in the example. The README calls them [low-level and typed](https://github.com/elastic/go-elasticsearch/blob/v9.6.0/README.md#documentation). Pick one per codebase, because the two report errors differently, as you'll see below.
+
+**It retries for you.** The [`Config`](https://github.com/elastic/go-elasticsearch/blob/v9.6.0/elasticsearch.go#L105-L107) retries on status 502, 503 and 504, up to three times, unless you set `DisableRetry`. That's lovely for a gateway blip. Think about it before you index something that isn't safe to send twice.
+
+**You can run two major versions side by side.** The module path ends in `/v9`, so a program that talks to an old cluster and a new one can [import both](https://github.com/elastic/go-elasticsearch/blob/v9.6.0/README.md#elasticsearch). For loading many documents there's also a [`BulkIndexer`](https://pkg.go.dev/github.com/elastic/go-elasticsearch/v9/esutil#BulkIndexer) in the `esutil` package, which we didn't run here.
+
+## Where it bites
+
+Two things that will get you. Both compile, and `go vet` is happy with both. The server in these runs is our stand-in, so the replies are ones we wrote. What each bite shows is what the client does with them, and the lines that decide it are linked.
+
+<details>
+<summary>"Not found" is not an error, even when the index doesn't exist</summary>
+
+You ask for a document that isn't there, and then for a document in an index that isn't there (the typo from the top of the page). The stand-in answers the missing document with status 404 and `found: false`, and the missing index with a 404 and an `index_not_found_exception` error body:
+
+<Session guide="libraries-elasticsearch-client" run="bite1" />
+
+Both times `err` is nil and `Found` is false. The typed `Get` [treats a 404 as a normal answer](https://github.com/elastic/go-elasticsearch/blob/v9.6.0/typedapi/core/get/get.go#L369) and decodes the body into the response, whatever the body says. So a typo in an index name and a document that was never written look the same to your code. Any other failing status, a 400 or a 500, does come back as an `*types.ElasticsearchError`.
+
+If you need to tell those two apart, the index name has to be right before the call, from a constant or from config you've checked, not typed at a call site. A test that indexes a document and gets it back catches the typo for the price of one test.
+
+<Files guide="libraries-elasticsearch-client" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A successful reply without the right header is an error</summary>
+
+The client checks that it's talking to Elasticsearch. On the first successful reply it looks for an `X-Elastic-Product: Elasticsearch` header, and if the header isn't there you get an error, however good the rest of the reply looks. Here's the same index call against the stand-in twice, once sending the header and once not:
+
+<Session guide="libraries-elasticsearch-client" run="bite2" />
+
+The check is [a few lines](https://github.com/elastic/go-elasticsearch/blob/v9.6.0/elasticsearch.go#L631-L636), and it runs once per client: after one success it's remembered. Who gets hit? Anyone pointing the client at something that isn't Elasticsearch, and anyone whose proxy or gateway removes response headers. The README says the client is only backward compatible with [the default distributions](https://github.com/elastic/go-elasticsearch/blob/v9.6.0/README.md#elasticsearch), so a server that merely speaks a similar API is outside what it promises. We didn't try a real proxy here. We read the code and ran it against a server that leaves the header out.
+
+<Files guide="libraries-elasticsearch-client" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+We also looked at the retries as a possible third bite, since a retried index request is the kind of thing that goes wrong. We didn't build a run for it, so it stays a thing to think about in the list above.
+
+## What else is out there
+
+The job on the index is "Talk to Redis, search or object storage", so these are neighbours more than rivals.
+
+**[go-redis](/libraries/go-redis/)** is the official Redis client. It has [its own page](/libraries/go-redis/), with a real Redis server behind the runs.
+
+**[rueidis](/libraries/rueidis/)** is a fast Redis client with automatic pipelining and client-side caching.
+
+**[Bleve](/libraries/bleve/)** is full-text search inside your program. No server, and the index is files on disk.
+
+**[Meilisearch client](/libraries/meilisearch-client/)** is the official client for Meilisearch, another search server, with a smaller feature list than Elasticsearch.
+
+**[MinIO client](/libraries/minio-client/)** talks to S3-compatible object storage, which is for files, not search.
+
+**[MongoDB driver](/libraries/mongodb-driver/)** is the official MongoDB driver, for when the thing you want is a document database.
+
+## If an AI writes your Elasticsearch client code
+
+Your AI assistant will write this client confidently and will probably check `err` and move on. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- With the typed client, a Get for a missing document or a missing index returns a nil error. Check res.Found, and keep index names in constants.
+- The client fails its first successful call if the reply has no X-Elastic-Product: Elasticsearch header. Do not point it at a proxy that strips response headers.
+- The client retries on 502, 503 and 504 by default (three times). Set DisableRetry or MaxRetries for requests that are not safe to send twice.
+- Do not mix NewClient and NewTypedClient in one codebase. They report HTTP errors differently.
+```
+
+## The health check, in full
+
+go-elasticsearch, with the six libraries named above for comparison. The two right-hand columns say "unknown" because GitHub's hourly limit for unauthenticated requests was used up on this run. We asked GitHub directly afterwards: the repository isn't archived, and the last push was 12 December 2026.
+
+<Session guide="libraries-elasticsearch-client" run="health" />
+
+## Related on this site
+
+- [Databases](/libraries/databases/), for Postgres, and the case where you don't need a search server
+- [go-redis](/libraries/go-redis/), for the Redis side of this job
+- [Errors](/learn/errors/), for `errors.As` and why a nil error can still not mean success
+- [Context and cancellation](/learn/context/), for the `ctx` every `Do` takes
+- [Encoding JSON](/learn/encoding-json/), for what happens to `Source_` after the client hands it over
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-elasticsearch v9.6.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The server in each run is a stand-in written for this page, not Elasticsearch. Not run here: a real Elasticsearch, mappings and analysers, scoring, bulk indexing, TLS and API keys. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

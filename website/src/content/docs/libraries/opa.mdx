@@ -1,0 +1,186 @@
+---
+title: "Decide who can do what in Go with OPA"
+description: "What OPA's Rego policies add to authorization checks in Go, a quick example with real runs, five places it bites, and when Casbin or OpenFGA fits better."
+sidebar:
+  label: "OPA"
+lib:
+  name: "OPA"
+  job: "decide-who-s-allowed-to-do-what"
+  facts:
+    what: 'OPA is "an open source, general-purpose policy engine that enables unified, context-aware policy enforcement across the entire stack".'
+    source: "From its README. It is a big dependency: go mod tidy listed 89 indirect modules for our test module."
+    repo: "https://github.com/open-policy-agent/opa"
+    version: "v1.23.3"
+    released: "16 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a policy that says "let everybody in, unless they're banned". We ask it about Ann, who's fine, and Mallory, who's banned. It says yes to both, with no error and no warning. The second rule has a typo, and OPA reads a typo as "nothing to see here".
+
+</div>
+
+[Open Policy Agent](https://github.com/open-policy-agent/opa) (OPA) keeps your "who's allowed to do what" rules out of your Go code. You write them in a small language called Rego. Your program hands OPA the facts about one request (who is asking, what for, which document) and gets an answer back, usually `true` or `false`.
+
+## Why it makes sense
+
+First, a confession: you might not need this. If your rules are "admins can do everything", a Go function that takes a user, an action and a document and returns a bool is easy to test and adds no dependencies.
+
+The trouble starts when the rules become something people argue about. Contractors can read but not delete. Finance sees invoices, but only in their own region. Somebody who doesn't write Go needs to read the rules, or three services need the same ones. Then `if` statements spread through your handlers.
+
+OPA gives those rules one home. The README says it's meant for questions like ["Can user X call operation Y on resource Z?"](https://github.com/open-policy-agent/opa/blob/v1.23.3/README.md#how-does-opa-work). The same `.rego` file can run inside your program or in an OPA server your services call over HTTP.
+
+What it costs is weight. In our test module, `go mod tidy` listed 89 indirect modules in `go.mod`, though that module also pulls in the `opa` command.
+
+## Is anyone still looking after it?
+
+Very much so. We used v1.23.3, released on 16 December 2026, and the repository was last pushed to on 18 December. It's Apache-2.0, not archived, and deps.dev lists no known advisories for that version. The README calls OPA a [graduated CNCF project](https://github.com/open-policy-agent/opa#readme). ([The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+We'll ask who can read and delete a document. Anyone on the document's team can read it, and only its owner can delete it. Guess the five answers below, especially the last one, `rename`, which no rule mentions:
+
+<Files guide="libraries-opa" dir="ws" files={['app/main.go']} />
+
+The policy is a string only to keep this in one file; usually it's a `.rego` file. The team lists are *data*, and what changes per request is the *input*. We build the query once with `PrepareForEval` and call `Eval` per request, which the [integration docs](https://www.openpolicyagent.org/docs/integration#integrating-with-the-go-api) say avoids recompiling and is safe to share across goroutines.
+
+<Session guide="libraries-opa" run="run" />
+
+Ann is on the billing team, so she can read but not delete. Bob owns the document, so he can delete. Cy isn't on the team. And `rename` got `false` from `default allow := false`: when no rule says yes, [the default is what you get](https://www.openpolicyagent.org/docs/policy-language#default-keyword).
+
+## What's unusual about it
+
+**Rego isn't Go.** Writing `allow if { ... }` twice doesn't mean the second replaces the first. Each is a way for `allow` to be true. Separate rules are "or", and lines in a rule are "and".
+
+**There are three possible answers.** A rule whose conditions don't hold is *undefined*, which isn't `false`. The docs say [an expression that refers to an undefined value is itself undefined](https://www.openpolicyagent.org/docs/policy-language#rules). Without `default`, `rename` would return no result. `rs.Allowed()` [squashes that to `false`](https://pkg.go.dev/github.com/open-policy-agent/opa/v1/rego#ResultSet.Allowed).
+
+**The same policy can run beside your program.** `go tool opa run --server` starts OPA as an HTTP server. Here's the policy file, its data, and the server answering two questions over `curl`.
+
+<Files guide="libraries-opa" dir="ws" files={['serve/policy.rego', 'serve/data.json']} />
+
+<Session guide="libraries-opa" run="serve" only={[0, 1, 2]} />
+
+The library has no network hop but only Go can use it. The server is one more thing to run, and everything that calls it gets the same rules. The docs [compare the options](https://www.openpolicyagent.org/docs/integration), including a Go SDK and WebAssembly.
+
+## Where it bites
+
+<details>
+<summary>A typo in a rule that says no lets everybody in</summary>
+
+The policy from the top of the page, asked about Ann and about Mallory, whose `banned` flag is `true`:
+
+<Session guide="libraries-opa" run="typo" />
+
+The rule says `input.user.baned`. There's no `baned` in the input, so `banned` is undefined, `not banned` is true, and `allow` is true for everybody. A `default allow := false` wouldn't have helped.
+
+A policy made only of `allow` rules fails the other way: a typo costs someone access, and they complain. Subtraction fails silently. The fixes are to write only `allow` rules, or to give OPA a schema that marks the user object `additionalProperties: false`, so the compiler catches the typo:
+
+<Session guide="libraries-opa" run="schema" />
+
+<Files guide="libraries-opa" dir="ws" files={['typo/main.go', 'schema/main.go']} />
+
+</details>
+
+<details>
+<summary>A struct as input has capital-letter keys</summary>
+
+You hand your `User` struct to OPA, and the policy checks `input.user.role == "admin"`. Does an admin get in?
+
+<Session guide="libraries-opa" run="structs" />
+
+No. OPA [round-trips the input through JSON](https://github.com/open-policy-agent/opa/blob/v1.23.3/v1/rego/rego.go#L2184-L2193) first, so without tags the key is `Role`, not `role`. This at least fails closed. Add `json:"role"` tags, or use a `map[string]any`.
+
+<Files guide="libraries-opa" dir="ws" files={['structs/main.go']} />
+
+</details>
+
+<details>
+<summary>Rego from before 1.0 only compiles through the old package</summary>
+
+Rego in an older blog post usually has no `if` before a rule body. Here's such a policy, given to `opa/v1/rego` and then to `opa/rego`:
+
+<Session guide="libraries-opa" run="oldsyntax" />
+
+OPA 1 requires the `if`. The old import path still reads the old syntax, and its source starts with a [`Deprecated:` comment](https://github.com/open-policy-agent/opa/blob/v1.23.3/rego/rego.go#L6-L8) saying it's for projects moving over from v0.x.
+
+<Files guide="libraries-opa" dir="ws" files={['oldsyntax/main.go']} />
+
+</details>
+
+<details>
+<summary>Two rules that disagree only matter for the person who matches both</summary>
+
+Ann has level 2, Cy has level 1, and Bob is in both lists. Level 1 or more gets in:
+
+<Session guide="libraries-opa" run="conflict" />
+
+A rule with a complete definition [can only have one value at a time](https://www.openpolicyagent.org/docs/policy-language#complete-definitions), so Bob gets an error, and only Bob. It isn't a compile error, so the first person in two groups finds it in production. With `rs, _ := query.Eval(...)`, Bob just sees `false`.
+
+<Files guide="libraries-opa" dir="ws" files={['conflict/main.go']} />
+
+</details>
+
+<details>
+<summary>In server mode, a typo in the URL is a 200</summary>
+
+Back to the server. Here's the same question with `alow` in the path instead of `allow`:
+
+<Session guide="libraries-opa" run="serve" only={[3]} />
+
+No error. The REST docs say [the server returns 200 for an undefined document, and the response has no `result` key](https://www.openpolicyagent.org/docs/rest-api#get-a-document). If the caller only denies on `"result": false`, everything else gets in. Allow only when `result` is exactly `true`.
+
+</details>
+
+## What else is out there
+
+The first three decide what someone may do. The last two come earlier, with who someone is.
+
+**[Casbin](/libraries/casbin/)** is an access control library. Its README says you describe a model in a config file, combining ACL, RBAC and ABAC, with policy lines like `p, alice, data1, read`. It fits when your rules are mostly "this role can do that to those things". Check the version: the README says `go get github.com/casbin/casbin/v3` while its pkg.go.dev badge points at v2. The newest v3 is v3.12.0 (21 November 2026), and the newest v2 is v2.135.0 (9 December 2025).
+
+**[OpenFGA](/libraries/openfga/)** is, per its README, an authorization engine inspired by [Google Zanzibar](https://research.google/pubs/pub48190/). You store relationships (this person is in that team) and ask whether one reaches another. It runs as a server, and can also be embedded as a Go library. Newest release: v1.23.1 (10 December 2026).
+
+**[SpiceDB](/libraries/spicedb/)** is also Zanzibar-inspired. You define a schema, write relationships and ask for permission checks. Newest release: v1.58.0 (14 December 2026).
+
+**[scs](/libraries/scs/)** keeps server-side sessions for `net/http`, so the next request still knows who logged in. Newest release: v2.9.0 (17 April 2025), last push 19 November 2026.
+
+**[Goth](/libraries/goth/)** is "sign in with Google, GitHub" and a long list of other providers. Newest release: v1.82.0 (18 August 2025), last push 11 February 2026.
+
+OPA fits rules about attributes (team, region, time of day) that several services share. Casbin fits a role table. OpenFGA or SpiceDB fit rules about who's connected to what. A plain Go function fits a lot of small apps.
+
+## If an AI writes your OPA code
+
+An assistant can make every mistake above. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/open-policy-agent/opa/v1/rego and write Rego 1 (an "if" before every rule body). Never import github.com/open-policy-agent/opa/rego: it is deprecated and accepts pre-1.0 syntax.
+- Always add "default allow := false". Write rules that grant access ("allow if ..."). Do not write "allow if not banned" with a deny rule behind it, because a typo in the deny rule lets everyone in. If a deny rule is unavoidable, pass an input schema with rego.Schemas.
+- Pass input as a map[string]any, or as a struct with json tags, because OPA reads it through JSON. A struct without tags has keys like "Role".
+- Never ignore the error from Eval. Log it and deny. Two complete rules that can produce different values return an error only for the input that matches both.
+- When asking an OPA server over HTTP, allow only if "result" is present and exactly true. An undefined path gets a 200 with no "result".
+```
+
+## The health check, in full
+
+OPA, with the five libraries named above for comparison:
+
+<Session guide="libraries-opa" run="health" />
+
+The two GitHub columns printed "unknown" because of the shared rate limit. I asked GitHub's API by hand on 18 December instead: none of the six repositories is archived, and the last pushes were OPA on 18 December, OpenFGA and SpiceDB on 17 December, Casbin on 15 December, scs on 19 November and Goth on 11 February 2026.
+
+## Related on this site
+
+- [Auth tokens](/libraries/auth-tokens/), for JWTs and OAuth2 clients, the "who is this?" half
+- [chi](/libraries/chi/), for the middleware where you'd call a policy check once
+- [encoding/json](/learn/encoding-json/), for the tags that decide your struct's keys
+- [Errors](/learn/errors/), for why the `err` from `Eval` deserves more than `_`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and OPA v1.23.3 on Linux (arm64). Every output is from a real run, and the server examples run the real `opa` command from the same module. Not run here: bundles, decision logs, the Go SDK, WebAssembly, the Kubernetes and Envoy integrations, and Casbin, OpenFGA, SpiceDB, scs and Goth, whose facts come from their READMEs and the health table. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

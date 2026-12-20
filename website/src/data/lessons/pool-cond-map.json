@@ -1,0 +1,406 @@
+{
+ "id": "pool-cond-map",
+ "title": "sync.Pool, sync.Cond and sync.Map",
+ "seo_title": "Go sync.Pool, sync.Cond and sync.Map: reusing buffers, condition variables, concurrent maps",
+ "part": "concurrency-depth",
+ "description": "Go's sync.Pool, sync.Cond and sync.Map: reusing buffers safely, Wait in a loop, Signal or Broadcast, and when sync.Map beats a map with a mutex, measured.",
+ "layout": "steps",
+ "intro": "A busy server keeps doing the same chores: making scratch space, waiting for work, and looking things up in a shared map. Go's `sync` package has a special tool for each, and this lesson shows what they do and when the simpler way is better.",
+ "coming_from": {
+  "python": "You already know `sync.Cond`: it's `threading.Condition`. You wait in a `while` loop, `Signal` is `notify`, and `Broadcast` is `notify_all`. An object pool will be newer, since the standard library has none. `sync.Pool` and `sync.Map` exist because goroutines run in parallel, and a busy Go server cares about every allocation.",
+  "typescript": "You've never needed a condition variable, because on a single thread a waiter is just a pending promise. `sync.Cond` is that idea for goroutines that really run at once. `sync.Pool` is like reusing a `Buffer` you allocated once, and `sync.Map` is a `Map` that's safe across threads.",
+  "ruby": "`sync.Cond` is your `ConditionVariable`, with a mutex and a `while` loop, and if you'd use a `Thread::SizedQueue` you want a bounded channel. Ruby has no standard object pool or concurrent hash. `sync.Pool` and `sync.Map` cover those, and you'll need them less often than they sound.",
+  "php": "PHP throws a request's memory away when the request ends, so you've probably never thought about pooling objects. A Go server lives for months and allocates on every request. `sync.Pool` reuses buffers between those requests, and `sync.Map` is shared by all of them.",
+  "java": "`sync.Cond` is your `Condition` from `lock.newCondition()`: `Wait` is `await`, `Signal` is `signal`, `Broadcast` is `signalAll`. The trap is reaching for `sync.Map` as your `ConcurrentHashMap`. It's built for two narrow cases. And `sync.Pool` is a free list that the garbage collector may empty.",
+  "kotlin": "Coroutines have no condition variable, because you'd use a `Channel` with a capacity, and that's Go's buffered channel. `sync.Cond` is the JVM's `Condition`. Two false friends: `sync.Map` isn't `ConcurrentHashMap`, and `sync.Pool` is a free list the GC may empty.",
+  "csharp": "`sync.Cond` is `Monitor.Wait` with `Monitor.Pulse` and `PulseAll`, and your bounded `Channel<T>` is Go's buffered channel. `sync.Pool` is close to `ArrayPool<T>.Shared`, use-after-return trap included. And despite the name, `sync.Map` isn't `ConcurrentDictionary`.",
+  "c": "`sync.Cond` is `pthread_cond_t`, except Go's `Wait` never wakes up spuriously. (You still need the `for` loop, sorry.) `sync.Pool` is a free list that the garbage collector may empty at any GC, and that never frees anything you still use.",
+  "cpp": "`sync.Cond` is `std::condition_variable`, but there's no predicate overload on `Wait`, so you write the loop yourself. `sync.Pool` is an object pool with the garbage collector behind it, and `sync.Map` is a concurrent map built for read-mostly or disjoint-key use."
+ },
+ "notes": [
+  "This is a bounded queue, built from a mutex and two `sync.Cond`s. `Put` waits on `notFull`, `Get` waits on `notEmpty`, and each one signals the other after changing the queue.",
+  "`Wait` lets go of the mutex while it sleeps and takes it again before it returns. So by the time you're awake, the condition may not be true any more: always wait in a `for` loop, never an `if`.",
+  "And now that you've read all that: for a queue like this one, a buffered channel (`make(chan int, 2)`) does the same job in one line, and you can use it in a `select` with a timeout. `sync.Cond` is for waiting on state that a channel doesn't hold."
+ ],
+ "gotcha": {
+  "title": "Returning bytes from a buffer that goes back to the pool",
+  "kind": "wrong",
+  "expected": "hello, ana\nhello, bo",
+  "looks_fine": "You take a buffer from a `sync.Pool` and put it back with `defer`, exactly as the pool's documentation shows. `greeting` returns the bytes it built, and every call builds its own greeting from scratch. Two calls, two greetings. What could they possibly have to do with each other?",
+  "go_does": "The first greeting comes out as `hello, boa`. Who's boa? `buf.Bytes()` isn't a copy, it's a view of the buffer's own array. The deferred `Put` returned the buffer to the pool, the second call got the same buffer back, and writing `hello, bo` over the top changed the first result.",
+  "why": "A pool will hand your object to the next caller as soon as you `Put` it back, so nothing that still points into it can outlive the `Put`: not `Bytes()`, not a sub-slice, not a goroutine still writing it out. Copy the result before the buffer goes back (`bytes.Clone`, or `buf.String()`, which copies), as the fix does. With goroutines the same mistake is a data race, which `-race` reports (below).",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\n// greeting builds its text in a pooled buffer, so it allocates no buffer of its own.\nfunc greeting(name string) []byte {\n\tbuf := buffers.Get().(*bytes.Buffer)\n\tbuf.Reset()\n\tdefer buffers.Put(buf)\n\tfmt.Fprintf(buf, \"hello, %s\", name)\n\treturn buf.Bytes()\n}\n\nfunc main() {\n\tfirst := greeting(\"ana\")\n\tsecond := greeting(\"bo\")\n\tfmt.Println(string(first))\n\tfmt.Println(string(second))\n}\n",
+   "cmd": "$ go run .",
+   "out": "hello, boa\nhello, bo\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\n// greeting builds its text in a pooled buffer, and returns a copy of the bytes.\nfunc greeting(name string) []byte {\n\tbuf := buffers.Get().(*bytes.Buffer)\n\tbuf.Reset()\n\tdefer buffers.Put(buf)\n\tfmt.Fprintf(buf, \"hello, %s\", name)\n\treturn bytes.Clone(buf.Bytes()) // a copy: the buffer goes back to the pool, the copy does not\n}\n\nfunc main() {\n\tfirst := greeting(\"ana\")\n\tsecond := greeting(\"bo\")\n\tfmt.Println(string(first))\n\tfmt.Println(string(second))\n}\n",
+   "cmd": "$ go run .",
+   "out": "hello, ana\nhello, bo\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "crash",
+    "says": "Python won't let you. The `memoryview` returned by the first call still refers to the `bytearray`, so `clear()` on it raises `BufferError: Existing exports of data: object cannot be re-sized`. Go has no such check.",
+    "code": "pool = []  # spare buffers\n\n\ndef greeting(name):\n    buf = pool.pop() if pool else bytearray()\n    buf.clear()\n    buf += f\"hello, {name}\".encode()\n    pool.append(buf)  # back in the pool...\n    return memoryview(buf)  # ...and a view of its bytes, without a copy\n\n\nfirst = greeting(\"ana\")\nsecond = greeting(\"bo\")\nprint(bytes(first).decode())\nprint(bytes(second).decode())\n",
+    "cmd": "$ python3 main.py",
+    "out": "Traceback (most recent call last):\n  File \"main.py\", line 13, in <module>\n    second = greeting(\"bo\")\n  File \"main.py\", line 6, in greeting\n    buf.clear()\n    ~~~~~~~~~^^\nBufferError: Existing exports of data: object cannot be re-sized\n",
+    "exit": 1
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "You can do exactly this in Node. `subarray` is a view of the pooled `Buffer`, not a copy, the second call writes over it, and the first greeting comes out as `hello, boa`.",
+    "code": "const pool: Buffer[] = []; // spare buffers\n\nfunction greeting(name: string): Buffer {\n  const buf = pool.pop() ?? Buffer.alloc(64);\n  const n = buf.write(`hello, ${name}`);\n  pool.push(buf); // back in the pool...\n  return buf.subarray(0, n); // ...and a view of its bytes, without a copy\n}\n\nconst first = greeting(\"ana\");\nconst second = greeting(\"bo\");\nconsole.log(first.toString());\nconsole.log(second.toString());\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "hello, boa\nhello, bo\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "wrong",
+    "says": "Return the pooled `String` itself and both callers are holding the same object, so both lines print `hello, bo`.",
+    "code": "POOL = [] # spare buffers\n\ndef greeting(name)\n  buf = POOL.pop || String.new\n  buf.clear\n  buf << \"hello, #{name}\"\n  POOL.push(buf) # back in the pool...\n  buf            # ...and the buffer itself, without a copy\nend\n\nfirst = greeting(\"ana\")\nsecond = greeting(\"bo\")\nputs first\nputs second\n",
+    "cmd": "$ ruby main.rb",
+    "out": "hello, bo\nhello, bo\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "PHP strings are values, copied on write, and PHP frees memory per request. There's no way to hand out a view of a reused buffer."
+   },
+   "java": {
+    "status": "runs",
+    "says": "Both greetings print correctly, because `StringBuilder.toString()` copies the characters into a new `String`. To hit the trap you'd need to return a view, such as a `ByteBuffer` slice, which Java code rarely does.",
+    "code": "import java.util.ArrayDeque;\n\npublic class Main {\n    static final ArrayDeque<StringBuilder> pool = new ArrayDeque<>(); // spare buffers\n\n    static String greeting(String name) {\n        StringBuilder buf = pool.isEmpty() ? new StringBuilder() : pool.pop();\n        buf.setLength(0);\n        buf.append(\"hello, \").append(name);\n        pool.push(buf);        // back in the pool...\n        return buf.toString(); // ...and toString, which copies the characters\n    }\n\n    public static void main(String[] args) {\n        String first = greeting(\"ana\");\n        String second = greeting(\"bo\");\n        System.out.println(first);\n        System.out.println(second);\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "hello, ana\nhello, bo\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "Same as Java: `toString()` copies, so both greetings are right.",
+    "code": "val pool = ArrayDeque<StringBuilder>() // spare buffers\n\nfun greeting(name: String): String {\n    val buf = pool.removeLastOrNull() ?: StringBuilder()\n    buf.setLength(0)\n    buf.append(\"hello, \").append(name)\n    pool.addLast(buf)     // back in the pool...\n    return buf.toString() // ...and toString, which copies the characters\n}\n\nfun main() {\n    val first = greeting(\"ana\")\n    val second = greeting(\"bo\")\n    println(first)\n    println(second)\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "hello, ana\nhello, bo\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "`ArrayPool<byte>.Shared` has exactly Go's trap. After `Return`, the next `Rent` gets the same array back, and the first greeting, an `ArraySegment` over it, reads `hello, boa`.",
+    "code": "using System.Buffers;\nusing System.Text;\n\nvar first = Greeting(\"ana\");\nvar second = Greeting(\"bo\");\nConsole.WriteLine(Encoding.UTF8.GetString(first));\nConsole.WriteLine(Encoding.UTF8.GetString(second));\n\nstatic ArraySegment<byte> Greeting(string name)\n{\n    byte[] buf = ArrayPool<byte>.Shared.Rent(64);\n    int n = Encoding.UTF8.GetBytes($\"hello, {name}\", buf);\n    ArrayPool<byte>.Shared.Return(buf);      // back in the pool...\n    return new ArraySegment<byte>(buf, 0, n); // ...and a view of its bytes, without a copy\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "hello, boa\nhello, bo\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "wrong",
+    "says": "This is the static buffer that `asctime` and `strerror` use. Both pointers point at it, so both lines print `hello, bo`, and `-Wall -Wextra` says nothing.",
+    "code": "#include <stdio.h>\n#include <string.h>\n\n// One buffer reused by every call, as asctime and strerror's static buffers are.\nstatic char buf[64];\n\nstatic const char *greeting(const char *name) {\n    snprintf(buf, sizeof buf, \"hello, %s\", name);\n    return buf; // a pointer to the shared buffer, not a copy\n}\n\nint main(void) {\n    const char *first = greeting(\"ana\");\n    const char *second = greeting(\"bo\");\n    printf(\"%s\\n%s\\n\", first, second);\n    return 0;\n}\n",
+    "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+    "out": "hello, bo\nhello, bo\n",
+    "exit": 0
+   },
+   "cpp": {
+    "status": "wrong",
+    "says": "Take a `std::string_view` of a reused `std::string` and the first view now shows the second greeting over the first one's length: `hello, bo` and the string's terminating zero byte. The compiler accepts it without a warning.",
+    "code": "#include <iostream>\n#include <string>\n#include <string_view>\n\nstd::string buf; // one buffer reused by every call\n\nstd::string_view greeting(std::string_view name) {\n    buf.clear();\n    buf.append(\"hello, \").append(name);\n    return buf; // a view of the shared buffer, not a copy\n}\n\nint main() {\n    std::string_view first = greeting(\"ana\");\n    std::string_view second = greeting(\"bo\");\n    std::cout << first << \"\\n\" << second << \"\\n\";\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "hello, bo\u0000\nhello, bo\n",
+    "exit": 0
+   }
+  }
+ },
+ "test_flags": {
+  "render.bench_test.go": [
+   "-benchmem"
+  ],
+  "syncmap.bench": [
+   "-benchmem"
+  ]
+ },
+ "output_varies": [
+  "render.bench_test.go",
+  "syncmap.bench"
+ ],
+ "order": 34,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\n// Queue is a bounded queue: Put waits while it is full, Get waits while it is empty.\ntype Queue struct {\n\tmu       sync.Mutex\n\tnotFull  *sync.Cond // signalled when an item is taken out\n\tnotEmpty *sync.Cond // signalled when an item is put in\n\titems    []int\n\tlimit    int\n}\n\nfunc NewQueue(limit int) *Queue {\n\tq := &Queue{limit: limit}\n\tq.notFull = sync.NewCond(&q.mu)\n\tq.notEmpty = sync.NewCond(&q.mu)\n\treturn q\n}\n\nfunc (q *Queue) Put(item int) {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tfor len(q.items) == q.limit { // a loop, not an if: check again after every wake-up\n\t\tq.notFull.Wait()\n\t}\n\tq.items = append(q.items, item)\n\tq.notEmpty.Signal()\n}\n\nfunc (q *Queue) Get() int {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tfor len(q.items) == 0 {\n\t\tq.notEmpty.Wait()\n\t}\n\titem := q.items[0]\n\tq.items = q.items[1:]\n\tq.notFull.Signal()\n\treturn item\n}\n\nfunc main() {\n\tq := NewQueue(2) // room for two items\n\tvar wg sync.WaitGroup\n\tfor p := range 2 { // two producers, 50 items each\n\t\twg.Go(func() {\n\t\t\tfor i := range 50 {\n\t\t\t\tq.Put(p*100 + i)\n\t\t\t}\n\t\t})\n\t}\n\tsums := make([]int, 2) // one per consumer: each writes only its own\n\tfor c := range 2 {     // two consumers, 50 items each\n\t\twg.Go(func() {\n\t\t\tfor range 50 {\n\t\t\t\tsums[c] += q.Get()\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"total of the 100 items:\", sums[0]+sums[1])\n\tfmt.Println(\"left in the queue:\", len(q.items))\n}\n",
+   "cmd": "$ go run .",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import threading\n\n\nclass Queue:\n    \"\"\"A bounded queue: put waits while it is full, get waits while it is empty.\"\"\"\n\n    def __init__(self, limit):\n        lock = threading.Lock()\n        self.not_full = threading.Condition(lock)  # two conditions, one lock\n        self.not_empty = threading.Condition(lock)\n        self.items = []\n        self.limit = limit\n\n    def put(self, item):\n        with self.not_full:\n            while len(self.items) == self.limit:  # a loop: check again after waking\n                self.not_full.wait()\n            self.items.append(item)\n            self.not_empty.notify()\n\n    def get(self):\n        with self.not_empty:\n            while not self.items:\n                self.not_empty.wait()\n            item = self.items.pop(0)\n            self.not_full.notify()\n            return item\n\n\nq = Queue(2)\nsums = [0, 0]\n\n\ndef producer(p):\n    for i in range(50):\n        q.put(p * 100 + i)\n\n\ndef consumer(c):\n    for _ in range(50):\n        sums[c] += q.get()\n\n\nthreads = [threading.Thread(target=producer, args=(p,)) for p in range(2)]\nthreads += [threading.Thread(target=consumer, args=(c,)) for c in range(2)]\nfor t in threads:\n    t.start()\nfor t in threads:\n    t.join()\nprint(\"total of the 100 items:\", sum(sums))\nprint(\"left in the queue:\", len(q.items))\n",
+   "cmd": "$ python3 main.py",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// One thread: a waiting producer or consumer is a pending promise, and \"signal\"\n// means resolving the first one. No lock is needed, because nothing runs in between.\nclass Queue {\n  items: number[] = [];\n  private waitingPut: (() => void)[] = [];\n  private waitingGet: (() => void)[] = [];\n  constructor(private limit: number) {}\n\n  async put(item: number): Promise<void> {\n    while (this.items.length === this.limit) {\n      await new Promise<void>(wake => this.waitingPut.push(wake));\n    }\n    this.items.push(item);\n    this.waitingGet.shift()?.();\n  }\n\n  async get(): Promise<number> {\n    while (this.items.length === 0) {\n      await new Promise<void>(wake => this.waitingGet.push(wake));\n    }\n    const item = this.items.shift()!;\n    this.waitingPut.shift()?.();\n    return item;\n  }\n}\n\nasync function main() {\n  const q = new Queue(2);\n  const sums = [0, 0];\n  const producer = async (p: number) => { for (let i = 0; i < 50; i++) await q.put(p * 100 + i); };\n  const consumer = async (c: number) => { for (let i = 0; i < 50; i++) sums[c] += await q.get(); };\n  await Promise.all([producer(0), producer(1), consumer(0), consumer(1)]);\n  console.log(\"total of the 100 items:\", sums[0] + sums[1]);\n  console.log(\"left in the queue:\", q.items.length);\n}\n\nmain();\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "# A bounded queue: put waits while it is full, get waits while it is empty.\n# (Ruby's own Thread::SizedQueue does this; here it is built from a ConditionVariable.)\nclass BoundedQueue\n  attr_reader :items\n\n  def initialize(limit)\n    @lock = Mutex.new\n    @not_full = ConditionVariable.new\n    @not_empty = ConditionVariable.new\n    @items = []\n    @limit = limit\n  end\n\n  def put(item)\n    @lock.synchronize do\n      @not_full.wait(@lock) while @items.size == @limit # a loop: check again after waking\n      @items << item\n      @not_empty.signal\n    end\n  end\n\n  def get\n    @lock.synchronize do\n      @not_empty.wait(@lock) while @items.empty?\n      item = @items.shift\n      @not_full.signal\n      item\n    end\n  end\nend\n\nq = BoundedQueue.new(2)\nsums = [0, 0]\nthreads = (0...2).map { |p| Thread.new { 50.times { |i| q.put(p * 100 + i) } } }\nthreads += (0...2).map { |c| Thread.new { 50.times { sums[c] += q.get } } }\nthreads.each(&:join)\nputs \"total of the 100 items: #{sums.sum}\"\nputs \"left in the queue: #{q.items.size}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// Standard PHP has no threads, so nothing can wait for another thread to fill or\n// empty a queue: work queues between processes live in Redis, a database or a\n// message broker. The same items, put and taken in one process:\n$items = [];\n$sums = [0, 0];\nfor ($p = 0; $p < 2; $p++) {\n    for ($i = 0; $i < 50; $i++) {\n        $items[] = $p * 100 + $i;\n    }\n}\nfor ($c = 0; $c < 2; $c++) {\n    for ($i = 0; $i < 50; $i++) {\n        $sums[$c] += array_shift($items);\n    }\n}\necho \"total of the 100 items: \", array_sum($sums), \"\\n\";\necho \"left in the queue: \", count($items), \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.ArrayDeque;\nimport java.util.concurrent.locks.Condition;\nimport java.util.concurrent.locks.ReentrantLock;\n\npublic class Main {\n    // A bounded queue: put waits while it is full, take waits while it is empty.\n    // (java.util.concurrent.ArrayBlockingQueue does this for you.)\n    static class Queue {\n        final ReentrantLock lock = new ReentrantLock();\n        final Condition notFull = lock.newCondition();\n        final Condition notEmpty = lock.newCondition();\n        final ArrayDeque<Integer> items = new ArrayDeque<>();\n        final int limit;\n\n        Queue(int limit) { this.limit = limit; }\n\n        void put(int item) throws InterruptedException {\n            lock.lock();\n            try {\n                while (items.size() == limit) notFull.await(); // a loop: check again after waking\n                items.add(item);\n                notEmpty.signal();\n            } finally {\n                lock.unlock();\n            }\n        }\n\n        int take() throws InterruptedException {\n            lock.lock();\n            try {\n                while (items.isEmpty()) notEmpty.await();\n                int item = items.remove();\n                notFull.signal();\n                return item;\n            } finally {\n                lock.unlock();\n            }\n        }\n    }\n\n    public static void main(String[] args) throws InterruptedException {\n        Queue q = new Queue(2);\n        long[] sums = new long[2];\n        Thread[] threads = new Thread[4];\n        for (int p = 0; p < 2; p++) {\n            final int id = p;\n            threads[p] = new Thread(() -> {\n                try { for (int i = 0; i < 50; i++) q.put(id * 100 + i); } catch (InterruptedException e) { }\n            });\n        }\n        for (int c = 0; c < 2; c++) {\n            final int id = c;\n            threads[2 + c] = new Thread(() -> {\n                try { for (int i = 0; i < 50; i++) sums[id] += q.take(); } catch (InterruptedException e) { }\n            });\n        }\n        for (Thread t : threads) t.start();\n        for (Thread t : threads) t.join();\n        System.out.println(\"total of the 100 items: \" + (sums[0] + sums[1]));\n        System.out.println(\"left in the queue: \" + q.items.size());\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import kotlinx.coroutines.channels.Channel\nimport kotlinx.coroutines.coroutineScope\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\n\n// Coroutines have no condition variable: a Channel with a capacity is the bounded\n// queue. send suspends while it is full, receive while it is empty.\nfun main() = runBlocking {\n    val q = Channel<Int>(capacity = 2)\n    val sums = LongArray(2)\n    coroutineScope {\n        for (p in 0 until 2) launch { repeat(50) { i -> q.send(p * 100 + i) } }\n        for (c in 0 until 2) launch { repeat(50) { sums[c] += q.receive() } }\n    }\n    println(\"total of the 100 items: ${sums.sum()}\")\n    var left = 0\n    while (q.tryReceive().isSuccess) left++\n    println(\"left in the queue: $left\")\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Threading.Channels;\nusing System.Threading.Tasks;\n\n// The usual C# bounded queue: a bounded Channel, with async producers and consumers.\n// WriteAsync waits while it is full, ReadAsync while it is empty. (Monitor.Wait and\n// Monitor.Pulse are the condition variable underneath this kind of code.)\nvar q = Channel.CreateBounded<int>(2);\nvar sums = new long[2];\nvar producers = new[] { 0, 1 }.Select(async p =>\n{\n    for (int i = 0; i < 50; i++) await q.Writer.WriteAsync(p * 100 + i);\n});\nvar consumers = new[] { 0, 1 }.Select(async c =>\n{\n    for (int i = 0; i < 50; i++) sums[c] += await q.Reader.ReadAsync();\n});\nawait Task.WhenAll(producers.Concat(consumers));\nConsole.WriteLine($\"total of the 100 items: {sums[0] + sums[1]}\");\nConsole.WriteLine($\"left in the queue: {q.Reader.Count}\");\n",
+   "cmd": "$ dotnet run",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <pthread.h>\n#include <stdio.h>\n\n// A bounded queue of two items: put waits while it is full, get waits while it is empty.\n#define LIMIT 2\nstatic int items[LIMIT], head, count;\nstatic pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;\nstatic pthread_cond_t not_full = PTHREAD_COND_INITIALIZER;\nstatic pthread_cond_t not_empty = PTHREAD_COND_INITIALIZER;\n\nstatic void put(int item) {\n    pthread_mutex_lock(&mu);\n    while (count == LIMIT) pthread_cond_wait(&not_full, &mu); // a loop: wake-ups can be spurious\n    items[(head + count) % LIMIT] = item;\n    count++;\n    pthread_cond_signal(&not_empty);\n    pthread_mutex_unlock(&mu);\n}\n\nstatic int get(void) {\n    pthread_mutex_lock(&mu);\n    while (count == 0) pthread_cond_wait(&not_empty, &mu);\n    int item = items[head];\n    head = (head + 1) % LIMIT;\n    count--;\n    pthread_cond_signal(&not_full);\n    pthread_mutex_unlock(&mu);\n    return item;\n}\n\nstatic long sums[2];\n\nstatic void *producer(void *arg) {\n    long p = (long)arg;\n    for (int i = 0; i < 50; i++) put(p * 100 + i);\n    return NULL;\n}\n\nstatic void *consumer(void *arg) {\n    long c = (long)arg;\n    for (int i = 0; i < 50; i++) sums[c] += get();\n    return NULL;\n}\n\nint main(void) {\n    pthread_t t[4];\n    for (long i = 0; i < 2; i++) pthread_create(&t[i], NULL, producer, (void *)i);\n    for (long i = 0; i < 2; i++) pthread_create(&t[2 + i], NULL, consumer, (void *)i);\n    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);\n    printf(\"total of the 100 items: %ld\\nleft in the queue: %d\\n\", sums[0] + sums[1], count);\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <condition_variable>\n#include <deque>\n#include <iostream>\n#include <mutex>\n#include <thread>\n#include <vector>\n\n// A bounded queue: put waits while it is full, get waits while it is empty.\nclass Queue {\n    std::mutex mu;\n    std::condition_variable not_full, not_empty;\n    size_t limit;\n\npublic:\n    std::deque<int> items;\n    explicit Queue(size_t limit) : limit(limit) {}\n\n    void put(int item) {\n        std::unique_lock lock(mu);\n        not_full.wait(lock, [&] { return items.size() < limit; }); // the predicate form loops for you\n        items.push_back(item);\n        not_empty.notify_one();\n    }\n\n    int get() {\n        std::unique_lock lock(mu);\n        not_empty.wait(lock, [&] { return !items.empty(); });\n        int item = items.front();\n        items.pop_front();\n        not_full.notify_one();\n        return item;\n    }\n};\n\nint main() {\n    Queue q(2);\n    long sums[2] = {0, 0};\n    {\n        std::vector<std::jthread> threads;\n        for (int p = 0; p < 2; p++)\n            threads.emplace_back([&q, p] { for (int i = 0; i < 50; i++) q.put(p * 100 + i); });\n        for (int c = 0; c < 2; c++)\n            threads.emplace_back([&q, &sums, c] { for (int i = 0; i < 50; i++) sums[c] += q.get(); });\n    }\n    std::cout << \"total of the 100 items: \" << sums[0] + sums[1] << \"\\n\";\n    std::cout << \"left in the queue: \" << q.items.size() << \"\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "total of the 100 items: 7450\nleft in the queue: 0\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "allocs.go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n\t\"testing\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\n// render builds a line in a new buffer every time.\nfunc render(id int) string {\n\tvar buf bytes.Buffer\n\tfmt.Fprintf(&buf, \"order %d: %s\", id, \"shipped\")\n\treturn buf.String()\n}\n\n// renderPooled builds it in a buffer from the pool, and puts the buffer back.\nfunc renderPooled(id int) string {\n\tbuf := buffers.Get().(*bytes.Buffer)\n\tbuf.Reset()\n\tdefer buffers.Put(buf)\n\tfmt.Fprintf(buf, \"order %d: %s\", id, \"shipped\")\n\treturn buf.String() // String copies the bytes, so the buffer can be reused\n}\n\nfunc main() {\n\tfmt.Println(render(7) == renderPooled(7))\n\tfmt.Println(\"allocations per call, new buffer:   \", testing.AllocsPerRun(1000, func() { render(7) }))\n\tfmt.Println(\"allocations per call, pooled buffer:\", testing.AllocsPerRun(1000, func() { renderPooled(7) }))\n}\n",
+   "cmd": "$ go run .",
+   "out": "true\nallocations per call, new buffer:    3\nallocations per call, pooled buffer: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "broadcast-close.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"slices\"\n\t\"sync\"\n)\n\nfunc main() {\n\tstart := make(chan struct{})\n\tvar mu sync.Mutex\n\tvar started []int\n\tvar wg sync.WaitGroup\n\tfor id := range 3 {\n\t\twg.Go(func() {\n\t\t\t<-start // every waiter is released by one close\n\t\t\tmu.Lock()\n\t\t\tstarted = append(started, id)\n\t\t\tmu.Unlock()\n\t\t})\n\t}\n\tclose(start) // like Broadcast, but only once: a channel cannot be closed twice\n\twg.Wait()\n\tslices.Sort(started)\n\tfmt.Println(\"started:\", started)\n}\n",
+   "cmd": "$ go run .",
+   "out": "started: [0 1 2]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cond-for.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"slices\"\n\t\"sync\"\n)\n\ntype Queue struct {\n\tmu       sync.Mutex\n\tnonEmpty *sync.Cond\n\titems    []string\n\twaiting  int\n}\n\nfunc (q *Queue) Get() string {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tfor len(q.items) == 0 { // woken, but the item may be gone: look again\n\t\tq.waiting++\n\t\tq.nonEmpty.Wait()\n\t\tq.waiting--\n\t}\n\titem := q.items[0]\n\tq.items = q.items[1:]\n\treturn item\n}\n\nfunc (q *Queue) Put(item string) {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tq.items = append(q.items, item)\n\tq.nonEmpty.Broadcast()\n}\n\nfunc main() {\n\tq := &Queue{}\n\tq.nonEmpty = sync.NewCond(&q.mu)\n\tgot := make(chan string)\n\tfor range 2 {\n\t\tgo func() { got <- q.Get() }()\n\t}\n\tfor { // wait until both consumers are inside Wait\n\t\tq.mu.Lock()\n\t\tif q.waiting == 2 {\n\t\t\tq.mu.Unlock()\n\t\t\tbreak\n\t\t}\n\t\tq.mu.Unlock()\n\t}\n\tq.Put(\"job 1\")\n\tfirst := <-got\n\tq.mu.Lock()\n\tfmt.Println(\"after one item, consumers still waiting:\", q.waiting)\n\tq.mu.Unlock()\n\tq.Put(\"job 2\")\n\tresults := []string{first, <-got}\n\tslices.Sort(results) // which consumer got which job changes from run to run\n\tfmt.Println(\"got:\", results)\n}\n",
+   "cmd": "$ go run .",
+   "out": "after one item, consumers still waiting: 1\ngot: [job 1 job 2]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cond-if.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Queue struct {\n\tmu       sync.Mutex\n\tnonEmpty *sync.Cond\n\titems    []string\n\twaiting  int // how many Gets are waiting: lets main start at the right moment\n}\n\nfunc (q *Queue) Get() string {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tif len(q.items) == 0 { // if, where a for belongs\n\t\tq.waiting++\n\t\tq.nonEmpty.Wait()\n\t\tq.waiting--\n\t}\n\titem := q.items[0]\n\tq.items = q.items[1:]\n\treturn item\n}\n\nfunc main() {\n\tq := &Queue{}\n\tq.nonEmpty = sync.NewCond(&q.mu)\n\tdone := make(chan bool)\n\tfor range 2 { // two consumers\n\t\tgo func() {\n\t\t\tfmt.Println(\"got\", q.Get())\n\t\t\tdone <- true\n\t\t}()\n\t}\n\tfor { // wait until both consumers are inside Wait\n\t\tq.mu.Lock()\n\t\tif q.waiting == 2 {\n\t\t\tbreak\n\t\t}\n\t\tq.mu.Unlock()\n\t}\n\tq.items = append(q.items, \"job 1\") // one item...\n\tq.nonEmpty.Broadcast()             // ...and both consumers woken\n\tq.mu.Unlock()\n\t<-done\n\t<-done\n}\n",
+   "cmd": "$ go run .",
+   "out": "got job 1\npanic: runtime error: index out of range [0] with length 0\n\ngoroutine 7 [running]:\nmain.(*Queue).Get(0x············)\n\t/home/you/example/main.go:23 +0x138\nmain.main.func1()\n\t/home/you/example/main.go:34 +0x24\ncreated by main.main in goroutine 1\n\t/home/you/example/main.go:33 +0xa4\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "cond-no-lock.panic.go": {
+   "code": "package main\n\nimport \"sync\"\n\nfunc main() {\n\tvar mu sync.Mutex\n\tcond := sync.NewCond(&mu)\n\tcond.Wait() // without mu.Lock() first\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: sync: unlock of unlocked mutex\n\ngoroutine 1 [running]:\ninternal/sync.fatal({0x93f76?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:1207 +0x20\ninternal/sync.(*Mutex).unlockSlow(0x············, 0x············)\n\t/usr/local/go/src/internal/sync/mutex.go:204 +0x38\ninternal/sync.(*Mutex).Unlock(...)\n\t/usr/local/go/src/internal/sync/mutex.go:198\nsync.(*Mutex).Unlock(0x············?)\n\t/usr/local/go/src/sync/mutex.go:65 +0x54\nsync.(*Cond).Wait(0x············)\n\t/usr/local/go/src/sync/cond.go:70 +0x98\nmain.main()\n\t/home/you/example/main.go:8 +0x74\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "cond-wait.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvar mu sync.Mutex\n\tarrived := sync.NewCond(&mu) // tied to the lock that guards jobs\n\tvar jobs []string\n\tdone := make(chan bool)\n\n\tgo func() { // the printer\n\t\tmu.Lock()\n\t\tdefer mu.Unlock()\n\t\tfor len(jobs) == 0 {\n\t\t\tarrived.Wait() // hand back the lock and sleep\n\t\t}\n\t\tfmt.Println(\"printing\", jobs[0])\n\t\tdone <- true\n\t}()\n\n\tmu.Lock()\n\tjobs = append(jobs, \"report.pdf\")\n\tarrived.Signal() // wake the sleeper\n\tmu.Unlock()\n\t<-done\n}\n",
+   "cmd": "$ go run .",
+   "out": "printing report.pdf\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "early-put.race.go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\nfunc main() {\n\tvar logged sync.WaitGroup\n\tfor i := range 100 {\n\t\tbuf := buffers.Get().(*bytes.Buffer)\n\t\tbuf.Reset()\n\t\tfmt.Fprintf(buf, \"request %d\", i)\n\t\tlogged.Go(func() { // writes the line out later, in its own goroutine...\n\t\t\t_ = buf.String()\n\t\t})\n\t\tbuffers.Put(buf) // ...but the buffer goes back to the pool now\n\t}\n\tlogged.Wait()\n\tfmt.Println(\"done\")\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "==================\nWARNING: DATA RACE\nWrite at 0x············ by main goroutine:\n  bytes.(*Buffer).Reset()\n      /usr/local/go/src/bytes/buffer.go:125 +0xd0\n  main.main()\n      /home/you/example/main.go:15 +0xc0\n\nPrevious read at 0x············ by goroutine 8:\n  bytes.(*Buffer).String()\n      /usr/local/go/src/bytes/buffer.go:77 +0x48\n  main.main.func1()\n      /home/you/example/main.go:18 +0x28\n\nGoroutine 8 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\n==================\nWARNING: DATA RACE\nWrite at 0x············ by main goroutine:\n  bytes.(*Buffer).Reset()\n      /usr/local/go/src/bytes/buffer.go:126 +0xe0\n  main.main()\n      /home/you/example/main.go:15 +0xc0\n\nPrevious read at 0x············ by goroutine 8:\n  bytes.(*Buffer).String()\n      /usr/local/go/src/bytes/buffer.go:77 +0x38\n  main.main.func1()\n      /home/you/example/main.go:18 +0x28\n\nGoroutine 8 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\n==================\nWARNING: DATA RACE\nWrite at 0x············ by main goroutine:\n  runtime.slicecopy()\n      /usr/local/go/src/runtime/slice.go:392 +0x0\n  bytes.(*Buffer).Write()\n      /usr/local/go/src/bytes/buffer.go:199 +0xfc\n  fmt.Fprintf()\n      /usr/local/go/src/fmt/print.go:217 +0x94\n  main.main()\n      /home/you/example/main.go:16 +0x148\n\nPrevious read at 0x············ by goroutine 8:\n  runtime.slicebytetostring()\n      /usr/local/go/src/runtime/string.go:140 +0x0\n  bytes.(*Buffer).String()\n      /usr/local/go/src/bytes/buffer.go:77 +0x7c\n  main.main.func1()\n      /home/you/example/main.go:18 +0x28\n\nGoroutine 8 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\ndone\nFound 3 data race(s)\nexit status 66\n",
+   "exit": 66,
+   "varies": true,
+   "lang": "go",
+   "mode": "race"
+  },
+  "greeting-copy.go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\nfunc greeting(name string) []byte {\n\tbuf := buffers.Get().(*bytes.Buffer)\n\tbuf.Reset()\n\tdefer buffers.Put(buf)\n\tfmt.Fprintf(buf, \"hello, %s\", name)\n\treturn bytes.Clone(buf.Bytes()) // your own copy\n}\n\nfunc main() {\n\tfirst := greeting(\"ana\")\n\tsecond := greeting(\"bo\")\n\tfmt.Println(string(first))\n\tfmt.Println(string(second))\n}\n",
+   "cmd": "$ go run .",
+   "out": "hello, ana\nhello, bo\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "greeting-view.go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\nfunc greeting(name string) []byte {\n\tbuf := buffers.Get().(*bytes.Buffer)\n\tbuf.Reset()\n\tdefer buffers.Put(buf)\n\tfmt.Fprintf(buf, \"hello, %s\", name)\n\treturn buf.Bytes() // the bytes still live inside buf\n}\n\nfunc main() {\n\tfirst := greeting(\"ana\")\n\tsecond := greeting(\"bo\")\n\tfmt.Println(string(first))\n\tfmt.Println(string(second))\n}\n",
+   "cmd": "$ go run .",
+   "out": "hello, boa\nhello, bo\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "loadorstore-cost.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar built int\n\n// newSession stands for something costly: a connection, a parsed template.\nfunc newSession(user string) *string {\n\tbuilt++\n\ts := \"session for \" + user\n\treturn &s\n}\n\nfunc main() {\n\tvar sessions sync.Map\n\tfor range 1000 {\n\t\tsessions.LoadOrStore(\"ana\", newSession(\"ana\")) // the argument is built on every call\n\t}\n\tfmt.Println(\"sessions built, LoadOrStore alone:\", built)\n\n\tbuilt = 0\n\tvar cheaper sync.Map\n\tfor range 1000 {\n\t\tif _, ok := cheaper.Load(\"ana\"); !ok { // look first, build only when missing\n\t\t\tcheaper.LoadOrStore(\"ana\", newSession(\"ana\"))\n\t\t}\n\t}\n\tfmt.Println(\"sessions built, Load first:\", built)\n}\n",
+   "cmd": "$ go run .",
+   "out": "sessions built, LoadOrStore alone: 1000\nsessions built, Load first: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "no-new.panic.go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers sync.Pool // no New function\n\nfunc main() {\n\tbuf := buffers.Get().(*bytes.Buffer) // an empty pool returns nil\n\tbuf.WriteString(\"hello\")\n\tfmt.Println(buf.String())\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: interface conversion: interface {} is nil, not *bytes.Buffer\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/you/example/main.go:12 +0xe0\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "per-key-once.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\nvar loads atomic.Int64\n\nfunc loadUser(id string) string {\n\tloads.Add(1)\n\treturn \"user \" + id\n}\n\n// users maps an id to a function that loads that user once, however many\n// goroutines ask at the same time.\nvar users sync.Map // string -> func() string\n\nfunc user(id string) string {\n\tf, ok := users.Load(id)\n\tif !ok {\n\t\tf, _ = users.LoadOrStore(id, sync.OnceValue(func() string { return loadUser(id) }))\n\t}\n\treturn f.(func() string)()\n}\n\nfunc main() {\n\tvar wg sync.WaitGroup\n\tfor range 100 { // 100 goroutines ask for the same three users\n\t\twg.Go(func() {\n\t\t\tfor _, id := range []string{\"ana\", \"bo\", \"cy\"} {\n\t\t\t\tuser(id)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(user(\"bo\"))\n\tfmt.Println(\"loads:\", loads.Load())\n}\n",
+   "cmd": "$ go run .",
+   "out": "user bo\nloads: 3\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "pool-gc.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n)\n\nfunc main() {\n\truntime.GOMAXPROCS(1) // one P, so the pool's per-P caches give the same answer every run\n\tmade := 0\n\tpool := sync.Pool{New: func() any { made++; return new([4096]byte) }}\n\n\tfor gcs := range 3 {\n\t\tpool.Put(new([4096]byte)) // a buffer waiting in the pool\n\t\tfor range gcs {\n\t\t\truntime.GC()\n\t\t}\n\t\tbefore := made\n\t\tpool.Get()\n\t\tfmt.Printf(\"after %d GCs: Get had to call New %d time(s)\\n\", gcs, made-before)\n\t\truntime.GC() // start the next round with an empty pool\n\t\truntime.GC()\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "after 0 GCs: Get had to call New 0 time(s)\nafter 1 GCs: Get had to call New 0 time(s)\nafter 2 GCs: Get had to call New 1 time(s)\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "pool-slice.vet.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return make([]byte, 0, 1024) }}\n\nfunc main() {\n\tb := buffers.Get().([]byte)\n\tb = append(b[:0], \"hello\"...)\n\tfmt.Println(string(b))\n\tbuffers.Put(b) // a slice is three words: putting it in an any allocates\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:14:14: argument should be pointer-like to avoid allocations (SA6002)",
+   "out": "hello\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "vet"
+  },
+  "queue-channel.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"time\"\n)\n\nfunc main() {\n\tq := make(chan int, 2) // the bounded queue from the top of the page, in one line\n\tvar wg sync.WaitGroup\n\tfor p := range 2 {\n\t\twg.Go(func() {\n\t\t\tfor i := range 50 {\n\t\t\t\tq <- p*100 + i // waits while the queue is full\n\t\t\t}\n\t\t})\n\t}\n\tsums := make([]int, 2)\n\tfor c := range 2 {\n\t\twg.Go(func() {\n\t\t\tfor range 50 {\n\t\t\t\tsums[c] += <-q // waits while it is empty\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"total of the 100 items:\", sums[0]+sums[1])\n\n\t// What a Cond cannot do: give up after a while.\n\tfull := make(chan int, 1)\n\tfull <- 1\n\tselect {\n\tcase full <- 2:\n\t\tfmt.Println(\"put\")\n\tcase <-time.After(10 * time.Millisecond):\n\t\tfmt.Println(\"the queue stayed full for 10ms: gave up\")\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "total of the 100 items: 7450\nthe queue stayed full for 10ms: gave up\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "signal-broadcast.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvar mu sync.Mutex\n\tcond := sync.NewCond(&mu)\n\tround, waiting := 0, 0\n\twoke := make(chan bool)\n\tfor range 3 {\n\t\tgo func() {\n\t\t\tmu.Lock()\n\t\t\twaiting++\n\t\t\tfor start := round; round == start; { // wait for the next round\n\t\t\t\tcond.Wait()\n\t\t\t}\n\t\t\twaiting--\n\t\t\tmu.Unlock()\n\t\t\twoke <- true\n\t\t}()\n\t}\n\tcount := func() int { mu.Lock(); defer mu.Unlock(); return waiting }\n\tfor count() < 3 { // until all three are waiting\n\t}\n\n\tmu.Lock()\n\tround++\n\tcond.Signal() // wakes one waiter\n\tmu.Unlock()\n\t<-woke\n\tfmt.Println(\"after Signal, still waiting:\", count())\n\n\tcond.Broadcast() // wakes every waiter\n\t<-woke\n\t<-woke\n\tfmt.Println(\"after Broadcast, still waiting:\", count())\n}\n",
+   "cmd": "$ go run .",
+   "out": "after Signal, still waiting: 2\nafter Broadcast, still waiting: 0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "typed-map.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\n// Map is a sync.Map with types: the assertions live in one place.\ntype Map[K comparable, V any] struct {\n\tm sync.Map\n}\n\nfunc (m *Map[K, V]) Load(k K) (V, bool) {\n\tv, ok := m.m.Load(k)\n\tif !ok {\n\t\tvar zero V\n\t\treturn zero, false\n\t}\n\treturn v.(V), true\n}\n\nfunc (m *Map[K, V]) Store(k K, v V) { m.m.Store(k, v) }\n\nfunc (m *Map[K, V]) All(yield func(K, V) bool) { // a range-over-func iterator\n\tm.m.Range(func(k, v any) bool { return yield(k.(K), v.(V)) })\n}\n\nfunc main() {\n\tvar prices Map[string, int]\n\tprices.Store(\"apple\", 3)\n\tprices.Store(\"pear\", 5)\n\tp, ok := prices.Load(\"apple\")\n\tfmt.Println(\"apple:\", p, ok)\n\t_, ok = prices.Load(\"plum\")\n\tfmt.Println(\"plum found:\", ok)\n\ttotal := 0\n\tfor _, v := range prices.All {\n\t\ttotal += v\n\t}\n\tfmt.Println(\"total:\", total)\n}\n",
+   "cmd": "$ go run .",
+   "out": "apple: 3 true\nplum found: false\ntotal: 8\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "render.bench_test.go": {
+   "code": "package render // benchmarks: the numbers change with the machine and the run\n\nimport \"testing\"\n\nfunc BenchmarkNew(b *testing.B) {\n\tb.RunParallel(func(pb *testing.PB) {\n\t\tfor pb.Next() {\n\t\t\tRender(7)\n\t\t}\n\t})\n}\n\nfunc BenchmarkPooled(b *testing.B) {\n\tb.RunParallel(func(pb *testing.PB) {\n\t\tfor pb.Next() {\n\t\t\tRenderPooled(7)\n\t\t}\n\t})\n}\n",
+   "cmd": "$ go test -bench=. -run=^$ -benchmem",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkNew-4      \t 2455942\t       420.6 ns/op\t     128 B/op\t       3 allocs/op\nBenchmarkPooled-4   \t11117426\t       182.1 ns/op\t      16 B/op\t       1 allocs/op\nPASS\nok  \texample\t3.725s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "render.go",
+     "code": "package render\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\n// Render builds a line in a new buffer every time.\nfunc Render(id int) string {\n\tvar buf bytes.Buffer\n\tfmt.Fprintf(&buf, \"order %d: %s\", id, \"shipped\")\n\treturn buf.String()\n}\n\n// RenderPooled builds it in a buffer from the pool.\nfunc RenderPooled(id int) string {\n\tbuf := buffers.Get().(*bytes.Buffer)\n\tbuf.Reset()\n\tdefer buffers.Put(buf)\n\tfmt.Fprintf(buf, \"order %d: %s\", id, \"shipped\")\n\treturn buf.String()\n}\n"
+    },
+    {
+     "name": "render_test.go",
+     "code": "package render // benchmarks: the numbers change with the machine and the run\n\nimport \"testing\"\n\nfunc BenchmarkNew(b *testing.B) {\n\tb.RunParallel(func(pb *testing.PB) {\n\t\tfor pb.Next() {\n\t\t\tRender(7)\n\t\t}\n\t})\n}\n\nfunc BenchmarkPooled(b *testing.B) {\n\tb.RunParallel(func(pb *testing.PB) {\n\t\tfor pb.Next() {\n\t\t\tRenderPooled(7)\n\t\t}\n\t})\n}\n"
+    }
+   ]
+  },
+  "syncmap.bench": {
+   "code": "package cache // benchmarks: the numbers change with the machine and the run\n\nimport (\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"testing\"\n)\n\nconst keys = 1000\n\n// Case 1 in the sync.Map documentation: every key written once, then read many times.\nfunc BenchmarkReadMostly(b *testing.B) {\n\tb.Run(\"sync.Map\", func(b *testing.B) {\n\t\tvar m sync.Map\n\t\tfor k := range keys {\n\t\t\tm.Store(k, k)\n\t\t}\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Load(k % keys)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n\tb.Run(\"RWMutex+map\", func(b *testing.B) {\n\t\tm := NewRWMap()\n\t\tfor k := range keys {\n\t\t\tm.Store(k, k)\n\t\t}\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Load(k % keys)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n}\n\n// Case 2: each goroutine reads and writes its own set of keys.\nfunc BenchmarkDisjointWrites(b *testing.B) {\n\tb.Run(\"sync.Map\", func(b *testing.B) {\n\t\tvar m sync.Map\n\t\tvar id atomic.Int64\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tbase, k := int(id.Add(1))*keys, 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(base+k%keys, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n\tb.Run(\"RWMutex+map\", func(b *testing.B) {\n\t\tm := NewRWMap()\n\t\tvar id atomic.Int64\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tbase, k := int(id.Add(1))*keys, 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(base+k%keys, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n}\n\n// Neither case: every goroutine writes the same few keys.\nfunc BenchmarkSharedWrites(b *testing.B) {\n\tb.Run(\"sync.Map\", func(b *testing.B) {\n\t\tvar m sync.Map\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(k%8, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n\tb.Run(\"RWMutex+map\", func(b *testing.B) {\n\t\tm := NewRWMap()\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(k%8, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n}\n",
+   "cmd": "$ go test -bench=. -run=^$ -benchmem",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkReadMostly/sync.Map-4         \t88442066\t        12.58 ns/op\t       0 B/op\t       0 allocs/op\nBenchmarkReadMostly/RWMutex+map-4      \t59067812\t        17.80 ns/op\t       0 B/op\t       0 allocs/op\nBenchmarkDisjointWrites/sync.Map-4     \t 4891269\t       266.3 ns/op\t      64 B/op\t       3 allocs/op\nBenchmarkDisjointWrites/RWMutex+map-4  \t24808386\t        49.33 ns/op\t       0 B/op\t       0 allocs/op\nBenchmarkSharedWrites/sync.Map-4       \t 6258564\t       220.8 ns/op\t      55 B/op\t       1 allocs/op\nBenchmarkSharedWrites/RWMutex+map-4    \t43672215\t        29.83 ns/op\t       0 B/op\t       0 allocs/op\nPASS\nok  \texample\t11.909s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "rwmap.go",
+     "code": "package cache\n\nimport \"sync\"\n\n// RWMap is the usual alternative to sync.Map: a plain map and a read-write lock.\ntype RWMap struct {\n\tmu sync.RWMutex\n\tm  map[int]int\n}\n\nfunc NewRWMap() *RWMap { return &RWMap{m: map[int]int{}} }\n\nfunc (r *RWMap) Load(k int) (int, bool) {\n\tr.mu.RLock()\n\tdefer r.mu.RUnlock()\n\tv, ok := r.m[k]\n\treturn v, ok\n}\n\nfunc (r *RWMap) Store(k, v int) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n\tr.m[k] = v\n}\n"
+    },
+    {
+     "name": "rwmap_test.go",
+     "code": "package cache // benchmarks: the numbers change with the machine and the run\n\nimport (\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"testing\"\n)\n\nconst keys = 1000\n\n// Case 1 in the sync.Map documentation: every key written once, then read many times.\nfunc BenchmarkReadMostly(b *testing.B) {\n\tb.Run(\"sync.Map\", func(b *testing.B) {\n\t\tvar m sync.Map\n\t\tfor k := range keys {\n\t\t\tm.Store(k, k)\n\t\t}\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Load(k % keys)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n\tb.Run(\"RWMutex+map\", func(b *testing.B) {\n\t\tm := NewRWMap()\n\t\tfor k := range keys {\n\t\t\tm.Store(k, k)\n\t\t}\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Load(k % keys)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n}\n\n// Case 2: each goroutine reads and writes its own set of keys.\nfunc BenchmarkDisjointWrites(b *testing.B) {\n\tb.Run(\"sync.Map\", func(b *testing.B) {\n\t\tvar m sync.Map\n\t\tvar id atomic.Int64\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tbase, k := int(id.Add(1))*keys, 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(base+k%keys, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n\tb.Run(\"RWMutex+map\", func(b *testing.B) {\n\t\tm := NewRWMap()\n\t\tvar id atomic.Int64\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tbase, k := int(id.Add(1))*keys, 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(base+k%keys, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n}\n\n// Neither case: every goroutine writes the same few keys.\nfunc BenchmarkSharedWrites(b *testing.B) {\n\tb.Run(\"sync.Map\", func(b *testing.B) {\n\t\tvar m sync.Map\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(k%8, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n\tb.Run(\"RWMutex+map\", func(b *testing.B) {\n\t\tm := NewRWMap()\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tk := 0\n\t\t\tfor pb.Next() {\n\t\t\t\tm.Store(k%8, k)\n\t\t\t\tk++\n\t\t\t}\n\t\t})\n\t})\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "bufpool": {
+   "starter": "package bufpool\n\nimport (\n\t\"bytes\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\n// maxKept is the largest buffer worth keeping: a bigger one goes to the garbage collector.\nconst maxKept = 64 << 10\n\n// getBuffer returns an empty buffer from the pool.\nfunc getBuffer() *bytes.Buffer {\n\tpanic(\"TODO: Get, assert to *bytes.Buffer, and Reset it\")\n}\n\n// putBuffer gives b back to the pool, unless it has grown beyond maxKept.\nfunc putBuffer(b *bytes.Buffer) {\n\tpanic(\"TODO: check b.Cap() before Put\")\n}\n\n// Join does what strings.Join does, in a pooled buffer.\nfunc Join(parts []string, sep string) string {\n\tpanic(\"TODO: getBuffer, write the parts, copy the result out, putBuffer\")\n}\n",
+   "test": "package bufpool\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestJoin(t *testing.T) {\n\tcases := [][]string{nil, {\"a\"}, {\"a\", \"b\", \"c\"}, {\"héllo\", \"日本\", \"\"}}\n\tfor _, parts := range cases {\n\t\tif got, want := Join(parts, \", \"), strings.Join(parts, \", \"); got != want {\n\t\t\tt.Errorf(\"Join(%q) = %q, want %q\", parts, got, want)\n\t\t}\n\t}\n}\n\nfunc TestResultsAreIndependent(t *testing.T) {\n\tfirst := Join([]string{\"hello\", \"ana\"}, \", \")\n\tsecond := Join([]string{\"hi\", \"bo\"}, \", \")\n\tif first != \"hello, ana\" || second != \"hi, bo\" {\n\t\tt.Errorf(\"got %q and %q: a result shares memory with a pooled buffer\", first, second)\n\t}\n}\n\nfunc TestBuffersComeBackEmpty(t *testing.T) {\n\tb := getBuffer()\n\tb.WriteString(\"left over\")\n\tputBuffer(b)\n\tfor range 10 {\n\t\tb := getBuffer()\n\t\tif b.Len() != 0 {\n\t\t\tt.Fatalf(\"getBuffer returned a buffer holding %q\", b.String())\n\t\t}\n\t\tputBuffer(b)\n\t}\n}\n\nfunc TestBigBuffersAreDropped(t *testing.T) {\n\tbig := getBuffer()\n\tbig.Grow(1 << 20)\n\tputBuffer(big)\n\tfor range 10 {\n\t\tb := getBuffer()\n\t\tif b.Cap() > maxKept {\n\t\t\tt.Fatalf(\"getBuffer returned a buffer of %d bytes; buffers over %d should be dropped\", b.Cap(), maxKept)\n\t\t}\n\t\tputBuffer(b)\n\t}\n}\n\nfunc TestOneAllocation(t *testing.T) {\n\tparts := []string{\"order\", \"7\", \"shipped\"}\n\tif n := testing.AllocsPerRun(100, func() { Join(parts, \" \") }); n > 1 {\n\t\tt.Errorf(\"Join allocates %v times per call; want 1 (the result)\", n)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package bufpool\n\nimport (\n\t\"bytes\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\n// maxKept is the largest buffer worth keeping: a bigger one goes to the garbage collector.\nconst maxKept = 64 << 10\n\n// getBuffer returns an empty buffer from the pool.\nfunc getBuffer() *bytes.Buffer {\n\tpanic(\"TODO: Get, assert to *bytes.Buffer, and Reset it\")\n}\n\n// putBuffer gives b back to the pool, unless it has grown beyond maxKept.\nfunc putBuffer(b *bytes.Buffer) {\n\tpanic(\"TODO: check b.Cap() before Put\")\n}\n\n// Join does what strings.Join does, in a pooled buffer.\nfunc Join(parts []string, sep string) string {\n\tpanic(\"TODO: getBuffer, write the parts, copy the result out, putBuffer\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestJoin (0.00s)\npanic: TODO: getBuffer, write the parts, copy the result out, putBuffer [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Join(...)\n\t/home/you/example/bufpool.go:25\nexample.TestJoin(0x············?)\n\t/home/you/example/bufpool_test.go:11 +0xc4\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.010s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package bufpool\n\nimport (\n\t\"bytes\"\n\t\"sync\"\n)\n\nvar buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}\n\n// maxKept is the largest buffer worth keeping: a bigger one goes to the garbage collector.\nconst maxKept = 64 << 10\n\n// getBuffer returns an empty buffer from the pool.\nfunc getBuffer() *bytes.Buffer {\n\tb := buffers.Get().(*bytes.Buffer)\n\tb.Reset() // whatever the last user left in it\n\treturn b\n}\n\n// putBuffer gives b back to the pool, unless it has grown beyond maxKept.\nfunc putBuffer(b *bytes.Buffer) {\n\tif b.Cap() > maxKept {\n\t\treturn // one huge request must not pin a huge buffer for every later one\n\t}\n\tbuffers.Put(b)\n}\n\n// Join does what strings.Join does, in a pooled buffer.\nfunc Join(parts []string, sep string) string {\n\tb := getBuffer()\n\tdefer putBuffer(b)\n\tfor i, p := range parts {\n\t\tif i > 0 {\n\t\t\tb.WriteString(sep)\n\t\t}\n\t\tb.WriteString(p)\n\t}\n\treturn b.String() // a copy: the buffer can be reused once it is back in the pool\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.004s\n",
+    "exit": 0
+   }
+  },
+  "memo": {
+   "starter": "package memo\n\nimport \"sync\"\n\n// Memo computes a value per key at most once, however many goroutines ask for it.\ntype Memo struct {\n\tcompute func(key string) (int, error)\n\tcalls   sync.Map // key -> func() (int, error), made with sync.OnceValues\n}\n\nfunc New(compute func(key string) (int, error)) *Memo {\n\treturn &Memo{compute: compute}\n}\n\n// Get returns compute(key), computing it on the first call for that key only.\n// An error is remembered like a value.\nfunc (m *Memo) Get(key string) (int, error) {\n\tpanic(\"TODO: Load, else LoadOrStore a sync.OnceValues; then call what you got\")\n}\n",
+   "test": "package memo\n\nimport (\n\t\"errors\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestOncePerKey(t *testing.T) {\n\tvar calls atomic.Int64\n\tm := New(func(key string) (int, error) {\n\t\tcalls.Add(1)\n\t\ttime.Sleep(10 * time.Millisecond) // slow, so the callers overlap\n\t\treturn len(key), nil\n\t})\n\tvar wg sync.WaitGroup\n\tfor range 50 {\n\t\twg.Go(func() {\n\t\t\tfor _, k := range []string{\"a\", \"bb\", \"ccc\"} {\n\t\t\t\tif v, err := m.Get(k); v != len(k) || err != nil {\n\t\t\t\t\tt.Errorf(\"Get(%q) = %d, %v; want %d, nil\", k, v, err, len(k))\n\t\t\t\t}\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tif n := calls.Load(); n != 3 {\n\t\tt.Errorf(\"compute ran %d times for 3 keys, want 3\", n)\n\t}\n}\n\nfunc TestErrorIsRemembered(t *testing.T) {\n\tvar calls atomic.Int64\n\tboom := errors.New(\"not found\")\n\tm := New(func(string) (int, error) {\n\t\tcalls.Add(1)\n\t\treturn 0, boom\n\t})\n\tfor range 3 {\n\t\tif _, err := m.Get(\"x\"); err != boom {\n\t\t\tt.Errorf(\"Get(\\\"x\\\") error = %v, want %v\", err, boom)\n\t\t}\n\t}\n\tif n := calls.Load(); n != 1 {\n\t\tt.Errorf(\"compute ran %d times, want 1: an error is remembered too\", n)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package memo\n\nimport \"sync\"\n\n// Memo computes a value per key at most once, however many goroutines ask for it.\ntype Memo struct {\n\tcompute func(key string) (int, error)\n\tcalls   sync.Map // key -> func() (int, error), made with sync.OnceValues\n}\n\nfunc New(compute func(key string) (int, error)) *Memo {\n\treturn &Memo{compute: compute}\n}\n\n// Get returns compute(key), computing it on the first call for that key only.\n// An error is remembered like a value.\nfunc (m *Memo) Get(key string) (int, error) {\n\tpanic(\"TODO: Load, else LoadOrStore a sync.OnceValues; then call what you got\")\n}\n",
+    "cmd": "$ go test",
+    "out": "panic: TODO: Load, else LoadOrStore a sync.OnceValues; then call what you got [recovered, repanicked]\n\ngoroutine 69 [running]:\nsync.(*WaitGroup).Go.func1.1()\n\t/usr/local/go/src/sync/waitgroup.go:251 +0x48\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Memo).Get(...)\n\t/home/you/example/memo.go:18\nexample.TestOncePerKey.func2()\n\t/home/you/example/memo_test.go:22 +0x30\nsync.(*WaitGroup).Go.func1()\n\t/usr/local/go/src/sync/waitgroup.go:258 +0x48\ncreated by sync.(*WaitGroup).Go in goroutine 19\n\t/usr/local/go/src/sync/waitgroup.go:238 +0x78\nexit status 2\nFAIL\texample\t0.020s\n",
+    "exit": 1,
+    "varies": true
+   },
+   "solution": {
+    "code": "package memo\n\nimport \"sync\"\n\n// Memo computes a value per key at most once, however many goroutines ask for it.\ntype Memo struct {\n\tcompute func(key string) (int, error)\n\tcalls   sync.Map // key -> func() (int, error), made with sync.OnceValues\n}\n\nfunc New(compute func(key string) (int, error)) *Memo {\n\treturn &Memo{compute: compute}\n}\n\n// Get returns compute(key), computing it on the first call for that key only.\n// An error is remembered like a value.\nfunc (m *Memo) Get(key string) (int, error) {\n\tf, ok := m.calls.Load(key)\n\tif !ok {\n\t\t// Several goroutines may get here at once; LoadOrStore keeps one function,\n\t\t// and OnceValues makes every caller of it wait for the same single compute.\n\t\tf, _ = m.calls.LoadOrStore(key, sync.OnceValues(func() (int, error) { return m.compute(key) }))\n\t}\n\treturn f.(func() (int, error))()\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.033s\n",
+    "exit": 0
+   }
+  },
+  "queue": {
+   "starter": "package queue\n\nimport \"sync\"\n\n// Queue holds at most limit items. Put waits while it is full; Get waits while it is empty.\ntype Queue struct {\n\tmu       sync.Mutex\n\tnotFull  *sync.Cond\n\tnotEmpty *sync.Cond\n\titems    []int\n\tlimit    int\n}\n\nfunc New(limit int) *Queue {\n\tq := &Queue{limit: limit}\n\tq.notFull = sync.NewCond(&q.mu)\n\tq.notEmpty = sync.NewCond(&q.mu)\n\treturn q\n}\n\nfunc (q *Queue) Put(item int) {\n\tpanic(\"TODO: lock; Wait on notFull in a for loop; append; Signal notEmpty\")\n}\n\nfunc (q *Queue) Get() int {\n\tpanic(\"TODO: lock; Wait on notEmpty in a for loop; take the first item; Signal notFull\")\n}\n",
+   "test": "package queue\n\nimport (\n\t\"sync\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestFIFO(t *testing.T) {\n\tq := New(3)\n\tq.Put(1)\n\tq.Put(2)\n\tq.Put(3)\n\tfor want := 1; want <= 3; want++ {\n\t\tif got := q.Get(); got != want {\n\t\t\tt.Fatalf(\"Get() = %d, want %d\", got, want)\n\t\t}\n\t}\n}\n\nfunc TestPutWaitsWhenFull(t *testing.T) {\n\tq := New(1)\n\tq.Put(1)\n\tdone := make(chan bool)\n\tgo func() {\n\t\tq.Put(2) // the queue is full: this must wait\n\t\tdone <- true\n\t}()\n\tselect {\n\tcase <-done:\n\t\tt.Fatal(\"Put returned while the queue was full\")\n\tcase <-time.After(50 * time.Millisecond):\n\t}\n\tif got := q.Get(); got != 1 {\n\t\tt.Fatalf(\"Get() = %d, want 1\", got)\n\t}\n\tselect {\n\tcase <-done:\n\tcase <-time.After(5 * time.Second):\n\t\tt.Fatal(\"Put still waiting after Get made room\")\n\t}\n}\n\nfunc TestManyGoroutines(t *testing.T) {\n\tq := New(2)\n\tvar wg sync.WaitGroup\n\tfor p := range 4 {\n\t\twg.Go(func() {\n\t\t\tfor i := range 250 {\n\t\t\t\tq.Put(p*1000 + i)\n\t\t\t}\n\t\t})\n\t}\n\tsums := make([]int, 4)\n\tfor c := range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 250 {\n\t\t\t\tsums[c] += q.Get()\n\t\t\t}\n\t\t})\n\t}\n\tfinished := make(chan bool)\n\tgo func() { wg.Wait(); finished <- true }()\n\tselect {\n\tcase <-finished:\n\tcase <-time.After(10 * time.Second):\n\t\tt.Fatal(\"producers and consumers are stuck: a wake-up was lost\")\n\t}\n\twant := 0\n\tfor p := range 4 {\n\t\tfor i := range 250 {\n\t\t\twant += p*1000 + i\n\t\t}\n\t}\n\tif got := sums[0] + sums[1] + sums[2] + sums[3]; got != want {\n\t\tt.Errorf(\"total of the items taken = %d, want %d\", got, want)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package queue\n\nimport \"sync\"\n\n// Queue holds at most limit items. Put waits while it is full; Get waits while it is empty.\ntype Queue struct {\n\tmu       sync.Mutex\n\tnotFull  *sync.Cond\n\tnotEmpty *sync.Cond\n\titems    []int\n\tlimit    int\n}\n\nfunc New(limit int) *Queue {\n\tq := &Queue{limit: limit}\n\tq.notFull = sync.NewCond(&q.mu)\n\tq.notEmpty = sync.NewCond(&q.mu)\n\treturn q\n}\n\nfunc (q *Queue) Put(item int) {\n\tpanic(\"TODO: lock; Wait on notFull in a for loop; append; Signal notEmpty\")\n}\n\nfunc (q *Queue) Get() int {\n\tpanic(\"TODO: lock; Wait on notEmpty in a for loop; take the first item; Signal notFull\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestFIFO (0.00s)\npanic: TODO: lock; Wait on notFull in a for loop; append; Signal notEmpty [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Queue).Put(...)\n\t/home/you/example/queue.go:22\nexample.TestFIFO(0x············?)\n\t/home/you/example/queue_test.go:11 +0xc4\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package queue\n\nimport \"sync\"\n\n// Queue holds at most limit items. Put waits while it is full; Get waits while it is empty.\ntype Queue struct {\n\tmu       sync.Mutex\n\tnotFull  *sync.Cond\n\tnotEmpty *sync.Cond\n\titems    []int\n\tlimit    int\n}\n\nfunc New(limit int) *Queue {\n\tq := &Queue{limit: limit}\n\tq.notFull = sync.NewCond(&q.mu)\n\tq.notEmpty = sync.NewCond(&q.mu)\n\treturn q\n}\n\nfunc (q *Queue) Put(item int) {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tfor len(q.items) == q.limit {\n\t\tq.notFull.Wait()\n\t}\n\tq.items = append(q.items, item)\n\tq.notEmpty.Signal()\n}\n\nfunc (q *Queue) Get() int {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tfor len(q.items) == 0 {\n\t\tq.notEmpty.Wait()\n\t}\n\titem := q.items[0]\n\tq.items = q.items[1:]\n\tq.notFull.Signal()\n\treturn item\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.052s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

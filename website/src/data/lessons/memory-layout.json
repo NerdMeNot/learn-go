@@ -1,0 +1,340 @@
+{
+ "id": "memory-layout",
+ "title": "Memory layout",
+ "seo_title": "Go memory layout: struct padding and field order, []T vs []*T, sub-slice and map memory leaks",
+ "part": "performance",
+ "description": "How Go lays out memory: struct size, padding and field order, []T versus []*T for the GC, sub-slices and substrings that pin memory, and maps that never shrink.",
+ "layout": "steps",
+ "intro": "Your program keeps a lot of things in memory, and the way you write them down decides how much room they take. Let's see why moving one line in a struct can save a third of the space, and how holding on to a tiny piece of a file can keep the whole file around.",
+ "coming_from": {
+  "python": "You've never controlled how a Python object is laid out, except with `ctypes`, which follows C's rules. A Go struct follows those same rules natively: fields in the order you write them, padded to their alignment.",
+  "typescript": "If you've ever packed records into typed arrays, one per field, to get control of the memory, you already have the idea. A Go struct is that kind of flat record to begin with, a `[]T` of them is one block of memory, and your field order decides the padding.",
+  "ruby": "A Ruby Struct gives each member a reference-sized slot, whatever the order. A Go struct stores the values themselves, inline, in the order you write them, which is how a `bool` next to an `int64` can end up costing 8 bytes instead of 1.",
+  "php": "In PHP every property is a 16-byte zval, so order doesn't matter (96 bytes both ways below). Go stores each field at its own size, so now there are gaps between fields, and how big they are depends on the order you write them in.",
+  "java": "You've never had to think about this, because the JVM lays out an object's fields itself (both classes below came out at 24 bytes). Go keeps your order, so the same fields cost 24 or 16 bytes depending on how you write them. And a `[]T` holds the structs themselves, not references.",
+  "kotlin": "On the JVM you can write fields in any order and the object stays the same size (24 bytes both ways below). In Go the order counts: a struct is laid out in source order, padded to each field's alignment, as in C.",
+  "csharp": "A Go struct is a C# `struct` with `LayoutKind.Sequential`, which is C#'s default: fields in order, padded, 24 or 16 bytes below. There's no `LayoutKind.Auto` to reorder for you, so you order the fields yourself.",
+  "c": "Good news, you know all of this already. Same rules as C on this platform: fields in declaration order, each aligned to its size, the struct padded to its largest alignment. `unsafe.Sizeof`, `unsafe.Alignof` and `unsafe.Offsetof` are `sizeof`, `alignof` and `offsetof`.",
+  "cpp": "Picture a standard-layout C++ struct and you're done: declaration order, natural alignment, tail padding. Then take away `alignas`, `#pragma pack` and bit-fields. Field order is the one control you have."
+ },
+ "notes": [
+  "An `int64` has to start at an offset divisible by 8. So in `Loose`, the `bool` before it is followed by 7 bytes of nothing, and then the struct is padded at the end to a multiple of 8, so that every element of a `[]Loose` stays aligned.",
+  "`Tight` is the same fields, largest first, and now the two `bool`s get to share the last 8 bytes. Across 2^20 elements that's 24 MiB against 16 MiB.",
+  "Don't let the package name scare you. `unsafe.Sizeof`, `Alignof` and `Offsetof` are evaluated at compile time and are safe to call, and importing `unsafe` for them doesn't make the program unsafe."
+ ],
+ "gotcha": {
+  "title": "Keeping 64 bytes of a file keeps the whole file",
+  "kind": "wrong",
+  "expected": "headers kept: 100 x 64 bytes\nlive heap: under 1 MB",
+  "looks_fine": "We read 100 files of 1 MiB, keep the first 64 bytes of each, and let the files go. That's 6,400 bytes of headers. The files are garbage as soon as `header` returns, aren't they?",
+  "go_does": "The live heap stays at 100 MB or more. `data[:64]` isn't a copy. It's a little window onto the file's 1 MiB array, and as long as you're holding the window, the garbage collector can't throw away the array behind it. So every 64-byte header is keeping its whole file in memory.",
+  "why": "A slice is a view of an array, and the collector frees whole arrays, never parts of one. So when you want to keep a small piece of a large buffer, copy the piece out: `slices.Clone(data[:64])`, as the fix does, or `bytes.Clone`. A substring of a long string does the same thing to you (`strings.Clone`).",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\n// load stands in for os.ReadFile: a 1 MiB file, read whole.\nfunc load(i int) []byte {\n\tdata := make([]byte, 1<<20)\n\tfor j := range data {\n\t\tdata[j] = byte(i + j)\n\t}\n\treturn data\n}\n\n// header returns the first 64 bytes of a file: all the program keeps.\nfunc header(i int) []byte {\n\tdata := load(i)\n\treturn data[:64]\n}\n\nfunc kept(mb uint64) string {\n\tif mb < 1 {\n\t\treturn \"under 1 MB\"\n\t}\n\treturn fmt.Sprintf(\"%d MB or more\", mb/10*10)\n}\n\nfunc main() {\n\tvar headers [][]byte\n\tfor i := range 100 {\n\t\theaders = append(headers, header(i))\n\t}\n\truntime.GC() // collect whatever is garbage now\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(\"headers kept:\", len(headers), \"x\", len(headers[0]), \"bytes\")\n\tfmt.Println(\"live heap:\", kept(m.HeapAlloc>>20))\n}\n",
+   "cmd": "$ go run .",
+   "out": "headers kept: 100 x 64 bytes\nlive heap: 100 MB or more\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"slices\"\n)\n\n// load stands in for os.ReadFile: a 1 MiB file, read whole.\nfunc load(i int) []byte {\n\tdata := make([]byte, 1<<20)\n\tfor j := range data {\n\t\tdata[j] = byte(i + j)\n\t}\n\treturn data\n}\n\n// header returns the first 64 bytes of a file: all the program keeps.\nfunc header(i int) []byte {\n\tdata := load(i)\n\treturn slices.Clone(data[:64]) // a 64-byte copy: the 1 MiB can be freed\n}\n\nfunc kept(mb uint64) string {\n\tif mb < 1 {\n\t\treturn \"under 1 MB\"\n\t}\n\treturn fmt.Sprintf(\"%d MB or more\", mb/10*10)\n}\n\nfunc main() {\n\tvar headers [][]byte\n\tfor i := range 100 {\n\t\theaders = append(headers, header(i))\n\t}\n\truntime.GC() // collect whatever is garbage now\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(\"headers kept:\", len(headers), \"x\", len(headers[0]), \"bytes\")\n\tfmt.Println(\"live heap:\", kept(m.HeapAlloc>>20))\n}\n",
+   "cmd": "$ go run .",
+   "out": "headers kept: 100 x 64 bytes\nlive heap: under 1 MB\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "runs",
+    "says": "You're safe by default: slicing `bytes` copies, so the 1 MiB buffers were freed and under 1 MB was still traced. A `memoryview` slice would keep the buffer, as Go does.",
+    "code": "import tracemalloc\n\n\ndef load(i):\n    return bytes([i % 256]) * (1 << 20)  # a 1 MiB file, read whole\n\n\ndef header(i):\n    return load(i)[:64]  # slicing bytes copies the 64 bytes\n\n\ntracemalloc.start()\nheaders = [header(i) for i in range(100)]\nprint(\"headers kept:\", len(headers), \"x\", len(headers[0]), \"bytes\")\nprint(\"memory still traced, under 1 MB:\", tracemalloc.get_traced_memory()[0] < (1 << 20))\n",
+    "cmd": "$ python3 main.py",
+    "out": "headers kept: 100 x 64 bytes\nmemory still traced, under 1 MB: True\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "You can do this in Node too. `Buffer.subarray` (and `slice`, on a `Buffer`) is a view, and the 100 views kept 100 MB or more of buffer memory alive.",
+    "code": "function load(i: number): Buffer {\n  return Buffer.alloc(1 << 20, i % 256); // a 1 MiB file, read whole\n}\n\nfunction header(i: number): Buffer {\n  return load(i).subarray(0, 64); // a view: no copy, and it keeps the whole buffer\n}\n\nconst headers = Array.from({ length: 100 }, (_, i) => header(i));\nconst mb = process.memoryUsage().arrayBuffers >> 20; // buffers still alive, in MB\nconsole.log(\"headers kept:\", headers.length, \"x\", headers[0].length, \"bytes\");\nconsole.log(\"buffer memory still held, 100 MB or more:\", mb >= 100);\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "headers kept: 100 x 64 bytes\nbuffer memory still held, 100 MB or more: true\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "`byteslice(0, 64)` made a small string of its own, so there was under 10 MB held by strings after `GC.start`.",
+    "code": "require \"objspace\"\n\ndef load(i) = (i % 256).chr * (1 << 20) # a 1 MiB file, read whole\n\ndef header(i) = load(i).byteslice(0, 64) # a new 64-byte string\n\nheaders = Array.new(100) { |i| header(i) }\nGC.start\nmb = ObjectSpace.memsize_of_all(String) >> 20\nputs \"headers kept: #{headers.size} x #{headers[0].bytesize} bytes\"\nputs \"memory held by strings, under 10 MB: #{mb < 10}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "headers kept: 100 x 64 bytes\nmemory held by strings, under 10 MB: true\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "runs",
+    "says": "`substr` copies, so memory in use stayed under 1 MB. (Naming the function `header` fails, by the way: PHP has a built-in of that name.)",
+    "code": "<?php\nfunction load(int $i): string { return str_repeat(chr($i % 256), 1 << 20); } // a 1 MiB file\n\nfunction fileHeader(int $i): string { return substr(load($i), 0, 64); } // substr copies\n\n$before = memory_get_usage();\n$headers = [];\nfor ($i = 0; $i < 100; $i++) {\n    $headers[] = fileHeader($i);\n}\necho \"headers kept: \", count($headers), \" x \", strlen($headers[0]), \" bytes\\n\";\necho \"memory still in use, under 1 MB: \", var_export(memory_get_usage() - $before < (1 << 20), true), \"\\n\";\n",
+    "cmd": "$ php main.php",
+    "out": "headers kept: 100 x 64 bytes\nmemory still in use, under 1 MB: true\n",
+    "exit": 0
+   },
+   "java": {
+    "status": "runs",
+    "says": "You don't hit it, because taking part of an array in Java means `Arrays.copyOfRange`, which is a copy. The heap was under 10 MB after `System.gc()`. A `ByteBuffer.slice()` would be a view.",
+    "code": "import java.util.ArrayList;\nimport java.util.Arrays;\n\npublic class Main {\n    static byte[] load(int i) {\n        byte[] data = new byte[1 << 20]; // a 1 MiB file, read whole\n        Arrays.fill(data, (byte) i);\n        return data;\n    }\n\n    static byte[] header(int i) {\n        return Arrays.copyOfRange(load(i), 0, 64); // Java's way to take part of an array: a copy\n    }\n\n    public static void main(String[] args) {\n        var headers = new ArrayList<byte[]>();\n        for (int i = 0; i < 100; i++) headers.add(header(i));\n        System.gc();\n        var rt = Runtime.getRuntime();\n        long mb = (rt.totalMemory() - rt.freeMemory()) >> 20;\n        System.out.println(\"headers kept: \" + headers.size() + \" x \" + headers.get(0).length + \" bytes\");\n        System.out.println(\"heap in use after System.gc(), under 10 MB: \" + (mb < 10));\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "headers kept: 100 x 64 bytes\nheap in use after System.gc(), under 10 MB: true\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "`copyOfRange` copies, just like in Java: under 10 MB in use after `System.gc()`.",
+    "code": "fun load(i: Int) = ByteArray(1 shl 20) { i.toByte() } // a 1 MiB file, read whole\n\nfun header(i: Int) = load(i).copyOfRange(0, 64) // a copy of the 64 bytes\n\nfun main() {\n    val headers = List(100) { header(it) }\n    System.gc()\n    val rt = Runtime.getRuntime()\n    val mb = (rt.totalMemory() - rt.freeMemory()) shr 20\n    println(\"headers kept: ${headers.size} x ${headers[0].size} bytes\")\n    println(\"heap in use after System.gc(), under 10 MB: ${mb < 10}\")\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "headers kept: 100 x 64 bytes\nheap in use after System.gc(), under 10 MB: true\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "You can walk into exactly the same trap. `AsMemory(0, 64)` is a view of the whole array, and the heap stayed at 100 MB or more after a full collection. `array[..64]` would copy.",
+    "code": "static byte[] Load(int i)\n{\n    var data = new byte[1 << 20]; // a 1 MiB file, read whole\n    Array.Fill(data, (byte)i);\n    return data;\n}\n\nstatic Memory<byte> Header(int i) => Load(i).AsMemory(0, 64); // a view over the whole array\n\nvar headers = new List<Memory<byte>>();\nfor (int i = 0; i < 100; i++) headers.Add(Header(i));\nlong mb = GC.GetTotalMemory(forceFullCollection: true) >> 20;\nConsole.WriteLine($\"headers kept: {headers.Count} x {headers[0].Length} bytes\");\nConsole.WriteLine($\"heap after a full collection, 100 MB or more: {mb >= 100}\");\n",
+    "cmd": "$ dotnet run",
+    "out": "headers kept: 100 x 64 bytes\nheap after a full collection, 100 MB or more: True\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "wrong",
+    "says": "There's no collector and you get the same result. While you're pointing into the 1 MiB blocks you can't `free` them without leaving the pointers dangling, so RSS was 100 MB or more. `memcpy` the 64 bytes out, then `free` the block: under 10 MB.",
+    "code": "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n\nstatic long rss_mb(void) {\n    long size, resident;\n    FILE *f = fopen(\"/proc/self/statm\", \"r\");\n    if (fscanf(f, \"%ld %ld\", &size, &resident) != 2) resident = 0;\n    fclose(f);\n    return resident * sysconf(_SC_PAGESIZE) >> 20;\n}\n\nstatic char *load(int i) { // a 1 MiB file, read whole\n    char *data = malloc(1 << 20);\n    memset(data, i, 1 << 20);\n    return data;\n}\n\nint main(void) {\n    char *headers[100];\n    for (int i = 0; i < 100; i++) headers[i] = load(i); // header = first 64 bytes of the block\n    // free(block) here would leave headers[i] dangling, so all 100 blocks must stay.\n    printf(\"pointing into the blocks, RSS 100 MB or more: %s\\n\", rss_mb() >= 100 ? \"yes\" : \"no\");\n\n    for (int i = 0; i < 100; i++) {\n        char *copy = malloc(64);\n        memcpy(copy, headers[i], 64); // copy the 64 bytes out...\n        free(headers[i]);             // ...then the block can go\n        headers[i] = copy;\n    }\n    printf(\"after copying out and freeing, RSS under 10 MB: %s\\n\", rss_mb() < 10 ? \"yes\" : \"no\");\n    for (int i = 0; i < 100; i++) free(headers[i]);\n    return 0;\n}\n",
+    "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+    "out": "pointing into the blocks, RSS 100 MB or more: yes\nafter copying out and freeing, RSS under 10 MB: yes\n",
+    "exit": 0
+   },
+   "cpp": {
+    "status": "wrong",
+    "says": "A `std::span` owns nothing, so the 100 vectors it was looking at had to stay: RSS 100 MB or more. Copying each header into a `std::string` and then dropping the files brought it under 10 MB.",
+    "code": "#include <cstdio>\n#include <fstream>\n#include <span>\n#include <string>\n#include <unistd.h>\n#include <vector>\n\nstatic long rss_mb() {\n    long size = 0, resident = 0;\n    std::ifstream(\"/proc/self/statm\") >> size >> resident;\n    return resident * sysconf(_SC_PAGESIZE) >> 20;\n}\n\nint main() {\n    std::vector<std::vector<char>> files; // the owners of the bytes\n    std::vector<std::span<const char>> headers;\n    for (int i = 0; i < 100; i++) {\n        files.emplace_back(1 << 20, char(i)); // a 1 MiB file, read whole\n        headers.emplace_back(files.back().data(), 64); // a view: owns nothing\n    }\n    std::printf(\"spans into the files, RSS 100 MB or more: %s\\n\", rss_mb() >= 100 ? \"yes\" : \"no\");\n\n    std::vector<std::string> copies;\n    for (auto h : headers) copies.emplace_back(h.begin(), h.end()); // own the 64 bytes\n    headers.clear();\n    files.clear();\n    files.shrink_to_fit(); // each 1 MiB buffer is freed here\n    std::printf(\"after copying out and freeing, RSS under 10 MB: %s\\n\", rss_mb() < 10 ? \"yes\" : \"no\");\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "spans into the files, RSS 100 MB or more: yes\nafter copying out and freeing, RSS under 10 MB: yes\n",
+    "exit": 0
+   }
+  }
+ },
+ "output_varies": [
+  "walk.bench"
+ ],
+ "order": 52,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\n// The same three fields, in two orders.\ntype Loose struct {\n\tActive bool  // 1 byte, then 7 bytes of padding so ID is 8-aligned\n\tID     int64 // 8 bytes\n\tAdmin  bool  // 1 byte, then 7 more so the next element is aligned\n}\n\ntype Tight struct {\n\tID     int64 // 8 bytes\n\tActive bool  // 1 byte\n\tAdmin  bool  // 1 byte, then 6 bytes of padding\n}\n\nfunc main() {\n\tvar l Loose\n\tfmt.Println(\"Loose:\", unsafe.Sizeof(l), \"bytes; ID at offset\", unsafe.Offsetof(l.ID))\n\tvar t Tight\n\tfmt.Println(\"Tight:\", unsafe.Sizeof(t), \"bytes; ID at offset\", unsafe.Offsetof(t.ID))\n\tfmt.Println(\"2^20 of each, MiB:\", (1<<20)*unsafe.Sizeof(l)>>20, \"vs\", (1<<20)*unsafe.Sizeof(t)>>20)\n}\n",
+   "cmd": "$ go run .",
+   "out": "Loose: 24 bytes; ID at offset 8\nTight: 16 bytes; ID at offset 0\n2^20 of each, MiB: 24 vs 16\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import ctypes\n\n\n# Python objects have no field layout you control; ctypes describes C structs.\nclass Loose(ctypes.Structure):\n    _fields_ = [(\"active\", ctypes.c_bool), (\"id\", ctypes.c_int64), (\"admin\", ctypes.c_bool)]\n\n\nclass Tight(ctypes.Structure):\n    _fields_ = [(\"id\", ctypes.c_int64), (\"active\", ctypes.c_bool), (\"admin\", ctypes.c_bool)]\n\n\nprint(\"Loose:\", ctypes.sizeof(Loose), \"bytes; id at offset\", Loose.id.offset)\nprint(\"Tight:\", ctypes.sizeof(Tight), \"bytes; id at offset\", Tight.id.offset)\n",
+   "cmd": "$ python3 main.py",
+   "out": "Loose: 24 bytes; id at offset 8\nTight: 16 bytes; id at offset 0\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// JavaScript objects have no layout you control; typed arrays do. A \"struct of\n// arrays\" is how JS code packs records: one typed array per field.\nconst n = 1_000_000;\nconst ids = new BigInt64Array(n); // 8 bytes each\nconst flags = new Uint8Array(n); // active and admin packed as two bits\nconsole.log(\"bytes per record, packed by hand:\", (ids.byteLength + flags.byteLength) / n);\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "bytes per record, packed by hand: 9\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "require \"objspace\"\n\n# Ruby objects have no field layout you control: a Struct stores its members in order,\n# each one a reference-sized slot.\nLoose = Struct.new(:active, :id, :admin)\nTight = Struct.new(:id, :active, :admin)\n\nloose = ObjectSpace.memsize_of(Loose.new(false, 1, false))\ntight = ObjectSpace.memsize_of(Tight.new(1, false, false))\nputs \"Loose: #{loose} bytes\"\nputs \"Tight: #{tight} bytes\"\nputs \"same size, whatever the order: #{loose == tight}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "Loose: 40 bytes\nTight: 40 bytes\nsame size, whatever the order: true\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP objects store each property in a 16-byte zval, whatever its type: order doesn't matter.\nfinal class Loose { public bool $active = false; public int $id = 0; public bool $admin = false; }\nfinal class Tight { public int $id = 0; public bool $active = false; public bool $admin = false; }\n\nfunction bytesFor(string $class): int\n{\n    $before = memory_get_usage();\n    $object = new $class();\n    $bytes = memory_get_usage() - $before;\n    unset($object);\n    return $bytes;\n}\n\nbytesFor(Loose::class); // warm up: the first object of a class can cost extra\nbytesFor(Tight::class);\necho \"Loose: \", bytesFor(Loose::class), \" bytes\\n\";\necho \"Tight: \", bytesFor(Tight::class), \" bytes\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "Loose: 96 bytes\nTight: 96 bytes\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "public class Main {\n    // Java has no structs: these are objects, laid out by the JVM, not by you.\n    static class Loose { boolean active; long id; boolean admin; }\n    static class Tight { long id; boolean active; boolean admin; }\n\n    static long bytesPerObject(Runnable makeMany) {\n        var bean = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();\n        long id = Thread.currentThread().threadId();\n        long before = bean.getThreadAllocatedBytes(id);\n        makeMany.run();\n        return (bean.getThreadAllocatedBytes(id) - before) / 100_000;\n    }\n\n    static Object[] keep = new Object[100_000];\n\n    public static void main(String[] args) {\n        long loose = bytesPerObject(() -> { for (int i = 0; i < keep.length; i++) keep[i] = new Loose(); });\n        long tight = bytesPerObject(() -> { for (int i = 0; i < keep.length; i++) keep[i] = new Tight(); });\n        System.out.println(\"Loose: \" + loose + \" bytes per object\");\n        System.out.println(\"Tight: \" + tight + \" bytes per object\");\n        System.out.println(\"same size, whatever the field order: \" + (loose == tight));\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "Loose: 24 bytes per object\nTight: 24 bytes per object\nsame size, whatever the field order: true\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import java.lang.management.ManagementFactory\n\n// Kotlin classes are JVM objects: the JVM lays out their fields, not the source order.\nclass Loose(var active: Boolean = false, var id: Long = 0, var admin: Boolean = false)\nclass Tight(var id: Long = 0, var active: Boolean = false, var admin: Boolean = false)\n\nval keep = arrayOfNulls<Any>(100_000)\n\nfun bytesPerObject(makeMany: () -> Unit): Long {\n    val bean = ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean\n    val id = Thread.currentThread().threadId()\n    val before = bean.getThreadAllocatedBytes(id)\n    makeMany()\n    return (bean.getThreadAllocatedBytes(id) - before) / keep.size\n}\n\nfun main() {\n    val loose = bytesPerObject { for (i in keep.indices) keep[i] = Loose() }\n    val tight = bytesPerObject { for (i in keep.indices) keep[i] = Tight() }\n    println(\"Loose: $loose bytes per object\")\n    println(\"Tight: $tight bytes per object\")\n    println(\"same size, whatever the field order: ${loose == tight}\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "Loose: 24 bytes per object\nTight: 24 bytes per object\nsame size, whatever the field order: true\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Runtime.CompilerServices;\nusing System.Runtime.InteropServices;\n\nConsole.WriteLine($\"Loose: {Unsafe.SizeOf<Loose>()} bytes (sequential, the default for a struct)\");\nConsole.WriteLine($\"Tight: {Unsafe.SizeOf<Tight>()} bytes\");\nConsole.WriteLine($\"Loose with LayoutKind.Auto: {Unsafe.SizeOf<LooseAuto>()} bytes (the runtime reorders)\");\n\nstruct Loose { public bool Active; public long Id; public bool Admin; }\nstruct Tight { public long Id; public bool Active; public bool Admin; }\n[StructLayout(LayoutKind.Auto)]\nstruct LooseAuto { public bool Active; public long Id; public bool Admin; }\n",
+   "cmd": "$ dotnet run",
+   "warnings": "Program.cs(9,64): warning CS0649: Field 'Tight.Admin' is never assigned to, and will always have its default value false\nProgram.cs(8,28): warning CS0649: Field 'Loose.Active' is never assigned to, and will always have its default value false\nProgram.cs(9,28): warning CS0649: Field 'Tight.Id' is never assigned to, and will always have its default value 0\nProgram.cs(8,48): warning CS0649: Field 'Loose.Id' is never assigned to, and will always have its default value 0\nProgram.cs(9,44): warning CS0649: Field 'Tight.Active' is never assigned to, and will always have its default value false\nProgram.cs(8,64): warning CS0649: Field 'Loose.Admin' is never assigned to, and will always have its default value false",
+   "out": "Loose: 24 bytes (sequential, the default for a struct)\nTight: 16 bytes\nLoose with LayoutKind.Auto: 16 bytes (the runtime reorders)\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n\nstruct Loose { bool active; int64_t id; bool admin; };  // the order you write is the order in memory\nstruct Tight { int64_t id; bool active; bool admin; };\n\nint main(void) {\n    printf(\"Loose: %zu bytes; id at offset %zu\\n\", sizeof(struct Loose), offsetof(struct Loose, id));\n    printf(\"Tight: %zu bytes; id at offset %zu\\n\", sizeof(struct Tight), offsetof(struct Tight, id));\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "Loose: 24 bytes; id at offset 8\nTight: 16 bytes; id at offset 0\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n\nstruct Loose { bool active; std::int64_t id; bool admin; };  // declaration order, as in C\nstruct Tight { std::int64_t id; bool active; bool admin; };\n\nint main() {\n    std::printf(\"Loose: %zu bytes, align %zu; id at offset %zu\\n\", sizeof(Loose), alignof(Loose), offsetof(Loose, id));\n    std::printf(\"Tight: %zu bytes, align %zu; id at offset %zu\\n\", sizeof(Tight), alignof(Tight), offsetof(Tight, id));\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "Loose: 24 bytes, align 8; id at offset 8\nTight: 16 bytes, align 8; id at offset 0\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "allocs.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Parcel struct {\n\tWeight           int64\n\tFragile, Express bool\n}\n\nconst million = 1_000_000\n\nvar byValue []Parcel    // a million parcels\nvar byPointer []*Parcel // a million addresses of parcels\n\nfunc main() {\n\tvalues := testing.AllocsPerRun(1, func() {\n\t\tbyValue = make([]Parcel, million)\n\t})\n\tpointers := testing.AllocsPerRun(1, func() {\n\t\tbyPointer = make([]*Parcel, million)\n\t\tfor i := range byPointer {\n\t\t\tbyPointer[i] = &Parcel{}\n\t\t}\n\t})\n\tfmt.Printf(\"[]Parcel:  %.0f allocations\\n\", values)\n\tfmt.Printf(\"[]*Parcel: %.0f allocations\\n\", pointers)\n}\n",
+   "cmd": "$ go run .",
+   "out": "[]Parcel:  1 allocations\n[]*Parcel: 1000001 allocations\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "full-slice.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\nfunc main() {\n\tdata := make([]byte, 100<<20) // 100 MiB\n\theader := data[:64:64]        // length 64 and capacity 64: append can't write into data\n\tdata = nil\n\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(\"header:\", len(header), \"bytes, first\", header[0], \" live heap still 100 MB or more:\", m.HeapAlloc>>20 >= 100)\n\n\tmore := header[:65] // past the capacity\n\tfmt.Println(len(more))\n}\n",
+   "cmd": "$ go run .",
+   "out": "header: 64 bytes, first 0  live heap still 100 MB or more: true\npanic: runtime error: slice bounds out of range [:65] with capacity 64\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/you/example/main.go:18 +0x184\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "keep-header.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"slices\"\n)\n\nvar header []byte // all the program means to keep\n\n// inUseMB collects the garbage and says how much memory is left.\nfunc inUseMB() uint64 {\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\treturn m.HeapAlloc >> 20\n}\n\nfunc main() {\n\tfile := make([]byte, 100<<20) // a 100 MiB file, read whole\n\theader = file[:64]\n\tfmt.Println(\"sliced: 100 MB or more in use:\", inUseMB() >= 100)\n\n\theader = slices.Clone(header) // our own copy of the 64 bytes\n\tfmt.Println(\"cloned: under 1 MB in use:    \", inUseMB() < 1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "sliced: 100 MB or more in use: true\ncloned: under 1 MB in use:     true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "liveness.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\nfunc liveMB() uint64 {\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\treturn m.HeapAlloc >> 20\n}\n\nfunc main() {\n\tdata := make([]byte, 100<<20) // 100 MiB, still in scope until main returns\n\tdata[0] = 1\n\tfmt.Println(\"in use, live heap 100 MB or more:\", liveMB() >= 100, data[0])\n\tfmt.Println(\"never used again, live heap under 1 MB:\", liveMB() < 1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "in use, live heap 100 MB or more: true 1\nnever used again, live heap under 1 MB: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "map-shrink.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\nvar parcels map[int]int // parcel number to weight\n\nfunc inUseMB() uint64 {\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\treturn (m.HeapAlloc + 5<<20) / (10 << 20) * 10 // to the nearest 10 MB\n}\n\nfunc main() {\n\tfmt.Println(\"MB in use, to the nearest 10:\")\n\tparcels = map[int]int{}\n\tfor i := range 1_000_000 {\n\t\tparcels[i] = i\n\t}\n\tfmt.Println(\"  a million parcels: \", inUseMB())\n\tfor i := range 1_000_000 {\n\t\tdelete(parcels, i)\n\t}\n\tfmt.Println(\"  all deleted, len\", len(parcels), \"\", inUseMB())\n\tclear(parcels)\n\tfmt.Println(\"  after clear:       \", inUseMB())\n\tparcels = map[int]int{} // a new, empty map; the old one is garbage\n\tfmt.Println(\"  a new map:         \", inUseMB())\n}\n",
+   "cmd": "$ go run .",
+   "out": "MB in use, to the nearest 10:\n  a million parcels:  40\n  all deleted, len 0  40\n  after clear:        40\n  a new map:          0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "offsetof.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\ntype Parcel struct {\n\tFragile bool\n\tWeight  int64\n}\n\nfunc main() {\n\tvar p Parcel\n\tfmt.Println(unsafe.Offsetof(p.Weight))\n\tfmt.Println(unsafe.Offsetof(p)) // an offset needs a field, not a whole value\n}\n",
+   "error": "# example\n./main.go:16:30: invalid argument: p is not a selector expression",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "offsets.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\ntype Parcel struct {\n\tFragile bool\n\tWeight  int64\n\tExpress bool\n}\n\nfunc main() {\n\tvar p Parcel\n\tfmt.Println(\"Fragile starts at byte\", unsafe.Offsetof(p.Fragile))\n\tfmt.Println(\"Weight starts at byte \", unsafe.Offsetof(p.Weight))\n\tfmt.Println(\"Express starts at byte\", unsafe.Offsetof(p.Express))\n\tfmt.Println(\"the whole parcel:     \", unsafe.Sizeof(p), \"bytes\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "Fragile starts at byte 0\nWeight starts at byte  8\nExpress starts at byte 16\nthe whole parcel:      24 bytes\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "parcel.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\ntype Parcel struct {\n\tFragile bool  // 1 byte\n\tWeight  int64 // 8 bytes\n\tExpress bool  // 1 byte\n}\n\nfunc main() {\n\tvar p Parcel\n\tfmt.Println(\"one parcel:\", unsafe.Sizeof(p), \"bytes\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "one parcel: 24 bytes\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "reordered.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\ntype Parcel struct {\n\tFragile bool\n\tWeight  int64\n\tExpress bool\n}\n\n// The same three fields, the big one first.\ntype PackedParcel struct {\n\tWeight  int64\n\tFragile bool\n\tExpress bool\n}\n\nfunc main() {\n\tfmt.Println(\"Parcel:      \", unsafe.Sizeof(Parcel{}), \"bytes\")\n\tfmt.Println(\"PackedParcel:\", unsafe.Sizeof(PackedParcel{}), \"bytes\")\n\tconst million = 1_000_000\n\tfmt.Println(\"a million of each:\", million*unsafe.Sizeof(Parcel{}), \"and\", million*unsafe.Sizeof(PackedParcel{}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Parcel:       24 bytes\nPackedParcel: 16 bytes\na million of each: 24000000 and 16000000\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "scan.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/metrics\"\n)\n\ntype Parcel struct { // numbers and bools: no pointers inside\n\tWeight           int64\n\tFragile, Express bool\n}\n\ntype Labelled struct {\n\tWeight           int64\n\tFragile, Express bool\n\tAddress          string // a string holds a pointer to its text\n}\n\nconst million = 1_000_000\n\nvar byValue []Parcel\nvar byPointer []*Parcel\nvar labelled []Labelled\n\n// report collects the garbage, then says how much is still in use\n// and how much of that the collector had to look through.\nfunc report(name string) {\n\truntime.GC()\n\ts := []metrics.Sample{{Name: \"/gc/heap/live:bytes\"}, {Name: \"/gc/scan/heap:bytes\"}}\n\tmetrics.Read(s)\n\tfmt.Printf(\"%-11s in use %2d MB, scanned %2d MB\\n\", name, mb(s[0]), mb(s[1]))\n}\n\n// mb rounds a size in bytes to the nearest million bytes.\nfunc mb(s metrics.Sample) uint64 {\n\treturn (s.Value.Uint64() + million/2) / million\n}\n\nfunc main() {\n\tbyValue = make([]Parcel, million)\n\treport(\"[]Parcel\")\n\tbyValue = nil\n\n\tbyPointer = make([]*Parcel, million)\n\tfor i := range byPointer {\n\t\tbyPointer[i] = &Parcel{}\n\t}\n\treport(\"[]*Parcel\")\n\tbyPointer = nil\n\n\tlabelled = make([]Labelled, million)\n\treport(\"[]Labelled\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "[]Parcel    in use 16 MB, scanned  0 MB\n[]*Parcel   in use 24 MB, scanned  8 MB\n[]Labelled  in use 32 MB, scanned 32 MB\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "sizes.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\nfunc main() {\n\tvar (\n\t\tb  bool\n\t\ti  int\n\t\ti8 int8\n\t\tf  float64\n\t\tc  complex128\n\t\tp  *int\n\t\ts  string\n\t\tsl []int\n\t\tm  map[string]int\n\t\tch chan int\n\t\tfn func()\n\t\ta  any\n\t\te  error\n\t\tar [3]int32\n\t\tz  struct{}\n\t)\n\trow := func(name string, size, align uintptr) { fmt.Printf(\"%-11s size %2d  align %d\\n\", name, size, align) }\n\trow(\"bool\", unsafe.Sizeof(b), unsafe.Alignof(b))\n\trow(\"int8\", unsafe.Sizeof(i8), unsafe.Alignof(i8))\n\trow(\"int\", unsafe.Sizeof(i), unsafe.Alignof(i))\n\trow(\"float64\", unsafe.Sizeof(f), unsafe.Alignof(f))\n\trow(\"complex128\", unsafe.Sizeof(c), unsafe.Alignof(c))\n\trow(\"*int\", unsafe.Sizeof(p), unsafe.Alignof(p))\n\trow(\"string\", unsafe.Sizeof(s), unsafe.Alignof(s))\n\trow(\"[]int\", unsafe.Sizeof(sl), unsafe.Alignof(sl))\n\trow(\"map\", unsafe.Sizeof(m), unsafe.Alignof(m))\n\trow(\"chan\", unsafe.Sizeof(ch), unsafe.Alignof(ch))\n\trow(\"func()\", unsafe.Sizeof(fn), unsafe.Alignof(fn))\n\trow(\"any\", unsafe.Sizeof(a), unsafe.Alignof(a))\n\trow(\"error\", unsafe.Sizeof(e), unsafe.Alignof(e))\n\trow(\"[3]int32\", unsafe.Sizeof(ar), unsafe.Alignof(ar))\n\trow(\"struct{}\", unsafe.Sizeof(z), unsafe.Alignof(z))\n}\n",
+   "cmd": "$ go run .",
+   "out": "bool        size  1  align 1\nint8        size  1  align 1\nint         size  8  align 8\nfloat64     size  8  align 8\ncomplex128  size 16  align 8\n*int        size  8  align 8\nstring      size 16  align 8\n[]int       size 24  align 8\nmap         size  8  align 8\nchan        size  8  align 8\nfunc()      size  8  align 8\nany         size 16  align 8\nerror       size 16  align 8\n[3]int32    size 12  align 4\nstruct{}    size  0  align 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "string-size.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\t\"unsafe\"\n)\n\nfunc main() {\n\tshort := \"Leeds\"\n\tlong := strings.Repeat(\"Leeds \", 1000)\n\n\tfmt.Println(len(short), \"bytes of text, the string is\", unsafe.Sizeof(short), \"bytes\")\n\tfmt.Println(len(long), \"bytes of text, the string is\", unsafe.Sizeof(long), \"bytes\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "5 bytes of text, the string is 16 bytes\n6000 bytes of text, the string is 16 bytes\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "substring.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"strings\"\n)\n\nvar codes []string\n\nfunc inUseMB() uint64 {\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\treturn m.HeapAlloc >> 20\n}\n\n// trackingCode returns the text before the first comma of a long line.\nfunc trackingCode(line string) string {\n\tcode, _, _ := strings.Cut(line, \",\")\n\treturn code\n}\n\nfunc main() {\n\tfor i := range 50 {\n\t\tline := fmt.Sprintf(\"PK-%03d,\", i) + strings.Repeat(\"x\", 1<<20) // a 1 MiB line\n\t\tcodes = append(codes, trackingCode(line))\n\t}\n\tfmt.Println(\"kept:\", len(codes), \"codes like\", codes[0])\n\tfmt.Println(\"50 MB or more in use:\", inUseMB() >= 50)\n\n\tfor i, code := range codes {\n\t\tcodes[i] = strings.Clone(code) // a copy of 6 bytes; the line can go\n\t}\n\tfmt.Println(\"after strings.Clone, under 1 MB:\", inUseMB() < 1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "kept: 50 codes like PK-000\n50 MB or more in use: true\nafter strings.Clone, under 1 MB: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "zero-size.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\n// A set: the values take no space.\ntype Set map[string]struct{}\n\n// A zero-size field last still costs space: a pointer to it must not point\n// past the end of the struct, into whatever comes next in memory.\ntype Last struct {\n\tN    int64\n\tDone struct{}\n}\n\ntype First struct {\n\tDone struct{}\n\tN    int64\n}\n\nfunc main() {\n\tseen := Set{}\n\tseen[\"go\"] = struct{}{}\n\t_, ok := seen[\"go\"]\n\tfmt.Println(\"in the set:\", ok)\n\tfmt.Println(\"struct{}:  \", unsafe.Sizeof(struct{}{}), \" [0]int:\", unsafe.Sizeof([0]int{}), \" [1000]struct{}:\", unsafe.Sizeof([1000]struct{}{}))\n\tfmt.Println(\"Last:      \", unsafe.Sizeof(Last{}), \" First:\", unsafe.Sizeof(First{}))\n\tdone := make(chan struct{}) // a signal, with no data to copy\n\tclose(done)\n\t<-done\n\tfmt.Println(\"closed channel received from\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "in the set: true\nstruct{}:   0  [0]int: 0  [1000]struct{}: 0\nLast:       16  First: 8\nclosed channel received from\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "walk.bench": {
+   "code": "package walk\n\nimport (\n\t\"math/rand/v2\"\n\t\"testing\"\n)\n\nconst n = 1 << 20\n\nfunc BenchmarkSum(b *testing.B) {\n\tvalues := make([]Parcel, n)\n\tinOrder := make([]*Parcel, n)\n\tfor i := range inOrder {\n\t\tinOrder[i] = &Parcel{Weight: int64(i)}\n\t}\n\tshuffled := append([]*Parcel(nil), inOrder...)\n\trand.New(rand.NewPCG(1, 2)).Shuffle(n, func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })\n\n\tb.Run(\"values\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tSumValues(values)\n\t\t}\n\t})\n\tb.Run(\"pointers-in-order\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tSumPointers(inOrder)\n\t\t}\n\t})\n\tb.Run(\"pointers-shuffled\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tSumPointers(shuffled)\n\t\t}\n\t})\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkSum/values-4         \t    3202\t    370918 ns/op\nBenchmarkSum/pointers-in-order-4         \t    3528\t    337579 ns/op\nBenchmarkSum/pointers-shuffled-4         \t     846\t   1415772 ns/op\nPASS\nok  \texample\t3.615s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "walk.go",
+     "code": "package walk\n\ntype Parcel struct {\n\tWeight           int64\n\tFragile, Express bool\n}\n\nfunc SumValues(ps []Parcel) (total int64) {\n\tfor i := range ps {\n\t\ttotal += ps[i].Weight\n\t}\n\treturn total\n}\n\nfunc SumPointers(ps []*Parcel) (total int64) {\n\tfor _, p := range ps {\n\t\ttotal += p.Weight\n\t}\n\treturn total\n}\n"
+    },
+    {
+     "name": "walk_test.go",
+     "code": "package walk\n\nimport (\n\t\"math/rand/v2\"\n\t\"testing\"\n)\n\nconst n = 1 << 20\n\nfunc BenchmarkSum(b *testing.B) {\n\tvalues := make([]Parcel, n)\n\tinOrder := make([]*Parcel, n)\n\tfor i := range inOrder {\n\t\tinOrder[i] = &Parcel{Weight: int64(i)}\n\t}\n\tshuffled := append([]*Parcel(nil), inOrder...)\n\trand.New(rand.NewPCG(1, 2)).Shuffle(n, func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })\n\n\tb.Run(\"values\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tSumValues(values)\n\t\t}\n\t})\n\tb.Run(\"pointers-in-order\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tSumPointers(inOrder)\n\t\t}\n\t})\n\tb.Run(\"pointers-shuffled\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tSumPointers(shuffled)\n\t\t}\n\t})\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "headers": {
+   "starter": "package headers\n\n// Headers returns the first n bytes of each file (all of it, if a file is\n// shorter). The files are large and the caller drops them afterwards, so each\n// header must be a copy that doesn't keep its file's array alive.\nfunc Headers(files [][]byte, n int) [][]byte {\n\tpanic(\"TODO: take min(n, len(f)) bytes of each file and slices.Clone them\")\n}\n",
+   "test": "package headers\n\nimport (\n\t\"bytes\"\n\t\"testing\"\n)\n\nfunc TestHeaders(t *testing.T) {\n\tbig := bytes.Repeat([]byte(\"abcdefgh\"), 1<<14) // 128 KiB\n\tshort := []byte(\"hi\")\n\tgot := Headers([][]byte{big, short, {}}, 4)\n\tif len(got) != 3 {\n\t\tt.Fatalf(\"got %d headers, want 3\", len(got))\n\t}\n\tfor i, want := range []string{\"abcd\", \"hi\", \"\"} {\n\t\tif string(got[i]) != want {\n\t\t\tt.Errorf(\"header %d = %q, want %q\", i, got[i], want)\n\t\t}\n\t}\n\tif cap(got[0]) >= len(big) {\n\t\tt.Errorf(\"header 0 has capacity %d: it still shares the file's array\", cap(got[0]))\n\t}\n\tbig[0] = 'X' // the caller reuses its buffer\n\tif got[0][0] != 'a' {\n\t\tt.Error(\"changing the file changed the header: it isn't a copy\")\n\t}\n}\n\nfunc TestNoFiles(t *testing.T) {\n\tif got := Headers(nil, 8); len(got) != 0 {\n\t\tt.Errorf(\"Headers(nil) = %v, want no headers\", got)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package headers\n\n// Headers returns the first n bytes of each file (all of it, if a file is\n// shorter). The files are large and the caller drops them afterwards, so each\n// header must be a copy that doesn't keep its file's array alive.\nfunc Headers(files [][]byte, n int) [][]byte {\n\tpanic(\"TODO: take min(n, len(f)) bytes of each file and slices.Clone them\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestHeaders (0.00s)\npanic: TODO: take min(n, len(f)) bytes of each file and slices.Clone them [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Headers(...)\n\t/home/you/example/headers.go:7\nexample.TestHeaders(0x············?)\n\t/home/you/example/headers_test.go:11 +0x48\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package headers\n\nimport \"slices\"\n\n// Headers returns the first n bytes of each file (all of it, if a file is\n// shorter). The files are large and the caller drops them afterwards, so each\n// header must be a copy that doesn't keep its file's array alive.\nfunc Headers(files [][]byte, n int) [][]byte {\n\tout := make([][]byte, 0, len(files))\n\tfor _, f := range files {\n\t\tout = append(out, slices.Clone(f[:min(n, len(f))]))\n\t}\n\treturn out\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.003s\n",
+    "exit": 0
+   }
+  },
+  "pack": {
+   "starter": "package pack\n\n// Session is stored by the million in a slice. Reorder its fields so that\n// unsafe.Sizeof(Session{}) is as small as it can be: 32 bytes on a 64-bit\n// machine. Keep every field, with its name and type.\ntype Session struct {\n\tActive   bool\n\tUserID   int64\n\tRetries  uint8\n\tStarted  int64\n\tRegion   uint16\n\tVerified bool\n\tScore    int32\n}\n",
+   "test": "package pack\n\nimport (\n\t\"reflect\"\n\t\"testing\"\n\t\"unsafe\"\n)\n\nfunc TestSize(t *testing.T) {\n\tif got := unsafe.Sizeof(Session{}); got > 32 {\n\t\tt.Errorf(\"unsafe.Sizeof(Session{}) = %d, want 32 or less\", got)\n\t}\n}\n\nfunc TestFieldsKept(t *testing.T) {\n\twant := map[string]string{\n\t\t\"Active\": \"bool\", \"UserID\": \"int64\", \"Retries\": \"uint8\", \"Started\": \"int64\",\n\t\t\"Region\": \"uint16\", \"Verified\": \"bool\", \"Score\": \"int32\",\n\t}\n\ttyp := reflect.TypeFor[Session]()\n\tif typ.NumField() != len(want) {\n\t\tt.Fatalf(\"Session has %d fields, want %d\", typ.NumField(), len(want))\n\t}\n\tfor i := range typ.NumField() {\n\t\tf := typ.Field(i)\n\t\tif want[f.Name] != f.Type.String() {\n\t\t\tt.Errorf(\"field %s %s: not one of the original fields\", f.Name, f.Type)\n\t\t}\n\t}\n}\n",
+   "starter_run": {
+    "code": "package pack\n\n// Session is stored by the million in a slice. Reorder its fields so that\n// unsafe.Sizeof(Session{}) is as small as it can be: 32 bytes on a 64-bit\n// machine. Keep every field, with its name and type.\ntype Session struct {\n\tActive   bool\n\tUserID   int64\n\tRetries  uint8\n\tStarted  int64\n\tRegion   uint16\n\tVerified bool\n\tScore    int32\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestSize (0.00s)\n    pack_test.go:11: unsafe.Sizeof(Session{}) = 40, want 32 or less\nFAIL\nexit status 1\nFAIL\texample\t0.009s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package pack\n\n// Session is stored by the million in a slice. Reorder its fields so that\n// unsafe.Sizeof(Session{}) is as small as it can be: 32 bytes on a 64-bit\n// machine. Keep every field, with its name and type.\ntype Session struct {\n\tUserID   int64 // the 8-byte fields first\n\tStarted  int64\n\tScore    int32 // then 4\n\tRegion   uint16\n\tRetries  uint8 // then the 1-byte fields, together\n\tActive   bool\n\tVerified bool\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.004s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

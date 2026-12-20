@@ -1,0 +1,168 @@
+---
+title: "Decide who's allowed to do what in Go with SpiceDB"
+description: "What SpiceDB is for, a Go example with folders and documents against a real server, three places it bites with runs, and Casbin, OPA and OpenFGA compared."
+sidebar:
+  label: "SpiceDB"
+lib:
+  name: "SpiceDB"
+  job: "decide-who-s-allowed-to-do-what"
+  facts:
+    what: 'SpiceDB is an "Open Source, Google Zanzibar-inspired database for scalably storing and querying fine-grained authorization data".'
+    source: "From the repository's description. The Go client is a separate module, authzed-go, which the example uses."
+    repo: "https://github.com/authzed/spicedb"
+    version: "v1.58.0"
+    released: "14 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Anne can see the *budget* folder. Can she see the Q3 spreadsheet inside it? Obviously, and you wrote that rule in one handler last spring. Then came teams, shared links and nested folders, and now the rule lives, slightly differently, in six places. SpiceDB is where it goes instead. You ask one question: can this person do this to that thing?
+
+</div>
+
+[SpiceDB](https://github.com/authzed/spicedb) is written in Go, but you don't import it. You run it as a server, and the Go package in your app, [authzed-go](https://github.com/authzed/authzed-go), is a client that sends it requests over gRPC. It's built on the idea in Google's Zanzibar paper: store permissions as a pile of small facts ("Anne is a viewer of the budget folder"), and work out the answers from the pile.
+
+## Why it makes sense
+
+Its README puts the job in one line: ["can subject X perform action Y on resource Z?"](https://github.com/authzed/spicedb/blob/v1.58.0/README.md#what-is-spicedb) It earns its keep when the answer depends on how things are connected: documents in folders, people in teams. It can also run the question backwards ("which documents can Anne see?"), as the example shows.
+
+If your rules are "admins can do everything, members can edit their own things", you don't need a server. A `role` column and a function like `func canEdit(u User, d Document) bool` is easier to test. SpiceDB makes every check a network call and brings a database you have to run and back up. Its [datastore docs](https://authzed.com/docs/spicedb/concepts/datastores) recommend CockroachDB, Cloud Spanner or PostgreSQL for real deployments, and the in-memory one only for development and tests. It's also harder to leave than most libraries here: your permissions live in its model, so switching means moving data.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.58.0, released on 14 December 2026. The repository had a push on 17 December, it's Apache-2.0, not archived, and [deps.dev](https://deps.dev/go/github.com%2Fauthzed%2Fspicedb/v1.58.0) lists no advisories for this version. AuthZed, the company behind it, also sells a hosted version.
+
+The client is a separate module: authzed-go v1.11.0 came out on 24 September 2026, with the last push on 27 November. All as of 18 December ([full check at the bottom](#the-health-check-in-full)).
+
+## A quick example
+
+A folder has viewers. A document sits in a folder, can have an owner, and anyone who can view its folder can view it too. The schema says that in a dozen lines. First, building and starting the server. (My runs also had `--log-level info --skip-release-check=true` on.)
+
+<Session guide="libraries-spicedb" run="run" only={[0, 1]} />
+
+```sh
+spicedb serve --grpc-preshared-key dev-only-key --datastore-engine memory
+```
+
+A guess first. We'll write four facts: Anne is a viewer of the budget folder, the Q3 document is in the budget folder, Carol owns Q3, and Ben owns another document. Nobody writes "Anne can view Q3". Will the check say yes?
+
+<Files guide="libraries-spicedb" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-spicedb" run="run" only={[3]} />
+
+Yes. `permission view = viewer + owner + folder->view` reads as "you can view a document if you're a viewer of it, or its owner, or you can view its folder". The arrow says follow the `folder` relation, then ask the folder. Carol can edit because she's the owner. Anne can't, and Ben can't see Q3.
+
+The two lookups come from the same four facts. (The stream has no order, so the program sorts it.) Remove Anne from the folder and her access to every document in it goes away in one delete.
+
+The Go is chatty, which the [client's README](https://github.com/authzed/authzed-go/blob/v1.11.0/README.md#performing-an-api-call) admits: "Because of the verbosity of these types, we recommend writing your own functions/methods to create these types from your existing application's models." The `obj` and `rel` helpers at the top of the program are my version of that.
+
+## What's unusual about it
+
+**Your data is relationships, not roles.** `folder:budget#viewer@user:anne` is one fact. SpiceDB is also [only about *authorization*](https://github.com/authzed/spicedb/blob/v1.58.0/README.md#what-is-spicedb): it has no idea how Anne logged in.
+
+**A check has three answers, not two.** The first bite shows the third.
+
+**You can say how fresh an answer has to be.** The [docs say](https://authzed.com/docs/spicedb/concepts/consistency) a check defaults to `minimize_latency`, which prefers cached data, while writes are `fully_consistent`. A write hands back a token (a ZedToken), and passing it to the next check as `AtLeastAsFresh` means "at least as new as that write".
+
+## Where it bites
+
+Three of these are real, and the last is a bite I went looking for and couldn't find. Each ran against a freshly started, empty server.
+
+<details>
+<summary>A permission that isn't allowed isn't always denied</summary>
+
+Zoe may read the plan, but only in office hours. SpiceDB calls that a *caveat*: a small expression on the relationship, here `hour >= 9 && hour < 17`. Two checks pass the hour and one forgets.
+
+<Session guide="libraries-spicedb" run="run" only={[6]} />
+
+Without an hour, the answer is `CONDITIONAL_PERMISSION`: it can't say without more information. If your code does `if resp.Permissionship == NO_PERMISSION { deny }` and otherwise carries on, that check just got Zoe in at midnight. The [caveats docs](https://authzed.com/docs/spicedb/concepts/caveats) say the relationship counts as present only if the expression is true, so test for `== HAS_PERMISSION`.
+
+<Files guide="libraries-spicedb" dir="ws" files={['conditional/main.go']} />
+
+</details>
+
+<details>
+<summary>WriteSchema replaces the whole schema</summary>
+
+You're adding folders, so you send a schema with `user` and `folder` and leave `document` out. Here's that, and then the same again with a document stored:
+
+<Session guide="libraries-spicedb" run="run" only={[9]} />
+
+On an empty server it worked, and `document` is gone. [The server](https://github.com/authzed/spicedb/blob/v1.58.0/internal/services/shared/schema.go#L278-L288) removes any definition you leave out, and only a relationship stored under it stops that. That safety net does nothing on a fresh test database. Always send the whole schema, from a file in your repository.
+
+<Files guide="libraries-spicedb" dir="ws" files={['schema/main.go']} />
+
+</details>
+
+<details>
+<summary>A typo in an id is not an error</summary>
+
+We meant to give `zoe` the plan and typed `zeo`. SpiceDB doesn't know your users: ids are just strings. Then we ask about Zoe, the typo, and two misspelled names from the schema.
+
+<Session guide="libraries-spicedb" run="run" only={[12]} />
+
+The grant went through, Zoe got a quiet no, and `zeo` can now see the plan. A misspelled permission or type is an error right away, because those are in the schema. Ids aren't, so check them before writing.
+
+<Files guide="libraries-spicedb" dir="ws" files={['typo/main.go']} />
+
+</details>
+
+<details>
+<summary>I couldn't make a check go stale (and why that isn't proof)</summary>
+
+The consistency docs warn that checks use cached data by default, and a server revision flag sounds like it would cause stale reads. So: 200 grants, each followed at once by a check with no consistency set.
+
+<Session guide="libraries-spicedb" run="run" only={[15, 16]} />
+
+None came back denied, though the flag's default is 5 seconds. I haven't read why, and PostgreSQL or CockroachDB (not run here) may behave differently. Pass your write's token to your next check, as the example does, and you don't have to find out.
+
+<Files guide="libraries-spicedb" dir="ws" files={['stale/main.go']} />
+
+</details>
+
+## What else is out there
+
+I haven't run these five; what's below comes from their repositories.
+
+**[Casbin](/libraries/casbin/)** describes itself as "an authorization library that supports access control models like ACL, RBAC, ABAC". It runs inside your program with rules in a policy file, so no server and no network hop.
+
+**[OPA](/libraries/opa/)** is "a general-purpose policy engine". You write policies in a language called Rego and evaluate them inside your Go process or in a separate service. It fits when you'd rather write the decision as a policy than store it as relationships.
+
+**[OpenFGA](/libraries/openfga/)** is described as "inspired by Google Zanzibar", like SpiceDB, and it's also a server you run. Read these two side by side.
+
+**[scs](/libraries/scs/)** and **[Goth](/libraries/goth/)** answer the question *before* SpiceDB's. scs keeps server-side sessions for `net/http`, and Goth handles signing in with Google, GitHub and others. Neither says what that person may do. Their newest releases are from April and August 2025, and Goth's last push was 11 February 2026.
+
+## If an AI writes your SpiceDB code
+
+It will write checks and schemas that look right. Tell it about the bites:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Allow only when CheckPermission returns PERMISSIONSHIP_HAS_PERMISSION. A caveated relationship can return CONDITIONAL_PERMISSION, which is neither allowed nor denied; never test for NO_PERMISSION alone.
+- WriteSchema replaces the whole schema. Always send the complete schema from the schema file in the repo, never only the new definitions.
+- SpiceDB accepts any subject id, including ids of users that do not exist, and a typo in one is a silent grant to nobody. Validate user and object ids in our code before a WriteRelationships call.
+```
+
+## The health check, in full
+
+SpiceDB and its client, with the five projects above. The GitHub columns say `unknown` because GitHub's no-token request limit had been used up. I ran `gh api` on 18 December 2026. None of the repositories is archived, and the last pushes were: SpiceDB 17 December, authzed-go 27 November, Casbin 15 December, OPA 18 December, OpenFGA 17 December, scs 19 November 2026 and Goth 11 February 2026.
+
+<Session guide="libraries-spicedb" run="health" />
+
+## Related on this site
+
+- [Auth tokens](/libraries/auth-tokens/), for knowing who the person is (JWTs and OAuth2) before you ask what they may do
+- [Messaging and RPC](/libraries/messaging-rpc/), for gRPC, which authzed-go uses
+- [Security](/libraries/security/), for passwords, TLS and the rest of the checklist
+- [context](/learn/context/), for putting a deadline on every call to a permissions server
+- [Errors](/learn/errors/), for the gRPC errors above (a typo'd permission name comes back as one)
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, SpiceDB v1.58.0 (built with `go install`) and authzed-go v1.11.0 on Linux (arm64). Every output is from a real run, against a real SpiceDB server with its in-memory datastore, over plain gRPC on localhost with a throwaway key. Not run here: PostgreSQL, CockroachDB, Cloud Spanner or MySQL as the datastore, more than one node, TLS, the HTTP API, the zed command line, Watch, expiring relationships and the hosted service. The five other projects were not run. The health table is one run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

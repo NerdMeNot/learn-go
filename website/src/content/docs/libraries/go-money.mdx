@@ -1,0 +1,190 @@
+---
+title: "Handle money in Go with go-money"
+description: "What go-money adds to a plain integer: a currency on every amount and a penny-safe Split. Five places it bites, with real runs, and when decimal or apd fit."
+sidebar:
+  label: "go-money"
+lib:
+  name: "go-money"
+  job: "handle-money-and-decimals"
+  facts:
+    what: 'GoMoney "provides ability to work with monetary value using a currency''s smallest unit".'
+    source: "From its README and its source. Its go.mod requires nothing at all."
+    repo: "https://github.com/Rhymond/go-money"
+    version: "v1.0.15"
+    released: "30 Apr 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "29 Apr 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You want 29 pence, so you write `money.NewFromFloat(0.29, money.GBP)`. A library whose job is to keep floats from costing you pennies hands you 28. The doc comment right above the function says it rounds down.
+
+</div>
+
+[go-money](https://github.com/Rhymond/go-money) puts an amount and a currency in one value. The amount is a whole number of the currency's smallest unit, so £19.99 is `1999`. It's [Fowler's Money pattern](https://martinfowler.com/eaaCatalog/money.html) in Go, plus a currency table, a formatter, and `Split` and `Allocate` for sharing an amount out with no leftover.
+
+## Why it makes sense
+
+Go has no money type, and the usual first answer is an `int64` of pence. That's a good answer: it's exact, it's fast, and the database loves it. It creaks in two places. A bare `1999` doesn't know whether it's pounds, euros or yen, so nothing stops you adding them. And with three people and one £100.00 bill, you're writing the "who gets the odd penny" function yourself.
+
+go-money is those two jobs, already written. If you only ever deal with one currency and never split anything, plain `int64` is less to learn. If you need percentages, or digits below a penny, a decimal library suits you better ([what else is out there](#what-else-is-out-there)).
+
+## Is anyone still looking after it?
+
+Quietly, and not lately. We used v1.0.15 (30 April 2025), the newest. MIT, not archived, no known security advisories as of 18 December 2026. The newest commit on `master` is from that same day and the v1.0.15 tag points at it, so nothing new for more than nineteen months. GitHub's API says the last *push* was 29 April 2026, but that isn't a commit on `master` and we can't tell what it was. There are 32 open issues and pull requests (18 pull requests, 14 issues). For a library this small, quiet may just mean finished. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+`1500` as pounds, yen and Bahraini dinars; pounds added to euros; and £100.00 split three ways.
+
+<Files guide="libraries-go-money" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-go-money" run="run" />
+
+The same `1500` is £15.00, ¥1,500 and 1.500 dinars, because the number is in the smallest unit and each currency has its own number of decimals: [GBP has two, JPY none, BHD three](https://github.com/Rhymond/go-money/blob/v1.0.15/currency.go#L48-L226). Adding pounds to euros gives an error and a `nil` instead of a total, the main thing you're paying for.
+
+`Split` gave the first person the extra penny, and `Allocate(70, 30)` did the same: £14.00 and £5.99, where rounding each share would have given £13.99 and £6.00. The README says: ["parties listed first will likely receive more pennies than ones that are listed later"](https://github.com/Rhymond/go-money/blob/v1.0.15/README.md#splitting). No penny goes missing, but the first person always pays it, so rotate who is first if that matters.
+
+Last line: `New` hands back a pointer, so `a == b` compares addresses and says `false` for two identical amounts. `Equals` compares the money.
+
+## What's unusual about it
+
+**Every method that can fail returns an error.** `Add`, `Subtract`, `Equals`, `LessThan` and `Compare` return `(result, error)`, where the error is [`ErrCurrencyMismatch`](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L22-L23). You can't chain them, and you can't forget to look.
+
+**The arithmetic is small:** `Add`, `Subtract`, `Multiply`, `Absolute`, `Negative`, `Round`, `Split` and `Allocate`. [`Multiply` takes whole numbers](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L239-L252) and there's no `Divide`, so no "plus 20%". For that, take `Amount()`, do the sum yourself, and make a new `Money`, as the first bite does. Nothing checks for `int64` overflow: [the calculator](https://github.com/Rhymond/go-money/blob/v1.0.15/calculator.go#L15-L17) is `a * m` (read, not run).
+
+**The currency table is global and editable.** The ISO currencies live in [a package-level map](https://github.com/Rhymond/go-money/blob/v1.0.15/currency.go#L48), and [`AddCurrency`](https://github.com/Rhymond/go-money/blob/v1.0.15/currency.go#L227-L239) writes to it, with no lock. The JSON encoding is [two package-level function variables](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L11-L20) you can replace.
+
+## Where it bites
+
+Five of these. Every one compiles and passes `go vet`.
+
+<details>
+<summary>NewFromFloat cuts off the last penny</summary>
+
+Three innocent prices, then 20% VAT on £19.99 two ways:
+
+<Session guide="libraries-go-money" run="float" />
+
+£19.99 became £19.98, 29p became 28p and £4.35 became £4.34. The doc comment says [it "always rounds trailing decimals down"](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L90-L95): the code multiplies by 100 and converts with `int64`. `0.29 * 100` in floating point is 28.999999999999996, and converting a float to an integer cuts off the fraction. The README opens by saying money shouldn't be stored as floats, then shows `NewFromFloat`.
+
+The VAT is the same bite. The natural next step is `AsMajorUnits()` (a `float64`), times 1.2, back through `NewFromFloat`: £23.98. The right answer is £23.99, which the whole-pence version gets because the half-up rounding is written out as `+50`. Build amounts with `New` from whole pence, and do percentages in integers.
+
+<Files guide="libraries-go-money" dir="ws" files={['float/main.go']} />
+
+</details>
+
+<details>
+<summary>A misspelled currency is accepted</summary>
+
+`money.GBP` is a constant, but the second argument to `New` is just a string.
+
+<Session guide="libraries-go-money" run="typo" />
+
+Nothing, at first. When the code isn't in the table, `New` [makes up a currency](https://github.com/Rhymond/go-money/blob/v1.0.15/currency.go#L272-L283) with two decimals and the code as its symbol: `19.99GPB`. The mistake shows up later, in an unrelated `Add`, as "currencies don't match". Lower case is fine: `"gbp"` is upper-cased.
+
+Use the constants. If the code arrives from outside, check `money.GetCurrency(code) != nil` before calling `New`.
+
+<Files guide="libraries-go-money" dir="ws" files={['typo/main.go']} />
+
+</details>
+
+<details>
+<summary>A Money nobody filled in crashes Display</summary>
+
+An `Order` with no total yet has a `money.Money` field you never set:
+
+<Session guide="libraries-go-money" run="zero" />
+
+`IsZero` is true, and JSON gets `{"amount":0,"currency":""}` because `MarshalJSON` [special-cases the empty value](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L63-L66). Then `Display` crashes in the library, because the zero `Money` has a nil currency and [`Display` calls a method on it](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L343-L347).
+
+Give struct fields a real `money.New(0, money.GBP)`, or check `Currency() != nil` first.
+
+<Files guide="libraries-go-money" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>JSON in 19.99 becomes 19 pence</summary>
+
+go-money writes `{"amount":1999,"currency":"GBP"}`: whole pence. Four things a client might send back:
+
+<Session guide="libraries-go-money" run="jsonin" />
+
+Someone sends `19.99`, meaning pounds, and you get £0.19, with no error. The decoder [reads the amount as a `float64`](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L36-L42) and [converts it with `int64(amount)`](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L56), cutting off the `.99`. A quoted `"19.99"` is rejected with an error, and a missing currency is accepted as the empty string, which won't add to anything.
+
+If anyone else produces your JSON, agree what "amount" means and check `Currency().Code` after decoding.
+
+<Files guide="libraries-go-money" dir="ws" files={['jsonin/main.go']} />
+
+</details>
+
+<details>
+<summary>Round rounds to whole pounds</summary>
+
+You'd think `Round` fixes up an amount to the nearest penny. Eight amounts:
+
+<Session guide="libraries-go-money" run="round" />
+
+It rounds to whole pounds. [The code](https://github.com/Rhymond/go-money/blob/v1.0.15/calculator.go#L51-L73) rounds the pence to a multiple of 10 to the power of the currency's decimals, so £19.99 goes to £20.00 and £19.49 to £19.00. A half goes towards zero: £1.50 becomes £1.00, and -£1.50 becomes -£1.00. The doc comment says only ["rounded to nearest zero"](https://github.com/Rhymond/go-money/blob/v1.0.15/money.go#L254-L257).
+
+That's right for whole pounds, and wrong after a multiplication if you hoped for tidy pence. Rounding to pence is yours to write, as in the first bite.
+
+<Files guide="libraries-go-money" dir="ws" files={['round/main.go']} />
+
+</details>
+
+## What else is out there
+
+For percentages or digits below a penny, the other three are decimal types, each run once on the same sum below: £19.99 plus 20%.
+
+**[shopspring/decimal](/libraries/shopspring-decimal/)** is the one most codebases already have. It has no idea what a currency is, so adding pounds to euros is your problem, but `Mul`, `Div` and `Round(2)` are all there.
+
+**[cockroachdb/apd](/libraries/apd/)** is for when you want to be told that rounding happened: arithmetic runs through a context that sets the precision and returns flags (inexact, rounded, and so on).
+
+**[bojanz/currency](/libraries/currency/)** is the nearest in spirit to go-money: an amount with a currency attached, and `Split` and `Allocate`. It uses apd underneath, so there's no integer to truncate and `Mul("1.2")` works, and it formats for a locale. Its README argues against go-money's approach directly: ["Storing integer minor units (2.99 => 299) becomes problematic once there are multiple currencies (difficult to sort in the DB), or there is a need for sub-minor-unit precision (due to merchant or tax requirements, etc)."](https://github.com/bojanz/currency/blob/v1.5.1/README.md#real-decimal-implementation-under-the-hood)
+
+<Files guide="libraries-go-money" dir="others" files={['main.go', 'go.mod']} />
+
+<Session guide="libraries-go-money" run="others" />
+
+All three get £23.99. apd also says the result was inexact and rounded, and currency can print it for an en-GB reader.
+
+## If an AI writes your go-money code
+
+An assistant will reach for `NewFromFloat` because the name is right there:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Build a money.Money with money.New(wholeSmallestUnits, money.GBP). Don't use NewFromFloat: it cuts off the fraction, so 0.29 becomes 28 pence. Don't go through AsMajorUnits() (a float64) for arithmetic either.
+- Take currency codes from the money.XXX constants. New accepts any string and makes up a currency for an unknown one. For a code that came from outside, check money.GetCurrency(code) != nil first.
+- Multiply takes whole numbers only and there is no Divide. For a percentage, do integer arithmetic on Amount() with an explicit rounding rule, then call money.New again.
+- Round() rounds to whole units (pounds), not pence. Don't use it to tidy up a result.
+- Never leave a money.Money field unset if it might be displayed: the zero value panics in Display. Use money.New(0, code) or check Currency() != nil.
+- JSON amounts are whole smallest units: 1999 is 19.99. A client sending 19.99 gets 19 pence with no error. Check Currency().Code after Unmarshal.
+- Split and Allocate give leftover pennies to the first parties. Don't assume the shares are fair to everyone.
+```
+
+## The health check, in full
+
+go-money and the three libraries above:
+
+<Session guide="libraries-go-money" run="health" />
+
+GitHub's rate limit left the last two columns empty, so we ran `gh api` on 18 December 2026 for all four. None is archived. Last pushes: go-money 29 April 2026, decimal 1 November, apd 22 October, currency 15 November.
+
+## Related on this site
+
+- [Types and zero values](/learn/types-zero-values/), for what `Money{}` is
+- [Pointers](/learn/pointers/), for why `a == b` on two `*Money` compares addresses
+- [Errors](/learn/errors/), for the `(value, error)` style `Add` and `Equals` follow
+- [JSON](/learn/encoding-json/), for `MarshalJSON` and `Unmarshal`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-money v1.0.15 on Linux (arm64). Every program is complete and every output is from a real run. The other three (decimal v1.6.0, apd v3.2.3, currency v1.5.1) ran once, near the end. Where a library's behaviour has no run next to it, the sentence comes from its README or its source at the linked tag. The `int64` overflow remark is from reading the source and was not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

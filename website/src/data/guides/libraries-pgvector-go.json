@@ -1,0 +1,154 @@
+{
+ "id": "libraries-pgvector-go",
+ "files": {
+  "upgrade": {
+   "main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\n\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/pgvector/pgvector-go\"\n\tpgxvec \"github.com/pgvector/pgvector-go/pgx\"\n)\n\nfunc main() {\n\tctx := context.Background()\n\tconn, err := pgx.Connect(ctx, \"postgres://root@/root?host=/var/run/postgresql\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer conn.Close(ctx)\n\tif err := pgxvec.RegisterTypes(ctx, conn); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(pgvector.NewVector([]float32{1, 2, 3}))\n}\n"
+  },
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"strings\"\n\n\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/pgvector/pgvector-go\"\n\tpgxvec \"github.com/pgvector/pgvector-go/pgx\"\n)\n\nconst dsn = \"postgres://root@/root?host=/var/run/postgresql\"\n\nfunc main() {\n\tctx := context.Background()\n\tconn, err := pgx.Connect(ctx, dsn)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer conn.Close(ctx)\n\n\t// The extension has to exist before the library can find its types.\n\tif _, err := conn.Exec(ctx, \"CREATE EXTENSION IF NOT EXISTS vector\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := pgxvec.RegisterTypes(ctx, conn); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tmustExec(ctx, conn, \"DROP TABLE IF EXISTS arrows\")\n\tmustExec(ctx, conn, \"CREATE TABLE arrows (id bigserial PRIMARY KEY, name text, embedding vector(2))\")\n\n\t// Four hand-made two-number \"embeddings\". Real ones have hundreds of numbers.\n\tarrows := []struct {\n\t\tname string\n\t\tv    []float32\n\t}{\n\t\t{\"long, same way\", []float32{10, 1}},\n\t\t{\"short, off to one side\", []float32{0.5, 0.6}},\n\t\t{\"huge, halfway round\", []float32{20, 20}},\n\t\t{\"opposite\", []float32{-1, 0}},\n\t}\n\tfor _, a := range arrows {\n\t\tmustExec(ctx, conn, \"INSERT INTO arrows (name, embedding) VALUES ($1, $2)\", a.name, pgvector.NewVector(a.v))\n\t}\n\n\tquery := pgvector.NewVector([]float32{1, 0})\n\tfor _, op := range []struct{ sql, what string }{\n\t\t{\"<->\", \"straight-line distance\"},\n\t\t{\"<=>\", \"cosine distance\"},\n\t\t{\"<#>\", \"negative inner product\"},\n\t} {\n\t\t// op comes from the list above, never from a user, so it is safe to put in the SQL.\n\t\tsql := fmt.Sprintf(\"SELECT name, embedding %s $1 FROM arrows ORDER BY embedding %s $1\", op.sql, op.sql)\n\t\trows, err := conn.Query(ctx, sql, query)\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tvar found []string\n\t\tfor rows.Next() {\n\t\t\tvar name string\n\t\t\tvar d float64\n\t\t\tif err := rows.Scan(&name, &d); err != nil {\n\t\t\t\tlog.Fatal(err)\n\t\t\t}\n\t\t\tfound = append(found, fmt.Sprintf(\"%s (%.2f)\", name, d))\n\t\t}\n\t\tif err := rows.Err(); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Printf(\"%s  %s\\n    %s\\n\", op.sql, op.what, strings.Join(found, \", \"))\n\t}\n\n\t// And back out again, as a plain []float32.\n\tvar got pgvector.Vector\n\tif err := conn.QueryRow(ctx, \"SELECT embedding FROM arrows WHERE name = 'opposite'\").Scan(&got); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"read back:\", got.Slice())\n}\n\nfunc mustExec(ctx context.Context, conn *pgx.Conn, sql string, args ...any) {\n\tif _, err := conn.Exec(ctx, sql, args...); err != nil {\n\t\tlog.Fatal(err)\n\t}\n}\n",
+   "dims/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"math/rand\"\n\n\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/pgvector/pgvector-go\"\n\tpgxvec \"github.com/pgvector/pgvector-go/pgx\"\n)\n\nconst (\n\tdsn = \"postgres://root@/root?host=/var/run/postgresql\"\n\tdim = 3072\n)\n\nfunc main() {\n\tctx := context.Background()\n\tconn, err := pgx.Connect(ctx, dsn)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer conn.Close(ctx)\n\tif _, err := conn.Exec(ctx, \"CREATE EXTENSION IF NOT EXISTS vector\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := pgxvec.RegisterTypes(ctx, conn); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tvar ext string\n\tif err := conn.QueryRow(ctx, \"SELECT extversion FROM pg_extension WHERE extname = 'vector'\").Scan(&ext); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"pgvector\", ext, \"with\", dim, \"numbers per embedding\")\n\n\t// The same 3072 numbers, stored two ways.\n\trng := rand.New(rand.NewSource(1))\n\tvar nums []float32\n\tfor i := 0; i < dim; i++ {\n\t\tnums = append(nums, rng.Float32())\n\t}\n\n\tfmt.Println(\"\\nvector(3072):\")\n\ttry(ctx, conn, \"CREATE TABLE big (id serial PRIMARY KEY, embedding vector(3072))\")\n\ttry(ctx, conn, \"INSERT INTO big (embedding) VALUES ($1)\", pgvector.NewVector(nums))\n\ttry(ctx, conn, \"CREATE INDEX ON big USING hnsw (embedding vector_cosine_ops)\")\n\n\tfmt.Println(\"\\nhalfvec(3072):\")\n\ttry(ctx, conn, \"CREATE TABLE half (id serial PRIMARY KEY, embedding halfvec(3072))\")\n\ttry(ctx, conn, \"INSERT INTO half (embedding) VALUES ($1)\", pgvector.NewHalfVector(nums))\n\ttry(ctx, conn, \"CREATE INDEX ON half USING hnsw (embedding halfvec_cosine_ops)\")\n\n\tvar back pgvector.HalfVector\n\tif err := conn.QueryRow(ctx, \"SELECT embedding FROM half\").Scan(&back); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Printf(\"\\nsent %v\\n  got %v\\n\", nums[:3], back.Slice()[:3])\n}\n\nfunc try(ctx context.Context, conn *pgx.Conn, sql string, args ...any) {\n\t_, err := conn.Exec(ctx, sql, args...)\n\tshort := sql\n\tif len(short) > 62 {\n\t\tshort = short[:62] + \"...\"\n\t}\n\tif err != nil {\n\t\tfmt.Printf(\"  %-66s FAILED: %v\\n\", short, err)\n\t\treturn\n\t}\n\tfmt.Printf(\"  %-66s ok\\n\", short)\n}\n",
+   "go.mod": "module example.com/notes\n\ngo 1.27.5\n\nrequire (\n\tgithub.com/jackc/pgx/v5 v5.13.0\n\tgithub.com/pgvector/pgvector-go v0.4.1\n\tgithub.com/pgvector/pgvector-go/pgx v0.4.1\n)\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgithub.com/x448/float16 v0.8.4 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+   "go.sum": "github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=\ngithub.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:5TJZWKEWniPve33vlWYSoGYefn3gLQRzjfDlhSJ9ZKM=\ngithub.com/jackc/pgx/v5 v5.13.0 h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=\ngithub.com/jackc/pgx/v5 v5.13.0/go.mod h1:u2Fi6no03HCSBYE+ZVdLxbwdu3xyi2vU+K/YNJioSds=\ngithub.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=\ngithub.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=\ngithub.com/pgvector/pgvector-go v0.4.1 h1:Oaj0mC0Ky8KaTweNHHpLwyFlN6a0nUFoo1vgSFTEhPI=\ngithub.com/pgvector/pgvector-go v0.4.1/go.mod h1:4fSXyjl1TYAIdByAql6JazKWRr2s7J0g4hcRY5cBFCk=\ngithub.com/pgvector/pgvector-go/pgx v0.4.1 h1:4ASHKHkHKon+x3TlKCVoH0znhFWTWRvAF4z3vnY6bKc=\ngithub.com/pgvector/pgvector-go/pgx v0.4.1/go.mod h1:uGpIdPvyX/FxvOljT15nW/NY166HSDCC05JIcJBAzK0=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngithub.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=\ngithub.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=\ngolang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=\ngolang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/text v0.41.0 h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=\ngolang.org/x/text v0.41.0/go.mod h1:jvf1O8ajNzZqhSrQBPbutR/EB83Cc0CFrezNQIwbb5M=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "index/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"math/rand\"\n\t\"regexp\"\n\t\"strings\"\n\n\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/pgvector/pgvector-go\"\n\tpgxvec \"github.com/pgvector/pgvector-go/pgx\"\n)\n\nconst dsn = \"postgres://root@/root?host=/var/run/postgresql\"\n\nvar costs = regexp.MustCompile(`\\s+\\(cost=.*\\)`)\n\nfunc main() {\n\tctx := context.Background()\n\tconn, err := pgx.Connect(ctx, dsn)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer conn.Close(ctx)\n\tmust(conn.Exec(ctx, \"CREATE EXTENSION IF NOT EXISTS vector\"))\n\tif err := pgxvec.RegisterTypes(ctx, conn); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tmust(conn.Exec(ctx, \"DROP TABLE IF EXISTS docs\"))\n\tmust(conn.Exec(ctx, \"CREATE TABLE docs (id serial PRIMARY KEY, embedding vector(8))\"))\n\trng := rand.New(rand.NewSource(1))\n\tfor i := 0; i < 1000; i++ {\n\t\tv := make([]float32, 8)\n\t\tfor j := range v {\n\t\t\tv[j] = rng.Float32()\n\t\t}\n\t\tmust(conn.Exec(ctx, \"INSERT INTO docs (embedding) VALUES ($1)\", pgvector.NewVector(v)))\n\t}\n\t// A planner with a thousand rows would rather read the table, so we forbid that,\n\t// to see whether the index could be used at all.\n\tmust(conn.Exec(ctx, \"SET enable_seqscan = off\"))\n\n\tquery := pgvector.NewVector([]float32{1, 1, 1, 1, 0, 0, 0, 0})\n\n\tmust(conn.Exec(ctx, \"CREATE INDEX docs_l2 ON docs USING hnsw (embedding vector_l2_ops)\"))\n\tfmt.Println(\"index: hnsw (embedding vector_l2_ops)\")\n\texplain(ctx, conn, \"<->\", query)\n\texplain(ctx, conn, \"<=>\", query)\n\n\tmust(conn.Exec(ctx, \"CREATE INDEX docs_cosine ON docs USING hnsw (embedding vector_cosine_ops)\"))\n\tfmt.Println(\"\\nplus: hnsw (embedding vector_cosine_ops)\")\n\texplain(ctx, conn, \"<=>\", query)\n}\n\nfunc explain(ctx context.Context, conn *pgx.Conn, op string, query pgvector.Vector) {\n\trows, err := conn.Query(ctx, \"EXPLAIN SELECT id FROM docs ORDER BY embedding \"+op+\" $1 LIMIT 5\", query)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer rows.Close()\n\tfor rows.Next() {\n\t\tvar line string\n\t\tif err := rows.Scan(&line); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tif strings.Contains(line, \"Scan\") {\n\t\t\tplan := strings.TrimSpace(costs.ReplaceAllString(line, \"\"))\n\t\t\tfmt.Printf(\"  ORDER BY embedding %s ...   %s\\n\", op, strings.TrimPrefix(plan, \"-> \"))\n\t\t}\n\t}\n}\n\nfunc must(_ any, err error) {\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n}\n",
+   "noreg/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\n\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/pgvector/pgvector-go\"\n\tpgxvec \"github.com/pgvector/pgvector-go/pgx\"\n)\n\nconst dsn = \"postgres://root@/root?host=/var/run/postgresql\"\n\nfunc main() {\n\tctx := context.Background()\n\tconn, err := pgx.Connect(ctx, dsn)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer conn.Close(ctx)\n\tif _, err := conn.Exec(ctx, \"CREATE EXTENSION IF NOT EXISTS vector\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\t// Nothing here calls pgxvec.RegisterTypes.\n\n\tif _, err := conn.Exec(ctx, \"DROP TABLE IF EXISTS items\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif _, err := conn.Exec(ctx, \"CREATE TABLE items (id serial PRIMARY KEY, embedding vector(3))\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t_, err = conn.Exec(ctx, \"INSERT INTO items (embedding) VALUES ($1)\", pgvector.NewVector([]float32{1, 2, 3}))\n\tfmt.Println(\"insert:\", err)\n\n\tvar v pgvector.Vector\n\terr = conn.QueryRow(ctx, \"SELECT embedding FROM items\").Scan(&v)\n\tfmt.Println(\"select:\", err, v.Slice())\n\n\trows := pgx.CopyFromRows([][]any{{pgvector.NewVector([]float32{4, 5, 6})}})\n\tn, err := conn.CopyFrom(ctx, pgx.Identifier{\"items\"}, []string{\"embedding\"}, rows)\n\tfmt.Println(\"copy:  \", n, \"rows,\", err)\n\n\tif err := pgxvec.RegisterTypes(ctx, conn); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"RegisterTypes called\")\n\trows = pgx.CopyFromRows([][]any{{pgvector.NewVector([]float32{4, 5, 6})}})\n\tn, err = conn.CopyFrom(ctx, pgx.Identifier{\"items\"}, []string{\"embedding\"}, rows)\n\tfmt.Println(\"copy:  \", n, \"rows,\", err)\n}\n",
+   "nulls/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\n\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/pgvector/pgvector-go\"\n\tpgxvec \"github.com/pgvector/pgvector-go/pgx\"\n)\n\nconst dsn = \"postgres://root@/root?host=/var/run/postgresql\"\n\nfunc main() {\n\tctx := context.Background()\n\tconn, err := pgx.Connect(ctx, dsn)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer conn.Close(ctx)\n\tmust(conn.Exec(ctx, \"CREATE EXTENSION IF NOT EXISTS vector\"))\n\tif err := pgxvec.RegisterTypes(ctx, conn); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t// Notes are saved first and embedded later by a background job,\n\t// so for a while some of them have no embedding.\n\tmust(conn.Exec(ctx, \"DROP TABLE IF EXISTS notes\"))\n\tmust(conn.Exec(ctx, \"CREATE TABLE notes (id serial PRIMARY KEY, body text, embedding vector(3))\"))\n\tmust(conn.Exec(ctx, \"INSERT INTO notes (body, embedding) VALUES ($1, $2)\", \"buy oat milk\", pgvector.NewVector([]float32{1, 2, 3})))\n\tmust(conn.Exec(ctx, \"INSERT INTO notes (body) VALUES ($1)\", \"call the plumber\"))\n\n\tfmt.Println(\"scanning into a pgvector.Vector:\")\n\trows, err := conn.Query(ctx, \"SELECT body, embedding FROM notes ORDER BY id\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfor rows.Next() {\n\t\tvar body string\n\t\tvar emb pgvector.Vector\n\t\tif err := rows.Scan(&body, &emb); err != nil {\n\t\t\tfmt.Println(\"  error:\", err)\n\t\t\tbreak\n\t\t}\n\t\tfmt.Println(\" \", body, emb.Slice())\n\t}\n\trows.Close()\n\n\tfmt.Println(\"scanning into a *pgvector.Vector:\")\n\trows, err = conn.Query(ctx, \"SELECT body, embedding FROM notes ORDER BY id\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfor rows.Next() {\n\t\tvar body string\n\t\tvar emb *pgvector.Vector\n\t\tif err := rows.Scan(&body, &emb); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tif emb == nil {\n\t\t\tfmt.Println(\" \", body, \"has no embedding yet\")\n\t\t\tcontinue\n\t\t}\n\t\tfmt.Println(\" \", body, emb.Slice())\n\t}\n\trows.Close()\n}\n\nfunc must(_ any, err error) {\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n}\n",
+   "slice/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\n\t\"github.com/jackc/pgx/v5\"\n\tpgxvec \"github.com/pgvector/pgvector-go/pgx\"\n)\n\nconst dsn = \"postgres://root@/root?host=/var/run/postgresql\"\n\nfunc main() {\n\tctx := context.Background()\n\tconn, err := pgx.Connect(ctx, dsn)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer conn.Close(ctx)\n\tif _, err := conn.Exec(ctx, \"CREATE EXTENSION IF NOT EXISTS vector\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := pgxvec.RegisterTypes(ctx, conn); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif _, err := conn.Exec(ctx, \"DROP TABLE IF EXISTS items\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif _, err := conn.Exec(ctx, \"CREATE TABLE items (id serial PRIMARY KEY, embedding vector(3))\"); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tembedding := []float32{1, 2, 3} // what an embeddings API client hands you\n\t_, err = conn.Exec(ctx, \"INSERT INTO items (embedding) VALUES ($1)\", embedding)\n\tfmt.Println(\"[]float32:\", err)\n}\n"
+  }
+ },
+ "sessions": {
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/notes\n\ngo 1.27.5\n\nrequire (\n\tgithub.com/jackc/pgx/v5 v5.13.0\n\tgithub.com/pgvector/pgvector-go v0.4.1\n\tgithub.com/pgvector/pgvector-go/pgx v0.4.1\n)\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgithub.com/x448/float16 v0.8.4 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+    "exit": 0
+   }
+  ],
+  "main": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql postgresql-17-pgvector >/dev/null 2>&1 && ls /usr/lib/postgresql",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql postgresql-17-pgvector >/dev/null 2>&1 && ls /usr/lib/postgresql",
+    "out": "17\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pg_ctlcluster 17 main start --foreground",
+    "cmd": "pg_ctlcluster 17 main start --foreground",
+    "out": "2026-12-19 14:19:30.063 UTC [2706] LOG:  starting PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit\n2026-12-19 14:19:30.063 UTC [2706] LOG:  listening on IPv6 address \"::1\", port 5432\n2026-12-19 14:19:30.063 UTC [2706] LOG:  listening on IPv4 address \"127.0.0.1\", port 5432\n2026-12-19 14:19:30.065 UTC [2706] LOG:  listening on Unix socket \"/var/run/postgresql/.s.PGSQL.5432\"\n2026-12-19 14:19:30.066 UTC [2710] LOG:  database system was shut down at 2026-12-19 14:19:29 UTC\n2026-12-19 14:19:30.067 UTC [2706] LOG:  database system is ready to accept connections\n",
+    "exit": null
+   },
+   {
+    "show": "$ runuser -u postgres -- createuser -s root && runuser -u postgres -- createdb -O root root",
+    "cmd": "runuser -u postgres -- createuser -s root && runuser -u postgres -- createdb -O root root",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ psql -tAc \"select split_part(version(), ' on ', 1)\"",
+    "cmd": "psql -tAc \"select split_part(version(), ' on ', 1)\"",
+    "out": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "<->  straight-line distance\n    short, off to one side (0.78), opposite (2.00), long, same way (9.06), huge, halfway round (27.59)\n<=>  cosine distance\n    long, same way (0.00), huge, halfway round (0.29), short, off to one side (0.36), opposite (2.00)\n<#>  negative inner product\n    huge, halfway round (-20.00), long, same way (-10.00), short, off to one side (-0.50), opposite (1.00)\nread back: [-1 0]\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./nulls",
+    "cmd": "go run ./nulls",
+    "out": "scanning into a pgvector.Vector:\n  buy oat milk [1 2 3]\n  error: can't scan into dest[1] (col: embedding): invalid length\nscanning into a *pgvector.Vector:\n  buy oat milk [1 2 3]\n  call the plumber has no embedding yet\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./index",
+    "cmd": "go run ./index",
+    "out": "index: hnsw (embedding vector_l2_ops)\n  ORDER BY embedding <-> ...    Index Scan using docs_l2 on docs\n  ORDER BY embedding <=> ...    Seq Scan on docs\n\nplus: hnsw (embedding vector_cosine_ops)\n  ORDER BY embedding <=> ...    Index Scan using docs_cosine on docs\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./dims",
+    "cmd": "go run ./dims",
+    "out": "pgvector 0.8.0 with 3072 numbers per embedding\n\nvector(3072):\n  CREATE TABLE big (id serial PRIMARY KEY, embedding vector(3072...  ok\n  INSERT INTO big (embedding) VALUES ($1)                            ok\n  CREATE INDEX ON big USING hnsw (embedding vector_cosine_ops)       FAILED: ERROR: column cannot have more than 2000 dimensions for hnsw index (SQLSTATE 54000)\n\nhalfvec(3072):\n  CREATE TABLE half (id serial PRIMARY KEY, embedding halfvec(30...  ok\n  INSERT INTO half (embedding) VALUES ($1)                           ok\n  CREATE INDEX ON half USING hnsw (embedding halfvec_cosine_ops)     ok\n\nsent [0.6046603 0.9405091 0.6645601]\n  got [0.6044922 0.9404297 0.6645508]\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./noreg",
+    "cmd": "go run ./noreg",
+    "out": "insert: <nil>\nselect: <nil> [1 2 3]\ncopy:   0 rows, ERROR: vector cannot have more than 16000 dimensions (SQLSTATE 54000)\nRegisterTypes called\ncopy:   1 rows, <nil>\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./slice",
+    "cmd": "go run ./slice",
+    "out": "[]float32: failed to encode args[0]: unable to encode []float32{1, 2, 3} into binary format for vector (OID 16387): cannot find encode plan\n",
+    "exit": 0
+   }
+  ],
+  "upgrade": [
+   {
+    "show": "$ go mod init example.com/notes",
+    "cmd": "go mod init example.com/notes",
+    "out": "go: creating new go.mod: module example.com/notes\ngo: to add module requirements and sums:\n\tgo mod tidy\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go get github.com/pgvector/pgvector-go@v0.4.1",
+    "cmd": "go get github.com/pgvector/pgvector-go@v0.4.1",
+    "out": "go: added github.com/pgvector/pgvector-go v0.4.1\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go build .",
+    "cmd": "go build .",
+    "out": "main.go:8:2: no required module provides package github.com/jackc/pgx/v5; to add it:\n\tgo get github.com/jackc/pgx/v5\nmain.go:10:2: no required module provides package github.com/pgvector/pgvector-go/pgx; to add it:\n\tgo get github.com/pgvector/pgvector-go/pgx\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ go get github.com/pgvector/pgvector-go/pgx@v0.4.1",
+    "cmd": "go get github.com/pgvector/pgvector-go/pgx@v0.4.1",
+    "out": "go: added github.com/jackc/pgpassfile v1.0.0\ngo: added github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761\ngo: added github.com/jackc/pgx/v5 v5.9.2\ngo: added github.com/pgvector/pgvector-go/pgx v0.4.1\ngo: added github.com/x448/float16 v0.8.4\ngo: added golang.org/x/text v0.34.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go build .",
+    "cmd": "go build .",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l . && go vet ./...",
+    "cmd": "gofmt -l . && go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "fmt-upgrade": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/pgvector/pgvector-go@v0.4.1 github.com/philippgille/chromem-go github.com/qdrant/go-client github.com/weaviate/weaviate github.com/milvus-io/milvus/client/v2",
+    "cmd": "go run . -strict github.com/pgvector/pgvector-go@v0.4.1 github.com/philippgille/chromem-go github.com/qdrant/go-client github.com/weaviate/weaviate github.com/milvus-io/milvus/client/v2",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                                 USED    NEWEST   RELEASED    LICENCE     ADVISORIES  SCORECARD  REPOSITORY                          ARCHIVED  LAST PUSH\ngithub.com/pgvector/pgvector-go        v0.4.1  v0.4.1   2026-07-30  MIT         0           4.4        github.com/pgvector/pgvector-go     no        2026-12-16\ngithub.com/philippgille/chromem-go     -       v0.7.0   2024-09-01  MPL-2.0     0           none       github.com/philippgille/chromem-go  no        2026-12-05\ngithub.com/qdrant/go-client            -       v1.20.5  2026-12-13  Apache-2.0  0           7.2        github.com/qdrant/go-client         no        2026-12-17\ngithub.com/weaviate/weaviate           -       v1.41.3  2026-12-10  unknown     0           6.7        github.com/weaviate/weaviate        unknown   unknown\ngithub.com/milvus-io/milvus/client/v2  -       v2.6.5   2026-05-25  Apache-2.0  0           4.4        github.com/milvus-io/milvus         unknown   unknown\n\n- github.com/milvus-io/milvus/client/v2: a newer major version exists: github.com/milvus-io/milvus/client/v3 v3.0.1 (2026-11-18)\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

@@ -1,0 +1,248 @@
+Your program now does things later, and in the background. So how do you test that a reminder fires after ten minutes? You could sit and wait ten minutes. This lesson shows you a much better way.
+
+First, what a test is in Go, in case you've only run the ones in the exercises. It's a function whose name starts with `Test`, in a file ending `_test.go`. It takes a `t`, and calls `t.Error` or `t.Fatal` when something is wrong (`Fatal` also stops that test there and then). You run them all with `go test`.
+
+## Something that happens later
+
+Here's the thing we'll test. `Remind` runs a function after a delay. `time.AfterFunc` does the work: it returns at once, and runs `f` on a new goroutine when the time is up.
+
+The obvious test sets a 5 millisecond reminder, sleeps 5 milliseconds, and checks that it ran. `rang` is an `atomic.Bool` because two goroutines touch it. The `-count=10` flag runs the test ten times. Will all ten pass?
+
+<Snippet file="sleep-wait.fail_test.go" guess />
+
+Any one run can pass or fail, so how many of the ten fail depends on your machine and can change each time you try. A passing run prints nothing, so count the `--- FAIL` lines.
+
+Nothing is wrong with `Remind`. The reminder and the test both wake at about the same moment, and which goroutine gets to run first is up to [the scheduler](/learn/scheduler/). A test that passes and fails on the same code is called **flaky**.
+
+<Flow
+  title="Two goroutines wake at 5ms, and either may go first"
+  lanes={['the test', 'the reminder']}
+  boxes={[{ name: 'rang' }, { name: 'result' }]}
+  beats={[
+    { say: 'The test sets the reminder for 5ms from now, then goes to sleep for 5ms itself.',
+      lanes: [['wait', 'time.Sleep(5 * time.Millisecond)', 'sleeping'], ['idle', 'due in 5ms', 'not started']], boxes: ['false', ''] },
+    { say: 'About 5ms later both are ready to run. Nothing says which goes first.',
+      lanes: [['idle', 'if !rang.Load()', 'ready'], ['idle', 'rang.Store(true)', 'ready']], boxes: ['false', ''] },
+    { say: 'One run, the test goes first. It looks too soon, and fails.',
+      lanes: [['done', 't.Error(...)', 'failed'], ['run', 'rang.Store(true)']], boxes: ['false when checked', { v: 'FAIL', tone: 'bad' }] },
+    { say: 'Another run, the reminder goes first. Same code, and the test passes.',
+      lanes: [['run', 'if !rang.Load()'], ['done', 'rang.Store(true)']], boxes: ['true', { v: 'PASS', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, two possible orders, not measured. The real run is the test above."
+/>
+
+The tempting fix is to sleep longer, say 50 milliseconds. It'll pass nearly always, run ten times slower, and still fail one day on a busy machine. Sleeping can't promise that something else has happened.
+
+## A pretend clock
+
+What we want is a clock we control. The package `testing/synctest` (stable since [Go 1.25](https://go.dev/doc/go1.25#new-testingsynctest-package)) gives you one.
+
+`synctest.Test` runs your test inside a **bubble**: a private world holding the test and every goroutine it starts. Inside the bubble, the `time` package runs on a pretend clock that starts at midnight on 1 January 2000. The clock stands still while anyone is working. Once every goroutine in the bubble is waiting, it jumps straight to the next alarm.
+
+So now we can ask for a ten minute reminder, and check it to the nanosecond. How long do you think the test takes?
+
+<Snippet file="bubble.v_test.go" guess />
+
+No time at all: `0.00s`. Ten minutes went by inside the bubble. The reminder hadn't run one nanosecond early, and had run on the dot.
+
+`synctest.Sleep` (new in [Go 1.27](https://go.dev/doc/go1.27#testingsynctestpkgtestingsynctest)) does two things. It sleeps, and then it waits until every other goroutine has finished what it woke up to do. A plain `time.Sleep` would skip the second part, and your check could get there before the reminder again.
+
+<Flow
+  title="The pretend clock moves only when everyone is waiting"
+  lanes={['the test', 'the reminder']}
+  boxes={[{ name: 'pretend clock' }, { name: 'rang' }]}
+  beats={[
+    { say: 'The test is busy, so the clock stands at midnight. `Remind` sets an alarm for ten minutes from now.',
+      lanes: [['run', 'Remind(10*time.Minute, ...)'], ['idle', 'due at 00:10:00']], boxes: ['00:00:00', 'false'] },
+    { say: 'The test sleeps. Now nobody is busy, so the clock jumps to the next alarm: the test\'s own, a nanosecond short of ten minutes.',
+      lanes: [['wait', 'synctest.Sleep(...)', 'sleeping'], ['idle', 'due at 00:10:00']], boxes: [{ v: 'just before 00:10:00', tone: 'warn' }, 'false'] },
+    { say: 'The test sleeps one more nanosecond. The clock reaches 00:10:00, the reminder runs, and the test stays asleep until it has finished.',
+      lanes: [['wait', 'synctest.Sleep(time.Nanosecond)', 'sleeping'], ['run', 'rang.Store(true)']], boxes: [{ v: '00:10:00', tone: 'warn' }, 'true'] },
+    { say: 'Only then does the test look. It ran, every time, and no real waiting happened.',
+      lanes: [['run', 'if !rang.Load()'], ['done', 'rang.Store(true)']], boxes: ['00:10:00', { v: 'true', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, not measured. The real run is the bubble test above."
+/>
+
+Look at what we changed in `Remind` to make this work: nothing. It still calls `time.AfterFunc`, and outside a test that's the real clock.
+
+<Coming only="java csharp">
+You're used to passing a clock in (`java.time.Clock`, or `TimeProvider`) so tests can fake it. Here the code under test keeps calling the plain `time` package, and the bubble fakes it.
+</Coming>
+
+<Coming only="typescript">
+This is `mock.timers` with no `tick()` to call: time jumps by itself once everything is waiting, including sleeps inside code you didn't write.
+</Coming>
+
+## Did it stop when I told it to?
+
+Now a reminder that repeats. `Every` calls `f` once a second until its [context](/learn/context/) is cancelled, and closes `done` when its goroutine finishes.
+
+A test should let a few seconds pass, cancel, and check that it really stopped. The trouble is that `cancel()` returns before the goroutine has reacted. `synctest.Wait` fixes that: it returns once every other goroutine in the bubble has finished or is stuck waiting.
+
+<Snippet file="cancel.v_test.go" />
+
+After `Wait`, a `select` with a `default` gives a definite answer: either `done` is closed or it isn't. `t.Context()` is a context that's cancelled when the test ends. And `calls` can be a plain `int`, because `synctest.Wait` puts everything the goroutine did before it got stuck ahead of what you do next.
+
+So that's the recipe for testing a stop: cancel, `Wait`, check.
+
+<Coming only="kotlin">
+`synctest.Test` is close to `runTest`, and `synctest.Wait` to `advanceUntilIdle()` without moving the clock. A bubble fakes the whole `time` package for every goroutine started inside it.
+</Coming>
+
+## Checking for leaks in tests
+
+A **leak** is a goroutine that's left stuck for good. The natural check is to count goroutines before and after. This one starts a goroutine, tells it to stop, and counts. It was told, so what's left behind?
+
+<Snippet file="count.go" guess />
+
+One, and yet nothing is wrong. `cancel()` only tells the goroutine that it may wake up. We counted before it had the chance to run and leave.
+
+Again, don't fix it with a sleep. Wait for the goroutine to say it has finished:
+
+<Snippet file="count-done.go" />
+
+In a test you get even more help. `synctest.Test` waits for every goroutine in the bubble to exit, and if one is stuck for good, the test fails and tells you where. Here `Watch` handles events until the channel is closed, and the test forgets to close it:
+
+<Snippet file="leak.fail_test.go" />
+
+The message names a goroutine blocked on `chan receive`, inside the bubble. In a running program you might not notice this leak for months. Add `close(events)` at the end of the test and it passes.
+
+## -race finds only the races your tests run
+
+You know [the race detector](/learn/race-detector/): run with `-race`, and it reports two goroutines touching the same data with nothing to order them. Here's a counter with an obvious bug, because `Add` forgets the lock. We'll test it with `-race` on. Does it get caught?
+
+<Snippet file="hits-sequential.racefree_test.go" guess />
+
+It passed! The detector only watches what actually happens, and this test uses the counter from one goroutine, so nothing collides. Test it the way it will be used:
+
+<Snippet file="hits-concurrent.race_test.go" />
+
+Caught. If something is meant to be shared, give it at least one test that shares it. A few goroutines are plenty.
+
+That's what you need day to day. You can stop here and head to [the exercises](#your-turn).
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## What "waiting" means to a bubble
+
+The pretend clock moves only when every goroutine is **durably blocked**: waiting on something that only another goroutine in the same bubble can end. The [documentation](https://pkg.go.dev/testing/synctest) lists what counts: a send or receive on a channel made in the bubble, a `select` whose cases are all such channels, `sync.Cond.Wait`, `sync.WaitGroup.Wait` (when `Add` was called in the bubble), and `time.Sleep`.
+
+Waiting for a `sync.Mutex`, the network or the operating system doesn't count, because something outside could end it. So a test blocked on a real network connection leaves the clock stuck.
+
+## Timeouts without waiting for them
+
+Say a function gives up on a web server after two seconds. Testing that needs a server, and a real one talks over the real network, which the bubble can't see into. Go 1.27 adds [`httptest.NewTestServer`](https://pkg.go.dev/net/http/httptest#NewTestServer), a test server on a pretend network that lives in memory. (The [web server lesson](/learn/net-http/) comes later, so skim this one for the idea.)
+
+<Snippet file="timeout.v_test.go" />
+
+The server takes ten seconds, the client gives up after two, and the test is over in milliseconds.
+
+## What synctest can't do
+
+**Computing takes no time.** The clock moves only when everyone is waiting, so `time.Now()` stands still while code runs. Time some busy work in a bubble and you get zero. A goroutine that loops without ever waiting stops the clock for everyone.
+
+**Things from outside stay outside.** A channel or timer made in a bubble belongs to it, and using one from outside panics. A `sync.WaitGroup` declared as a package variable "cannot be associated with a bubble". The package's advice is that each test should be "entirely self-contained".
+
+**Old examples don't build.** `synctest` first arrived in Go 1.24 as an experiment "with a slightly different API" ([release notes](https://go.dev/doc/go1.25#new-testingsynctest-package)). Blog posts from then use `synctest.Run`, which is gone:
+
+<Snippet file="old-api.fail.go" />
+
+Use `synctest.Test(t, f)`.
+
+## Other ways to catch a leak
+
+Outside a bubble you have two more choices. You can count goroutines and give the count time to settle, checking again and again for up to a second. That works for code you can't change, but other tests running at the same time can throw the count off.
+
+Since Go 1.27 there's also the `goroutineleak` **profile** (a report the runtime can produce about its goroutines). It finds goroutines blocked on something no running goroutine can reach ([release notes](https://go.dev/doc/go1.27#goroutineleak-profiles)). `First` below asks several backends and returns the first answer, leaving the slow ones stuck:
+
+<Snippet file="leakcheck.fail_test.go" />
+
+The answer was right and the test still failed, naming the line. The `Sleep` in the cleanup gives the slow goroutines time to get stuck. If it's too short on a busy machine, the check misses the leak on that run, but it doesn't invent one. It can also miss a goroutine blocked on something reachable from a global variable.
+
+## Flags that shake out luck
+
+Some tests pass because of the order they run in, or because they only run once. `go test` has [flags](https://pkg.go.dev/cmd/go#hdr-Testing_flags) for that.
+
+**`-count=n`** runs every test n times in one process. Say a test adds a plugin to a list kept at package level. Once, it's green:
+
+<Snippet file="registry_test.go" />
+
+Twice, it fails, because the list still holds the first run's plugin:
+
+<Snippet file="registry.fail_test.go" />
+
+Give each test a fresh value, or undo the change with `t.Cleanup`, which runs a function when the test ends.
+
+**`-shuffle`** runs tests in a random order. Normally they run in the order they're written, so a test can lean on an earlier one without anybody noticing:
+
+<Snippet file="order.v_test.go" />
+
+`-shuffle=on` picks a **seed** (a number that fixes the random order) and prints it. `-shuffle=2` replays seed 2, which happens to put `TestMode` first:
+
+<Snippet file="order.fail_test.go" />
+
+**`-cpu=1,2,4`** runs the tests once for each value of `GOMAXPROCS`, the number of goroutines that can run at the same instant:
+
+<Snippet file="cpu.v_test.go" />
+
+Some timing bugs only show with one, others only with several.
+
+## Bounding a test that hangs
+
+If a test hangs, `-timeout` kills it, after 10 minutes by default. A test can do better by giving up on its own: `t.Deadline()` says when the timeout will fire. Here are both, with a 3 second timeout:
+
+<Snippet file="deadline.fail_test.go" />
+
+`TestBounded` failed by itself with a clear message. `TestUnbounded` had to be killed, which prints every goroutine, and `[chan receive]` at `deadline.go:4` shows the line to fix.
+
+Call `t.Fatal` only from the test's own goroutine. From one you started, it ends that goroutine and not the test, and `go vet` flags it.
+
+## In CI
+
+**CI** is a server that builds and tests your code on every push. These are the usual commands:
+
+| Command | Why |
+|---|---|
+| `go test -race ./...` | every package, with the race detector |
+| `go vet ./...` | `go test` runs only some vet checks, this runs them all |
+| `go test -count=1 -race ./...` | the same, ignoring saved results |
+| `go test -race -count=20 -run TestSuspect ./pkg` | hunting a flaky test |
+
+The race detector makes programs slower and hungrier: the [documentation](https://go.dev/doc/articles/race_detector#Runtime_Overheads) gives 2 to 20 times the time and 5 to 10 times the memory.
+
+## From flaky to steady
+
+| The test does | What goes wrong | Do this instead |
+|---|---|---|
+| sleeps, then checks | fails on a slow day | a bubble, or wait on a channel |
+| waits for a real timeout | slow every run | the same code in a bubble |
+| counts goroutines right after a cancel | reports leaks that aren't there | wait for `done`, or use a bubble |
+| shares package variables between tests | breaks under `-count` or `-shuffle` | a fresh value per test |
+| uses a shared type from one goroutine | `-race` sees nothing | a concurrent test |
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then run `go test`. The tests use bubbles, so they take no real time.
+
+<Exercise name="retry" title="Try again, waiting longer each time">
+Write `Do(ctx, attempts, base, f)`, which calls `f` until it succeeds. Between tries it waits `base`, then twice that, then twice again. If `ctx` is cancelled it returns `ctx.Err()` straight away, even in the middle of a wait, so wait with a `select` on `time.After` and `ctx.Done()`.
+</Exercise>
+
+<Exercise name="debounce" title="Run once, after things go quiet">
+A **debouncer** is like a lift door: each time someone walks in, the countdown starts again, and the door closes only once people stop coming. Write `Call`, which starts a `delay` timer, stopping any earlier one, so that `f` runs once when things go quiet. Write `Stop` to cancel a pending run. `time.AfterFunc` returns a timer, and its `Stop` method cancels it. Protect the timer with a mutex.
+</Exercise>
+
+## What you can do now
+
+You can test code that waits, without waiting. You can check that a goroutine stopped, catch leaks, and write a test that gives `-race` something to see.
+
+Next up: [shutting down cleanly](/learn/shutdown-structured/), when the program is told to stop.
+
+## Read more
+
+- [`testing/synctest`](https://pkg.go.dev/testing/synctest) and [Testing concurrent code with testing/synctest](https://go.dev/blog/synctest).
+- [Go 1.27 release notes](https://go.dev/doc/go1.27): `synctest.Sleep`, the in-memory test server, the `goroutineleak` profile.
+- [Testing flags](https://pkg.go.dev/cmd/go#hdr-Testing_flags) and [the race detector](https://go.dev/doc/articles/race_detector).

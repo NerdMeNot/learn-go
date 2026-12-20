@@ -1,0 +1,205 @@
+---
+// The same deadlock as FullQueue, but you watch it happen: pages come off the tray one at a
+// time, links go back on two or three at a time, the tray fills, and the workers get stuck one
+// by one. It ends on the numbers from the real run (pages taken, a full tray).
+//
+// Every frame is a function of the clock, so it can loop, pause and resume without keeping
+// state. Without JavaScript, or with reduced motion on, it's the last frame, standing still.
+import Figure from './Figure.astro'
+interface Props { title: string; caption?: string; workers: number; slots: number; pages: number }
+const { title, caption, workers, slots, pages } = Astro.props
+---
+<Figure title={title} caption={caption}>
+  <div class="lr-fql" data-workers={workers} data-slots={slots} data-pages={pages}>
+    <div class="stage" role="img" aria-label={`An animation. ${workers} workers take pages off a tray that holds ${slots}, and put the links they find back on it. After ${pages} pages the tray is full and all ${workers} workers are stuck waiting for room.`}>
+      <ul>
+        {Array.from({ length: workers }, (_, i) => (
+          <li data-state="stuck"><b>worker {i + 1}</b><span>waiting for room</span><i class="hand" /></li>
+        ))}
+      </ul>
+      <div class="tray full">
+        <div class="slots">
+          {Array.from({ length: slots }, () => <i class="on" />)}
+        </div>
+        <p>on the tray: <b class="count">{slots}</b> of {slots}</p>
+        <p>pages taken: <b class="pages">{pages}</b></p>
+      </div>
+      <div class="air"></div>
+    </div>
+    <div class="foot">
+      <p class="say">All {workers} are waiting for someone to make room. They're the only ones who can.</p>
+      <button type="button" hidden>Pause</button>
+    </div>
+  </div>
+</Figure>
+
+<script>
+  type Flight = { at: number; worker: number; kind: 'take' | 'put' }
+  const FLY = 0.42
+  const END = 23
+
+  function script(workers: number, slots: number, pages: number) {
+    // When each page leaves the tray: slowly at first, so you can learn the picture, then fast.
+    const slow = [0.8, 3.0, 4.6, 5.7, 6.5, 7.1]
+    const takes = Array.from({ length: pages }, (_, i) =>
+      i < slow.length ? slow[i] : 7.1 + 4.4 * Math.pow((i - 5) / (pages - 6), 0.72))
+    const lastTake = takes[pages - 1]
+    const flights: Flight[] = takes.map((at, i) => ({ at, worker: i % workers, kind: 'take' }))
+
+    // Every job but the last one per worker finishes and puts its links back.
+    const finished = pages - workers
+    const busy: { worker: number; from: number; to: number }[] = []
+    const spare = workers // room left for the last few links, after the last page is taken
+    const puts = slots - spare + pages - 1
+    for (let i = 0; i < finished; i++) {
+      const k = Math.floor(((i + 1) * puts) / finished) - Math.floor((i * puts) / finished)
+      const span = takes[i + workers] - takes[i]
+      const done = takes[i] + Math.min(1.25, span * 0.7)
+      // When the next page is right behind this one, stay "downloading" instead of flickering.
+      const next = takes[i + workers]
+      busy.push({ worker: i % workers, from: takes[i] + FLY, to: next - done < 0.9 ? next + FLY : done })
+      const gap = Math.min(0.28, (span * 0.25) / k)
+      for (let j = 0; j < k; j++) flights.push({ at: done + j * gap, worker: i % workers, kind: 'put' })
+    }
+    // The last eight come back one by one and take up the last of the room.
+    const order = Array.from({ length: workers }, (_, n) => (finished + n) % workers)
+    order.forEach((w, n) => flights.push({ at: lastTake + 0.3 + n * 0.17, worker: w, kind: 'put' }))
+    const fullAt = lastTake + 0.3 + (workers - 1) * 0.17 + FLY
+
+    // And then, one by one, each of them has another link and nowhere to put it.
+    const waits = [1.0, 3.1, 4.5, 5.4, 6.0, 6.5, 6.9, 7.2]
+    const stuckAt: number[] = []
+    order.forEach((w, n) => (stuckAt[w] = fullAt + (waits[n] ?? 7.2 + n * 0.2)))
+    const allStuck = Math.max(...stuckAt)
+    order.forEach((w, n) => busy.push({ worker: w, from: takes[finished + n] + FLY, to: stuckAt[w] }))
+
+    const says: [number, string][] = [
+      [0, 'One page on the tray. A worker takes it.'],
+      [takes[0] + 1.2, 'It downloads the page, and finds two links. Both go on the tray.'],
+      [takes[1], 'One page off, two or three back on.'],
+      [takes[6], 'So the tray only ever gets fuller.'],
+      [fullAt, "It's full."],
+      [fullAt + 1.0, `Worker ${order[0] + 1} has a link and nowhere to put it. So it waits for someone to make room.`],
+      [fullAt + 3.1, 'Who makes room? One of the other workers, by taking a page.'],
+      [fullAt + 4.5, "Except they're coming back with links too."],
+      [allStuck, `All ${workers} are waiting for someone to make room. They're the only ones who can.`],
+    ]
+    return { flights, busy, stuckAt, says }
+  }
+
+  function start(root: HTMLElement) {
+    const n = (k: string) => Number(root.dataset[k])
+    const workers = n('workers'), slots = n('slots'), pages = n('pages')
+    const { flights, busy, stuckAt, says } = script(workers, slots, pages)
+    const stage = root.querySelector<HTMLElement>('.stage')!
+    const air = root.querySelector<HTMLElement>('.air')!
+    const tray = root.querySelector<HTMLElement>('.tray')!
+    const cells = [...root.querySelectorAll<HTMLElement>('.slots i')]
+    const cards = [...root.querySelectorAll<HTMLElement>('li')]
+    const count = root.querySelector('.count')!, taken = root.querySelector('.pages')!
+    const say = root.querySelector('.say')!
+    const button = root.querySelector('button')!
+    const dots: HTMLElement[] = []
+
+    function draw(t: number) {
+      let onTray = 1, off = 0, used = 0
+      const box = stage.getBoundingClientRect()
+      for (const f of flights) {
+        if (f.at > t) continue
+        if (f.kind === 'take') { onTray--; off++ }
+        else if (t >= f.at + FLY) onTray++
+      }
+
+      cards.forEach((card, w) => {
+        const state = t >= stuckAt[w] ? 'stuck' : busy.some(b => b.worker === w && t >= b.from && t < b.to) ? 'busy' : 'idle'
+        if (card.dataset.state === state) return
+        card.dataset.state = state
+        card.querySelector('span')!.textContent =
+          state === 'stuck' ? 'waiting for room' : state === 'busy' ? 'downloading' : 'waiting for a page'
+      })
+      cells.forEach((c, i) => c.classList.toggle('on', i < onTray))
+      tray.classList.toggle('full', onTray >= slots)
+      count.textContent = String(onTray)
+      taken.textContent = String(off)
+      const line = says.findLast(s => s[0] <= t)![1]
+      if (say.textContent !== line) say.textContent = line
+
+      for (const f of flights) {
+        const p = (t - f.at) / FLY
+        if (p < 0 || p >= 1) continue
+        let dot = dots[used]
+        if (!dot) { dot = dots[used] = document.createElement('i'); air.append(dot) }
+        used++
+        const hand = cards[f.worker].querySelector('.hand')!.getBoundingClientRect()
+        const cell = cells[Math.min(slots - 1, Math.max(0, onTray - (f.kind === 'take' ? 0 : -1)))].getBoundingClientRect()
+        const [a, b] = f.kind === 'take' ? [cell, hand] : [hand, cell]
+        const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2
+        const x = a.left + a.width / 2 + (b.left + b.width / 2 - a.left - a.width / 2) * e - box.left
+        const y = a.top + a.height / 2 + (b.top + b.height / 2 - a.top - a.height / 2) * e - box.top
+        dot.style.cssText = `display:block;transform:translate(${x}px,${y}px)`
+      }
+      for (let i = used; i < dots.length; i++) dots[i].style.display = 'none'
+    }
+
+    const still = matchMedia('(prefers-reduced-motion: reduce)')
+    let t = 0, last = 0, frame = 0, seen = false, paused = false
+    const tick = (now: number) => {
+      t = (t + Math.min(0.1, (now - last) / 1000)) % END
+      last = now
+      draw(t)
+      frame = requestAnimationFrame(tick)
+    }
+    function update() {
+      cancelAnimationFrame(frame)
+      button.hidden = still.matches
+      button.textContent = paused ? 'Play' : 'Pause'
+      if (still.matches) return draw(END)
+      draw(t)
+      if (seen && !paused) frame = requestAnimationFrame(now => { last = now; tick(now) })
+    }
+    new IntersectionObserver(([e]) => { seen = e.isIntersecting; update() }, { threshold: 0.35 }).observe(stage)
+    still.addEventListener('change', update)
+    button.addEventListener('click', () => { paused = !paused; update() })
+    update()
+  }
+
+  document.querySelectorAll<HTMLElement>('.lr-fql').forEach(start)
+</script>
+
+<style>
+  .stage { position: relative; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 2rem; align-items: center; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; }
+  li { position: relative; display: grid; gap: 0.05rem; margin: 0; padding: 0.3rem 1.9rem 0.3rem 0.6rem; border-radius: 8px; border: 1px solid var(--lr-line); line-height: 1.25; transition: background 250ms ease, border-color 250ms ease; }
+  li b { font-size: 0.8rem; color: var(--lr-ink); }
+  li span { font-size: 0.72rem; color: var(--lr-muted); }
+  .hand { position: absolute; right: 0.6rem; top: 50%; width: 11px; height: 11px; margin-top: -5.5px; border-radius: 3px; box-sizing: border-box; border: 1.5px dashed var(--lr-line); transition: background 250ms ease; }
+  li[data-state='busy'] { border-color: var(--fig-a); background: color-mix(in srgb, var(--fig-a) 10%, transparent); }
+  li[data-state='busy'] .hand { border: 0; background: var(--fig-a); animation: lr-fql-work 900ms ease-in-out infinite alternate; }
+  li[data-state='stuck'] { border-color: var(--fig-b); background: color-mix(in srgb, var(--fig-b) 15%, transparent); }
+  li[data-state='stuck'] span { color: var(--lr-ink); }
+  li[data-state='stuck'] .hand { border: 0; background: var(--fig-b); }
+  @keyframes lr-fql-work { to { opacity: 0.35; } }
+  .tray { padding: 0.75rem 0.75rem 0.6rem; border-radius: 12px; border: 1.5px solid var(--lr-line); width: 100%; max-width: 16rem; margin-inline: auto; box-sizing: border-box; transition: border-color 250ms ease; }
+  .tray.full { border-color: var(--fig-b); }
+  .slots { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; }
+  .slots i { aspect-ratio: 1; border-radius: 3px; background: color-mix(in srgb, var(--lr-muted) 12%, transparent); transition: background 180ms ease; }
+  .slots i.on { background: var(--fig-a); }
+  .full .slots i.on { background: var(--fig-b); }
+  .tray p { margin-top: 0.45rem !important; text-align: center; font-size: 0.78rem; line-height: 1.2; color: var(--lr-muted); }
+  .tray p + p { margin-top: 0.2rem !important; }
+  .tray p b { color: var(--lr-ink); font-variant-numeric: tabular-nums; }
+  .air { position: absolute; inset: 0; pointer-events: none; }
+  .air :global(i) { position: absolute; left: -5.5px; top: -5.5px; width: 11px; height: 11px; border-radius: 3px; background: var(--fig-a); box-shadow: 0 0 0 2px var(--lr-surface); }
+  .foot { display: flex; gap: 0.75rem; align-items: flex-start; margin-top: 1rem; }
+  .say { flex: 1; min-height: 2.8em; font-size: 0.95rem; font-weight: 700; line-height: 1.4; color: var(--lr-ink); text-wrap: balance; }
+  button { flex: none; min-width: 4.2rem; padding: 0.25rem 0.6rem; border-radius: 999px; border: 1px solid var(--lr-line); background: transparent; color: var(--lr-muted); font: 600 0.75rem var(--lr-body); cursor: pointer; }
+  button:hover { color: var(--lr-ink); border-color: var(--lr-muted); }
+  button[hidden] { display: none; }
+  @media (max-width: 34rem) {
+    .stage { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+    ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    li[data-state='busy'] .hand { animation: none; }
+  }
+</style>

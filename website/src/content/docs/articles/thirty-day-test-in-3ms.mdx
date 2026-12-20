@@ -1,0 +1,665 @@
+---
+title: "How to wait thirty days before lunch"
+description: "Test time-dependent Go code: why sleeps flake, what an injected clock misses, and how testing/synctest works, including two ways it will hang your test."
+sidebar:
+  label: "Thirty days before lunch"
+read:
+  order: 13
+  shelf: "When it's in production"
+  dek: "Your free trial ends after thirty days, and you'd like to test that before lunch. We'll wait, cheat, lie about the date, and end up with a test that sleeps for a month."
+  cover: "=== RUN   TestTrialExpires\npanic: test timed out after 10m0s\n\trunning tests:\n\t\tTestTrialExpires (10m0s)"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Alarms from '../../../components/read/thirty-day-test-in-3ms/Alarms.astro'
+import Asleep from '../../../components/read/thirty-day-test-in-3ms/Asleep.astro'
+import Bedtime from '../../../components/read/thirty-day-test-in-3ms/Bedtime.astro'
+import Slack from '../../../components/read/thirty-day-test-in-3ms/Slack.astro'
+import Standoff from '../../../components/read/thirty-day-test-in-3ms/Standoff.astro'
+import TwoClocks from '../../../components/read/thirty-day-test-in-3ms/TwoClocks.astro'
+import Year from '../../../components/read/thirty-day-test-in-3ms/Year.astro'
+
+It's twenty to twelve. You've just added a free trial to your app, it ends after thirty days, and you want to write a test for it before lunch.
+
+This takes about a minute:
+
+```go
+func TestTrialExpires(t *testing.T) {
+	trial := Start(30 * Day)
+
+	if !trial.Active() {
+		t.Fatal("brand new trial, and it's already over")
+	}
+
+	time.Sleep(30 * Day) // brb
+
+	if trial.Active() {
+		t.Fatal("it's been thirty days and they're still on the free trial")
+	}
+}
+```
+
+I want to be clear that this is a perfect test. It does exactly what the requirement says, in the order the requirement says it. Nothing is mocked. You could show it to a lawyer.
+
+You run it. Nothing happens for a bit, which seems fair. You make a coffee. You come back, and:
+
+<Session guide="articles-thirty-day-test-in-3ms" run="honest" />
+
+The second line is the one to read. `go test` gives a test binary [ten minutes by default](https://pkg.go.dev/cmd/go#hdr-Testing_flags), and then it shoots it. When it pulled the trigger, your perfect test was 0.02% finished.
+
+By the end of this you'll have that test passing, with the thirty days still in it, in a time Go rounds to 0.00 seconds. To get there we're going to write a test that fails at random, a test that passes when the code is wrong, and, my personal favourite, a test that fails at random in a world where nothing is random.
+
+If you've written a Go function and run `go test` once, you know enough. I'll explain the rest when we trip over it.
+
+## The entire product
+
+Here's the code we're testing. All of it.
+
+```go
+type Trial struct {
+	mu   sync.Mutex
+	over bool
+}
+
+func Start(length time.Duration) *Trial {
+	t := &Trial{}
+	time.AfterFunc(length, func() { // later, when length has passed...
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.over = true //                ...do this
+	})
+	return t
+}
+
+func (t *Trial) Active() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.over
+}
+```
+
+The interesting line is `time.AfterFunc`. It's a kitchen timer with a sticky note on it. You give it a duration and a function, and it returns immediately. When the time is up, Go [runs your function in its own goroutine](https://pkg.go.dev/time#AfterFunc).
+
+A goroutine is a second line of work, running alongside whatever the rest of your program is doing. So there will be two of them in this story: the one running your test, and the one that wakes up in thirty days to write `over = true`. (The `Lock` and `Unlock` lines stop the two of them touching `over` at the same moment. We'll need to remember they're there, later.)
+
+And `time.Sleep(30 * Day)` in the test is the other kind of waiting. No sticky note. Your test's goroutine lies down and doesn't get up for thirty days.
+
+## Attempt 1: a very short month
+
+Well, the code doesn't care how long a trial is. `Start` takes the length as an argument. So let's test with a trial that lasts thirty *milliseconds*, and if it expires properly after those, I think we can all use our imaginations.
+
+```go
+	const month = 30 * time.Millisecond // close enough
+
+	trial := Start(month)
+	// ...
+	time.Sleep(month)
+
+	if trial.Active() {
+		t.Fatal("it's been a month and they're still on the free trial")
+	}
+```
+
+<Session guide="articles-thirty-day-test-in-3ms" run="short" only={[0]} />
+
+Huh. We slept for the whole month.
+
+Now, you know the traditional remedy for a failing test, which is to run it again and see if it feels better. Let's do that five hundred times, and count the failures:
+
+<Session guide="articles-thirty-day-test-in-3ms" run="short" only={[1]} />
+
+490 failures. Which means that ten times, with nothing changed at all, it passed. That's so much worse than failing every time! If it always failed we'd fix it. This one is going to pass on your machine, go into the codebase, and ruin a stranger's afternoon eight months from now.
+
+Let's stop and see why, because this exact thing is going to come back and bite us when we think we're safe. See if you can get it before the picture does. How many alarms are set for 30ms?
+
+<Alarms
+  scene="race"
+  title="Two alarms, set for the same moment"
+  caption="A drawing of the test above, slowed down a few hundred times."
+/>
+
+There are two. `Start` set one, to end the trial. Then `time.Sleep` set another, to wake the test. They go off together, and now there are two goroutines that both want to run: one that's going to write `over = true` and one that's going to read it. Nothing in our code says which goes first.
+
+That's a **race condition**. (The lock doesn't help. A lock stops them going at the same time. It has no opinion on who goes first.) And a test with one in it is what people mean by a **flaky** test: the answer depends on something the test doesn't control.
+
+## Attempt 2: sleep a bit longer
+
+You already know this fix. You have, at some point in your life, typed this fix. If the problem is that we look at the same moment the trial ends, let's look a bit later.
+
+```go
+	time.Sleep(month + 70*time.Millisecond) // a little extra, to be safe
+```
+
+<Session guide="articles-thirty-day-test-in-3ms" run="longer" />
+
+Green! Lunch!
+
+But let me do something to the code first. Sales have a demo on Friday and they've asked whether the trial could be a bit longer, just for the demo. Somebody helpfully adds one line to the top of `Start`:
+
+```go
+func Start(length time.Duration) *Trial {
+	length *= 2 // double it for the sales demo on Friday. TODO: take this out
+```
+
+Friday comes and goes. The TODO does what TODOs do. Every customer you have now gets sixty days for free.
+
+This is precisely the bug our test exists to catch. What do you think it says?
+
+<Session guide="articles-thirty-day-test-in-3ms" run="demo" />
+
+It's delighted.
+
+<Slack
+  title="The test only looks once, and it looks late"
+  caption="To scale, with a “day” being a millisecond. Both rows are the two runs above."
+/>
+
+We told the test to look at 100ms. The correct trial is over by then. The sixty-day trial is *also* over by then. So is a ninety-day one. All the slack we added so the test wouldn't fail when the code was right is room for the code to be wrong in.
+
+And there's no good number to pick. Make the slack small and you're back to flaky. Make it big and the test goes blind. As long as we're measuring with a real clock, on a real computer that has other things to do, we have to choose how we'd like to be wrong.
+
+## Attempt 3: lie about the time
+
+If you ever ran out of lives in a game on your phone, went into Settings, and moved the date forward to tomorrow, you have already invented the next technique.
+
+The game didn't wait a day. It asked the phone what day it was, and the phone lied. So let's make our code *ask* what time it is, and in the test, be the phone.
+
+```go
+// Clock is anything that can tell us what time it is.
+type Clock interface {
+	Now() time.Time
+}
+
+func Start(clock Clock, length time.Duration) *Trial {
+	return &Trial{clock: clock, ends: clock.Now().Add(length)}
+}
+
+func (t *Trial) Active() bool {
+	return t.clock.Now().Before(t.ends) // is it earlier than the end?
+}
+```
+
+No alarms at all now. We write down when the trial ends, and whenever somebody asks if it's still going, we check the time.
+
+In production we pass in a clock that calls `time.Now()`. In the test we pass in this, which is about as simple as an object can get:
+
+```go
+// fakeClock says whatever time we tell it to.
+type fakeClock struct{ now time.Time }
+
+func (c *fakeClock) Now() time.Time          { return c.now }
+func (c *fakeClock) Advance(d time.Duration) { c.now = c.now.Add(d) }
+```
+
+And now look at the test we get to write:
+
+```go
+	clock := &fakeClock{}
+	trial := Start(clock, 30*Day)
+
+	clock.Advance(30*Day - time.Second)
+	if !trial.Active() {
+		t.Fatal("one second to go, and we've already kicked them out")
+	}
+
+	clock.Advance(time.Second)
+	if trial.Active() {
+		t.Fatal("it's been thirty days and they're still on the free trial")
+	}
+```
+
+<Session guide="articles-thirty-day-test-in-3ms" run="clock" />
+
+Oh, that's *good*. No sleeping, no slack, no race. It checks one second before the end and right on the end, and that sales demo wouldn't survive it for a moment.
+
+This is a completely respectable place to stop, and a lot of good codebases do. So let's let it run for a few months and see what happens to it.
+
+## Then somebody adds a feature
+
+A ticket comes in: email people three days before their trial ends. A colleague picks it up, and writes the obvious line, the one you'd have written:
+
+```go
+func Start(clock Clock, length time.Duration, remind func()) *Trial {
+	time.AfterFunc(length-3*Day, remind) // email them three days before the end
+	return &Trial{clock: clock, ends: clock.Now().Add(length)}
+}
+```
+
+They write two tests to go with it. The first moves the clock to day 10 and checks that we *haven't* emailed anyone. The second moves it to day 27 and checks that we *have*.
+
+One of these passes and one fails. Before you look: which? And which of the two should worry you more?
+
+<Session guide="articles-thirty-day-test-in-3ms" run="reminder" />
+
+Day 27 fails, because `time.AfterFunc` has never heard of our clock. We moved our pretend clock forward twenty-seven days and the real one, the one `AfterFunc` is using, moved forward about no time at all.
+
+But it's the passing one that should worry you. "No reminder on day 10" is green because *no reminder can ever be sent in this test*. Delete the feature and it stays green. Change it to email people every four seconds and it stays green. Any test of the form "check that nothing happened" will pass beautifully when nothing is able to happen.
+
+The fix is to give our clock an `AfterFunc` of its own:
+
+```go
+type Clock interface {
+	Now() time.Time
+	AfterFunc(d time.Duration, f func())
+}
+```
+
+Which means the fake needs to keep a list of alarms, and `Advance` needs to ring them, in the right order, on its way past. It's about forty lines. It's not hard. It is a small piece of software that you now own.
+
+<details>
+<summary>The fake clock, now with alarms</summary>
+
+<Files guide="articles-thirty-day-test-in-3ms" dir="trial" files={['fakeclock/clock_test.go']} />
+
+</details>
+
+One more function and we're done. Sending the email means talking to a mail server, mail servers sometimes don't answer, and so it gets ten seconds:
+
+```go
+// SendReminder gives the mail server ten seconds to take the email.
+func SendReminder(ctx context.Context, send func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return send(ctx)
+}
+```
+
+(A `ctx`, or context, is how Go code gets told "stop waiting now". [`WithTimeout`](https://pkg.go.dev/context#WithTimeout) makes one that says it by itself once the time is up.)
+
+And we test that we do give up. A fake mail server that never answers, then we move our clock on ten seconds, which ought to do it:
+
+```go
+	result := make(chan error)
+	go func() {
+		result <- SendReminder(t.Context(), func(ctx context.Context) error {
+			<-ctx.Done() // a mail server that never answers
+			return ctx.Err()
+		})
+	}()
+
+	clock.Advance(10 * time.Second) // that ought to do it
+
+	started := time.Now()
+	err := <-result
+	t.Logf("sat here for %v", time.Since(started).Round(time.Second))
+```
+
+<Session guide="articles-thirty-day-test-in-3ms" run="fakeclock" />
+
+Everything passes. Now read the time next to the last test.
+
+<TwoClocks
+  title="It only lies to the code that asks"
+  caption="A drawing of the last test above. The ten seconds and the result are from the run."
+/>
+
+`context.WithTimeout` doesn't take a `Clock`. It has a timer of its own, inside the standard library, running on real time. You can move your fake clock into the next century and that timer will sit there counting to ten.
+
+And that's the trouble with this approach, in the end. It works for exactly the code that agrees to ask you the time. So the `Clock` spreads. It becomes a parameter of this constructor, and then of the thing that calls it, and the thing that calls that. Every new hire has to know never to type `time.Now`. And the timers inside `context`, inside `net/http`, inside that retry library you imported last spring, never got the memo.
+
+What we'd like is to lie to *all* of it at once.
+
+## Attempt 4: go to sleep and it'll be Christmas
+
+When you were six, you discovered a flaw in the universe. Christmas morning was an unbearable distance away, *unless you went to sleep*. If you could get to sleep, the intervening nine hours simply didn't occur. You closed your eyes and it was morning.
+
+Go has a package that does this to your program. It's called [`testing/synctest`](https://pkg.go.dev/testing/synctest), it's been in the standard library [since Go 1.25](https://go.dev/doc/go1.25#new-testingsynctest-package), and the whole idea fits in three lines:
+
+1. You run your test inside a **bubble**: your test, plus any goroutines it starts.
+2. Inside the bubble, the `time` package uses a fake clock. All of it: `time.Now`, `time.Sleep`, `time.AfterFunc`, the timer inside `context.WithTimeout`.
+3. That clock doesn't move while anybody is awake. **The moment every goroutine in the bubble is asleep, it jumps to the next alarm.**
+
+<Bedtime
+  title="When everybody's asleep, it's morning"
+  caption="A drawing of what a bubble does with our first test. Bubbles really do start at midnight on 1 January 2000."
+/>
+
+So let's go all the way back. Throw out the `Clock`, throw out the fake, throw out the forty lines. Take the original code, with its plain `time.AfterFunc`. Take the original, perfect, ten-minutes-and-then-death test, `brb` and all. And add one line around it:
+
+```go
+func TestTrialExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { // this line is new
+		trial := Start(30 * Day)
+
+		if !trial.Active() {
+			t.Fatal("brand new trial, and it's already over")
+		}
+
+		time.Sleep(30 * Day) // brb
+
+		if trial.Active() {
+			t.Fatal("it's been thirty days and they're still on the free trial")
+		}
+	})
+}
+```
+
+I'm going to run it six times in a row. Have a guess what we'll see.
+
+<Session guide="articles-thirty-day-test-in-3ms" run="bubble" only={[0]} />
+
+Look at the times first, because `(0.00s)` next to a test with `time.Sleep(30 * Day)` in it is one of the more satisfying things I know.
+
+Now look at the words next to the times.
+
+PASS, PASS, FAIL, PASS, FAIL, FAIL.
+
+It's the same code, on a fake clock, with nothing else going on. Let's run it ten thousand times:
+
+<Session guide="articles-thirty-day-test-in-3ms" run="bubble" only={[1]} />
+
+5,022 failures out of 10,000. We have built a coin. It's an extremely fast coin that takes thirty days to flip.
+
+You know this one though. You've seen the picture. How many alarms are set for midnight on 31 January?
+
+Still two. `Start` set one and `time.Sleep` set the other. The fake clock jumps to exactly that moment, both go off, both goroutines wake up, and nothing says who goes first. We removed the noise from the clock and the race was never in the clock.
+
+(Which means it was in our very first test too, the perfect one. You could have waited a month for that, come back in January, and got a flaky test.)
+
+## The other line
+
+What the test wants to say is: after I wake up, let everybody else finish what they're doing before I look. In real life there's no way to say that, which is why people write `+ 70*time.Millisecond` and hope.
+
+In a bubble there is. It's called [`synctest.Wait`](https://pkg.go.dev/testing/synctest#Wait), and it blocks until every other goroutine in the bubble is asleep or finished.
+
+```go
+		time.Sleep(30 * Day)
+		synctest.Wait() // and this one
+```
+
+<Alarms
+  scene="wait"
+  title="The same two alarms, with a Wait"
+  caption="A drawing of the same moment as before. One line is different."
+/>
+
+<Session guide="articles-thirty-day-test-in-3ms" run="fixed" />
+
+No failures. That `ok` is ten thousand separate thirty-day trials, about 821 years of free trial, in 0.067 seconds. (The time will be different on your machine. The `ok` won't.)
+
+Sleep-then-wait is what you want nearly every time, so Go 1.27 [gave it a name](https://go.dev/doc/go1.27#testingsynctestpkgtestingsynctest): `synctest.Sleep(d)` is exactly `time.Sleep(d)` followed by `synctest.Wait()`. That's what we'll use from here on.
+
+<Remember>Inside a bubble, time moves only when every goroutine is asleep. After you move it, wait for the others to settle before you look: `synctest.Sleep` does both.</Remember>
+
+## Now we get to delete things
+
+Let's collect on this. The trial, the reminder and the ten-second timeout, with no `Clock` anywhere. The production code is what your colleague wrote on the first try: plain `time.AfterFunc`, plain `context.WithTimeout`.
+
+And the tests can be as fussy as we like. There's no noise to leave room for, so "a bit before" can be one nanosecond before:
+
+```go
+		synctest.Sleep(30*Day - time.Nanosecond)
+		if !trial.Active() {
+			t.Fatal("one nanosecond to go, and we've already kicked them out")
+		}
+
+		synctest.Sleep(time.Nanosecond)
+		if trial.Active() {
+			t.Fatal("it's been thirty days and they're still on the free trial")
+		}
+```
+
+I've also had the reminder test print the date, when it starts and when the email goes out, because I think you'll enjoy it.
+
+<Session guide="articles-thirty-day-test-in-3ms" run="whole" />
+
+Four tests. They signed up at midnight on New Year's Day in the year 2000, and we reminded them on the 28th. Your program believes it has just survived the millennium bug.
+
+And look at the last one. It says `sat here for 10s`, and then it says `(0.00s)`. Both are true. That's the timeout that cost us ten real seconds a moment ago, the one inside `context` that we couldn't reach. We didn't reach it this time either. We changed what time it is for everyone in the room.
+
+`TestNoReminderOnDay10` means something now, too. Ten days really do pass in there, and a reminder that fired early really would fire.
+
+<details>
+<summary>All four tests, and the code they test</summary>
+
+<Files guide="articles-thirty-day-test-in-3ms" dir="trial" files={['whole/trial_test.go', 'whole/trial.go']} />
+
+</details>
+
+## Somebody won't go to sleep
+
+At this point synctest feels like magic, and I don't trust anything that feels like magic until I've seen how it breaks. So let's break it.
+
+Mail servers have bad minutes. We'll make the reminder try again if it fails:
+
+```go
+func (t *Trial) remind(send func() error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	for send() != nil {
+		time.Sleep(time.Minute) // mail server's having a moment. try again
+	}
+	t.reminded = true
+}
+```
+
+It takes the lock, because it's going to set `reminded`. And the test is the kind we're good at now. The first send fails, the second works:
+
+```go
+		synctest.Sleep(27 * Day) // the first try has just failed
+		if !trial.Active() {
+			t.Fatal("a failed email shouldn't end anybody's trial")
+		}
+
+		synctest.Sleep(time.Minute) // time for the second try
+		if !trial.Reminded() {
+			t.Fatal("the second try never happened")
+		}
+```
+
+Twenty-seven days and a minute, all of it fake. How long do you think this takes to run?
+
+I'll give it a thirty-second timeout, put the output in a file, and grep out the lines that matter:
+
+<Session guide="articles-thirty-day-test-in-3ms" run="retry" />
+
+It hung. We are back where we started, watching a test do nothing until Go kills it.
+
+But the corpse is very informative. Go labels every goroutine in the dump with what it was doing, and there are two to look at. One says `sleep (durable)`, at line 33: that's the reminder, in its one-minute nap. The other says `sync.Mutex.Lock`, at line 40: that's our test, inside `Active`, waiting for the lock.
+
+"Durable" is the documentation's word for properly asleep. And the second one doesn't have it.
+
+<Standoff
+  title="The minute can't pass until everybody's asleep"
+  caption="A drawing of the run above. The last part of the thirty seconds is fast-forwarded."
+/>
+
+Follow it round. The reminder is asleep for a minute, holding the lock. The test wants the lock, so it waits. The clock will jump that minute as soon as everybody is asleep. But waiting for a mutex [doesn't count as asleep](https://pkg.go.dev/testing/synctest#hdr-Blocking), so the clock doesn't jump, so the reminder doesn't wake up, so it never lets go of the lock.
+
+Why doesn't it count? Because as far as the runtime knows, a mutex is something that might be unlocked any microsecond now, possibly by somebody outside the bubble. Usually that's true. Here it isn't, and synctest has no way to tell.
+
+The annoying part is that the test was right to hang. Read `remind` again and imagine it in production, on a day the mail server is down for an hour. The reminder holds that lock for the whole hour, and `Active` needs that lock, and `Active` is what every page of your app calls to decide whether to let somebody in. We'd written an outage, and a unit test found it by refusing to finish.
+
+The fix is to not hold a lock while you sleep:
+
+```go
+func (t *Trial) remind(send func() error) {
+	for send() != nil {
+		time.Sleep(time.Minute) // mail server's having a moment. try again
+	}
+
+	// only lock for the part that touches the Trial
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.reminded = true
+}
+```
+
+<Session guide="articles-thirty-day-test-in-3ms" run="unlock" />
+
+So if a synctest test hangs, that's your move. Run it with a short `-timeout`, and in the dump, find the goroutine in the bubble that *isn't* marked `durable`. That's the one keeping everybody up.
+
+## Somebody isn't even in the house
+
+One more way to hang it, and this one you will hit in your first week, because the code is so ordinary.
+
+In the real app, sending the reminder is an HTTP request to a mail service. Still ten seconds to answer:
+
+```go
+func SendReminder(ctx context.Context, client *http.Client, url string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "POST", url, nil)
+	// ... client.Do(req)
+}
+```
+
+And the test does what Go tests have done for years. It starts a real little server on localhost with `httptest.NewServer`, one that never answers, and checks that we give up:
+
+```go
+	synctest.Test(t, func(t *testing.T) {
+		mail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done() // never answers
+		}))
+		defer mail.Close()
+
+		err := SendReminder(t.Context(), mail.Client(), mail.URL)
+```
+
+A ten-second timeout, on a fake clock. It should take no time at all.
+
+<Session guide="articles-thirty-day-test-in-3ms" run="network" />
+
+Thirty real seconds, waiting for a ten-second timeout that never fired.
+
+You know how to read this now. Go down the right-hand side and look for the ones that don't say `durable`. There are three, and they all say the same thing: `IO wait`. That's the server waiting for new connections, and both ends of our one connection waiting to read from a socket.
+
+A socket belongs to the operating system. Bytes could arrive on it at any moment, from outside the bubble, and Go can't know that they won't. So a goroutine waiting on the network is awake as far as synctest is concerned, even if the thing on the other end is three lines up in the same test.
+
+Here's everything that does and doesn't count:
+
+<Asleep
+  title="What counts as asleep"
+  caption="From the testing/synctest documentation."
+/>
+
+If only somebody in the bubble could wake it, it's asleep. If the outside world could, it isn't.
+
+So we need a network that's inside the bubble. As of Go 1.27, that's a one-line change: [`httptest.NewTestServer`](https://pkg.go.dev/net/http/httptest#NewTestServer) gives you the same kind of server on an in-memory network, so there's no socket and nothing for the operating system to do. It takes the `t`, and shuts itself down when the test ends, so the `defer` goes too.
+
+```diff
+-		mail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mail := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 			<-r.Context().Done() // never answers
+ 		}))
+-		defer mail.Close()
+```
+
+<Session guide="articles-thirty-day-test-in-3ms" run="inmemory" />
+
+A real `http.Client` made a real request to a real handler, waited ten seconds, and gave up. It took no time and never touched a port.
+
+(On Go 1.25 or 1.26, you can do the same by hand with `net.Pipe`. [The package docs have a worked example.](https://pkg.go.dev/testing/synctest#hdr-Example__HTTP_100_Continue))
+
+<Remember>If a synctest test hangs, something in the bubble is waiting in a way that doesn't count as asleep. It's usually a mutex or the network. The goroutine dump will tell you which: look for the one without `(durable)`.</Remember>
+
+## One more, because it's free now
+
+Once time costs nothing, you start asking questions that would have been absurd an hour ago.
+
+Our welcome email says *"Your trial ends on 8 March at noon."* It works that date out from the day you signed up, thirty days on. And the trial itself lasts this long:
+
+```go
+func Length(signup time.Time) time.Duration {
+	return 30 * Day // Day is 24 * time.Hour
+}
+```
+
+I'm fairly sure those agree. I could think about it. Or I could sign up one customer on every single day of 2026, in New York, at noon, and have each of them actually wait out their trial: sleep until a second before the time we promised and check they're still in, sleep one more second and check they're out.
+
+A bubble starts in the year 2000, so the first line of each one is a short nap of twenty-six years.
+
+```go
+	for day := 1; day <= 365; day++ {
+		signup := time.Date(2026, time.January, day, 12, 0, 0, 0, newYork)
+		promised := signup.AddDate(0, 0, 30) // the date in the welcome email
+
+		synctest.Test(t, func(t *testing.T) {
+			time.Sleep(time.Until(signup)) // off we go to 2026
+			trial := Start(Length(signup))
+
+			synctest.Sleep(time.Until(promised) - time.Second)
+			if !trial.Active() {
+				cutShort++
+			}
+
+			synctest.Sleep(time.Second)
+			if trial.Active() {
+				ranOver++
+			}
+		})
+	}
+```
+
+Out of 365 customers, how many do you reckon get what the email said?
+
+<Session guide="articles-thirty-day-test-in-3ms" run="year" />
+
+Sixty of them don't.
+
+Read the first three lines. Somebody signs up at noon on 6 February. We promise them noon on 8 March. Their trial actually ends at one o'clock. In between, in the small hours of 8 March, New York put its clocks forward, so noon on the 8th arrived after only 719 hours, and we were waiting for 720.
+
+In the autumn it goes the other way, and this one's worse. Sign up on 2 October, get told noon on 1 November, and find yourself locked out at eleven, an hour before we said, probably in the middle of something.
+
+<Year
+  title="Every day of 2026, by what we did to the person who signed up"
+  caption="The counts, and the first date of each red run, are from the output above. Each run is the thirty signup days whose month has a clock change in it."
+/>
+
+Thirty days is 720 hours for most of the year, which is just often enough that you'll believe it always is. When you mean days, Go has [`AddDate`](https://pkg.go.dev/time#Time.AddDate):
+
+```go
+func Length(signup time.Time) time.Duration {
+	// same time of day, thirty calendar days later, however many hours that is
+	return signup.AddDate(0, 0, 30).Sub(signup)
+}
+```
+
+<Session guide="articles-thirty-day-test-in-3ms" run="calendar" />
+
+Zero and zero. And read the line above them: that test sat through 11,680 days, which is thirty-two years, in less time than it took you to read this sentence.
+
+<details>
+<summary>The whole test</summary>
+
+<Files guide="articles-thirty-day-test-in-3ms" dir="trial" files={['year/trial_test.go']} />
+
+</details>
+
+## It's five to one
+
+So, before you go. If you keep three things from this:
+
+**If a test sleeps so that something else can finish, it's guessing.** A short sleep guesses wrong by failing. A long one guesses wrong by passing.
+
+**`synctest.Test` fakes the clock for everything inside it,** including timers in code you didn't write. Time jumps when every goroutine is asleep, and `synctest.Sleep` moves it and then lets the others finish before you look.
+
+**When a bubble hangs, look for who's awake.** A goroutine waiting on a mutex or a socket doesn't count as asleep. Run it with a short `-timeout` and find the one without `(durable)` next to it.
+
+There's plenty this doesn't do. Your database has its own clock, and `now()` in a SQL query will cheerfully tell you it isn't the year 2000. So does anything else in another process. And a trial that lives in a `time.AfterFunc` is forgotten the next time you deploy, so in a real app the end date goes in the database and the timer is only there to nudge you.
+
+If you want to go further into the pieces, we have lessons on [testing concurrent code](/learn/testing-concurrency/), [the time package](/learn/time/), [context](/learn/context/) and [test doubles](/learn/test-doubles/), which is where that fake clock belongs.
+
+Your test passes. It has thirty days in it, and a `time.Sleep`, and a comment that says `brb`.
+
+If anyone asks what you did this morning, tell them you waited a month.
+
+## Run it yourself
+
+<details>
+<summary>Everything you need</summary>
+
+It's one module and the standard library. Each attempt is its own folder, so `go test -v ./whole` or `go test -v ./year` runs that part. You'll want Go 1.27 for `synctest.Sleep` and `httptest.NewTestServer`. (And `go test ./honest` really does take ten minutes.)
+
+<Files guide="articles-thirty-day-test-in-3ms" dir="trial" files={['go.mod', 'whole/trial.go', 'whole/trial_test.go']} />
+
+<Session guide="articles-thirty-day-test-in-3ms" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs), on 19 December 2026. The first run really was left for ten minutes. How often the racy tests fail, and how long the fast ones take, change from run to run and from machine to machine, and each output shows one run. Where a test hangs, we saved the goroutine dump to a file and show the lines picked out by the `grep` on the page. Some snippets are shortened or have extra comments. The animations and diagrams are drawings of what the code does, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

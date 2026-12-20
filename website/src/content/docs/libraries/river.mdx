@@ -1,0 +1,157 @@
+---
+title: "Run background jobs on Postgres with River"
+description: "What River gives a Go service that already has Postgres, a job inserted in a transaction, and what really happens when you kill -9 a worker mid-email."
+sidebar:
+  label: "River"
+lib:
+  name: "River"
+  job: "do-work-in-the-background"
+  facts:
+    what: 'River is "a fast, transactional job queue backed by Postgres or SQLite".'
+    source: "From its README. It's still a v0, so a minor release can change the API."
+    repo: "https://github.com/riverqueue/river"
+    version: "v0.51.2"
+    released: "9 Nov 2026"
+    licence: "MPL-2.0"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Ada signs up, and a background job sends them a welcome email. Halfway through the job, right after the email goes out, we kill the program. So we start it again. And nothing happens, because River's default is to wait an hour before it decides a job is dead. We change that to 15 seconds, the job runs again, and Ada gets welcomed a second time. All of that is River working as designed, and by the end of this page it'll make sense.
+
+</div>
+
+[River](https://github.com/riverqueue/river) is a job queue that lives in your Postgres. A "job" is anything you want to happen later, like sending an email or resizing a photo. You save it as a row in a table, your program picks it up and does it, and if it fails River has another go. No Redis, no extra server to look after.
+
+## Why it makes sense
+
+You could just write `go sendEmail(user)`. Honestly, sometimes you should. But then you deploy a new version while that goroutine is halfway done, it vanishes, and nobody ever finds out the email didn't go. If the work matters, you have to write it down somewhere first.
+
+And if you already have Postgres, that's a brilliant place to write it down, because Postgres has transactions. A transaction lets you say "do both of these things, or neither". So you save the new user *and* the job to email them, together. Put your queue in some other system and there's a gap between the two, and one day your server will crash in that gap and you'll have a user with no email, or an email with no user.
+
+You could build this yourself with a table and `SELECT ... FOR UPDATE SKIP LOCKED`. It's about an afternoon. Then it's about a month of retries, timeouts and cleanup. River is the month.
+
+## Is anyone still looking after it?
+
+Yes, there was a push the day before we checked. We used v0.51.2, from 9 November 2026. Not archived, no known security advisories ([full check at the bottom](#the-health-check-in-full), from 17 December).
+
+Two small things to know. It's MPL-2.0, which your company's lawyers may want a look at. And it hasn't hit v1 yet, so read the changelog before you upgrade.
+
+## A quick example
+
+Let's sign up two people. Each signup saves a user and a "send them a welcome email" job, in one transaction. Ada's goes fine. Bob's card gets declined right at the end, after both have been saved.
+
+To make a job you write two things: a struct with whatever it needs to remember, and a worker with a `Work` method that does it. Here's all of it:
+
+<Files guide="libraries-river" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+Run it against a real Postgres:
+
+<Session guide="libraries-river" run="run" only={[3]} />
+
+One email, to Ada. When Bob's card was declined, his user *and* his job were undone together, like they were never there. We didn't write any cleanup code for that. This is the whole reason to use River.
+
+## What's unusual about it
+
+**You hand it your transaction.** That's all `InsertTx` is: the same [`tx` you're already using with pgx](/libraries/pgx/), passed in. The [whole project is built around this idea](https://riverqueue.com/docs/transactional-enqueueing).
+
+**"Done" can be part of the deal too.** If your job only writes to the database, [`JobCompleteTx`](https://pkg.go.dev/github.com/riverqueue/river@v0.51.2#JobCompleteTx) marks it finished in the same transaction, so if you crash, the work and the "finished" are undone together. You can't do that with an email, sadly. You can't un-send an email.
+
+**When something's stuck, you can just look.** Jobs are rows in a table called `river_job`, so "what on earth is it doing?" is a `SELECT`. We do exactly that below. There's [a web UI](https://github.com/riverqueue/riverui) too, if you'd rather click things.
+
+## Where it bites
+
+I would have written all three of these.
+
+<details>
+<summary>kill -9 mid-job: first it waits an hour, then it sends the email twice</summary>
+
+Our job has two steps: send an email (we fake it by adding a line to `outbox.txt`), then update a CRM (we fake that by sleeping for five seconds). The moment it says the email's sent, we pull the plug:
+
+<Session guide="libraries-river" run="run" only={[6, 7, 8, 9, 10, 11]} />
+
+So the email has gone, and Postgres thinks the job is still `running`. And why wouldn't it? Nobody told it the program died. Okay, no problem, we'll start a new worker and it'll pick it up:
+
+<Session guide="libraries-river" run="run" only={[12]} />
+
+Ninety seconds of nothing. From River's point of view, somebody is working on that job and it would be rude to interrupt. It waits [an hour by default](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L379-L397) before it decides they're never coming back. The setting is called `RescueStuckJobsAfter`. Let's make it 15 seconds:
+
+<Session guide="libraries-river" run="run" only={[13, 14, 15]} />
+
+It worked! And Ada has two welcome emails. Of course they do: River ran the job again from the top, and the top of the job is "send the email". (It picked it up almost instantly here because the job had already been stuck for more than 15 seconds. Straight after a crash it can take longer, because only [one worker is in charge of rescues](https://riverqueue.com/docs/maintenance-services), and that might be the one you just killed.)
+
+So, assume any job might run twice. For emails, most providers accept an idempotency key, which is just an ID that means "if you've seen this one before, don't send it again". The job's ID is perfect. And set `RescueStuckJobsAfter` yourself, to something comfortably longer than your slowest job, or River will start rescuing jobs that are perfectly fine.
+
+<Files guide="libraries-river" dir="ws" files={['crash/main.go']} />
+
+</details>
+
+<details>
+<summary>Insert where you meant InsertTx</summary>
+
+This is the signup from before with two letters missing. We wrote `client.Insert` where we meant `client.InsertTx`. It's still inside the transaction, it still compiles. Bob tries to sign up again, and their card is declined again:
+
+<Session guide="libraries-river" run="run" only={[4]} />
+
+There is no Bob in our database, and we have just emailed Bob to say welcome. `Insert` goes off on its own connection and saves the job straight away, so when our transaction was undone, the job wasn't. If you're inside a transaction, it's `InsertTx`.
+
+<Files guide="libraries-river" dir="ws" files={['insert/main.go']} />
+
+</details>
+
+<details>
+<summary>A unique job stays unique after it has finished</summary>
+
+Somebody hammers the "forgot my password" button and you don't want to send them ten emails. River has [unique jobs](https://riverqueue.com/docs/unique-jobs) for exactly this, so you add `UniqueOpts{ByArgs: true}`. Ada asks for a reset, gets it, accidentally deletes it, and asks again:
+
+<Session guide="libraries-river" run="run" only={[5]} />
+
+Nothing. No email, no error. By default [a job that's already finished still counts as a duplicate](https://pkg.go.dev/github.com/riverqueue/river@v0.51.2#UniqueOpts), and finished jobs [hang around for 24 hours](https://github.com/riverqueue/river/blob/v0.51.2/client.go#L123-L129). So Ada is locked out of their account until tomorrow, and your logs say everything is great.
+
+What you probably meant was "at most one every five minutes", and you can say that: `ByPeriod: 5 * time.Minute`. And if a human is sitting there waiting for the job, check `UniqueSkippedAsDuplicate` so you know when you didn't queue anything.
+
+<Files guide="libraries-river" dir="ws" files={['unique/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[Asynq](/libraries/asynq/)** is much the same idea on Redis. If Redis is what you already have, go for it. You just lose the trick of saving the job in the same transaction as your data.
+
+**[Temporal](/libraries/temporal/)** is for when the job is a whole story: charge the card, wait three days, email them if they haven't confirmed, and survive crashes anywhere in the middle. It's a server you run or pay for. That's a lot of machinery for a welcome email.
+
+**[A table of your own](/articles/job-queue-kill-9/)** is completely fair if you have one kind of job and a small app. We wrote a whole long read where we build one and then kill it over and over.
+
+## If an AI writes your River code
+
+These are exactly the sort of thing an AI assistant gets wrong with total confidence, so it's worth four lines in its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Inside a database transaction, enqueue River jobs with client.InsertTx and that transaction. Never client.Insert.
+- River jobs can run more than once. Anything that leaves the database (email, payment, webhook) needs an idempotency key.
+- Set RescueStuckJobsAfter explicitly. The default is one hour.
+- River's UniqueOpts include completed jobs by default. Say how long a job should stay unique with ByPeriod, and check UniqueSkippedAsDuplicate.
+```
+
+## The health check, in full
+
+River, with the two libraries named above:
+
+<Session guide="libraries-river" run="health" />
+
+## Related on this site
+
+- [You kill -9 the worker mid-email. Did it go out twice, or never?](/articles/job-queue-kill-9/), for why every queue has this problem, built up from nothing
+- [Talk to Postgres with pgx](/libraries/pgx/), for the pool and the transactions River is using
+- [Context and cancellation](/learn/context/), for the `ctx` your `Work` method should listen to
+- [Shutdown and structured concurrency](/learn/shutdown-structured/), for stopping workers on a deploy without killing them
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, River v0.51.2 and pgx v5.13.0, against the PostgreSQL 17 package from Debian 13 (arm64), installed and started inside the same runner that builds the Go code. Every output is from a real run, on a shared 4-CPU Linux VM. The seconds in the worker output change between runs. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

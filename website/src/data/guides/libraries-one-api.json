@@ -1,0 +1,392 @@
+{
+ "id": "libraries-one-api",
+ "files": {
+  "ws": {
+   "admin/main.go": "// admin does the few things you would otherwise click in One API's web page.\n//\n//\tadmin channel <name> <port> <priority>   add a provider that lives on localhost:<port>\n//\tadmin option <Key> <value>               change a setting\n//\tadmin login                              log in as the user a fresh install starts with\n//\tadmin logs                               count the answers One API logged, per channel\npackage main\n\nimport (\n\t\"bytes\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"os\"\n\t\"strconv\"\n)\n\nconst base = \"http://localhost:3000\"\n\nfunc main() {\n\targs := os.Args[1:]\n\tswitch {\n\tcase len(args) == 4 && args[0] == \"channel\":\n\t\tport, priority := args[2], args[3]\n\t\tp, _ := strconv.Atoi(priority)\n\t\tsend(\"POST\", \"/api/channel/\", map[string]any{\n\t\t\t\"name\":     args[1],\n\t\t\t\"type\":     1, // an OpenAI channel\n\t\t\t\"key\":      \"sk-not-a-real-key\",\n\t\t\t\"base_url\": \"http://127.0.0.1:\" + port,\n\t\t\t\"models\":   \"small\",\n\t\t\t\"group\":    \"default\",\n\t\t\t\"priority\": p,\n\t\t})\n\tcase len(args) == 3 && args[0] == \"option\":\n\t\tsend(\"PUT\", \"/api/option/\", map[string]any{\"key\": args[1], \"value\": args[2]})\n\tcase len(args) == 1 && args[0] == \"login\":\n\t\tlogin()\n\tcase len(args) == 1 && args[0] == \"logs\":\n\t\tlogs()\n\tdefault:\n\t\tfmt.Println(\"usage: admin channel <name> <port> <priority> | option <Key> <value> | login | logs\")\n\t\tos.Exit(2)\n\t}\n}\n\nfunc send(method, path string, body any) {\n\tdata, _ := json.Marshal(body)\n\treq, _ := http.NewRequest(method, base+path, bytes.NewReader(data))\n\treq.Header.Set(\"Authorization\", \"demoadmin\")\n\treq.Header.Set(\"Content-Type\", \"application/json\")\n\tshow(http.DefaultClient.Do(req))\n}\n\nfunc login() {\n\tbody := `{\"username\": \"root\", \"password\": \"123456\"}`\n\tshow(http.Post(base+\"/api/user/login\", \"application/json\", bytes.NewReader([]byte(body))))\n}\n\n// logs counts the \"consume\" entries in One API's log, which is where it writes down who answered.\nfunc logs() {\n\tvar channels struct{ Data []struct{ Id int; Name string } }\n\tget(\"/api/channel/?p=0\", &channels)\n\tnames := map[int]string{}\n\tfor _, c := range channels.Data {\n\t\tnames[c.Id] = c.Name\n\t}\n\n\tcounts := map[string]int{}\n\tfor page := 0; page < 20; page++ { // the log comes ten entries at a time\n\t\tvar entries struct{ Data []struct{ Type, Channel int } }\n\t\tget(fmt.Sprintf(\"/api/log/?p=%d\", page), &entries)\n\t\tif len(entries.Data) == 0 {\n\t\t\tbreak\n\t\t}\n\t\tfor _, e := range entries.Data {\n\t\t\tif e.Type == 2 { // a request that was answered\n\t\t\t\tcounts[names[e.Channel]]++\n\t\t\t}\n\t\t}\n\t}\n\tfor _, c := range channels.Data {\n\t\tfmt.Printf(\"%-8s answered %d\\n\", c.Name, counts[c.Name])\n\t}\n}\n\nfunc get(path string, into any) {\n\treq, _ := http.NewRequest(\"GET\", base+path, nil)\n\treq.Header.Set(\"Authorization\", \"demoadmin\")\n\tres, err := http.DefaultClient.Do(req)\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\tos.Exit(1)\n\t}\n\tdefer res.Body.Close()\n\tjson.NewDecoder(res.Body).Decode(into)\n}\n\nfunc show(res *http.Response, err error) {\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\tos.Exit(1)\n\t}\n\tdefer res.Body.Close()\n\tout, _ := io.ReadAll(res.Body)\n\tvar r struct {\n\t\tSuccess bool\n\t\tMessage string\n\t}\n\tjson.Unmarshal(out, &r)\n\tfmt.Printf(\"success=%v message=%q\\n\", r.Success, r.Message)\n}\n",
+   "ask/main.go": "// ask sends a question to One API, like any OpenAI client would, and prints what came back.\npackage main\n\nimport (\n\t\"bufio\"\n\t\"bytes\"\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"sort\"\n\t\"strings\"\n\t\"time\"\n)\n\ntype reply struct {\n\tChoices []struct {\n\t\tMessage      struct{ Content string }\n\t\tDelta        struct{ Content string }\n\t\tFinishReason *string `json:\"finish_reason\"`\n\t}\n\tError *struct{ Message string }\n}\n\nfunc main() {\n\tstream := flag.Bool(\"stream\", false, \"ask for a streamed answer\")\n\tpatience := flag.Duration(\"patience\", 30*time.Second, \"how long to wait before giving up\")\n\tport := flag.String(\"port\", \"3000\", \"the port One API is on\")\n\ttimes := flag.Int(\"n\", 1, \"ask this many times and count the answers\")\n\tflag.Parse()\n\n\tbody, _ := json.Marshal(map[string]any{\n\t\t\"model\":    \"small\",\n\t\t\"stream\":   *stream,\n\t\t\"messages\": []any{map[string]string{\"role\": \"user\", \"content\": \"What's the capital of Australia?\"}},\n\t})\n\turl := \"http://localhost:\" + *port + \"/v1/chat/completions\"\n\tclient := &http.Client{Timeout: *patience}\n\n\ttally := map[string]int{}\n\tfor range *times {\n\t\tstart := time.Now()\n\t\treq, _ := http.NewRequest(\"POST\", url, bytes.NewReader(body))\n\t\treq.Header.Set(\"Content-Type\", \"application/json\")\n\t\treq.Header.Set(\"Authorization\", \"Bearer sk-demotoken\")\n\t\tres, err := client.Do(req)\n\t\tif err != nil {\n\t\t\tfmt.Printf(\"no answer after %s. gave up.\\n\", time.Since(start).Round(time.Second))\n\t\t\treturn\n\t\t}\n\t\tif *times == 1 {\n\t\t\tfmt.Printf(\"HTTP %d after %s\\n\", res.StatusCode, time.Since(start).Round(time.Second))\n\t\t}\n\t\tvar line string\n\t\tif *stream {\n\t\t\tline = readStream(res)\n\t\t} else {\n\t\t\tline = readReply(res)\n\t\t}\n\t\tres.Body.Close()\n\t\tif *times == 1 {\n\t\t\tfmt.Println(line)\n\t\t}\n\t\ttally[line]++\n\t}\n\tif *times > 1 {\n\t\tvar lines []string\n\t\tfor line := range tally {\n\t\t\tlines = append(lines, line)\n\t\t}\n\t\tsort.Strings(lines)\n\t\tfor _, line := range lines {\n\t\t\tfmt.Printf(\"%2d x %s\\n\", tally[line], strings.TrimSpace(line))\n\t\t}\n\t}\n}\n\nfunc readReply(res *http.Response) string {\n\tvar r reply\n\tif err := json.NewDecoder(res.Body).Decode(&r); err != nil {\n\t\treturn \"  could not read the reply: \" + err.Error()\n\t}\n\tif r.Error != nil {\n\t\t// One API ends every error with the request id, which is different each time.\n\t\tmsg, _, _ := strings.Cut(r.Error.Message, \" (request id\")\n\t\treturn \"  error: \" + msg\n\t}\n\tif len(r.Choices) > 0 {\n\t\treturn \"  \" + r.Choices[0].Message.Content\n\t}\n\treturn \"  empty reply\"\n}\n\nfunc readStream(res *http.Response) string {\n\tvar words []string\n\tfinish := \"none\"\n\tdone := false\n\tlines := bufio.NewScanner(res.Body)\n\tfor lines.Scan() {\n\t\tdata, ok := strings.CutPrefix(lines.Text(), \"data: \")\n\t\tif !ok {\n\t\t\tcontinue\n\t\t}\n\t\tif data == \"[DONE]\" {\n\t\t\tdone = true\n\t\t\tbreak\n\t\t}\n\t\tvar r reply\n\t\tif err := json.Unmarshal([]byte(data), &r); err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif r.Error != nil {\n\t\t\treturn \"  error in the stream: \" + r.Error.Message\n\t\t}\n\t\tif len(r.Choices) > 0 && r.Choices[0].Delta.Content != \"\" {\n\t\t\twords = append(words, strings.TrimSpace(r.Choices[0].Delta.Content))\n\t\t}\n\t\tif len(r.Choices) > 0 && r.Choices[0].FinishReason != nil {\n\t\t\tfinish = *r.Choices[0].FinishReason\n\t\t}\n\t}\n\ttext := strings.Join(words, \" \")\n\tif done {\n\t\treturn fmt.Sprintf(\"  got [DONE], no error, finish_reason %s: %q\", finish, text)\n\t}\n\treturn fmt.Sprintf(\"  the stream just ended: %q\", text)\n}\n",
+   "data/.keep": "",
+   "fake/main.go": "// A pretend model provider. It speaks enough of the OpenAI API to sit behind One API,\n// always gives the same answer, and can be told to misbehave.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\t\"strings\"\n\t\"time\"\n)\n\nvar answers = map[string]string{\n\t\"primary\": \"The capital of Australia is Canberra.\",\n\t\"backup\":  \"Canberra is the capital of Australia.\",\n}\n\nfunc main() {\n\tname := flag.String(\"name\", \"primary\", \"primary or backup\")\n\tport := flag.String(\"port\", \"9101\", \"port to listen on\")\n\tstatus := flag.Int(\"status\", 200, \"answer every request with this status\")\n\thang := flag.Bool(\"hang\", false, \"accept requests and never answer them\")\n\tdieAfter := flag.Int(\"die-after\", -1, \"crash after streaming this many words\")\n\tpause := flag.Duration(\"pause\", 200*time.Millisecond, \"pause between streamed words\")\n\tflag.Parse()\n\n\thttp.HandleFunc(\"/v1/chat/completions\", func(w http.ResponseWriter, r *http.Request) {\n\t\tvar req struct{ Stream bool }\n\t\tjson.NewDecoder(r.Body).Decode(&req)\n\n\t\tswitch {\n\t\tcase *hang:\n\t\t\t<-r.Context().Done()\n\t\tcase *status != 200:\n\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n\t\t\tw.WriteHeader(*status)\n\t\t\tfmt.Fprintf(w, `{\"error\": {\"message\": %q}}`, http.StatusText(*status))\n\t\tcase req.Stream:\n\t\t\tstream(w, answers[*name], *dieAfter, *pause)\n\t\tdefault:\n\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n\t\t\tjson.NewEncoder(w).Encode(chunk(\"chat.completion\", \"message\", answers[*name], \"stop\"))\n\t\t}\n\t})\n\n\tlog.Printf(\"%s listening on :%s\", *name, *port)\n\tlog.Fatal(http.ListenAndServe(\"127.0.0.1:\"+*port, nil))\n}\n\nfunc chunk(object, field, text string, finish any) map[string]any {\n\treturn map[string]any{\n\t\t\"id\": \"fake\", \"object\": object, \"model\": \"small\",\n\t\t\"choices\": []any{map[string]any{\n\t\t\t\"index\": 0, \"finish_reason\": finish,\n\t\t\tfield: map[string]any{\"role\": \"assistant\", \"content\": text},\n\t\t}},\n\t\t\"usage\": map[string]any{\"prompt_tokens\": 8, \"completion_tokens\": 7, \"total_tokens\": 15},\n\t}\n}\n\nfunc stream(w http.ResponseWriter, answer string, dieAfter int, pause time.Duration) {\n\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n\tflush := http.NewResponseController(w).Flush\n\tflush() // the headers: 200, here comes a stream\n\n\tfor i, word := range strings.Fields(answer) {\n\t\tif i == dieAfter {\n\t\t\ttime.Sleep(300 * time.Millisecond)\n\t\t\tos.Exit(1)\n\t\t}\n\t\tevent, _ := json.Marshal(chunk(\"chat.completion.chunk\", \"delta\", word+\" \", nil))\n\t\tfmt.Fprintf(w, \"data: %s\\n\\n\", event)\n\t\tflush()\n\t\ttime.Sleep(pause)\n\t}\n\tlast, _ := json.Marshal(chunk(\"chat.completion.chunk\", \"delta\", \"\", \"stop\"))\n\tfmt.Fprintf(w, \"data: %s\\n\\ndata: [DONE]\\n\\n\", last)\n}\n",
+   "go.mod": "module example.com/demo\n\ngo 1.27\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "out": "/usr/local/bin/one-api: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/18 09:11:22 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101",
+    "cmd": "go run ./fake -name primary -port 9101",
+    "out": "2026/12/18 09:11:23 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api",
+    "cmd": "INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api",
+    "out": "[SYS] 2026/12/18 - 09:11:23 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:11:23 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:11:23 | database migration started \n[SYS] 2026/12/18 - 09:11:23 | database migrated \n\n2026/12/18 09:11:23 \u001b[31;1m/home/runner/work/one-api/one-api/model/main.go:27 \u001b[35;1mrecord not found\n\u001b[0m\u001b[33m[0.027ms] \u001b[34;1m[rows:0]\u001b[0m SELECT * FROM `users` ORDER BY `users`.`id` LIMIT 1\n[SYS] 2026/12/18 - 09:11:23 | no user exists, creating a root user for you: username is root, password is 123456 \n[SYS] 2026/12/18 - 09:11:23 | creating initial root token as requested \n[SYS] 2026/12/18 - 09:11:23 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:11:23 | using theme default \n[SYS] 2026/12/18 - 09:11:23 | initializing token encoders \n[SYS] 2026/12/18 - 09:11:47 | token encoders initialized \n[SYS] 2026/12/18 - 09:11:47 | server started on http://localhost:3000 \n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./admin channel primary 9101 10",
+    "cmd": "go run ./admin channel primary 9101 10",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./admin channel backup 9102 1",
+    "cmd": "go run ./admin channel backup 9102 1",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask",
+    "cmd": "go run ./ask",
+    "out": "HTTP 200 after 0s\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkill -9 -f 'fake -name primary'",
+    "cmd": "pkill -9 -f 'fake -name [p]rimary'; sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask",
+    "cmd": "go run ./ask",
+    "out": "HTTP 500 after 0s\n  error: do request failed: Post \"http://127.0.0.1:9101/v1/chat/completions\": dial tcp 127.0.0.1:9101: connect: connection refused\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./admin option RetryTimes 1",
+    "cmd": "go run ./admin option RetryTimes 1",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask",
+    "cmd": "go run ./ask",
+    "out": "HTTP 500 after 0s\n  error: do request failed: Post \"http://127.0.0.1:9101/v1/chat/completions\": dial tcp 127.0.0.1:9101: connect: connection refused\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./admin option RetryTimes 3",
+    "cmd": "go run ./admin option RetryTimes 3",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask -n 20",
+    "cmd": "go run ./ask -n 20",
+    "out": "13 x Canberra is the capital of Australia.\n 7 x error: do request failed: Post \"http://127.0.0.1:9101/v1/chat/completions\": dial tcp 127.0.0.1:9101: connect: connection refused\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./admin logs",
+    "cmd": "go run ./admin logs",
+    "out": "backup   answered 16\nprimary  answered 1\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./admin login",
+    "cmd": "go run ./admin login",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   }
+  ],
+  "stream": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "out": "/usr/local/bin/one-api: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/18 09:12:21 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -die-after 5",
+    "cmd": "go run ./fake -name primary -port 9101 -die-after 5",
+    "out": "2026/12/18 09:12:21 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api",
+    "cmd": "INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api",
+    "out": "[SYS] 2026/12/18 - 09:12:21 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:12:21 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:12:21 | database migration started \n[SYS] 2026/12/18 - 09:12:21 | database migrated \n\n2026/12/18 09:12:21 \u001b[31;1m/home/runner/work/one-api/one-api/model/main.go:27 \u001b[35;1mrecord not found\n\u001b[0m\u001b[33m[0.026ms] \u001b[34;1m[rows:0]\u001b[0m SELECT * FROM `users` ORDER BY `users`.`id` LIMIT 1\n[SYS] 2026/12/18 - 09:12:21 | no user exists, creating a root user for you: username is root, password is 123456 \n[SYS] 2026/12/18 - 09:12:21 | creating initial root token as requested \n[SYS] 2026/12/18 - 09:12:21 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:12:21 | using theme default \n[SYS] 2026/12/18 - 09:12:21 | initializing token encoders \n[SYS] 2026/12/18 - 09:12:21 | token encoders initialized \n[SYS] 2026/12/18 - 09:12:21 | server started on http://localhost:3000 \n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./admin channel primary 9101 10",
+    "cmd": "go run ./admin channel primary 9101 10",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./admin channel backup 9102 1",
+    "cmd": "go run ./admin channel backup 9102 1",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./admin option RetryTimes 10",
+    "cmd": "go run ./admin option RetryTimes 10",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask -stream",
+    "cmd": "go run ./ask -stream",
+    "out": "HTTP 200 after 0s\n  got [DONE], no error, finish_reason none: \"The capital of Australia is\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -die-after 0",
+    "cmd": "go run ./fake -name primary -port 9101 -die-after 0",
+    "out": "2026/12/18 09:12:24 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -stream",
+    "cmd": "go run ./ask -stream",
+    "out": "HTTP 200 after 0s\n  got [DONE], no error, finish_reason none: \"\"\n",
+    "exit": 0
+   }
+  ],
+  "hang": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "out": "/usr/local/bin/one-api: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/18 09:12:43 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -hang",
+    "cmd": "go run ./fake -name primary -port 9101 -hang",
+    "out": "2026/12/18 09:12:43 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api",
+    "cmd": "INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api",
+    "out": "[SYS] 2026/12/18 - 09:12:43 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:12:43 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:12:43 | database migration started \n[SYS] 2026/12/18 - 09:12:43 | database migrated \n\n2026/12/18 09:12:43 \u001b[31;1m/home/runner/work/one-api/one-api/model/main.go:27 \u001b[35;1mrecord not found\n\u001b[0m\u001b[33m[0.034ms] \u001b[34;1m[rows:0]\u001b[0m SELECT * FROM `users` ORDER BY `users`.`id` LIMIT 1\n[SYS] 2026/12/18 - 09:12:43 | no user exists, creating a root user for you: username is root, password is 123456 \n[SYS] 2026/12/18 - 09:12:44 | creating initial root token as requested \n[SYS] 2026/12/18 - 09:12:44 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:12:44 | using theme default \n[SYS] 2026/12/18 - 09:12:44 | initializing token encoders \n[SYS] 2026/12/18 - 09:12:44 | token encoders initialized \n[SYS] 2026/12/18 - 09:12:44 | server started on http://localhost:3000 \n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./admin channel primary 9101 10",
+    "cmd": "go run ./admin channel primary 9101 10",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./admin channel backup 9102 1",
+    "cmd": "go run ./admin channel backup 9102 1",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./admin option RetryTimes 10",
+    "cmd": "go run ./admin option RetryTimes 10",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask -patience 20s",
+    "cmd": "go run ./ask -patience 20s",
+    "out": "no answer after 20s. gave up.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkill -f '[o]ne-api'; sleep 1",
+    "cmd": "pkill -f '[o]ne-api'; sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ RELAY_TIMEOUT=5 one-api",
+    "cmd": "RELAY_TIMEOUT=5 one-api",
+    "out": "[SYS] 2026/12/18 - 09:13:06 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:13:06 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:13:06 | database migration started \n[SYS] 2026/12/18 - 09:13:06 | database migrated \n[SYS] 2026/12/18 - 09:13:06 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:13:06 | using theme default \n[SYS] 2026/12/18 - 09:13:06 | initializing token encoders \n[SYS] 2026/12/18 - 09:13:06 | token encoders initialized \n[SYS] 2026/12/18 - 09:13:06 | server started on http://localhost:3000 \n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -patience 20s",
+    "cmd": "go run ./ask -patience 20s",
+    "out": "HTTP 200 after 5s\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkill -9 -f '[f]ake -name'; sleep 1",
+    "cmd": "pkill -9 -f '[f]ake -name'; sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102 -pause 2s",
+    "cmd": "go run ./fake -name backup -port 9102 -pause 2s",
+    "out": "2026/12/18 09:13:12 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -stream -patience 20s",
+    "cmd": "go run ./ask -stream -patience 20s",
+    "out": "HTTP 200 after 0s\n  got [DONE], no error, finish_reason none: \"Canberra is the\"\n",
+    "exit": 0
+   }
+  ],
+  "offline": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&\necho 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&\nchmod +x /usr/local/bin/one-api",
+    "out": "/usr/local/bin/one-api: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ rm -rf /tmp/data-gym-cache",
+    "cmd": "rm -rf /tmp/data-gym-cache",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ echo '127.0.0.1 openaipublic.blob.core.windows.net' >> /etc/hosts",
+    "cmd": "echo '127.0.0.1 openaipublic.blob.core.windows.net' >> /etc/hosts",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ one-api",
+    "cmd": "one-api",
+    "out": "[SYS] 2026/12/18 - 09:13:36 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:13:36 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:13:36 | database migration started \n[SYS] 2026/12/18 - 09:13:36 | database migrated \n\n\n2026/12/18 09:13:36 /home/runner/work/one-api/one-api/model/main.go:27 record not found\n[0.029ms] [rows:0] SELECT * FROM `users` ORDER BY `users`.`id` LIMIT 1\n[SYS] 2026/12/18 - 09:13:36 | no user exists, creating a root user for you: username is root, password is 123456 \n[SYS] 2026/12/18 - 09:13:36 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:13:36 | using theme default \n[SYS] 2026/12/18 - 09:13:36 | initializing token encoders \n[FATAL] 2026/12/18 - 09:13:36 | [failed to get gpt-3.5-turbo token encoder: Get \"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken\": dial tcp 127.0.0.1:443: connect: connection refused] \n",
+    "exit": 1,
+    "error": true,
+    "varies": true
+   },
+   {
+    "show": "$ grep -v openaipublic /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "cmd": "grep -v openaipublic /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ TIKTOKEN_CACHE_DIR=/srv/tiktoken one-api",
+    "cmd": "TIKTOKEN_CACHE_DIR=/srv/tiktoken one-api",
+    "out": "[SYS] 2026/12/18 - 09:13:36 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:13:36 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:13:36 | database migration started \n[SYS] 2026/12/18 - 09:13:36 | database migrated \n[SYS] 2026/12/18 - 09:13:36 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:13:36 | using theme default \n[SYS] 2026/12/18 - 09:13:36 | initializing token encoders \n[SYS] 2026/12/18 - 09:13:40 | token encoders initialized \n[SYS] 2026/12/18 - 09:13:40 | server started on http://localhost:3000 \n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ pkill -f '[o]ne-api'; sleep 1",
+    "cmd": "pkill -f '[o]ne-api'; sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ echo '127.0.0.1 openaipublic.blob.core.windows.net' >> /etc/hosts",
+    "cmd": "echo '127.0.0.1 openaipublic.blob.core.windows.net' >> /etc/hosts",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ TIKTOKEN_CACHE_DIR=/srv/tiktoken one-api",
+    "cmd": "TIKTOKEN_CACHE_DIR=/srv/tiktoken one-api",
+    "out": "[SYS] 2026/12/18 - 09:13:42 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:13:42 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:13:42 | database migration started \n[SYS] 2026/12/18 - 09:13:42 | database migrated \n[SYS] 2026/12/18 - 09:13:42 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:13:42 | using theme default \n[SYS] 2026/12/18 - 09:13:42 | initializing token encoders \n[SYS] 2026/12/18 - 09:13:42 | token encoders initialized \n[SYS] 2026/12/18 - 09:13:42 | server started on http://localhost:3000 \n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./admin login",
+    "cmd": "go run ./admin login",
+    "out": "success=true message=\"\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -v openaipublic /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "cmd": "grep -v openaipublic /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "build": [
+   {
+    "show": "$ go install github.com/songquanpeng/one-api@v0.6.10",
+    "cmd": "CGO_ENABLED=1 go install github.com/songquanpeng/one-api@v0.6.10",
+    "out": "",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ ls -A ~/go/pkg/mod/github.com/songquanpeng/one-api@v0.6.10/web/build",
+    "cmd": "ls -A \"$(go env GOMODCACHE)/github.com/songquanpeng/one-api@v0.6.10/web/build\"",
+    "out": ".gitkeep\n",
+    "exit": 0
+   },
+   {
+    "show": "$ INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin ~/go/bin/one-api",
+    "cmd": "INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin \"$(go env GOPATH)/bin/one-api\"",
+    "out": "[SYS] 2026/12/18 - 09:15:07 | One API v0.0.0 started \n[SYS] 2026/12/18 - 09:15:07 | SQL_DSN not set, using SQLite as database \n[SYS] 2026/12/18 - 09:15:07 | database migration started \n[SYS] 2026/12/18 - 09:15:07 | database migrated \n\n2026/12/18 09:15:07 \u001b[31;1m/home/you/go/pkg/mod/github.com/songquanpeng/one-api@v0.6.10/model/main.go:27 \u001b[35;1mrecord not found\n\u001b[0m\u001b[33m[0.026ms] \u001b[34;1m[rows:0]\u001b[0m SELECT * FROM `users` ORDER BY `users`.`id` LIMIT 1\n[SYS] 2026/12/18 - 09:15:07 | no user exists, creating a root user for you: username is root, password is 123456 \n[SYS] 2026/12/18 - 09:15:07 | creating initial root token as requested \n[SYS] 2026/12/18 - 09:15:07 | REDIS_CONN_STRING not set, Redis is not enabled \n[SYS] 2026/12/18 - 09:15:07 | using theme default \n[SYS] 2026/12/18 - 09:15:07 | initializing token encoders \n[SYS] 2026/12/18 - 09:15:15 | token encoders initialized \n[SYS] 2026/12/18 - 09:15:15 | server started on http://localhost:3000 \n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ curl -s -o /dev/null -w '%{http_code}, %{size_download} bytes\\n' http://localhost:3000/",
+    "cmd": "curl -s -o /dev/null -w '%{http_code}, %{size_download} bytes\\n' http://localhost:3000/",
+    "out": "200, 0 bytes\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "admin/main.go\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/songquanpeng/one-api@v0.6.10 github.com/envoyproxy/ai-gateway github.com/alibaba/higress/v2 github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2",
+    "cmd": "go run . -strict github.com/songquanpeng/one-api@v0.6.10 github.com/envoyproxy/ai-gateway github.com/alibaba/higress/v2 github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                                    USED     NEWEST   RELEASED    LICENCE     ADVISORIES  SCORECARD  REPOSITORY                        ARCHIVED  LAST PUSH\ngithub.com/songquanpeng/one-api           v0.6.10  v0.6.10  2024-12-27  MIT         4           none       github.com/songquanpeng/one-api   unknown   unknown\ngithub.com/envoyproxy/ai-gateway          -        v1.3.0   2026-11-18  Apache-2.0  0           none       github.com/envoyproxy/ai-gateway  unknown   unknown\ngithub.com/alibaba/higress/v2             -        v2.2.8   2026-11-30  unknown     0           none       github.com/alibaba/higress        unknown   unknown\ngithub.com/QuantumNous/new-api            -        v0.13.2  2026-04-27  AGPL-3.0    12          none       github.com/quantumnous/new-api    unknown   unknown\ngithub.com/maximhq/bifrost/transports/v2  -        v2.9.1   2026-12-11  Apache-2.0  0           none       github.com/maximhq/bifrost        unknown   unknown\n\n- github.com/songquanpeng/one-api@v0.6.10: advisory GHSA-7v3v-cp44-vc8m (https://deps.dev/advisory/osv/GHSA-7v3v-cp44-vc8m)\n- github.com/songquanpeng/one-api@v0.6.10: advisory GHSA-wvcx-j62q-45qw (https://deps.dev/advisory/osv/GHSA-wvcx-j62q-45qw)\n- github.com/songquanpeng/one-api@v0.6.10: advisory GO-2025-3636 (https://deps.dev/advisory/osv/GO-2025-3636)\n- github.com/songquanpeng/one-api@v0.6.10: advisory GO-2026-6126 (https://deps.dev/advisory/osv/GO-2026-6126)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-6x2c-phff-wx57 (https://deps.dev/advisory/osv/GHSA-6x2c-phff-wx57)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-8r8v-xf7q-rcpr (https://deps.dev/advisory/osv/GHSA-8r8v-xf7q-rcpr)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-j6gc-4893-qwmp (https://deps.dev/advisory/osv/GHSA-j6gc-4893-qwmp)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-v828-m3pf-vq9q (https://deps.dev/advisory/osv/GHSA-v828-m3pf-vq9q)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2025-4154 (https://deps.dev/advisory/osv/GO-2025-4154)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-4813 (https://deps.dev/advisory/osv/GO-2026-4813)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-5652 (https://deps.dev/advisory/osv/GO-2026-5652)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6240 (https://deps.dev/advisory/osv/GO-2026-6240)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6242 (https://deps.dev/advisory/osv/GO-2026-6242)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6243 (https://deps.dev/advisory/osv/GO-2026-6243)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6244 (https://deps.dev/advisory/osv/GO-2026-6244)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6245 (https://deps.dev/advisory/osv/GO-2026-6245)\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n\nattention: a module above is deprecated, archived or has an advisory\nexit status 1\n",
+    "exit": 1,
+    "error": true,
+    "varies": true
+   }
+  ]
+ }
+}

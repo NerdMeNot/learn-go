@@ -1,0 +1,130 @@
+---
+title: "Retry any function with exponential backoff in Go with backoff"
+description: "How cenkalti/backoff v7 retries any Go function with exponential backoff and jitter, a real run with Retry-After, two gotchas, and when to pick something else."
+sidebar:
+  label: "backoff"
+lib:
+  name: "backoff"
+  job: "http-clients"
+  facts:
+    what: 'backoff is "a Go port of the exponential backoff algorithm from Google''s HTTP Client Library for Java".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/cenkalti/backoff"
+    version: "v7.0.3"
+    released: "1 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "7 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You call a service, it answers 404, and your program politely tries again. And again. You go to lunch. You come back, and it's still at it, because nothing ever told the retry loop that "not found" will not turn into "found" if you wait. This library will do exactly that for fifteen minutes by default, and it's a good library. It just needs one thing from you.
+
+</div>
+
+[backoff](https://github.com/cenkalti/backoff) retries a function. You hand it something that might fail, it calls it, and when it fails it waits a bit and calls it again, waiting longer each time. That waiting pattern is "exponential backoff", with a little randomness ("jitter") added so a thousand clients don't all come back at the same instant. Nothing in it knows about HTTP. The function can query a database, publish a message or call an API.
+
+## Why it makes sense
+
+The reason to use it is that the retry loop is short and easy to get subtly wrong. Forgetting to cap the wait, forgetting to stop when the caller gives up, retrying something that can never work. backoff has all of that written and tested, and it's one small module:
+
+<Session guide="libraries-http-clients" run="backoff" only={[5]} title="What it compiles in" />
+
+You might not need it. If every call you retry is an HTTP request, [go-retryablehttp or resty](/libraries/http-clients/) retry inside the client for you, and a hand-written loop of about 50 lines of `net/http` is a fair answer too. backoff earns its place when the thing to retry isn't one HTTP request: a call followed by decoding, a database query, a publish.
+
+## Is anyone still looking after it?
+
+Yes, in steady small steps. We used v7.0.3, released on 1 November 2026. Someone last pushed to the repository on 7 November, six weeks before we checked. It's MIT licensed, not archived and has no known security advisories. The [changelog](https://github.com/cenkalti/backoff/blob/v7.0.3/CHANGELOG.md) shows five releases since June, and the last three are bug fixes. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+We'll call a test server that fails on purpose: two 503s and then success, a 429 that says "come back in one second", a 404, and a server that's down for good. Here's the whole program:
+
+<Files guide="libraries-http-clients" dir="backoff" files={['main.go']} />
+
+Look at `get`. It's the operation, and it decides what each answer means. A 200 returns the body. A 429 or 503 returns `backoff.RetryAfter(...)` with the server's own wait, and other 5xx errors are plain errors, which means "try again". Everything else is wrapped in `backoff.Permanent`, which means "stop now". `Retry` itself is one line in `main`, plus options: at most four tries, ten seconds in total, and a callback that prints each retry.
+
+<Session guide="libraries-http-clients" run="backoff" only={[0]} />
+
+Case 1 got two 503s and then its answer. Case 2 waited the one second the server asked for, and the program checks it. Case 3 hit a 404, stopped at request 1 and said so. Case 4 gave up after four tries, and `errors.Is(err, backoff.ErrExhausted)` told us why. The server lines are the test server's own log, so you can count the requests it really saw.
+
+## What's unusual about it
+
+**Every failure comes back as a `*RetryError`.** It holds the last error your function returned and the reason retrying stopped, as `Cause`. You can ask `errors.Is(err, backoff.ErrPermanent)`, `ErrExhausted` or `ErrMaxElapsedTime`, or `context.Canceled`, and `errors.Is` also still matches your own error inside it. You never lose one to get the other. This is [new in v6](https://github.com/cenkalti/backoff/blob/v7.0.3/CHANGELOG.md).
+
+**Your function is the one that knows what's retryable.** There's no list of status codes in the library. That's why the same `Retry` works for an HTTP call, a query or anything else, and also why the program above has a `switch` in it.
+
+**The caller's context stops the loop, but not the call in flight.** [Its docs](https://github.com/cenkalti/backoff/blob/v7.0.3/retry.go#L99-L112) say the operation receives no context, so if you want cancellation to abort an attempt that's already running, capture `ctx` inside your function and pass it on. We read that in the source and didn't run it.
+
+## Where it bites
+
+Two things. Neither is a surprise once you've seen it.
+
+<details>
+<summary>An operation that never says "permanent" is retried for fifteen minutes</summary>
+
+`Retry` has two limits, and neither is "a small number of tries". `WithMaxTries` defaults to 0, which means no limit. `WithMaxElapsedTime` defaults to [15 minutes](https://github.com/cenkalti/backoff/blob/v7.0.3/retry.go#L10). The first line of the run in the example is the library's own constants, printed by the program: give up after 15m0s, first wait 500ms (plus or minus 50%), at most 1m0s between tries.
+
+So a function that fails for a reason that will never change, a 404, a bad request, a malformed query, and doesn't wrap its error in `backoff.Permanent`, keeps going until the quarter hour is up or the context ends. Case 3 above is the fix: that function said `Permanent` and stopped on request 1. We did not wait fifteen minutes to watch the bad version, so this one rests on the source and the printed defaults, not on a recorded run.
+
+In practice: always pass `WithMaxTries` or a context with a deadline, and decide which errors are permanent before you call `Retry`.
+
+</details>
+
+<details>
+<summary>Code from a blog post is probably v4 and won't compile</summary>
+
+v5 was current at the start of 2026. The changelog then records v6.0.0 on 16 June and v7.0.0 on 30 June, and each one changed a call. The old v4 shape took an operation and a `BackOff`:
+
+<Files guide="libraries-http-clients" dir="snippet-backoff-v4" files={['main.go']} run="backoff-v4" />
+
+It fails because the operation now returns a value and an error, and `Retry` takes a context and options first. Each major version has its own import path (`/v4`, `/v5`, `/v7`), so old code keeps building where it is, but moving up means rewriting each call. Code that compared errors with `==` has to use `errors.Is` from v6. If your editor or an AI assistant suggests `backoff.Retry(op, backoff.NewExponentialBackOff())`, that's the old API.
+
+</details>
+
+## What else is out there
+
+**[net/http on its own](/libraries/http-clients/#the-standard-library-first-nethttp)**: built in, and fine for most calls as long as you set a timeout. A short retry loop you write yourself is a fair choice.
+
+**[failsafe-go](/libraries/failsafe-go/)**: retries, circuit breakers, timeouts and fallbacks that compose, and it can wrap a plain `http.Client`.
+
+**[go-retryablehttp](/libraries/go-retryablehttp/)**: an HTTP client that retries for you, from HashiCorp.
+
+**[resty](/libraries/resty/)**: a friendlier client API, with retries and JSON handling.
+
+**[gobreaker](/libraries/gobreaker/)**: only a circuit breaker, which stops calling something that's down. It sits next to a retry library more than it competes with one.
+
+The [side-by-side run of all six](/libraries/http-clients/) is on the comparison page.
+
+## If an AI writes your backoff code
+
+Assistants know backoff from years of v4 examples. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- We use github.com/cenkalti/backoff/v7. Retry is backoff.Retry(ctx, operation, opts...) and the operation returns (T, error). Do not write the v4 form backoff.Retry(op, backoff.NewExponentialBackOff()).
+- Every Retry call gets WithMaxTries or a context with a deadline. The default is fifteen minutes.
+- Wrap errors that cannot get better (a 404, a bad request) in backoff.Permanent. Use backoff.RetryAfter when the server sends Retry-After.
+- Check why Retry stopped with errors.Is against backoff.ErrPermanent, ErrExhausted and ErrMaxElapsedTime, not with ==.
+```
+
+## The health check, in full
+
+backoff, with the other libraries on the comparison page. This table was run on 28 November 2026; the version and date facts at the top of this page were checked again on 18 December.
+
+<Session guide="libraries-http-clients" run="health" />
+
+## Related on this site
+
+- [Go HTTP clients compared](/libraries/http-clients/), for all six approaches against the same failing server
+- [Errors](/learn/errors/), for `errors.Is` and wrapping
+- [Context and cancellation](/learn/context/), for the context that stops a retry loop
+- [net/http](/learn/net-http/), for the client you're retrying
+
+<Aside type="note" title="How this page was checked">
+The programs and outputs are the recorded runs of the comparison page, made on 19 December 2026 with Go 1.27.5 and backoff v7.0.3 on Linux (arm64) against a local test server. The version, licence, advisory and push facts were re-read on 18 December 2026. The fifteen-minute default and the context behaviour come from the source at v7.0.3 and were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

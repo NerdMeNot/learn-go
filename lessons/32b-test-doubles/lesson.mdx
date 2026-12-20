@@ -1,0 +1,236 @@
+You've written a signup. It checks whether the email is taken, saves the new user, and sends a welcome message. Now you want to test it.
+
+Run it for real and you need a database, and somebody gets an email every time you press enter. What you want is for your code to *think* it's talking to those things, while the test quietly stands in for both. A stand-in like that is called a **test double**, as in stunt double.
+
+## Ask only for what you need
+
+To swap something out, your code has to accept something swappable. In Go that's an **interface**: a list of methods, which any type that has those methods satisfies ([Interfaces](/learn/interfaces/)). There's no `implements` to write.
+
+`Register` needs two things from storage, `Exists` and `Create`, and one thing from mail, `Send`. So the signup code declares two small interfaces that list exactly those. Your real database type may have dozens of methods, and it never has to know these interfaces exist.
+
+The place where one thing can be swapped for another is often called a **seam**. Here the seams are the two fields of `Service`, `Users` and `Mail`. The Go project's advice is that an interface like this [belongs in the package that uses it](https://go.dev/wiki/CodeReviewComments#interfaces), and you'll see why that pays off here: there's very little to fake.
+
+## A fake: a database made of a map
+
+A **fake** is a double that really works, only in a simpler way. A database of users can be a map. Read `signup.go` first, then the test:
+
+<Snippet file="fake.v" />
+
+`memStore` has the two methods, so it is a `UserStore`, and `Register` can't tell the difference. `discard` is a mailer that does nothing. To see what got saved, the test just looks in the map.
+
+Notice what the test checks: what ended up stored, and what the second attempt returned. It never says which methods must be called in which order, so you can rearrange the inside of `Register` and the test still passes.
+
+## The compiler checks your double
+
+"What if my fake is wrong?" Let's misspell `Create` and see:
+
+<Snippet file="fake-missing.fail.go" guess />
+
+It won't build, and it names the missing method. The same happens later: add a method to the interface, or change one, and every double that no longer fits stops compiling.
+
+<Coming only="python">
+A plain `unittest.mock.Mock` accepts any method name, so a typo is recorded as just another call. [`create_autospec`](https://docs.python.org/3/library/unittest.mock.html#autospeccing) refuses it, and in Go the compiler does that for every double.
+</Coming>
+
+## A stub: a database that's always down
+
+What does `Register` do when the database is unreachable? You could unplug a database. Or you could write one that's permanently down:
+
+<Snippet file="stub.v" />
+
+`downStore` ignores what you ask and always answers with the same error. A double like that, giving canned answers, is called a **stub**. The test then checks that `Register` passed the error along with `%w`, so `errors.Is` can still find it ([Errors](/learn/errors/)). `signup.go` is the same as before; only the test changed.
+
+## A spy: writing down the calls
+
+A map can show that a user was saved. A sent email leaves nothing behind to look at. So the double writes down each call, and the test reads the notes afterwards. That's a **spy**:
+
+<Snippet file="spy.v" />
+
+The test compares the **whole** list with `slices.Equal`. Asking only "was it called?" would pass even if the second, rejected signup had sent another welcome email.
+
+## The spy that remembers nothing
+
+In that spy, `Send` is declared on `*spyMailer`, a pointer. Here's a smaller one without the `*`. `Welcome` calls `Send` twice. How many does the spy count?
+
+<Snippet file="spy-value.go" guess />
+
+Zero. A method declared on a plain `spyMailer` gets a **copy** of the spy ([Methods](/learn/methods/)). Each `Send` added to the copy's list, and the copy was thrown away when the method returned. Your test would be checking an empty list.
+
+So a double that records anything needs a pointer receiver, `func (s *spyMailer) Send`, and you pass `&spyMailer{}`.
+
+<details>
+<summary>Would a tool have caught it?</summary>
+
+The program builds and `go vet` accepts it. The separate checker [staticcheck](https://staticcheck.dev/docs/checks/#SA4005) reports that the write is lost:
+
+<Snippet file="spy-value.vet.go" />
+
+</details>
+
+## The double you forgot
+
+`Service` has two fields. It's easy to think about the database, fill in `Users`, and forget `Mail`. An interface field you never set is `nil`, meaning there's nothing in it:
+
+<Snippet file="nil-double.fail" />
+
+A **panic**, which is a crash, this time from calling `Send` on nothing. The list under it shows the path, and the line with `signup.go` points at the call. A function that takes both doubles as arguments, such as `NewService(store, mailer)`, turns this into a compile error instead, because you can't leave an argument out.
+
+## A clock you can move
+
+Your login tokens expire after an hour. You'd like to test that without waiting an hour. Code that calls `time.Now()` directly gives you no way in, so put the clock in a field that holds a function. The program sets it to `time.Now`, and the test sets it to a function that returns whatever time it likes:
+
+<Snippet file="clock.v" />
+
+The test changes the variable `clock`, and the token issuer sees the new time on its next call. You can check the exact edge: at one hour, it has expired. No sleeping, and the result is the same every run.
+
+## Readers and writers you already have
+
+Some doubles come ready-made. If a function accepts an `io.Reader` (something you can read bytes from) and an `io.Writer` (something you can write bytes to), instead of a real file, a test can hand it text in memory:
+
+<Snippet file="iofakes.v" />
+
+`strings.NewReader` is a file with fixed contents, and `bytes.Buffer` keeps whatever is written to it. `iotest.ErrReader`, from [`testing/iotest`](https://pkg.go.dev/testing/iotest), is a disk on fire: every read fails. For the failing writer there was nothing ready, so the test wrote one in two lines.
+
+<Coming only="php java kotlin csharp">
+Nothing here is generated at run time. The double is a small type you write in the test file, and because the interface lists one or two methods, it's short.
+</Coming>
+
+## One Read may not be enough
+
+`iotest` has a sneakier reader. `OneByteReader` hands over a single byte each time. You ask it for four bytes of `"GOPK"`. What comes back?
+
+<Snippet file="one-byte.go" guess />
+
+One byte, and no error. That's allowed: `Read` only promises [up to `len(p)` bytes](https://pkg.go.dev/io#Reader). A file usually fills your buffer, while a network connection often doesn't. So code that assumes one `Read` is enough passes its tests and then fails in real use:
+
+<Snippet file="shortread.fail" />
+
+It passed with a plain reader and failed with the one-byte one. The fix is [`io.ReadFull`](https://pkg.go.dev/io#ReadFull), which keeps reading until the buffer is full:
+
+<Snippet file="read-full.go" />
+
+You can now stand in for storage, mail, time and files. The rest of the page covers code that waits and code that uses the network. You can also skip to the [exercises](#your-turn).
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Time that passes instantly
+
+A clock field works while your code only reads the time. Code that **sleeps** needs more. Since Go 1.25, [`synctest.Test`](https://pkg.go.dev/testing/synctest) runs a test inside a "bubble" with a fake clock that starts at midnight UTC on 1 January 2000. Time jumps forward only when every goroutine in the bubble is waiting. So a retry function that pauses 1, 2 and 4 seconds finishes at once:
+
+<Snippet file="synctest.v" />
+
+Seven seconds of waiting, and the test reports `0.00s`. `Do` was not changed to allow it. [Testing concurrent code](/learn/testing-concurrency/) has the rules.
+
+## A fake web server
+
+Your code calls a weather service. To test it, start a real web server inside the test and have it answer however you like. That's [`httptest.NewServer`](https://pkg.go.dev/net/http/httptest#NewServer). It gives you an address, and your client only needs its base address to be a field:
+
+<Snippet file="httpserver.v" />
+
+The **handler**, the function that answers requests, can check what arrived, and can reply with things that are hard to get from a real service on demand, such as a `502` error. Meanwhile your client's own code runs from start to finish. `defer srv.Close()` shuts the server down, and [net/http](/learn/net-http/) has more.
+
+Inside a handler you may call `t.Errorf`, but not `t.Fatal`, since it runs on a different goroutine from the test.
+
+## A server that needs no port
+
+[Go 1.27 added](https://go.dev/doc/go1.27#nethttphttptestpkgnethttphttptest) `httptest.NewTestServer(t, handler)`. It works over a pretend network in memory, so no port is opened, and it closes itself when the test ends. Its documentation says "Most tests should create a server with NewTestServer":
+
+<Snippet file="testserver.v" />
+
+Look at the address. The client thought it was calling `https://api.weather.example`, and it landed in the test's handler. That works because the client takes an `*http.Client`, the object that sends requests. Code that calls `http.Get` directly can't be redirected like this.
+
+## Faking the transport
+
+An `http.Client` passes each request to its **transport**, the part that does the sending. It's an interface with one method, [`RoundTrip`](https://pkg.go.dev/net/http#RoundTripper): a request goes in, a response comes out. So you can supply a function that makes up the response, with no server at all:
+
+<Snippet file="roundtrip.v" />
+
+`roundTripFunc` is a function type with a method on it, so a plain function satisfies the interface. It also records each request, which makes it a spy.
+
+| Double | Good for |
+|---|---|
+| a test server | checking the whole exchange: address, headers, status, body |
+| a fake `RoundTripper` | network failures, retries, recording requests |
+| your own small interface, such as `WeatherAPI` | testing code that only wants the temperature |
+
+The third row is the small interface from the top of the lesson. If a package just wants a temperature, its tests shouldn't need HTTP at all.
+
+## When a mocking library is used
+
+A **mock**, in the library sense, is a double generated by a tool, where the test declares which calls it expects. Two you'll meet:
+
+- **gomock** with its generator **mockgen**: it reads an interface and writes a mock type. The original `github.com/golang/mock` says it is "no longer maintained"; the maintained copy is [go.uber.org/mock](https://github.com/uber-go/mock).
+- [**testify/mock**](https://pkg.go.dev/github.com/stretchr/testify/mock), often with [mockery](https://github.com/vektra/mockery) to generate the types.
+
+They're worth it when an interface is large and used in many tests, or when the exact sequence of calls is what you're testing, such as a payment that must be charged exactly once. The price is that you regenerate code when the interface changes, and your tests describe **how** the code works, so they can break when you rearrange it.
+
+Most Go code manages without. If several packages need the same double, it usually gets a package of its own, named after the real one with `test` on the end, as in `httptest` ([Google's style guide](https://google.github.io/styleguide/go/best-practices#test-double-and-helper-packages)).
+
+<Coming only="typescript ruby">
+You can't replace a function or a method while the program runs in Go. Anything a test needs to swap, such as a clock or a mailer, comes in as a field or an argument.
+</Coming>
+
+<ForLang only="python">
+<details>
+<summary>The two Python habits, run</summary>
+
+A plain `Mock` beside an autospecced one:
+
+<Snippet file="autospec.py" />
+
+And `mock.patch`, which swaps a function for all code while a block runs. Go has no way to do that:
+
+<Snippet file="patch.py" />
+
+</details>
+</ForLang>
+
+<ForLang only="ruby">
+<details>
+<summary>Ruby replacing a method on one object, run</summary>
+
+<Snippet file="stub.rb" />
+
+</details>
+</ForLang>
+
+<ForLang only="typescript">
+<details>
+<summary>Node taking over the clock, run</summary>
+
+<Snippet file="timers.ts" />
+
+</details>
+</ForLang>
+
+<Coming only="c cpp">
+An interface value does the job of your struct of function pointers, and the compiler builds it and checks every signature. You don't need a second source file at link time or `virtual` functions.
+</Coming>
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Put the code file and its test file in one folder, run `go mod init example` once, then `go test`. The doubles live in the tests this time, so read those before you write anything.
+
+<Exercise name="cache-ttl" title="A cache with a fake clock">
+Write `Set` and `Get` for a cache whose entries expire after a set time, the "time to live" or `ttl`. The cache takes its clock as a function, `now func() time.Time`, so the tests can move time by hand. Watch the edge: a value set at 12:00 to last one minute is gone at exactly 12:01:00 (compare with `Before`, not `After`). Setting a key again restarts its time.
+</Exercise>
+
+<Exercise name="retry-get" title="Retry a web request">
+Write `GetWithRetry(client, url, attempts)` using `client.Get` ([net/http](/learn/net-http/)). Retry on network errors and on statuses of 500 and above, give up at once on other failures, and return the body for a 200. Close every response body, including the ones you never read. That's the easy one to forget on the retry path. The tests use a fake `RoundTripper` (the transport shown under Going deeper) to play a script of answers, so you only write the client code.
+</Exercise>
+
+## What you can do now
+
+- Give your code a small interface, and hand it a fake, a stub or a spy in tests.
+- Control the clock and feed text in place of files.
+- Spot the two classic slips: a spy without a pointer receiver, and a field left `nil`.
+
+Next up: [testing HTTP handlers and golden files](/learn/http-golden-files/).
+
+## Read more
+
+- [CodeReviewComments: Interfaces](https://go.dev/wiki/CodeReviewComments#interfaces).
+- [`testing/iotest`](https://pkg.go.dev/testing/iotest), [`testing/fstest`](https://pkg.go.dev/testing/fstest) (a file system held in a map), [`net/http/httptest`](https://pkg.go.dev/net/http/httptest) and [`testing/synctest`](https://pkg.go.dev/testing/synctest).
+- [go.uber.org/mock](https://github.com/uber-go/mock) and [testify/mock](https://pkg.go.dev/github.com/stretchr/testify/mock).

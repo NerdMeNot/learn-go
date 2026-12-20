@@ -1,0 +1,162 @@
+---
+title: "Decode and play audio in Go with Beep"
+description: "What Beep does in Go: decode MP3, WAV, FLAC and Ogg, compose and play audio, a quick example, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "Beep"
+lib:
+  name: "beep"
+  job: "work-with-audio-and-video"
+  facts:
+    what: 'Beep is "a little package that brings sound to any Go application. Suitable for playback and audio-processing."'
+    source: "From its README. Decoders and playback come from other modules it requires, such as go-mp3 and Oto."
+    repo: "https://github.com/gopxl/beep"
+    version: "v2.1.1"
+    released: "5 Jan 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Jul 2025"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You've got a download that stopped halfway through a WAV file. You hand what arrived to your audio code, and it gives you no error and no crash, and it never finishes. The next track in your playlist never starts. Beep does this.
+
+</div>
+
+[Beep](https://github.com/gopxl/beep) decodes audio files (MP3, WAV, FLAC and Ogg Vorbis) into raw samples and plays them through the speakers. In between are small pieces you can snap together: cut, loop, play one thing after another, mix, change the speed.
+
+## Why it makes sense
+
+The standard library has no audio package: no decoders and no way to talk to a sound card.
+
+A `Streamer` is [like an `io.Reader`, but for audio](https://github.com/gopxl/beep/blob/v2.1.1/README.md#features): you hand it a slice, it fills in some samples and tells you how many. Every piece wraps another streamer, so `beep.Take(n, loop)` and `beep.Seq(intro, music)` fit together, and your own effect is a function.
+
+You wouldn't need it to read tags out of files, or to convert files (better fits are listed below). And it only does stereo: the README says [limiting the support to two channels](https://github.com/gopxl/beep/blob/v2.1.1/README.md#features) is what made the API simple.
+
+## Is anyone still looking after it?
+
+Somewhat. We used v2.1.1, released 5 January 2025, the newest version the Go module proxy knows. The last push to the repository was 16 July 2025, a year and a half before I checked (18 December 2026). That push merged [float32 WAV support](https://github.com/gopxl/beep/pull/210), and it isn't in any release yet. MIT, not archived, no known security advisories, 78 open issues and pull requests.
+
+It's the continuation of an older project: the [faiface/beep](https://github.com/faiface/beep) README says it's archived and development moved here. If a tutorial imports `github.com/faiface/beep`, the one that's still going is `github.com/gopxl/beep/v2`. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+We open four small files, one of each format, copied from the library's own [test data](https://github.com/gopxl/beep/tree/v2.1.1/internal/testdata). Each one decodes through its own package (`wav`, `mp3`, `flac`, `vorbis`) and gives back a streamer and a `Format`. Then we read a WAV ten thousand samples at a time, as `speaker` would, and save the first 100 milliseconds as a new WAV.
+
+<Files guide="libraries-beep" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-beep" run="run" only={[1]} />
+
+In the `Stream returned` lines, the first two calls filled the whole slice. The third got 2,050 samples, and said `ok=true`. Only the fourth said `ok=false`. That's the pattern the [interface documents](https://github.com/gopxl/beep/blob/v2.1.1/interface.go#L17-L33): a streamer says it's drained either by running short, or by returning zero and false. The first bite below is a streamer that doesn't follow it.
+
+There's no sound here: the runner has no sound card. Everything up to the speaker was run.
+
+## What's unusual about it
+
+**Every sample is a pair of floats.** A sample is a `[2]float64`, left and right, between -1 and 1. The WAV, FLAC and Ogg clips above say they have 1 channel, and the MP3 decoder says 2 because it [always reports two](https://github.com/gopxl/beep/blob/v2.1.1/mp3/decode.go#L15). For mono files you still get two values per sample, the [same one twice](https://github.com/gopxl/beep/blob/v2.1.1/wav/decode.go#L206-L255).
+
+**Errors don't come back from `Stream`.** It returns a count and a bool. You ask the streamer afterwards with `Err()`. The interface says [it "dramatically simplifies programming with Streamer"](https://github.com/gopxl/beep/blob/v2.1.1/interface.go#L35-L43) not to check on every call. Nothing reminds you to ask.
+
+**The speaker is one global.** The `speaker` package has one mixer, started once with `speaker.Init`. A second call [returns an error](https://github.com/gopxl/beep/blob/v2.1.1/speaker/speaker.go#L35-L38). Everything you play goes into that mixer, at the sample rate you gave `Init`, and the README [warns people who call it every time they play something](https://github.com/gopxl/beep/blob/v2.1.1/README.md#tutorial). A file at a different sample rate goes through `beep.Resample`, or it [plays at the wrong speed and pitch](https://github.com/gopxl/beep/blob/v2.1.1/resample.go#L13-L16). None of that was run.
+
+## Where it bites
+
+<details>
+<summary>A WAV that's shorter than its header says never ends</summary>
+
+The cut-off download: the header says 22,050 samples, and the file has half of that. First we ask the decoder directly, five times. Then we put it in a `beep.Seq`, with a second track behind it, and ask for samples from a goroutine, so we can give up.
+
+<Session guide="libraries-beep" run="bite1" />
+
+The file really has 11,025 samples, and the first three calls delivered all of them (4,096, 4,096 and 2,833). Call 4 says `n=0 ok=true`, and so does every call after it. [The WAV decoder](https://github.com/gopxl/beep/blob/v2.1.1/wav/decode.go#L206-L255) trusts the header: while it has read fewer bytes than the header promised, it keeps answering `ok=true`, even though the reader has run dry. The interface says a drained streamer returns `0, false`, and `Err()` is `<nil>` the whole time.
+
+So a plain loop that waits for `ok=false` never ends. `Seq` has an inner loop that keeps asking until its buffer is full, so a single call to `playlist.Stream` never returns. After two seconds the second track hadn't started. On a real speaker, [the speaker's reader holds its lock while it pulls samples](https://github.com/gopxl/beep/blob/v2.1.1/speaker/speaker.go#L202-L207), so I'd expect the same call to hold up everything else that needs the speaker (not run here).
+
+The cheap protection is to compare the size of the file with what you expected before you decode it. I didn't test MP3, FLAC or Ogg.
+
+<Files guide="libraries-beep" dir="ws" files={['bite1/main.go', 'tone/tone.go']} />
+
+</details>
+
+<details>
+<summary>Loop(3) plays three times, Loop2 with LoopTimes(3) plays four</summary>
+
+`beep.Loop` is deprecated in favour of `beep.Loop2`, and the [deprecation note](https://github.com/gopxl/beep/blob/v2.1.1/compositors.go#L43-L48) gives a conversion table. It mentions, in one line at the end, that the number changes meaning. We count samples from a clip that has 22,050.
+
+<Session guide="libraries-beep" run="bite2" />
+
+`Loop(3, s)` is three plays. `LoopTimes(3)` is three *repeats*, so four plays: its [doc says](https://github.com/gopxl/beep/blob/v2.1.1/compositors.go#L93-L94) "1 plays it twice, and so on". Port a call by swapping the names and your loop plays once more. The wiki tutorial in the repo at this version [still uses `beep.Loop`](https://github.com/gopxl/beep/blob/v2.1.1/docs/Tutorial/03.%20Composing%20and%20Controlling.md#L95), so copying from it gives you the deprecated one.
+
+<Files guide="libraries-beep" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Seq and Mixer swallow errors</summary>
+
+Now a download that drops the connection partway through, played by a small reader that returns `connection reset by peer` after 40,000 bytes of WAV. The playlist is that track, followed by 1,000 samples of something else.
+
+<Session guide="libraries-beep" run="bite3" />
+
+The playlist played the 10,000 samples that arrived, moved on to the next track, and `playlist.Err()` says `nil`. The error is on the first decoder. `Seq` [says in its doc](https://github.com/gopxl/beep/blob/v2.1.1/compositors.go#L213-L214) that it doesn't propagate errors, and `Mixer.Err` [always returns nil](https://github.com/gopxl/beep/blob/v2.1.1/mixer.go#L88-L95), "because one Streamer shouldn't break the whole Mixer". That's written down as a design decision, so keep a variable for each decoder and look at its `Err()` yourself when it's finished.
+
+<Files guide="libraries-beep" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>The speaker won't build without cgo and ALSA on Linux</summary>
+
+Anything that imports `speaker` imports [Oto](https://github.com/ebitengine/oto), whose [README](https://github.com/ebitengine/oto#linux) says ALSA is required on Linux. A program that plays a second of 440 Hz, built twice: once with cgo off, as many minimal Docker builds do, and once with cgo on but without the ALSA development files.
+
+<Session guide="libraries-beep" run="bite4" />
+
+The first error says `undefined: context`, which doesn't mention cgo. The second says `alsa` wasn't found, which points at the fix (`libasound2-dev` on Debian and Ubuntu, per the Oto README). The decoding program above did run with cgo off: only the `speaker` import needs it, so decoding and editing code that stays out of `speaker` can be tested anywhere.
+
+<Files guide="libraries-beep" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[go-astiav](/libraries/go-astiav/)** is FFmpeg's libraries from Go, described in its README as "C bindings for ffmpeg". It decodes whatever your FFmpeg build can, video included. It needs cgo and FFmpeg installed, and it [only supports one FFmpeg version](https://github.com/asticode/go-astiav#readme) (n9.0 at this writing). It fits when you need formats Beep doesn't know.
+
+**[ffmpeg-go](/libraries/ffmpeg-go/)** builds an `ffmpeg` command line from Go code and runs it. Its README says [FFmpeg must be installed](https://github.com/u2takey/ffmpeg-go#how-to-get-and-use) on your `PATH`. It's for converting and cutting files, not playing them. Its last commit was May 2024.
+
+**[mp4ff](/libraries/mp4ff/)** reads and writes MP4 files, including fragmented ones. It works on the container (tracks, samples, boxes), not decoded audio.
+
+**[tag](/libraries/tag/)** reads title, artist and artwork from MP3, M4A, FLAC and Ogg files. It only deals with metadata. Its last commit was July 2024.
+
+**[gortsplib](/libraries/gortsplib/)** is an RTSP client and server, for camera streams. It fetches and serves the stream and leaves decoding to you.
+
+## If an AI writes your Beep code
+
+Code from an assistant will compile and play. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Use beep.Loop2 with beep.LoopTimes(n), not the deprecated beep.Loop. LoopTimes(n) is n repeats, so n+1 plays.
+- beep.Seq and beep.Mixer never report errors from the streamers inside them. Keep a variable for each decoder and check its Err() once it has finished.
+- A WAV shorter than its header says never drains: Stream keeps returning n=0, ok=true. Check the file's size before decoding it, and never loop on Stream without a limit.
+- On Linux the speaker package needs cgo and the ALSA headers (libasound2-dev). Keep decoding and editing code in a package that does not import speaker, so it builds and tests with CGO_ENABLED=0.
+```
+
+## The health check, in full
+
+Beep, with the five libraries named above for comparison:
+
+<Session guide="libraries-beep" run="health" />
+
+## Related on this site
+
+- [Interfaces](/learn/interfaces/), for how a small interface like `Streamer` holds a library together
+- [Errors](/learn/errors/), for the usual way Go hands back an error, which Beep steps away from
+- [os and io](/learn/os-io/), for `io.Reader`, which `Streamer` copies
+- [Read and write MP4 files with mp4ff](/libraries/mp4ff/) and [Read camera streams with gortsplib](/libraries/gortsplib/), for two of the neighbours on the "Work with audio and video" list
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Beep v2.1.1 on Linux (arm64), with no sound device. Every output is from a real run, except that playing sound was not run. The first bite uses a WAV cut short on purpose and the third a reader that drops its connection on purpose, both made in the program. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

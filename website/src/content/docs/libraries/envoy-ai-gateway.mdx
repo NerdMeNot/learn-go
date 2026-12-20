@@ -1,0 +1,180 @@
+---
+title: "Put a gateway in front of your models in Go with Envoy AI Gateway"
+description: "Envoy AI Gateway (now called Agent Router) run on one machine with fake model providers: routing, failover, token counts, and three places it bites."
+sidebar:
+  label: "Envoy AI Gateway"
+lib:
+  name: "Envoy AI Gateway"
+  job: "put-a-gateway-in-front-of-your-models"
+  facts:
+    what: 'Envoy AI Gateway is, in its README, "the open source control plane for AI and agent traffic, powered by Envoy".'
+    source: "From its README, which now calls the project Agent Router (Formerly Envoy AI Gateway). This page runs its aigw command, not the Kubernetes install."
+    repo: "https://github.com/theagentrouter/agent-router"
+    version: "v1.3.0"
+    released: "18 Nov 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your first model provider picks up the phone and says nothing. It doesn't hang up and it doesn't return an error. How long does your gateway wait before it tries the backup? In Envoy AI Gateway the answer is sixty seconds, and then it doesn't try the backup at all. The user gets a 504 and the second provider sits there, healthy. Two lines of config fix it: much of what you want is off until you ask.
+
+</div>
+
+[Envoy AI Gateway](https://github.com/theagentrouter/agent-router) sits in front of your model providers and is built on [Envoy](https://envoyproxy.io), the proxy. Your code talks to it as if it were OpenAI. It picks a provider, adds credentials, counts tokens, and moves on when one fails.
+
+Its README now calls the project Agent Router ("Formerly Envoy AI Gateway"), with [the same code, maintainers and licence, in a new repository](https://github.com/theagentrouter/agent-router/blob/v1.3.0/README.md#L29-L38). The module path, the `aigw` command and the API group kept the old name, so this page does too.
+
+## Why it makes sense
+
+With one app and one provider you don't need a gateway: a timeout and a second client in your own code go a long way ([HTTP clients and resilience](/libraries/http-clients/)).
+
+This one makes sense when you already run Kubernetes. Its routes, backends and credentials are Kubernetes resources (`AIGatewayRoute`, `AIServiceBackend`, `BackendSecurityPolicy`). The [v1.3.0 release notes](https://github.com/theagentrouter/agent-router/releases/tag/v1.3.0) add token budgets per model (`QuotaPolicy`).
+
+We didn't run any of that, because our test machine has no cluster. We ran `aigw`, which runs the same gateway on one machine from one YAML file. It's a 288 MB download that fetches Envoy on first start, a lot of machinery for one app and one fallback.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.3.0, from 18 November 2026. The last push was 17 December. It's Apache-2.0, not archived, and deps.dev lists no advisories for v1.3.0, all as of 18 December. Building from source needs Go 1.27.3 or newer (its `go.mod` at that tag) ([full check at the bottom](#the-health-check-in-full)).
+
+## A quick example
+
+No cluster, no config file and no API key. A little Go program pretends to be a model provider and knows one fact. We started `aigw` with the two environment variables its README uses for a local Ollama: a placeholder key (`unused`) and the provider's address. The client we ask with:
+
+<Files guide="libraries-envoy-ai-gateway" dir="ws" files={['ask/main.go', 'go.mod']} />
+
+<details>
+<summary>The pretend provider</summary>
+
+<Files guide="libraries-envoy-ai-gateway" dir="ws" files={['fake/main.go']} />
+
+</details>
+
+Start the provider and the gateway, ask, then ask for a stream:
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[2, 3, 4]} />
+
+Our client goes to port 1975, Envoy carries the request, and our fake answers on 9101. (The WARN is real: the ids of files and batches use a public default seed, which the message says to change before you expose the gateway to people you don't trust.)
+
+Now the part you'd buy a gateway for: two providers behind one model name, the second used only when the first fails. The config is long, because every piece is a Kubernetes object:
+
+<details>
+<summary>failover/config.yaml, all 145 lines</summary>
+
+<Files guide="libraries-envoy-ai-gateway" dir="ws" files={['failover/config.yaml']} />
+
+</details>
+
+A `Gateway` listens on 1975. The `AIGatewayRoute` says: when the model is `small`, try `primary` (priority 0), and `backup` (priority 1) only if `primary` can't be used. Each provider is a `Backend` (where it lives) plus an `AIServiceBackend` (which dialect it speaks). The `BackendTrafficPolicy` retries on a connection failure, or a 500, 502 or 503. The [project's own fallback example](https://github.com/theagentrouter/agent-router/tree/v1.3.0/examples/provider_fallback) uses the same pieces. The `EnvoyProxy` only sets the access log.
+
+We ask, kill the primary, ask again, then ask for a model the config doesn't mention:
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[11, 12, 13, 14, 15]} />
+
+The backup answered the second question and our client did nothing. The log shows which port answered and the token counts the gateway read out of each answer. The third never reached a provider.
+
+## What's unusual about it
+
+**It routes on the model name in your request body.** The gateway [copies `model` from the JSON into a header, `x-ai-eg-model`](https://github.com/theagentrouter/agent-router/blob/v1.3.0/internal/extproc/processor_impl.go#L287-L297), and route rules match on that header. So `medium` got a 404 with a [plain-text message](https://github.com/theagentrouter/agent-router/blob/v1.3.0/internal/controller/ai_gateway_route.go#L165) rather than OpenAI-style JSON. The no-config version matches every model name, so `some-model-nobody-has` got a 200:
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[6]} />
+
+**It edits your request.** We asked for a stream without `stream_options`. Our fake received:
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[5]} />
+
+When token counting is on, the gateway [adds `stream_options.include_usage: true` itself](https://github.com/theagentrouter/agent-router/blob/v1.3.0/internal/endpointspec/endpointspec.go#L144-L153), because otherwise, says the comment beside it, the token calculation would be bypassed. Handy, but your provider's logs won't match what your app sent.
+
+**Even the quick start is Kubernetes objects.** With no file, `aigw` fills in [a 488-line template](https://github.com/theagentrouter/agent-router/blob/v1.3.0/internal/autoconfig/config.yaml.tmpl) of the same resources.
+
+## Where it bites
+
+The first two are about a provider misbehaving, the third about starting up.
+
+<details>
+<summary>A provider that goes quiet is waited on for a minute, and the backup is never tried</summary>
+
+The primary now accepts requests and never answers. How long does the client wait?
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[16, 17]} />
+
+A route has a [default request timeout of 60 seconds](https://github.com/theagentrouter/agent-router/blob/v1.3.0/api/v1beta1/ai_gateway_route.go#L255-L281). When it runs out the user gets a 504, which our retry policy didn't list. Two changes fix it: `streamIdleTimeout` says how long to wait for the first byte, and the retry trigger becomes `5xx`:
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[19, 21]} />
+
+Now the same question takes three seconds and the backup answers. Set `streamIdleTimeout` on every rule.
+
+</details>
+
+<details>
+<summary>A stream that dies halfway is logged as a success, and a missing token count reads as zero</summary>
+
+This time the primary dies after three words of its answer, and we ask for a stream:
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[25]} />
+
+The client got "The capital of" and then nothing. There's no retry: the gateway has already sent three words and can't take them back. The [route's docs](https://github.com/theagentrouter/agent-router/blob/v1.3.0/api/v1beta1/ai_gateway_route.go#L268-L272) say the same of the idle timeout: if it fires after bytes have arrived, "the stream is cut". Now we bring the primary back with a provider that leaves token counts out of its answers, and read the log for both requests:
+
+<Session guide="libraries-envoy-ai-gateway" run="demo" only={[27, 28]} />
+
+The first line is the dead stream: status 200 and no token counts, so the user got half an answer and the log calls it a success. The second is the provider with no usage field, and it shows `0` and `0`, as if the request were free. An alert on errors won't see the first, and a bill built from this log will undercount the second. Watch for null or zero tokens, and for streams that end without `[DONE]`.
+
+</details>
+
+<details>
+<summary>The first start needs to download Envoy</summary>
+
+`aigw` doesn't ship with Envoy; it [downloads version 1.40.2](https://github.com/theagentrouter/agent-router/blob/v1.3.0/cmd/aigw/download_envoy.go#L19-L20) the first time it runs, from `archive.tetratelabs.io`. So we blocked that name in `/etc/hosts` and started it with an empty data folder. Then we ran `aigw download-envoy` with the network on, blocked it again, and started again:
+
+<Session guide="libraries-envoy-ai-gateway" run="offline" only={[2, 4, 8, 9]} />
+
+A locked-down machine is stuck. Run `aigw download-envoy` when you build the image, and point `AIGW_DATA_HOME` at the result.
+
+</details>
+
+## What else is out there
+
+**[Bifrost](/libraries/bifrost/)** is one server between your code and the providers, and each request says which backup it wants. We ran its prebuilt binary, with no Kubernetes.
+
+**[Higress](/libraries/higress/)** is also built on Envoy and does AI routing. Its README calls it "a cloud-native API gateway based on Istio and Envoy, which can be extended with Wasm plugins written in Go/Rust/JS". Look at it if you're on Istio or want Go plugins.
+
+**[one-api](/libraries/one-api/)** is an "LLM API management & key redistribution system, unifying multiple providers under a single API". Look at it to hand out keys. It's quiet: the newest tag is from December 2024, the last push was 9 January 2026, and deps.dev lists four advisories against that tag.
+
+**[new-api](/libraries/new-api/)** is a self-hosted gateway with a web console, access control and cost accounting. It's AGPL-3.0, so read the licence before you build a product on it. The newest tag is from 27 April 2026 (the last push was 17 December), and deps.dev lists twelve advisories against that tag.
+
+## If an AI writes your Envoy AI Gateway config
+
+An assistant will write a valid `AIGatewayRoute` quickly. The first draft is likely to leave out:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Failover takes two pieces: priority on the backendRefs, and a BackendTrafficPolicy with retry triggers.
+- Set streamIdleTimeout on every AIGatewayRoute rule. The default request timeout is 60s, and a timeout comes back as a 504, so retry on the 5xx trigger rather than a list of codes like 500, 502 and 503.
+- A stream that dies after the first byte is not retried, and the access log still says 200. Treat a stream without [DONE] as failed in the client.
+- In the access log, input_tokens and output_tokens of null or 0 mean the provider reported nothing, not that the request was free.
+- Expect providers to receive stream_options.include_usage: true on streamed requests, even if the client didn't send it.
+- Run `aigw download-envoy` when building the image. The first `aigw run` otherwise needs archive.tetratelabs.io.
+```
+
+## The health check, in full
+
+Envoy AI Gateway and the four above:
+
+<Session guide="libraries-envoy-ai-gateway" run="health" />
+
+The `-strict` flag makes the command exit with 1 here, because deps.dev lists advisories for the newest tags of one-api and new-api. GitHub's no-token limit ran out part-way through, so the Bifrost row says "unknown" for archived and last push. From `gh api` on 18 December: Bifrost is not archived and was pushed that day, and Higress is Apache-2.0 and was last pushed on 10 December.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the kind of server the fake provider is
+- [Context and cancellation](/learn/context/), for giving a model call a deadline
+- [HTTP clients and resilience](/libraries/http-clients/), for retries and timeouts without a gateway
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with aigw v1.3.0 (the prebuilt Linux arm64 binary, checked against a sha256, which downloaded Envoy 1.40.2) and Go 1.27.5. Every output is from a real run against the fake providers shown, on localhost, with no API keys. Not run: Kubernetes, QuotaPolicy, the MCP routes, the other provider dialects or any real provider such as OpenAI, Anthropic or Bedrock. The health table is one run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

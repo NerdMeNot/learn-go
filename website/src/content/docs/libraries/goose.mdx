@@ -1,0 +1,133 @@
+---
+title: "Migrate your database schema in Go with goose"
+description: "What goose does for SQL schema migrations in Go, a program that migrates its own database on start-up, a failed migration with real output."
+sidebar:
+  label: "goose"
+lib:
+  name: "goose"
+  job: "databases"
+  facts:
+    what: 'goose "is a database migration tool. Both a CLI and a library".'
+    source: "From its README at v3.30.2. It supports SQL changes and Go functions."
+    repo: "https://github.com/pressly/goose"
+    version: "v3.30.2"
+    released: "25 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your next migration adds two columns. The first line is fine. The second line is a typo: that column already exists. So the database runs half your migration and then stops, and you now have a schema nobody can describe. Whether that happens to you depends on what your migration tool does with the half that worked. goose has a clear answer, and we'll watch it give it.
+
+</div>
+
+[goose](https://github.com/pressly/goose) keeps your database's schema in step with your code. You write numbered files, `00001_create_books.sql`, `00002_add_isbn.sql`, and goose runs the ones that haven't run yet, in order. It remembers which ones it has run in a table of its own. You can use it as a command-line tool, or import it and let your program migrate its own database when it starts.
+
+## Why it makes sense
+
+Without a migration tool, the schema lives in somebody's head, or in a `schema.sql` that nobody dares re-run. With one, "what does production look like?" has an answer: version 7, and here are the seven files.
+
+goose keeps that answer small. A migration is one SQL file with an `Up` part and a `Down` part. There's no config language and no DSL. You can also write a migration as a Go function when plain SQL can't do the job, say when you need to loop over rows and fix them. (That's from the README; we ran SQL files only.)
+
+You might not need it at all. If you have one database, one developer and a schema that changes twice a year, a `schema.sql` and a bit of care will do. And if you'd rather declare the schema you *want* and let a tool work out the steps, [Atlas](https://atlasgo.io/) does that, which is a different approach (we didn't run it).
+
+## Is anyone still looking after it?
+
+Yes. We used v3.30.2, released 25 November 2026, and someone pushed to the repository on 17 December. It's MIT licensed, not archived, and deps.dev lists no security advisories for this version. GitHub's licence field says "NOASSERTION" for the repository, because the LICENSE file credits two earlier authors, but the file is the MIT text and the README says so. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Here's a little books database. Two migrations, and a program that embeds them with `embed` and applies them when it starts. First the two files:
+
+<Files guide="libraries-databases" dir="goose" files={['migrations/00001_create_books.sql', 'migrations/00002_add_isbn.sql']} />
+
+The `-- +goose Up` and `-- +goose Down` comments are how goose finds the two halves of each file. Now the program:
+
+<Files guide="libraries-databases" dir="goose" files={['main.go']} />
+
+`goose.NewProvider` takes the dialect, a `*sql.DB` and an `fs.FS`, and `p.Up(ctx)` runs whatever is pending. Don't mind the `errors.As` part for now, we'll need it in a minute. Let's run it:
+
+<Session guide="libraries-databases" run="goose" only={[0]} />
+
+Up applied both files and the table grew an `isbn` column. The second Up found nothing to do and returned no error, which is what you want from something that runs on every start. Down undid the newest migration and put the table back at version 1.
+
+## What's unusual about it
+
+**It tells you what it did.** `p.Up` returns a result for each migration it applied, so the `up 00001_create_books.sql ok=true` lines above are just a loop over what came back. You don't have to scrape logs.
+
+**Each migration runs in its own transaction.** The README says "all migrations are run within a transaction" by default. Some statements, like `CREATE DATABASE`, can't live inside one, so a file can start with `-- +goose NO TRANSACTION` to opt out. (Not run here, we have no server for it.)
+
+**Out-of-order files are an error.** Say a teammate's migration 5 lands after you've already applied 6. By default goose [raises an error](https://github.com/pressly/goose/blob/v3.30.2/README.md), and you can pass `goose.WithAllowMissing()` to apply it anyway. That's the README's description, and we didn't run it.
+
+## Where it bites
+
+Two things, both with real runs.
+
+<details>
+<summary>A failed migration: what's left behind, and what you have to handle</summary>
+
+Back to the lede. We added a third migration. It adds `rating`, which is fine, and then adds `isbn` again, which fails:
+
+<Session guide="libraries-databases" run="goose-bad" />
+
+The good news is in the `version:` line after the error: version 2, and no `rating` column. SQLite can roll back schema changes, goose wrapped the file in a transaction, so the half that worked went away with the half that didn't. The bad news is in how the error arrives. `p.Up` didn't return a plain error, it returned a `*goose.PartialError` that holds the migrations that were applied and the one that failed. That's why `main.go` has the `errors.As`: without it you only see the failure and lose the list of what succeeded first.
+
+Notice the second Up too. It tried migration 3 again and failed the same way, which is right: nothing changed, so nothing should differ. The fix is to edit the file and run Up again. That's only because nothing had been applied anywhere. A migration that has already run on a real database is a different matter, so don't edit one.
+
+Here's the catch that this run can't show you. It happened on SQLite, which can roll back a schema change. The comparison page points out that on MySQL, where DDL can't be rolled back, a failed migration can leave half of itself behind and you have to look at the schema yourself. We haven't run it on MySQL.
+
+</details>
+
+<details>
+<summary>The module is bigger than the tool looks</summary>
+
+goose supports a long list of databases, and its `go.mod` lists a driver for each. Add it as a library and it drags them into your build list. Here's the same books program with goose in it:
+
+<Session guide="libraries-databases" run="goose" only={[1, 2, 3, 4]} title="goose, build and dependency counts" />
+
+108 modules in the build list and 157 lines of `go mod graph`. The same program without goose, on the same SQLite driver, has 26 modules and 57 lines, and a 10.0 MB binary against this one's 11.8 MB ([the table on the comparison page](/libraries/databases/#dependencies)). Only 13 modules are compiled in, since drivers for databases you don't import aren't built. So the cost is mostly in `go.sum`, module downloads and the security scanner's list of things to look at, and less in the binary. If you only want the command line, install the `goose` tool and keep it out of your module altogether.
+
+</details>
+
+## What else is out there
+
+**[golang-migrate](/libraries/golang-migrate/)** does the same job with a pair of files per version (`up` and `down`) and a database URL, for a long list of databases and sources. On the same failing migration it marked the database "dirty" and refused every command until we forced a version, which is a stricter stop. The [comparison page](/libraries/databases/#which-migration-tool) has both runs.
+
+**[Atlas](https://atlasgo.io/)** starts from the schema you want and plans the steps to get there. It's a different way of working, and we didn't run it.
+
+**[sqlc](/libraries/sqlc/)** isn't a migration tool, but it can read a folder of goose migrations to learn your tables, and generate your query code from them ([its docs](https://github.com/sqlc-dev/sqlc/blob/v1.31.1/docs/howto/ddl.md#handling-sql-migrations)). **[pgx](/libraries/pgx/)** is the PostgreSQL driver goose will use for a Postgres database. For the other pieces, there's [database/sql](/libraries/database-sql/), [lib/pq](/libraries/lib-pq/), the [SQLite drivers](/libraries/databases/#sqlite-moderncorgsqlite-or-mattngo-sqlite3), [sqlx](/libraries/sqlx/) and [squirrel](/libraries/squirrel/), all on the comparison page.
+
+## If an AI writes your goose code
+
+Your assistant can write goose happily. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Read the error from goose's Provider.Up with errors.As into *goose.PartialError. It lists the migrations that applied and the one that failed.
+- Treat a second Up that applies 0 migrations and returns nil as success, not as a problem.
+- Never edit a migration file that has already run on a shared database. Add a new numbered file instead.
+- After a failed migration on a database that can't roll back DDL (MySQL), check the real schema before running Up again. A failure on SQLite rolled back cleanly here; that isn't a promise for other databases.
+- If a program only needs the goose command, don't import goose into its go.mod: it adds about 80 modules to the build list.
+```
+
+## The health check, in full
+
+goose together with the other eight modules on the comparison page. This is the recorded run from 28 November; the facts at the top of this page are from 18 December.
+
+<Session guide="libraries-databases" run="health" />
+
+## Related on this site
+
+- [Go databases and SQL](/libraries/databases/), for goose next to the other tools, on one books table
+- [sqlc](/libraries/sqlc/), for generating the query code from the same schema
+- [pgx](/libraries/pgx/), for the PostgreSQL driver
+- [Errors](/learn/errors/), for `errors.As` and error types like `PartialError`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and goose v3.30.2 on Linux (arm64), against SQLite through modernc.org/sqlite. The runs on this page are the recorded runs of the databases comparison page. There was no PostgreSQL or MySQL server, so those databases were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

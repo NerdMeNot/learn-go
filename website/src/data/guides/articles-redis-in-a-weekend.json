@@ -1,0 +1,833 @@
+{
+ "id": "articles-redis-in-a-weekend",
+ "files": {
+  "redis": {
+   "aof/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net\"\n\t\"os\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n\n\t\"redis/resp\"\n)\n\nvar (\n\tmu      sync.Mutex\n\tdata    = map[string]string{}\n\texpires = map[string]time.Time{} // only the keys that have a use-by date\n\tdiary   *os.File                 // everything that ever changed anything\n)\n\n// execute runs one command from a client, and if it changed something, writes it down.\nfunc execute(cmd []string) string {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\treply := run(cmd)\n\tif changesThings(cmd) && !strings.HasPrefix(reply, \"-\") {\n\t\tif _, err := diary.WriteString(resp.Command(cmd)); err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t}\n\treturn reply\n}\n\nfunc changesThings(cmd []string) bool {\n\tswitch strings.ToLower(cmd[0]) {\n\tcase \"set\", \"del\", \"incr\":\n\t\treturn true\n\t}\n\treturn false\n}\n\n// remember reads the diary from the top and does everything in it again.\nfunc remember(path string) {\n\tf, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tr := bufio.NewReader(f)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil {\n\t\t\tbreak // end of the diary\n\t\t}\n\t\trun(cmd)\n\t}\n\tdiary = f\n}\n\n// lookup is how we read a key. If its time is up, we throw it away on the spot.\nfunc lookup(key string) (string, bool) {\n\tif when, ok := expires[key]; ok && time.Now().After(when) {\n\t\tremove(key)\n\t}\n\tvalue, ok := data[key]\n\treturn value, ok\n}\n\nfunc remove(key string) {\n\tdelete(data, key)\n\tdelete(expires, key)\n}\n\n// sweep is the cleaner. Ten times a second it has a look around.\nfunc sweep() {\n\tfor range time.Tick(100 * time.Millisecond) {\n\t\tfor expireSome() > 5 {\n\t\t\t// more than a quarter of them were dead. There are probably more.\n\t\t}\n\t}\n}\n\n// expireSome checks up to 20 keys, deletes the ones whose time is up,\n// and says how many that was.\nfunc expireSome() (dead int) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\tchecked := 0\n\tfor key, when := range expires { // Go starts this loop somewhere random\n\t\tif checked == 20 {\n\t\t\tbreak\n\t\t}\n\t\tchecked++\n\t\tif time.Now().After(when) {\n\t\t\tremove(key)\n\t\t\tdead++\n\t\t}\n\t}\n\treturn dead\n}\n\nfunc incr(key string) string {\n\tvalue, ok := lookup(key)\n\tif !ok {\n\t\tvalue = \"0\"\n\t}\n\tn, err := strconv.ParseInt(value, 10, 64)\n\tif err != nil {\n\t\treturn resp.Error(\"ERR \" + err.Error())\n\t}\n\tn++\n\tdata[key] = strconv.FormatInt(n, 10)\n\treturn resp.Integer(n)\n}\n\nfunc run(cmd []string) string {\n\tname := strings.ToLower(cmd[0])\n\tswitch {\n\tcase name == \"set\" && len(cmd) == 3:\n\t\tremove(cmd[1])\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase name == \"set\" && len(cmd) == 5 && strings.EqualFold(cmd[3], \"ex\"):\n\t\tseconds, err := strconv.Atoi(cmd[4])\n\t\tif err != nil || seconds <= 0 {\n\t\t\treturn resp.Error(\"ERR that's not a number of seconds\")\n\t\t}\n\t\tdata[cmd[1]] = cmd[2]\n\t\texpires[cmd[1]] = time.Now().Add(time.Duration(seconds) * time.Second)\n\t\treturn resp.OK\n\n\tcase name == \"get\" && len(cmd) == 2:\n\t\tvalue, ok := lookup(cmd[1])\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase name == \"del\" && len(cmd) == 2:\n\t\tif _, ok := lookup(cmd[1]); !ok {\n\t\t\treturn resp.Integer(0)\n\t\t}\n\t\tremove(cmd[1])\n\t\treturn resp.Integer(1)\n\n\tcase name == \"incr\" && len(cmd) == 2:\n\t\treturn incr(cmd[1])\n\n\tcase name == \"dbsize\" && len(cmd) == 1:\n\t\treturn resp.Integer(int64(len(data)))\n\n\tcase name == \"ping\" && len(cmd) == 1:\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n\nfunc main() {\n\tremember(\"appendonly.aof\") // before we let anybody in\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\tgo sweep()\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil || len(cmd) == 0 {\n\t\t\treturn\n\t\t}\n\t\tconn.Write([]byte(execute(cmd)))\n\t}\n}\n",
+   "atomic/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\n\t\"redis/resp\"\n)\n\nvar (\n\tmu   sync.Mutex\n\tdata = map[string]string{}\n)\n\nfunc incr(key string) string {\n\tvalue, ok := data[key]\n\tif !ok {\n\t\tvalue = \"0\"\n\t}\n\tn, err := strconv.ParseInt(value, 10, 64)\n\tif err != nil {\n\t\treturn resp.Error(\"ERR \" + err.Error())\n\t}\n\tn++\n\tdata[key] = strconv.FormatInt(n, 10)\n\treturn resp.Integer(n)\n}\n\nfunc run(cmd []string) string {\n\tmu.Lock()         // take the pen\n\tdefer mu.Unlock() // and keep it until the whole command is done\n\n\tswitch {\n\tcase len(cmd) == 3 && strings.EqualFold(cmd[0], \"set\"):\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase len(cmd) == 2 && strings.EqualFold(cmd[0], \"get\"):\n\t\tvalue, ok := data[cmd[1]]\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase len(cmd) == 2 && strings.EqualFold(cmd[0], \"incr\"):\n\t\treturn incr(cmd[1])\n\n\tcase len(cmd) == 1 && strings.EqualFold(cmd[0], \"ping\"):\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\tconn.Write([]byte(run(cmd)))\n\t}\n}\n",
+   "compare.sh": "#!/usr/bin/env bash\n# Asks the real Redis (port 6379) and ours (port 6380) the same questions, in the same\n# order, and prints every answer that isn't identical.\nasked=0 different=0\nwhile read -r question; do\n  asked=$((asked + 1))\n  theirs=$(redis-cli --no-raw -p 6379 $question)\n  ours=$(redis-cli --no-raw -p 6380 $question)\n  if [ \"$theirs\" != \"$ours\" ]; then\n    different=$((different + 1))\n    printf '%s\\n   redis  %s\\n   ours   %s\\n\\n' \"$question\" \"$theirs\" \"$ours\"\n  fi\ndone < questions.txt\necho \"$asked questions, $different different answers\"\n",
+   "expire/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n\n\t\"redis/resp\"\n)\n\nvar (\n\tmu      sync.Mutex\n\tdata    = map[string]string{}\n\texpires = map[string]time.Time{} // only the keys that have a use-by date\n)\n\n// lookup is how we read a key. If its time is up, we throw it away on the spot.\nfunc lookup(key string) (string, bool) {\n\tif when, ok := expires[key]; ok && time.Now().After(when) {\n\t\tremove(key)\n\t}\n\tvalue, ok := data[key]\n\treturn value, ok\n}\n\nfunc remove(key string) {\n\tdelete(data, key)\n\tdelete(expires, key)\n}\n\nfunc incr(key string) string {\n\tvalue, ok := lookup(key)\n\tif !ok {\n\t\tvalue = \"0\"\n\t}\n\tn, err := strconv.ParseInt(value, 10, 64)\n\tif err != nil {\n\t\treturn resp.Error(\"ERR \" + err.Error())\n\t}\n\tn++\n\tdata[key] = strconv.FormatInt(n, 10)\n\treturn resp.Integer(n)\n}\n\nfunc run(cmd []string) string {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\tname := strings.ToLower(cmd[0])\n\tswitch {\n\tcase name == \"set\" && len(cmd) == 3:\n\t\tremove(cmd[1])\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase name == \"set\" && len(cmd) == 5 && strings.EqualFold(cmd[3], \"ex\"):\n\t\tseconds, err := strconv.Atoi(cmd[4])\n\t\tif err != nil || seconds <= 0 {\n\t\t\treturn resp.Error(\"ERR that's not a number of seconds\")\n\t\t}\n\t\tdata[cmd[1]] = cmd[2]\n\t\texpires[cmd[1]] = time.Now().Add(time.Duration(seconds) * time.Second)\n\t\treturn resp.OK\n\n\tcase name == \"get\" && len(cmd) == 2:\n\t\tvalue, ok := lookup(cmd[1])\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase name == \"del\" && len(cmd) == 2:\n\t\tif _, ok := lookup(cmd[1]); !ok {\n\t\t\treturn resp.Integer(0)\n\t\t}\n\t\tremove(cmd[1])\n\t\treturn resp.Integer(1)\n\n\tcase name == \"incr\" && len(cmd) == 2:\n\t\treturn incr(cmd[1])\n\n\tcase name == \"dbsize\" && len(cmd) == 1:\n\t\treturn resp.Integer(int64(len(data)))\n\n\tcase name == \"ping\" && len(cmd) == 1:\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil || len(cmd) == 0 {\n\t\t\treturn\n\t\t}\n\t\tconn.Write([]byte(run(cmd)))\n\t}\n}\n",
+   "final/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"flag\"\n\t\"fmt\"\n\t\"math\"\n\t\"net\"\n\t\"os\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n\n\t\"redis/resp\"\n)\n\nvar (\n\tmu      sync.Mutex\n\tdata    = map[string]string{}\n\texpires = map[string]time.Time{} // only the keys that have a use-by date\n\tdiary   *os.File                 // everything that ever changed anything\n\tloading bool                     // true while we're re-reading the diary\n)\n\n// execute runs one command from a client, and if it changed something, writes it down.\nfunc execute(cmd []string) string {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\t// \"5 seconds from now\" only means something now. Turn it into a date\n\t// first, so the date is what we run and the date is what we write down.\n\tif len(cmd) == 5 && strings.EqualFold(cmd[0], \"set\") && strings.EqualFold(cmd[3], \"ex\") {\n\t\tseconds, err := strconv.Atoi(cmd[4])\n\t\tif err != nil || seconds <= 0 {\n\t\t\treturn resp.Error(\"ERR that's not a number of seconds\")\n\t\t}\n\t\twhen := time.Now().Add(time.Duration(seconds) * time.Second)\n\t\tcmd = []string{\"SET\", cmd[1], cmd[2], \"PXAT\", strconv.FormatInt(when.UnixMilli(), 10)}\n\t}\n\n\treply := run(cmd)\n\tif changesThings(cmd) && !strings.HasPrefix(reply, \"-\") {\n\t\tif _, err := diary.WriteString(resp.Command(cmd)); err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t}\n\treturn reply\n}\n\nfunc changesThings(cmd []string) bool {\n\tswitch strings.ToLower(cmd[0]) {\n\tcase \"set\", \"del\", \"incr\":\n\t\treturn true\n\t}\n\treturn false\n}\n\n// remember reads the diary from the top and does everything in it again.\nfunc remember(path string) {\n\tf, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tloading = true\n\tr := bufio.NewReader(f)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil {\n\t\t\tbreak // end of the diary\n\t\t}\n\t\trun(cmd)\n\t}\n\tloading = false\n\tdiary = f\n}\n\n// lookup is how we read a key. If its time is up, we throw it away on the spot.\nfunc lookup(key string) (string, bool) {\n\t// Nothing expires while we re-read the diary: an INCR in there\n\t// has to find the same number it found the first time.\n\tif when, ok := expires[key]; ok && !loading && time.Now().After(when) {\n\t\tremove(key)\n\t}\n\tvalue, ok := data[key]\n\treturn value, ok\n}\n\nfunc remove(key string) {\n\tdelete(data, key)\n\tdelete(expires, key)\n}\n\n// sweep is the cleaner. Ten times a second it has a look around.\nfunc sweep() {\n\tfor range time.Tick(100 * time.Millisecond) {\n\t\tfor expireSome() > 5 {\n\t\t\t// more than a quarter of them were dead. There are probably more.\n\t\t}\n\t}\n}\n\n// expireSome checks up to 20 keys, deletes the ones whose time is up,\n// and says how many that was.\nfunc expireSome() (dead int) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\tchecked := 0\n\tfor key, when := range expires { // Go starts this loop somewhere random\n\t\tif checked == 20 {\n\t\t\tbreak\n\t\t}\n\t\tchecked++\n\t\tif time.Now().After(when) {\n\t\t\tremove(key)\n\t\t\tdead++\n\t\t}\n\t}\n\treturn dead\n}\n\nfunc incr(key string) string {\n\tvalue, ok := lookup(key)\n\tif !ok {\n\t\tvalue = \"0\"\n\t}\n\tn, err := strconv.ParseInt(value, 10, 64)\n\t// Go is happy to read \"007\" as 7. Redis only counts it as a number\n\t// if writing the number back out gives you the same text.\n\tif err != nil || strconv.FormatInt(n, 10) != value {\n\t\treturn resp.Error(\"ERR value is not an integer or out of range\")\n\t}\n\tif n == math.MaxInt64 {\n\t\treturn resp.Error(\"ERR increment or decrement would overflow\")\n\t}\n\tn++\n\tdata[key] = strconv.FormatInt(n, 10)\n\treturn resp.Integer(n)\n}\n\nfunc run(cmd []string) string {\n\tname := strings.ToLower(cmd[0])\n\tswitch {\n\tcase name == \"set\" && len(cmd) == 3:\n\t\tremove(cmd[1])\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase name == \"set\" && len(cmd) == 5 && strings.EqualFold(cmd[3], \"pxat\"):\n\t\tms, err := strconv.ParseInt(cmd[4], 10, 64)\n\t\tif err != nil {\n\t\t\treturn resp.Error(\"ERR that's not a date\")\n\t\t}\n\t\tdata[cmd[1]] = cmd[2]\n\t\texpires[cmd[1]] = time.UnixMilli(ms)\n\t\treturn resp.OK\n\n\tcase name == \"get\" && len(cmd) == 2:\n\t\tvalue, ok := lookup(cmd[1])\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase name == \"del\" && len(cmd) == 2:\n\t\tif _, ok := lookup(cmd[1]); !ok {\n\t\t\treturn resp.Integer(0)\n\t\t}\n\t\tremove(cmd[1])\n\t\treturn resp.Integer(1)\n\n\tcase name == \"incr\" && len(cmd) == 2:\n\t\treturn incr(cmd[1])\n\n\tcase name == \"dbsize\" && len(cmd) == 1:\n\t\treturn resp.Integer(int64(len(data)))\n\n\tcase name == \"ping\" && len(cmd) == 1:\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\n\tif arity[name] {\n\t\treturn resp.Error(\"ERR wrong number of arguments for '\" + name + \"' command\")\n\t}\n\tmsg := \"ERR unknown command '\" + cmd[0] + \"', with args beginning with: \"\n\tfor _, arg := range cmd[1:] {\n\t\tmsg += \"'\" + arg + \"' \"\n\t}\n\treturn resp.Error(msg)\n}\n\n// The commands we do know. If we get this far with one of them,\n// it had the wrong number of words.\nvar arity = map[string]bool{\"get\": true, \"incr\": true, \"del\": true, \"dbsize\": true}\n\nfunc main() {\n\taddr := flag.String(\"addr\", \":6379\", \"where to listen\")\n\tflag.Parse()\n\n\tremember(\"appendonly.aof\") // before we let anybody in\n\tln, err := net.Listen(\"tcp\", *addr)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on\", *addr)\n\tgo sweep()\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil || len(cmd) == 0 {\n\t\t\treturn\n\t\t}\n\t\tconn.Write([]byte(execute(cmd)))\n\t}\n}\n",
+   "framed/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net\"\n\t\"strings\"\n\n\t\"redis/resp\"\n)\n\nvar data = map[string]string{}\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tserve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil {\n\t\t\treturn // they hung up, or sent nonsense\n\t\t}\n\t\tconn.Write([]byte(run(cmd)))\n\t}\n}\n\nfunc run(cmd []string) string {\n\tswitch {\n\tcase len(cmd) == 3 && strings.EqualFold(cmd[0], \"set\"):\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase len(cmd) == 2 && strings.EqualFold(cmd[0], \"get\"):\n\t\tvalue, ok := data[cmd[1]]\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase len(cmd) == 1 && strings.EqualFold(cmd[0], \"ping\"):\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n",
+   "go.mod": "module redis\n\ngo 1.27\n",
+   "listen/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net\"\n)\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tbuf := make([]byte, 1024)\n\t\tn, _ := conn.Read(buf)\n\t\tfmt.Printf(\"%q\\n\", buf[:n]) // %q shows us the invisible characters too\n\t\tconn.Write([]byte(\"+OK\\r\\n\"))\n\t\tconn.Close()\n\t}\n}\n",
+   "locked/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\n\t\"redis/resp\"\n)\n\nvar (\n\tmu   sync.Mutex\n\tdata = map[string]string{}\n)\n\nfunc get(key string) (string, bool) {\n\tmu.Lock()         // take the pen\n\tdefer mu.Unlock() // put it back\n\tvalue, ok := data[key]\n\treturn value, ok\n}\n\nfunc set(key, value string) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\tdata[key] = value\n}\n\nfunc incr(key string) string {\n\tvalue, ok := get(key) // read the number\n\tif !ok {\n\t\tvalue = \"0\"\n\t}\n\tn, err := strconv.ParseInt(value, 10, 64)\n\tif err != nil {\n\t\treturn resp.Error(\"ERR \" + err.Error())\n\t}\n\tn++                                // add one\n\tset(key, strconv.FormatInt(n, 10)) // write it back\n\treturn resp.Integer(n)\n}\n\nfunc run(cmd []string) string {\n\tswitch {\n\tcase len(cmd) == 3 && strings.EqualFold(cmd[0], \"set\"):\n\t\tset(cmd[1], cmd[2])\n\t\treturn resp.OK\n\n\tcase len(cmd) == 2 && strings.EqualFold(cmd[0], \"get\"):\n\t\tvalue, ok := get(cmd[1])\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase len(cmd) == 2 && strings.EqualFold(cmd[0], \"incr\"):\n\t\treturn incr(cmd[1])\n\n\tcase len(cmd) == 1 && strings.EqualFold(cmd[0], \"ping\"):\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\tconn.Write([]byte(run(cmd)))\n\t}\n}\n",
+   "many/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net\"\n\t\"strings\"\n\n\t\"redis/resp\"\n)\n\nvar data = map[string]string{}\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil {\n\t\t\treturn // they hung up, or sent nonsense\n\t\t}\n\t\tconn.Write([]byte(run(cmd)))\n\t}\n}\n\nfunc run(cmd []string) string {\n\tswitch {\n\tcase len(cmd) == 3 && strings.EqualFold(cmd[0], \"set\"):\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase len(cmd) == 2 && strings.EqualFold(cmd[0], \"get\"):\n\t\tvalue, ok := data[cmd[1]]\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase len(cmd) == 1 && strings.EqualFold(cmd[0], \"ping\"):\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n",
+   "naive/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net\"\n\t\"strings\"\n)\n\nvar data = map[string]string{}\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tserve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tbuf := make([]byte, 4096)\n\tfor {\n\t\tn, err := conn.Read(buf) // read a message\n\t\tif err != nil {\n\t\t\treturn // they hung up\n\t\t}\n\t\tfmt.Println(\"got\", n, \"bytes\") // so we can watch\n\t\tcmd := parse(buf[:n])          // find the words in it\n\t\tconn.Write([]byte(run(cmd)))   // do what it says, and answer\n\t}\n}\n\n// parse splits on \\r\\n. Line 0 is the count, and after that\n// it's length, word, length, word. So the words are lines 2, 4, 6...\nfunc parse(msg []byte) []string {\n\tlines := strings.Split(string(msg), \"\\r\\n\")\n\tvar words []string\n\tfor i := 2; i < len(lines); i += 2 {\n\t\twords = append(words, lines[i])\n\t}\n\treturn words\n}\n\nfunc run(cmd []string) string {\n\tswitch {\n\tcase len(cmd) == 3 && strings.EqualFold(cmd[0], \"set\"):\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn \"+OK\\r\\n\"\n\n\tcase len(cmd) == 2 && strings.EqualFold(cmd[0], \"get\"):\n\t\tvalue, ok := data[cmd[1]]\n\t\tif !ok {\n\t\t\treturn \"$-1\\r\\n\"\n\t\t}\n\t\treturn fmt.Sprintf(\"$%d\\r\\n%s\\r\\n\", len(value), value)\n\t}\n\treturn \"-ERR no idea what you want\\r\\n\"\n}\n",
+   "pong/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net\"\n)\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\") // 6379 is the port Redis uses\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\n\tfor {\n\t\tconn, err := ln.Accept() // wait for somebody to connect\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tconn.Read(make([]byte, 1024))   // listen to what they have to say\n\t\tconn.Write([]byte(\"+PONG\\r\\n\")) // ignore it completely\n\t\tconn.Close()\n\t}\n}\n",
+   "pxat/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"flag\"\n\t\"fmt\"\n\t\"net\"\n\t\"os\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n\n\t\"redis/resp\"\n)\n\nvar (\n\tmu      sync.Mutex\n\tdata    = map[string]string{}\n\texpires = map[string]time.Time{} // only the keys that have a use-by date\n\tdiary   *os.File                 // everything that ever changed anything\n\tloading bool                     // true while we're re-reading the diary\n)\n\n// execute runs one command from a client, and if it changed something, writes it down.\nfunc execute(cmd []string) string {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\t// \"5 seconds from now\" only means something now. Turn it into a date\n\t// first, so the date is what we run and the date is what we write down.\n\tif len(cmd) == 5 && strings.EqualFold(cmd[0], \"set\") && strings.EqualFold(cmd[3], \"ex\") {\n\t\tseconds, err := strconv.Atoi(cmd[4])\n\t\tif err != nil || seconds <= 0 {\n\t\t\treturn resp.Error(\"ERR that's not a number of seconds\")\n\t\t}\n\t\twhen := time.Now().Add(time.Duration(seconds) * time.Second)\n\t\tcmd = []string{\"SET\", cmd[1], cmd[2], \"PXAT\", strconv.FormatInt(when.UnixMilli(), 10)}\n\t}\n\n\treply := run(cmd)\n\tif changesThings(cmd) && !strings.HasPrefix(reply, \"-\") {\n\t\tif _, err := diary.WriteString(resp.Command(cmd)); err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t}\n\treturn reply\n}\n\nfunc changesThings(cmd []string) bool {\n\tswitch strings.ToLower(cmd[0]) {\n\tcase \"set\", \"del\", \"incr\":\n\t\treturn true\n\t}\n\treturn false\n}\n\n// remember reads the diary from the top and does everything in it again.\nfunc remember(path string) {\n\tf, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tloading = true\n\tr := bufio.NewReader(f)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil {\n\t\t\tbreak // end of the diary\n\t\t}\n\t\trun(cmd)\n\t}\n\tloading = false\n\tdiary = f\n}\n\n// lookup is how we read a key. If its time is up, we throw it away on the spot.\nfunc lookup(key string) (string, bool) {\n\t// Nothing expires while we re-read the diary: an INCR in there\n\t// has to find the same number it found the first time.\n\tif when, ok := expires[key]; ok && !loading && time.Now().After(when) {\n\t\tremove(key)\n\t}\n\tvalue, ok := data[key]\n\treturn value, ok\n}\n\nfunc remove(key string) {\n\tdelete(data, key)\n\tdelete(expires, key)\n}\n\n// sweep is the cleaner. Ten times a second it has a look around.\nfunc sweep() {\n\tfor range time.Tick(100 * time.Millisecond) {\n\t\tfor expireSome() > 5 {\n\t\t\t// more than a quarter of them were dead. There are probably more.\n\t\t}\n\t}\n}\n\n// expireSome checks up to 20 keys, deletes the ones whose time is up,\n// and says how many that was.\nfunc expireSome() (dead int) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\tchecked := 0\n\tfor key, when := range expires { // Go starts this loop somewhere random\n\t\tif checked == 20 {\n\t\t\tbreak\n\t\t}\n\t\tchecked++\n\t\tif time.Now().After(when) {\n\t\t\tremove(key)\n\t\t\tdead++\n\t\t}\n\t}\n\treturn dead\n}\n\nfunc incr(key string) string {\n\tvalue, ok := lookup(key)\n\tif !ok {\n\t\tvalue = \"0\"\n\t}\n\tn, err := strconv.ParseInt(value, 10, 64)\n\tif err != nil {\n\t\treturn resp.Error(\"ERR \" + err.Error())\n\t}\n\tn++\n\tdata[key] = strconv.FormatInt(n, 10)\n\treturn resp.Integer(n)\n}\n\nfunc run(cmd []string) string {\n\tname := strings.ToLower(cmd[0])\n\tswitch {\n\tcase name == \"set\" && len(cmd) == 3:\n\t\tremove(cmd[1])\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase name == \"set\" && len(cmd) == 5 && strings.EqualFold(cmd[3], \"pxat\"):\n\t\tms, err := strconv.ParseInt(cmd[4], 10, 64)\n\t\tif err != nil {\n\t\t\treturn resp.Error(\"ERR that's not a date\")\n\t\t}\n\t\tdata[cmd[1]] = cmd[2]\n\t\texpires[cmd[1]] = time.UnixMilli(ms)\n\t\treturn resp.OK\n\n\tcase name == \"get\" && len(cmd) == 2:\n\t\tvalue, ok := lookup(cmd[1])\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase name == \"del\" && len(cmd) == 2:\n\t\tif _, ok := lookup(cmd[1]); !ok {\n\t\t\treturn resp.Integer(0)\n\t\t}\n\t\tremove(cmd[1])\n\t\treturn resp.Integer(1)\n\n\tcase name == \"incr\" && len(cmd) == 2:\n\t\treturn incr(cmd[1])\n\n\tcase name == \"dbsize\" && len(cmd) == 1:\n\t\treturn resp.Integer(int64(len(data)))\n\n\tcase name == \"ping\" && len(cmd) == 1:\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n\nfunc main() {\n\taddr := flag.String(\"addr\", \":6379\", \"where to listen\")\n\tflag.Parse()\n\n\tremember(\"appendonly.aof\") // before we let anybody in\n\tln, err := net.Listen(\"tcp\", *addr)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on\", *addr)\n\tgo sweep()\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil || len(cmd) == 0 {\n\t\t\treturn\n\t\t}\n\t\tconn.Write([]byte(execute(cmd)))\n\t}\n}\n",
+   "questions.txt": "PING\nSET name gopher\nGET name\nGET nobody\nDEL name\nGET name\nDEL name\nSET visitors 41\nINCR visitors\nGET visitors\nINCR brand-new\nSET reset-token k7Qp2x EX 100\nGET reset-token\nDBSIZE\nSET agent 007\nINCR agent\nGET agent\nSET balance 9223372036854775807\nINCR balance\nSET word gopher\nINCR word\nGET\nINCR one two\nlaunch the missiles\n",
+   "resp/resp.go": "// Package resp reads and writes RESP, the format Redis and redis-cli talk to each other in.\npackage resp\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"io\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// ReadCommand reads exactly one command, however many pieces it arrives in.\nfunc ReadCommand(r *bufio.Reader) ([]string, error) {\n\twords, err := readNumber(r, '*') // \"*3\": three words are coming\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tcmd := make([]string, words)\n\tfor i := range cmd {\n\t\tsize, err := readNumber(r, '$') // \"$6\": the next word is six bytes long\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t\tbuf := make([]byte, size+2) // +2 for the \\r\\n after it\n\t\tif _, err := io.ReadFull(r, buf); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t\tcmd[i] = string(buf[:size])\n\t}\n\treturn cmd, nil\n}\n\n// readNumber reads a line like \"*3\\r\\n\" or \"$6\\r\\n\" and returns the number in it.\nfunc readNumber(r *bufio.Reader, kind byte) (int, error) {\n\tline, err := r.ReadString('\\n') // waits until the whole line is here\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\tif line[0] != kind {\n\t\treturn 0, fmt.Errorf(\"expected %q, got %q\", kind, line)\n\t}\n\tn, err := strconv.Atoi(strings.TrimSuffix(line[1:], \"\\r\\n\"))\n\tif err != nil || n < 0 {\n\t\treturn 0, fmt.Errorf(\"bad length in %q\", line)\n\t}\n\treturn n, nil\n}\n\n// The answers we know how to give.\n\nconst (\n\tOK  = \"+OK\\r\\n\"\n\tNil = \"$-1\\r\\n\"\n)\n\nfunc Simple(s string) string { return \"+\" + s + \"\\r\\n\" }\nfunc Error(s string) string  { return \"-\" + s + \"\\r\\n\" }\nfunc Integer(n int64) string { return \":\" + strconv.FormatInt(n, 10) + \"\\r\\n\" }\nfunc String(s string) string { return \"$\" + strconv.Itoa(len(s)) + \"\\r\\n\" + s + \"\\r\\n\" }\n\n// Command writes a command down the way a client would send it.\nfunc Command(cmd []string) string {\n\tvar b strings.Builder\n\tfmt.Fprintf(&b, \"*%d\\r\\n\", len(cmd))\n\tfor _, word := range cmd {\n\t\tb.WriteString(String(word))\n\t}\n\treturn b.String()\n}\n",
+   "sweep/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n\n\t\"redis/resp\"\n)\n\nvar (\n\tmu      sync.Mutex\n\tdata    = map[string]string{}\n\texpires = map[string]time.Time{} // only the keys that have a use-by date\n)\n\n// lookup is how we read a key. If its time is up, we throw it away on the spot.\nfunc lookup(key string) (string, bool) {\n\tif when, ok := expires[key]; ok && time.Now().After(when) {\n\t\tremove(key)\n\t}\n\tvalue, ok := data[key]\n\treturn value, ok\n}\n\nfunc remove(key string) {\n\tdelete(data, key)\n\tdelete(expires, key)\n}\n\n// sweep is the cleaner. Ten times a second it has a look around.\nfunc sweep() {\n\tfor range time.Tick(100 * time.Millisecond) {\n\t\tfor expireSome() > 5 {\n\t\t\t// more than a quarter of them were dead. There are probably more.\n\t\t}\n\t}\n}\n\n// expireSome checks up to 20 keys, deletes the ones whose time is up,\n// and says how many that was.\nfunc expireSome() (dead int) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\tchecked := 0\n\tfor key, when := range expires { // Go starts this loop somewhere random\n\t\tif checked == 20 {\n\t\t\tbreak\n\t\t}\n\t\tchecked++\n\t\tif time.Now().After(when) {\n\t\t\tremove(key)\n\t\t\tdead++\n\t\t}\n\t}\n\treturn dead\n}\n\nfunc incr(key string) string {\n\tvalue, ok := lookup(key)\n\tif !ok {\n\t\tvalue = \"0\"\n\t}\n\tn, err := strconv.ParseInt(value, 10, 64)\n\tif err != nil {\n\t\treturn resp.Error(\"ERR \" + err.Error())\n\t}\n\tn++\n\tdata[key] = strconv.FormatInt(n, 10)\n\treturn resp.Integer(n)\n}\n\nfunc run(cmd []string) string {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\n\tname := strings.ToLower(cmd[0])\n\tswitch {\n\tcase name == \"set\" && len(cmd) == 3:\n\t\tremove(cmd[1])\n\t\tdata[cmd[1]] = cmd[2]\n\t\treturn resp.OK\n\n\tcase name == \"set\" && len(cmd) == 5 && strings.EqualFold(cmd[3], \"ex\"):\n\t\tseconds, err := strconv.Atoi(cmd[4])\n\t\tif err != nil || seconds <= 0 {\n\t\t\treturn resp.Error(\"ERR that's not a number of seconds\")\n\t\t}\n\t\tdata[cmd[1]] = cmd[2]\n\t\texpires[cmd[1]] = time.Now().Add(time.Duration(seconds) * time.Second)\n\t\treturn resp.OK\n\n\tcase name == \"get\" && len(cmd) == 2:\n\t\tvalue, ok := lookup(cmd[1])\n\t\tif !ok {\n\t\t\treturn resp.Nil\n\t\t}\n\t\treturn resp.String(value)\n\n\tcase name == \"del\" && len(cmd) == 2:\n\t\tif _, ok := lookup(cmd[1]); !ok {\n\t\t\treturn resp.Integer(0)\n\t\t}\n\t\tremove(cmd[1])\n\t\treturn resp.Integer(1)\n\n\tcase name == \"incr\" && len(cmd) == 2:\n\t\treturn incr(cmd[1])\n\n\tcase name == \"dbsize\" && len(cmd) == 1:\n\t\treturn resp.Integer(int64(len(data)))\n\n\tcase name == \"ping\" && len(cmd) == 1:\n\t\treturn resp.Simple(\"PONG\")\n\t}\n\treturn resp.Error(\"ERR no idea what you want\")\n}\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \":6379\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"listening on :6379\")\n\tgo sweep()\n\n\tfor {\n\t\tconn, err := ln.Accept()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgo serve(conn)\n\t}\n}\n\nfunc serve(conn net.Conn) {\n\tdefer conn.Close()\n\tr := bufio.NewReader(conn)\n\tfor {\n\t\tcmd, err := resp.ReadCommand(r)\n\t\tif err != nil || len(cmd) == 0 {\n\t\t\treturn\n\t\t}\n\t\tconn.Write([]byte(run(cmd)))\n\t}\n}\n"
+  }
+ },
+ "sessions": {
+  "pong": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./pong",
+    "cmd": "go build -o ourredis ./pong",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli ping",
+    "cmd": "redis-cli ping",
+    "out": "PONG\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get password",
+    "cmd": "redis-cli get password",
+    "out": "PONG\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli launch the missiles",
+    "cmd": "redis-cli launch the missiles",
+    "out": "PONG\n",
+    "exit": 0
+   }
+  ],
+  "listen": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./listen",
+    "cmd": "go build -o ourredis ./listen",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis 2>&1 | tee heard.txt",
+    "cmd": "./ourredis 2>&1 | tee heard.txt",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set name gopher",
+    "cmd": "redis-cli set name gopher",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ tail -n 1 heard.txt",
+    "cmd": "sleep 0.5; tail -n 1 heard.txt",
+    "out": "\"*3\\r\\n$3\\r\\nset\\r\\n$4\\r\\nname\\r\\n$6\\r\\ngopher\\r\\n\"\n",
+    "exit": 0
+   }
+  ],
+  "naive": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./naive",
+    "cmd": "go build -o ourredis ./naive",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis",
+    "cmd": "./ourredis 2>&1 | tee server.log",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set name gopher",
+    "cmd": "redis-cli set name gopher",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get name",
+    "cmd": "redis-cli get name",
+    "out": "\"gopher\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get nobody",
+    "cmd": "redis-cli get nobody",
+    "out": "(nil)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ seq 2000 > numbers.txt",
+    "cmd": "seq 2000 > numbers.txt",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ tail -n 3 numbers.txt",
+    "cmd": "tail -n 3 numbers.txt",
+    "out": "1998\n1999\n2000\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli -x set count < numbers.txt",
+    "cmd": "redis-cli -x set count < numbers.txt",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ tail -n 3 server.log",
+    "cmd": "sleep 0.5; tail -n 3 server.log",
+    "out": "got 4096 bytes\ngot 4096 bytes\ngot 734 bytes\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ redis-cli get count | tail -n 3",
+    "cmd": "redis-cli get count | tail -n 3",
+    "out": "1033\n1034\n10\n",
+    "exit": 0
+   }
+  ],
+  "framed": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./framed",
+    "cmd": "go build -o ourredis ./framed",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ seq 2000 > numbers.txt",
+    "cmd": "seq 2000 > numbers.txt",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli -x set count < numbers.txt",
+    "cmd": "redis-cli -x set count < numbers.txt",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get count | tail -n 3",
+    "cmd": "redis-cli get count | tail -n 3",
+    "out": "1999\n2000\n\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 30 | redis-cli &     # a client that connects and then says nothing",
+    "cmd": "(sleep 30 | redis-cli) > /dev/null 2>&1 & sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ timeout -v 5 redis-cli ping",
+    "cmd": "timeout -v 5 redis-cli ping",
+    "out": "timeout: sending signal TERM to command ‘redis-cli’\n",
+    "exit": 124,
+    "error": true
+   }
+  ],
+  "many": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./many",
+    "cmd": "go build -o ourredis ./many",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis",
+    "cmd": "./ourredis 2>&1 | tee server.log",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ sleep 30 | redis-cli &     # our silent friend again",
+    "cmd": "(sleep 30 | redis-cli) > /dev/null 2>&1 & sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ timeout -v 5 redis-cli ping",
+    "cmd": "timeout -v 5 redis-cli ping",
+    "out": "PONG\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-benchmark -c 50 -n 200000 -r 100000 -t set",
+    "cmd": "redis-benchmark -c 50 -n 200000 -r 100000 -t set > /dev/null 2>&1; sleep 2",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -m 1 -A 9 'fatal error' server.log",
+    "cmd": "grep -m 1 -A 9 'fatal error' server.log",
+    "out": "fatal error: concurrent map writes\n\ngoroutine 5 [running]:\ninternal/runtime/maps.fatal({0xf3a4e?, 0xe9d0c?})\n\t/usr/local/go/src/runtime/panic.go:1197 +0x20\nmain.run({0x············, 0x3, 0x0?})\n\t/home/you/redis/many/main.go:45 +0x84\nmain.serve({0x············, 0x············})\n\t/home/you/redis/many/main.go:38 +0x170\ncreated by main.main in goroutine 1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "locked": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./locked",
+    "cmd": "go build -o ourredis ./locked",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-benchmark -c 50 -n 100000 incr visitors",
+    "cmd": "redis-benchmark -c 50 -n 100000 incr visitors > /dev/null 2>&1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get visitors",
+    "cmd": "redis-cli get visitors",
+    "out": "\"99751\"\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "race": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -race -o ourredis ./locked",
+    "cmd": "CGO_ENABLED=1 go build -race -o ourredis ./locked",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis 2>&1 | tee server.log",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-benchmark -c 50 -n 20000 incr visitors",
+    "cmd": "redis-benchmark -c 50 -n 20000 incr visitors > /dev/null 2>&1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get visitors",
+    "cmd": "redis-cli get visitors",
+    "out": "\"14142\"\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ grep -c 'DATA RACE' server.log",
+    "cmd": "grep -c 'DATA RACE' server.log",
+    "out": "0\n",
+    "exit": 1,
+    "error": true
+   }
+  ],
+  "atomic": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./atomic",
+    "cmd": "go build -o ourredis ./atomic",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-benchmark -c 50 -n 100000 incr visitors",
+    "cmd": "redis-benchmark -c 50 -n 100000 incr visitors > /dev/null 2>&1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get visitors",
+    "cmd": "redis-cli get visitors",
+    "out": "\"100000\"\n",
+    "exit": 0
+   }
+  ],
+  "expire": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./expire",
+    "cmd": "go build -o ourredis ./expire",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set reset-token k7Qp2x ex 3",
+    "cmd": "redis-cli set reset-token k7Qp2x ex 3",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "\"k7Qp2x\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 4",
+    "cmd": "sleep 4",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "(nil)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ seq -f 'set session:%g logged-in ex 1' 10000 | redis-cli > /dev/null",
+    "cmd": "seq -f 'set session:%g logged-in ex 1' 10000 | redis-cli > /dev/null",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 5",
+    "cmd": "sleep 5",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli dbsize",
+    "cmd": "redis-cli dbsize",
+    "out": "(integer) 10000\n",
+    "exit": 0
+   }
+  ],
+  "sweep": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./sweep",
+    "cmd": "go build -o ourredis ./sweep",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ seq -f 'set session:%g logged-in ex 1' 10000 | redis-cli > /dev/null",
+    "cmd": "seq -f 'set session:%g logged-in ex 1' 10000 | redis-cli > /dev/null",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 5",
+    "cmd": "sleep 5",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli dbsize",
+    "cmd": "redis-cli dbsize",
+    "out": "(integer) 0\n",
+    "exit": 0
+   }
+  ],
+  "amnesia": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./sweep",
+    "cmd": "go build -o ourredis ./sweep",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set name gopher",
+    "cmd": "redis-cli set name gopher",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ kill -9 $(pidof ourredis)",
+    "cmd": "kill -9 $(pidof ourredis)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli get name",
+    "cmd": "redis-cli get name",
+    "out": "(nil)\n",
+    "exit": 0
+   }
+  ],
+  "aof": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./aof",
+    "cmd": "go build -o ourredis ./aof",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set name gopher",
+    "cmd": "redis-cli set name gopher",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ kill -9 $(pidof ourredis)",
+    "cmd": "kill -9 $(pidof ourredis); sleep 0.5",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli get name",
+    "cmd": "redis-cli get name",
+    "out": "\"gopher\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat appendonly.aof",
+    "cmd": "tr -d '\\r' < appendonly.aof",
+    "out": "*3\n$3\nset\n$4\nname\n$6\ngopher\n",
+    "exit": 0
+   }
+  ],
+  "reset": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./aof",
+    "cmd": "go build -o ourredis ./aof",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set reset-token k7Qp2x ex 3",
+    "cmd": "redis-cli set reset-token k7Qp2x ex 3",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "\"k7Qp2x\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 5",
+    "cmd": "sleep 5",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "(nil)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ kill -9 $(pidof ourredis)",
+    "cmd": "kill -9 $(pidof ourredis); sleep 0.5",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "\"k7Qp2x\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat appendonly.aof",
+    "cmd": "tr -d '\\r' < appendonly.aof",
+    "out": "*5\n$3\nset\n$11\nreset-token\n$6\nk7Qp2x\n$2\nex\n$1\n3\n",
+    "exit": 0
+   }
+  ],
+  "pxat": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./pxat",
+    "cmd": "go build -o ourredis ./pxat",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set reset-token k7Qp2x ex 3",
+    "cmd": "redis-cli set reset-token k7Qp2x ex 3",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "\"k7Qp2x\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 5",
+    "cmd": "sleep 5",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "(nil)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ kill -9 $(pidof ourredis)",
+    "cmd": "kill -9 $(pidof ourredis); sleep 0.5",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli get reset-token",
+    "cmd": "redis-cli get reset-token",
+    "out": "(nil)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat appendonly.aof",
+    "cmd": "tr -d '\\r' < appendonly.aof",
+    "out": "*5\n$3\nSET\n$11\nreset-token\n$6\nk7Qp2x\n$4\nPXAT\n$13\n1797525845226\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "real-aof": [
+   {
+    "show": "$ command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "cmd": "command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-server --appendonly yes --save '' &     # the real one",
+    "cmd": "redis-server --appendonly yes --save '' | grep --line-buffered 'Ready to accept'",
+    "out": "1020:M 19 Dec 2026 13:45:01.281 * Ready to accept connections tcp\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli set reset-token k7Qp2x ex 3",
+    "cmd": "redis-cli set reset-token k7Qp2x ex 3",
+    "out": "OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat appendonlydir/*.incr.aof",
+    "cmd": "sleep 1.5; cat appendonlydir/*.incr.aof | tr -d '\\r'",
+    "out": "*2\n$6\nSELECT\n$1\n0\n*5\n$3\nSET\n$11\nreset-token\n$6\nk7Qp2x\n$4\nPXAT\n$13\n1797525872690\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "compare-before": [
+   {
+    "show": "$ command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "cmd": "command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./pxat",
+    "cmd": "go build -o ourredis ./pxat",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-server --port 6379 &     # the real one",
+    "cmd": "redis-server --save '' | grep --line-buffered 'Ready to accept'",
+    "out": "1063:M 19 Dec 2026 13:45:03.083 * Ready to accept connections tcp\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ourredis -addr :6380 &     # ours",
+    "cmd": "./ourredis -addr :6380",
+    "out": "listening on :6380\n",
+    "exit": null
+   },
+   {
+    "show": "$ bash compare.sh",
+    "cmd": "bash compare.sh",
+    "out": "INCR agent\n   redis  (error) ERR value is not an integer or out of range\n   ours   (integer) 8\n\nGET agent\n   redis  \"007\"\n   ours   \"8\"\n\nINCR balance\n   redis  (error) ERR increment or decrement would overflow\n   ours   (integer) -9223372036854775808\n\nINCR word\n   redis  (error) ERR value is not an integer or out of range\n   ours   (error) ERR strconv.ParseInt: parsing \"gopher\": invalid syntax\n\nGET\n   redis  (error) ERR wrong number of arguments for 'get' command\n   ours   (error) ERR no idea what you want\n\nINCR one two\n   redis  (error) ERR wrong number of arguments for 'incr' command\n   ours   (error) ERR no idea what you want\n\nlaunch the missiles\n   redis  (error) ERR unknown command 'launch', with args beginning with: 'the' 'missiles' \n   ours   (error) ERR no idea what you want\n\n24 questions, 7 different answers\n",
+    "exit": 0
+   }
+  ],
+  "compare-after": [
+   {
+    "show": "$ command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "cmd": "command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./final",
+    "cmd": "go build -o ourredis ./final",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-server --port 6379 &     # the real one",
+    "cmd": "redis-server --save '' | grep --line-buffered 'Ready to accept'",
+    "out": "1159:M 19 Dec 2026 13:45:03.661 * Ready to accept connections tcp\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ourredis -addr :6380 &     # ours",
+    "cmd": "./ourredis -addr :6380",
+    "out": "listening on :6380\n",
+    "exit": null
+   },
+   {
+    "show": "$ bash compare.sh",
+    "cmd": "bash compare.sh",
+    "out": "24 questions, 0 different answers\n",
+    "exit": 0
+   }
+  ],
+  "tell": [
+   {
+    "show": "$ command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "cmd": "command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o ourredis ./final",
+    "cmd": "go build -o ourredis ./final",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ourredis &",
+    "cmd": "./ourredis",
+    "out": "listening on :6379\n",
+    "exit": null
+   },
+   {
+    "show": "$ redis-cli lpush groceries eggs",
+    "cmd": "redis-cli lpush groceries eggs",
+    "out": "(error) ERR unknown command 'lpush', with args beginning with: 'groceries' 'eggs' \n",
+    "exit": 0
+   },
+   {
+    "show": "$ redis-cli launch the missiles",
+    "cmd": "redis-cli launch the missiles",
+    "out": "(error) ERR unknown command 'launch', with args beginning with: 'the' 'missiles' \n",
+    "exit": 0
+   }
+  ],
+  "versions": [
+   {
+    "show": "$ command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "cmd": "command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go version && redis-cli --version && redis-server --version",
+    "cmd": "go version && redis-cli --version && redis-server --version",
+    "out": "go version go1.27.5 linux/arm64\nredis-cli 8.0.2\nRedis server v=8.0.2 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=b843bbd074c0e1da\n",
+    "exit": 0
+   }
+  ]
+ }
+}

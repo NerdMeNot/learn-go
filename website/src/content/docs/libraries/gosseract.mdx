@@ -1,0 +1,200 @@
+---
+title: "Read text from images in Go with gosseract (Tesseract OCR)"
+description: "How gosseract wraps Tesseract to read text from images in Go: setup with cgo, a quick example, where it crashes or goes quiet, and the alternatives."
+sidebar:
+  label: "gosseract"
+lib:
+  name: "gosseract"
+  job: "read-what-s-inside-an-image"
+  facts:
+    what: 'gosseract is a "Golang OCR package, by using Tesseract C++ library".'
+    source: "From its README. It is a cgo wrapper, so Tesseract and Leptonica have to be installed, headers included."
+    repo: "https://github.com/otiai10/gosseract"
+    version: "v2.4.1"
+    released: "6 Sep 2023"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Jan 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You give it a picture of an invoice. It gives you back the text, and the total reads `225,50`. The invoice said `225.50`. Tesseract mistook the dot for a comma, and it did so without so much as a warning. One line of Go fixes it, and that line is worth knowing.
+
+</div>
+
+[gosseract](https://github.com/otiai10/gosseract) is a Go wrapper around [Tesseract](https://github.com/tesseract-ocr/tesseract), the open-source OCR engine (that's "optical character recognition": pixels in, letters out). The Go part is small. The engine is C++, so using gosseract means cgo, a C++ compiler, and two system libraries.
+
+## Why it makes sense
+
+If you have images with text in them and you want that text as a Go string, this is the shortest road to Tesseract. You create a `Client`, hand it an image, call `Text()`. It also gives you word positions, confidence scores, hOCR output, a list of characters to allow, and a choice of languages.
+
+It makes less sense if the text is already text. A PDF with a text layer, a web page and a spreadsheet don't need OCR, and they'll be much more accurate without it. And if you can't have cgo in your build, the Go side won't compile at all, which we'll watch happen in a moment. Running the `tesseract` command with `os/exec` is a real alternative and we'll run that too.
+
+## Is anyone still looking after it?
+
+The newest release is v2.4.1 from 6 September 2023, and that's the one we used. The last push to the repository was 16 January 2026. When I looked on 18 December 2026, `main` was 54 commits ahead of that tag, so fixes exist that no release contains. The repository isn't archived, it's MIT licensed, and deps.dev lists no advisories for v2.4.1. The [full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Tesseract needs something to read, so the program draws an invoice itself with the plain bitmap font from `golang.org/x/image`. That makes the example self-contained, and it's also much cleaner than a phone photo of a crumpled receipt. First, with nothing installed, what does the build say?
+
+<Session guide="libraries-gosseract" run="run" only={[0, 1]} />
+
+That's cgo asking for Leptonica's headers, and then, with cgo off, the whole package missing. On Debian the [Dockerfile in the repo](https://github.com/otiai10/gosseract/blob/v2.4.1/Dockerfile) installs the two libraries, and we add English data:
+
+```sh
+sudo apt-get install libtesseract-dev libleptonica-dev tesseract-ocr-eng
+```
+
+Now the program. Three lines of it are gosseract: `NewClient`, `SetImageFromBytes`, `Text`.
+
+<Files guide="libraries-gosseract" dir="ws" files={['app/main.go', 'internal/scan/scan.go', 'go.mod']} />
+
+<Session guide="libraries-gosseract" run="run" only={[3]} />
+
+Compare it with the program. The text is right and the layout is roughly right, but every `180.00` came back as `180,00`, and `fee` came back as `Fee`. Treat OCR output like user input and validate it before you use it.
+
+## What's unusual about it
+
+**`Text()` is a string and nothing else.** If you want to know how sure Tesseract was, ask for words. `GetBoundingBoxes` gives each word, its rectangle in the image and a confidence score:
+
+<Session guide="libraries-gosseract" run="run" only={[4]} />
+
+The comma-for-dot amount scored 83. The only lower score is `O11`'s 82, and that one is wrong too: the picture says `O1l`, capital O, one, lowercase L. Low confidence is your cue to send something to a human.
+
+**You can tell it which characters are allowed.** `SetWhitelist` takes a string of characters, and Tesseract is asked to recognise only those. Here it is on that same amount:
+
+<Files guide="libraries-gosseract" dir="ws" files={['digits/main.go']} />
+
+<Session guide="libraries-gosseract" run="run" only={[5]} />
+
+The dot is back, and `Total due` is gone, because letters aren't on the list. If you know a field is digits, this is how you say so. (The [Tesseract docs](https://tesseract-ocr.github.io/tessdoc/ImproveQuality) have more on tuning, and the comment in gosseract's source links the same page.)
+
+**The image goes in as a file path or as bytes, never as an `image.Image`.** That's why the example encodes a PNG first. `SetImage` takes a path and `SetImageFromBytes` takes the encoded file, and Leptonica decodes it on the C side.
+
+**Languages are separate downloads.** A new `Client` defaults to English ([`Languages: []string{"eng"}`](https://github.com/otiai10/gosseract/blob/v2.4.1/client.go#L73)). Everything else is a `.traineddata` file you install.
+
+## Where it bites
+
+<details>
+<summary>One Client in two goroutines kills the program</summary>
+
+Two goroutines, one `Client`, each reading its own picture twenty times. The goroutines don't write to any Go variable at the same time, so you might expect this to be fine. Guess first: what happens?
+
+<Files guide="libraries-gosseract" dir="ws" files={['shared/main.go']} />
+
+I ran it five times:
+
+<Session guide="libraries-gosseract" run="run" only={[7, 8]} />
+
+Five out of five died with exit status 2. Two of them printed a trace, which is the same kind of thing you'd see in the second box: a `SIGSEGV` during a call into C, inside `UTF8Text`. The other three printed nothing at all, and I don't know why. What I can say is that gosseract's `Init` [swaps stderr out](https://github.com/otiai10/gosseract/blob/v2.4.1/tessbridge.cpp#L50-L65) while Tesseract starts up. I haven't confirmed that's the cause, but a crash that sometimes says nothing is a hard one to debug.
+
+Nothing in the README or the doc comments mentions goroutines, and the Go race detector can't see inside C++. The shape that worked was one `Client` per goroutine, never shared:
+
+<Files guide="libraries-gosseract" dir="ws" files={['pool/main.go']} />
+
+<Session guide="libraries-gosseract" run="run" only={[9]} />
+
+Four workers, forty pictures, no wrong answers. Tesseract's own FAQ points the same direction for speed: [one Tesseract process per CPU core](https://tesseract-ocr.github.io/tessdoc/FAQ.html) is the best way to chew through lots of images.
+
+</details>
+
+<details>
+<summary>SetImage says nil for a file that isn't an image</summary>
+
+`SetImage` checks that the file exists, and that's all it checks (it's [a `Stat` call](https://github.com/otiai10/gosseract/blob/v2.4.1/client.go#L101-L111)). Whether it *is* an image gets decided in C by [`pixRead`](https://github.com/otiai10/gosseract/blob/v2.4.1/tessbridge.cpp#L211-L214), whose failure leaves an empty image behind. Here's a missing file, then a text file:
+
+<Files guide="libraries-gosseract" dir="ws" files={['notimage/main.go']} />
+
+<Session guide="libraries-gosseract" run="run" only={[10]} />
+
+The real reason, `Unknown format`, went to stderr as two lines from Leptonica, in the middle of your output. The Go error is nil. It shows up one call later, from `Text()`, as "PixImage is not set", and by then it's pointing at the wrong line of your code. If a bad file can arrive from a user, check its type yourself before `SetImage`. (The [mimetype](#what-else-is-out-there) package further down is for exactly that.)
+
+</details>
+
+<details>
+<summary>Blank, unreadable and wrong all look the same: a nil error</summary>
+
+A blank picture comes back as `""` with no error. So does a Client that never got a picture at all, except that one does get an error, which names the missing step:
+
+<Session guide="libraries-gosseract" run="run" only={[11]} />
+
+Nothing in the `Text()` result says "I couldn't read this". Here's the same line, drawn bigger each time. Which of these do you think reads best?
+
+<Files guide="libraries-gosseract" dir="ws" files={['scale/main.go']} />
+
+<Session guide="libraries-gosseract" run="run" only={[12]} />
+
+The smallest picture won, and it's the font's own size. Past that, each step bigger lost the dot, then the number. My pictures are drawn from a bitmap font and a real scan is different, so I wouldn't read this as a rule about size. The takeaway is that the call succeeded every time and the text got worse without any error. If a wrong answer would cost you money, look at the confidence scores and not just the string.
+
+</details>
+
+<details>
+<summary>A language that isn't installed fails at Text()</summary>
+
+`SetLanguage("deu")` [returns nil](https://github.com/otiai10/gosseract/blob/v2.4.1/client.go#L149-L158), because all it does is remember the name. Tesseract is only started on the next `Text()`:
+
+<Files guide="libraries-gosseract" dir="ws" files={['lang/main.go']} />
+
+<Session guide="libraries-gosseract" run="run" only={[13]} />
+
+The message is a good one, and it tells you what to fix. It's only that it comes late. `GetAvailableLanguages()` lists what's installed, so a program can check once at startup.
+
+</details>
+
+## What else is out there
+
+The first option below reads text the same way. The three libraries after it don't read text at all: they answer other questions about an image file.
+
+**[The `tesseract` command with `os/exec`](https://pkg.go.dev/os/exec)** is the way to get Tesseract without cgo. The program starts `tesseract stdin stdout`, writes the PNG to it and reads the text back. It gave the same text as gosseract here, with the same commas:
+
+<Files guide="libraries-gosseract" dir="ws" files={['cli/main.go']} />
+
+<Session guide="libraries-gosseract" run="run" only={[6]} />
+
+You still need Tesseract installed, but your Go build doesn't need a C++ compiler, and a crashing Tesseract takes down a child process and not your server. Each image costs a process start. I didn't try the command's flags for word boxes or whitelists, so I can't say how they compare with gosseract's.
+
+**[imagemeta](/libraries/imagemeta/)** reads EXIF and other metadata: camera, date, GPS. Look here when you want to know about the photo and not what's written in it.
+
+**[goimagehash](/libraries/goimagehash/)** makes perceptual hashes, to find near-duplicate photos. Its newest release is from May 2022 and its last push was January 2024, so check that it still does what you need.
+
+**[mimetype](/libraries/mimetype/)** tells you what a file really is from its bytes, whatever it's named. That's the check the `SetImage` bite above wants in front of it.
+
+Hosted OCR services exist too. I didn't run any here, so I can't say how they compare.
+
+## If an AI writes your gosseract code
+
+The example in its README works, and so does the example above. The trouble is everything the README doesn't say. These lines come only from the runs on this page:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never share a gosseract Client between goroutines. Make one Client per goroutine (or per worker) and Close() each one.
+- SetImage returns nil for a file that exists but isn't an image. Check the file type first, and treat an error from Text() ("PixImage is not set") as a bad image.
+- Text() returns "" and a nil error for a blank or unreadable image. Use GetBoundingBoxes to get confidence scores, and send low-confidence words to review.
+- Call SetWhitelist when a field is known to be digits. Without it, a decimal point can come back as a comma.
+- Check GetAvailableLanguages() at startup. SetLanguage does not fail for a language that isn't installed; Text() does.
+- Building needs cgo plus libtesseract-dev and libleptonica-dev. Don't try CGO_ENABLED=0.
+```
+
+## The health check, in full
+
+gosseract, with the three libraries named above for comparison:
+
+<Session guide="libraries-gosseract" run="health" />
+
+GitHub's rate limit stopped the table from filling in the last two columns, so here they are from `gh api`, run on 18 December 2026. Not archived in any of the four. Last pushes: gosseract 16 January 2026, imagemeta 27 September 2026, goimagehash 21 January 2024, mimetype 17 December 2026.
+
+## Related on this site
+
+- [Goroutines](/learn/goroutines/), for what a goroutine is and why sharing a `Client` between them is a problem
+- [The race detector](/learn/race-detector/), for what it can and can't see, and why C++ is out of its reach
+- [Errors](/learn/errors/), for what a nil error is supposed to promise, which `SetImage` doesn't keep
+- [imaging](/libraries/imaging/), for resizing and cleaning up a picture before you OCR it
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, gosseract v2.4.1 and Tesseract 5.5.0 (Debian) on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The pictures are drawn by the programs, so nothing here says how well Tesseract reads real scans or photos. The concurrency crash varies from run to run, and the page shows what the committed run printed. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

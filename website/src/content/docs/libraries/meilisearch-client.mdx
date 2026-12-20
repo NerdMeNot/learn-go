@@ -1,0 +1,184 @@
+---
+title: "Add search to your Go app with the Meilisearch client"
+description: "What the Meilisearch Go client does, a typo-tolerant search on a real server, five places it bites (tasks, retries, reused requests), and alternatives."
+sidebar:
+  label: "Meilisearch client"
+lib:
+  name: "Meilisearch client"
+  job: "talk-to-redis-search-or-object-storage"
+  facts:
+    what: 'Meilisearch Go is "the Meilisearch API client for Go developers". Meilisearch is "a search engine for fast, relevant full-text, semantic, and hybrid search".'
+    source: "From its README. The client needs a running Meilisearch server (self-hosted, or Meilisearch Cloud). Building the example on this page pulls in two small modules: brotli and jwt."
+    repo: "https://github.com/meilisearch/meilisearch-go"
+    version: "v0.38.1"
+    released: "17 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You hand Meilisearch two books. The call comes back with no error and a status of `enqueued`. You search for them on the very next line, and the server says the index you just filled doesn't exist. Nothing is broken. In Meilisearch, "added" means "put in a queue", and [we'll watch that happen](#where-it-bites) below.
+
+</div>
+
+[Meilisearch Go](https://github.com/meilisearch/meilisearch-go) is the Go client for [Meilisearch](https://github.com/meilisearch/meilisearch), a search server. You give the server your documents (movies, products, help articles), and it answers a search box: typos forgiven, results ranked. The client is how your Go program talks to it.
+
+## Why it makes sense
+
+The standard library has nothing that searches text the way a person types it. `strings.Contains` finds `Philadelphia` when you type `Phila` and gives up when you type `Philadelfia`. If you have a few hundred rows, a loop and a lowercase comparison is fine, and nobody should add a server for that. If your data is already in Postgres, it has [its own full-text search](https://www.postgresql.org/docs/current/textsearch.html) and there's nothing new to run.
+
+Meilisearch makes sense when you want the search box that forgives and ranks, and you'd like it to be one thing you point at. It's a separate server, though. The README says you need "a Meilisearch host URL and an API key", from Meilisearch Cloud or from an engine you run yourself, so this is one more thing to keep alive.
+
+You could skip the client and send the JSON yourself, since everything it does is an HTTP request. What it adds is typed settings, task helpers, retries and an error type. It doesn't pull in much, either. Here's everything the example below adds to your build:
+
+<Session guide="libraries-meilisearch-client" run="main" only={[8]} />
+
+## Is anyone still looking after it?
+
+Yes. We used v0.38.1, from 17 December 2026, and the last push was the same day. MIT, not archived, no known security advisories, as of 18 December. The health table couldn't reach GitHub (the shared rate limit was used up), so the push date and the archived flag come from `gh api`, run on 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+One thing to know: it's version 0.38, not 1.x, and under semantic versioning a 0.x number doesn't promise a stable API. As you'll see in the first bite, the README itself is behind. The README says it "guarantees compatibility with version v1.x of Meilisearch", and we ran the server at v1.60.2.
+
+## A quick example
+
+Six movies. Before you look, guess two things: will a search for `philoudelphia` find anything? And a search for `adventure`, which is a genre and not in any title, how many will it find?
+
+<Files guide="libraries-meilisearch-client" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Every program on this page talks to a real Meilisearch server, v1.60.2, except the retry bite (a stand-in) and the README snippet (it doesn't compile). The server is downloaded from the project's releases and started inside the same container just before the program runs. It runs in development mode, so there's no API key.
+
+<Session guide="libraries-meilisearch-client" run="main" only={[2]} />
+
+It found Philadelphia, typo and all. And `adventure` matched three movies by their genres, which are just a list of strings in each document. Notice the first two lines, too: the add call said `enqueued`, and only after we waited did it say `succeeded`.
+
+## What's unusual about it
+
+**A write is a ticket, not a result.** `AddDocuments` returns a `TaskInfo` straight away. Meilisearch's own docs say that [adding documents is one of the operations it handles asynchronously](https://www.meilisearch.com/docs/capabilities/indexing/tasks_and_batches/async_operations): it puts them in a queue and works through it. `WaitForTask` polls until the task finishes; with an interval of 0 it [checks every 50 milliseconds](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/meilisearch.go#L711-L714).
+
+**Hits are raw JSON.** A search hit is a `map[string]json.RawMessage`. You turn it into your own type with `DecodeInto`, as the example does. The older `Decode` is [marked deprecated](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/hit.go#L16-L18).
+
+**It refuses to send an empty ID.** Say you call `DeleteDocument` with an ID that came out empty. Here are three pets, then that call, then the same request made by hand:
+
+<Session guide="libraries-meilisearch-client" run="main" only={[6]} />
+
+The client [won't build a request](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/client.go#L291-L300) with an empty piece in its path, and its comment says why: "an empty document ID turns a single delete into a delete-all". The last two lines are the proof, without the client. The raw request came back `202 Accepted`, it was a `documentDeletion` task, and afterwards there were no pets left.
+
+**Small extras.** Every call takes a `context.Context`, so a request can have a deadline. You can swap in another JSON library with [`WithCustomJsonMarshaler`](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/README.md#make-sdk-faster), and the README lists a [`mocks` package](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/README.md#using-mocks-for-testing) for unit tests. I didn't run those two.
+
+## Where it bites
+
+<details>
+<summary>The README's first example doesn't compile</summary>
+
+This is the README's "Add documents" example, as written, except that the address points at our local server:
+
+<Files guide="libraries-meilisearch-client" dir="snippet-readme" files={['main.go']} />
+
+<Session guide="libraries-meilisearch-client" run="readme" />
+
+At v0.38.1 every method takes a context first, and the README's examples don't pass one. The Search examples in it are written the same way. The [pkg.go.dev docs](https://pkg.go.dev/github.com/meilisearch/meilisearch-go@v0.38.1) are the ones to trust. It's an easy fix, but an AI assistant may well copy the old shape.
+
+</details>
+
+<details>
+<summary>Searching right after adding</summary>
+
+Same two books as in the lede. Add them, search at once, wait for the task, search again:
+
+<Session guide="libraries-meilisearch-client" run="main" only={[3]} />
+
+The first search is a 404, because the index is created by the task, and the task hadn't run yet. If the index had already existed, I'd expect fewer hits and no error, but I didn't run that. Either way, if the next line needs the data, `WaitForTask` first. In a web server you may not want to wait: return `202` and let the task finish.
+
+<Files guide="libraries-meilisearch-client" dir="ws" files={['async/main.go']} />
+
+</details>
+
+<details>
+<summary>A failed write returns no error</summary>
+
+An orders index. Each document has an `order_id` and a `customer_id`, and nobody told Meilisearch which one is the key. Then a search with a filter on `total`:
+
+<Session guide="libraries-meilisearch-client" run="main" only={[4]} />
+
+`AddDocuments` returned no error, because the server accepted the request. `WaitForTask` returned no error, because it waited, as asked. The task `failed`, and the only places that say so are `done.Status` and `done.Error`. Its [code](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/meilisearch.go#L723-L725) returns any task that isn't enqueued or processing. Even the repository's own [search example](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/examples/search/main.go#L47-L51) throws the task away and prints "Indexed documents successfully".
+
+The fix: check `done.Status == meilisearch.TaskStatusFailed`, and set `DocumentOptions{PrimaryKey: ...}` when you add. The filter is the other kind, a synchronous error: `Search` fails straight away until `total` is listed in the index's filterable attributes, [as the README shows](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/README.md#custom-search-with-filters). `errors.As` into `*meilisearch.Error` gets you the status and the Meilisearch error code.
+
+<Files guide="libraries-meilisearch-client" dir="ws" files={['failed/main.go']} />
+
+</details>
+
+<details>
+<summary>Search edits the request you gave it</summary>
+
+You write one `SearchRequest` with your usual settings and reuse it. Searching for `banana`, then for an empty string, which you'd hope means "show everything":
+
+<Session guide="libraries-meilisearch-client" run="main" only={[5]} />
+
+A `nil` request is an error, so you always pass one, even an empty one. And `Search` only [writes your query into the request when it isn't empty](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/index_search.go#L15-L17). The empty string left `banana` where it was, so it searched for `banana` again. Sharing one request between goroutines would probably be a data race too, but I didn't run that. Build a fresh `SearchRequest` for every call.
+
+<Files guide="libraries-meilisearch-client" dir="ws" files={['request/main.go']} />
+
+</details>
+
+<details>
+<summary>A busy server gets the same write four times</summary>
+
+By default the client retries when the server answers 502, 503 or 504, [up to three times](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/options.go#L42-L48), and the wait [grows by a second each time](https://github.com/meilisearch/meilisearch-go/blob/v0.38.1/client.go#L79-L81). This one is a stand-in: a Go test server that answers 503 to everything, because a real server won't fail on cue. It prints what it receives:
+
+<Session guide="libraries-meilisearch-client" run="main" only={[7]} />
+
+Four copies of the same POST, and six seconds before the error. With `DisableRetries()` you get one request and the status code. Re-adding the same document is probably harmless, though I haven't checked that either. A retry is only safe if the call is, and the client doesn't know which calls those are, so decide per write. Six seconds is a long time to hold a web request, so pass a context with a deadline.
+
+<Files guide="libraries-meilisearch-client" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+## What else is out there
+
+These share a job on the Libraries page: a server your program talks to. Some solve the same problem, some just live next door.
+
+**[Bleve](/libraries/bleve/)** is a search library that runs inside your program. Its README's example opens an index on disk with `bleve.New("example.bleve", mapping)`, so there's no server to run. It fits when search is a feature of one app. It's less natural when several services need to search the same data, which is what a server is for.
+
+**[The Elasticsearch client](/libraries/elasticsearch-client/)** is Elastic's own client for Elasticsearch. It fits when you already run Elasticsearch or Elastic Cloud, or need what it covers beyond a search box.
+
+**[go-redis](/libraries/go-redis/)** and **[rueidis](/libraries/rueidis/)** are Redis clients, not search clients, but both list Redis's search commands in their READMEs. If Redis is already in your stack and you want a little search next to your cache, they're worth a look.
+
+**[The MongoDB driver](/libraries/mongodb-driver/)** fits when your data lives in MongoDB and you want to query it where it is, rather than copy it into a search server.
+
+**[The MinIO client](/libraries/minio-client/)** stores files in S3-compatible object storage. It isn't search. It's here because it shares the job, and it's the one to reach for when you're storing PDFs and images, not rows.
+
+## If an AI writes your Meilisearch code
+
+The README's examples are the old shape, and an assistant may copy them. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In meilisearch-go v0.38, every method takes a context.Context as its first argument. Do not copy README examples that leave it out.
+- AddDocuments and other writes return a TaskInfo, not a result. Call client.WaitForTask and check task.Status against meilisearch.TaskStatusFailed before reading the index back. WaitForTask returns no error for a failed task.
+- Build a new meilisearch.SearchRequest for every Search call. Search writes the query into the request, and a nil request is an error.
+- Pass a context with a deadline. The client retries 502, 503 and 504 three times with growing waits, and this includes writes. Use DisableRetries() for calls that are not safe to repeat.
+- Set DocumentOptions{PrimaryKey: ...} when you add documents to a new index, and list an attribute as filterable before you filter on it.
+```
+
+## The health check, in full
+
+Meilisearch Go, with the other libraries from this job for comparison:
+
+<Session guide="libraries-meilisearch-client" run="health" />
+
+## Related on this site
+
+- [go-redis](/libraries/go-redis/), for the Redis side of this job, with its own take on retries and missing keys
+- [Databases](/libraries/databases/), for when your data lives in Postgres and a full-text index there is enough
+- [context](/learn/context/), for the deadlines every call on this page accepts
+- [Errors](/learn/errors/), for `errors.As` and the typed error the client returns
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Meilisearch Go v0.38.1 on Linux (arm64), against a real Meilisearch server v1.60.2 in development mode (no API key). The exception is the retry bite, which uses a small Go test server that answers 503 to everything. Every program on the page is complete and every output is from a real run of it. Not run: Meilisearch Cloud, API keys, TLS, the mocks, a custom JSON library, and anything about concurrent use of one request. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

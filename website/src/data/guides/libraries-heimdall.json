@@ -1,0 +1,127 @@
+{
+ "id": "libraries-heimdall",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"github.com/gojek/heimdall/v8\"\n\t\"github.com/gojek/heimdall/v8/httpclient\"\n)\n\nfunc main() {\n\t// A stand-in for somebody else's API: it fails twice, then works.\n\tvar attempts atomic.Int32\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tn := attempts.Add(1)\n\t\tif n <= 2 {\n\t\t\tfmt.Printf(\"server: attempt %d, answering 503\\n\", n)\n\t\t\thttp.Error(w, \"try again\", http.StatusServiceUnavailable)\n\t\t\treturn\n\t\t}\n\t\tfmt.Printf(\"server: attempt %d, answering 200\\n\", n)\n\t\tfmt.Fprint(w, \"pong\")\n\t}))\n\tdefer srv.Close()\n\n\tbackoff := heimdall.NewExponentialBackoff(10*time.Millisecond, 100*time.Millisecond, 2, 5*time.Millisecond)\n\tclient := httpclient.NewClient(\n\t\thttpclient.WithHTTPTimeout(2*time.Second),\n\t\thttpclient.WithRetryCount(3),\n\t\thttpclient.WithRetrier(heimdall.NewRetrier(backoff)),\n\t)\n\n\tres, err := client.Get(srv.URL, http.Header{})\n\tif err != nil {\n\t\tfmt.Println(\"client: error:\", err)\n\t\treturn\n\t}\n\tdefer res.Body.Close()\n\tbody, _ := io.ReadAll(res.Body)\n\tfmt.Printf(\"client: %d %s\\n\", res.StatusCode, body)\n}\n",
+   "bite1/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"github.com/gojek/heimdall/v8\"\n\t\"github.com/gojek/heimdall/v8/httpclient\"\n)\n\n// orderServer is a stand-in for an API behind a flaky gateway: it saves every\n// order it receives, but the first two answers never make it back as a 2xx.\nfunc orderServer(created *atomic.Int32) *httptest.Server {\n\tvar hits atomic.Int32\n\treturn httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tbody, _ := io.ReadAll(r.Body)\n\t\tn := created.Add(1)\n\t\tfmt.Printf(\"  server: saved order #%d (%s)\\n\", n, body)\n\t\tif hits.Add(1) <= 2 {\n\t\t\thttp.Error(w, \"bad gateway\", http.StatusBadGateway)\n\t\t\treturn\n\t\t}\n\t\tw.WriteHeader(http.StatusCreated)\n\t}))\n}\n\nfunc place(label string, client *httpclient.Client) {\n\tvar created atomic.Int32\n\tsrv := orderServer(&created)\n\tdefer srv.Close()\n\n\tfmt.Println(label)\n\tres, err := client.Post(srv.URL, strings.NewReader(\"1 x coffee\"), http.Header{})\n\tif err != nil {\n\t\tfmt.Println(\"  client: error:\", err)\n\t\treturn\n\t}\n\tres.Body.Close()\n\tfmt.Printf(\"  client: got %d, orders on the server: %d\\n\", res.StatusCode, created.Load())\n}\n\nfunc main() {\n\tretrier := heimdall.NewRetrierFunc(func(int) time.Duration { return 5 * time.Millisecond })\n\n\tplace(\"with WithRetryCount(3):\", httpclient.NewClient(\n\t\thttpclient.WithRetryCount(3),\n\t\thttpclient.WithRetrier(retrier),\n\t))\n\tplace(\"with no retries:\", httpclient.NewClient())\n}\n",
+   "bite2/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/gojek/heimdall/v8/hystrix\"\n)\n\nfunc newClient(opts ...hystrix.Option) *hystrix.Client {\n\treturn hystrix.NewClient(append(opts, hystrix.WithHTTPTimeout(time.Second))...)\n}\n\nfunc scenario(label string, badOpts, goodOpts []hystrix.Option) {\n\tbad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\thttp.Error(w, \"down\", http.StatusInternalServerError)\n\t}))\n\tdefer bad.Close()\n\tgood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"fine\")\n\t}))\n\tdefer good.Close()\n\n\tbadClient := newClient(badOpts...)\n\tgoodClient := newClient(goodOpts...)\n\n\tfor i := 0; i < 30; i++ {\n\t\tbadClient.Get(bad.URL, http.Header{})\n\t\ttime.Sleep(5 * time.Millisecond)\n\t}\n\n\tres, err := goodClient.Get(good.URL, http.Header{})\n\tfmt.Println(label)\n\tif err != nil {\n\t\tfmt.Println(\"  healthy service:\", err)\n\t\treturn\n\t}\n\tres.Body.Close()\n\tfmt.Println(\"  healthy service:\", res.Status)\n}\n\nfunc main() {\n\tscenario(\"no command names:\", nil, nil)\n\tscenario(\"a name for each service:\",\n\t\t[]hystrix.Option{hystrix.WithCommandName(\"payments\")},\n\t\t[]hystrix.Option{hystrix.WithCommandName(\"search\")},\n\t)\n}\n",
+   "bite3/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/gojek/heimdall/v8/hystrix\"\n)\n\nfunc main() {\n\t// Start a server and shut it down, so the address refuses connections.\n\tsrv := httptest.NewServer(http.NotFoundHandler())\n\turl := srv.URL\n\tsrv.Close()\n\n\tclient := hystrix.NewClient(\n\t\thystrix.WithCommandName(\"prices\"),\n\t\thystrix.WithHTTPTimeout(time.Second),\n\t\thystrix.WithFallbackFunc(func(err error) error {\n\t\t\tfmt.Println(\"fallback ran: serving prices from the cache\")\n\t\t\treturn nil // the fallback worked, so no error\n\t\t}),\n\t)\n\n\tres, err := client.Get(url, http.Header{})\n\tfmt.Println(\"err == nil:\", err == nil)\n\tfmt.Println(\"res == nil:\", res == nil)\n\n\tdefer func() { fmt.Println(\"recovered:\", recover()) }()\n\tfmt.Println(\"status:\", res.StatusCode)\n}\n",
+   "bite4/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/gojek/heimdall/v8/httpclient\"\n)\n\n// basicAuthClient is the \"custom HTTP client\" from Heimdall's README: it adds\n// a login to every request, then hands the request to a normal http.Client.\ntype basicAuthClient struct {\n\tclient *http.Client\n}\n\nfunc (c *basicAuthClient) Do(request *http.Request) (*http.Response, error) {\n\trequest.SetBasicAuth(\"username\", \"passwd\")\n\treturn c.client.Do(request)\n}\n\nfunc get(label string, headers http.Header, url string) {\n\tclient := httpclient.NewClient(httpclient.WithHTTPClient(&basicAuthClient{\n\t\tclient: &http.Client{Timeout: time.Second},\n\t}))\n\n\tdefer func() {\n\t\tif r := recover(); r != nil {\n\t\t\tfmt.Printf(\"%s: panic: %v\\n\", label, r)\n\t\t}\n\t}()\n\tres, err := client.Get(url, headers)\n\tif err != nil {\n\t\tfmt.Printf(\"%s: error: %v\\n\", label, err)\n\t\treturn\n\t}\n\tres.Body.Close()\n\tfmt.Printf(\"%s: %s\\n\", label, res.Status)\n}\n\nfunc main() {\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tuser, _, ok := r.BasicAuth()\n\t\tfmt.Fprintf(w, \"hello %s %v\", user, ok)\n\t}))\n\tdefer srv.Close()\n\n\t// The README's first example passes nil for the headers.\n\tget(\"Get(url, nil)\", nil, srv.URL)\n\tget(\"Get(url, http.Header{})\", http.Header{}, srv.URL)\n}\n",
+   "breaker/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"github.com/gojek/heimdall/v8/hystrix\"\n)\n\nfunc main() {\n\t// A stand-in for an API that is down: every request gets a 500.\n\tvar reached atomic.Int32\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\treached.Add(1)\n\t\thttp.Error(w, \"down\", http.StatusInternalServerError)\n\t}))\n\tdefer srv.Close()\n\n\tclient := hystrix.NewClient(\n\t\thystrix.WithCommandName(\"flaky-api\"),\n\t\thystrix.WithHTTPTimeout(time.Second),\n\t)\n\n\tconst calls = 30\n\tshortCircuited := 0\n\tfor i := 0; i < calls; i++ {\n\t\t_, err := client.Get(srv.URL, http.Header{})\n\t\tif err != nil && err.Error() == \"hystrix: circuit open\" {\n\t\t\tshortCircuited++\n\t\t}\n\t\ttime.Sleep(5 * time.Millisecond)\n\t}\n\n\tfmt.Println(\"calls made:                \", calls)\n\tfmt.Println(\"requests the server saw:   \", reached.Load())\n\tfmt.Println(\"calls refused without one: \", shortCircuited)\n}\n",
+   "go.mod": "module example.com/heimdall\n\ngo 1.27\n\nrequire github.com/gojek/heimdall/v8 v8.0.0\n\nrequire (\n\tgithub.com/davecgh/go-spew v1.1.1 // indirect\n\tgithub.com/gojek/hystrix-go/hystrix v1.0.0 // indirect\n\tgithub.com/pmezard/go-difflib v1.0.0 // indirect\n\tgithub.com/stretchr/objx v0.5.2 // indirect\n\tgithub.com/stretchr/testify v1.11.1 // indirect\n\tgopkg.in/yaml.v3 v3.0.1 // indirect\n)\n",
+   "go.sum": "github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/gojek/heimdall/v8 v8.0.0 h1:wFDy/1yqXCoNNxGtXmPnCwDC7W2yACHhDB83dQmhxbg=\ngithub.com/gojek/heimdall/v8 v8.0.0/go.mod h1:+IQR9gm2kVONulrdZavQWM8fSyl9EvA6tA3Eab8g5Dk=\ngithub.com/gojek/hystrix-go/hystrix v1.0.0 h1:5msUsYqFoEbFecIsBm8uoijlUNGky1dQgtBeCsLuaQM=\ngithub.com/gojek/hystrix-go/hystrix v1.0.0/go.mod h1:bJVfLNxV1JfY9QjJkGye+dJx1B5WxIkruk8QiJEjFU8=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/objx v0.5.2 h1:xuMeJ0Sdp5ZMRXx/aWO6RZxdr3beISkG5/G/aIRr3pY=\ngithub.com/stretchr/objx v0.5.2/go.mod h1:FRsXN1f5AsAjCGJKqEizvkpNtU+EGNCLh3NxZ/8L+MA=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "server: attempt 1, answering 503\nserver: attempt 2, answering 503\nserver: attempt 3, answering 200\nclient: 200 pong\n",
+    "exit": 0
+   }
+  ],
+  "breaker": [
+   {
+    "show": "$ go run ./breaker",
+    "cmd": "go run ./breaker",
+    "out": "calls made:                 30\nrequests the server saw:    10\ncalls refused without one:  20\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "bite1": [
+   {
+    "show": "$ go run ./bite1",
+    "cmd": "go run ./bite1",
+    "out": "with WithRetryCount(3):\n  server: saved order #1 (1 x coffee)\n  server: saved order #2 (1 x coffee)\n  server: saved order #3 (1 x coffee)\n  client: got 201, orders on the server: 3\nwith no retries:\n  server: saved order #1 (1 x coffee)\n  client: got 502, orders on the server: 1\n",
+    "exit": 0
+   }
+  ],
+  "bite2": [
+   {
+    "show": "$ go run ./bite2",
+    "cmd": "go run ./bite2",
+    "out": "no command names:\n  healthy service: hystrix: circuit open\na name for each service:\n  healthy service: 200 OK\n",
+    "exit": 0
+   }
+  ],
+  "bite3": [
+   {
+    "show": "$ go run ./bite3",
+    "cmd": "go run ./bite3",
+    "out": "fallback ran: serving prices from the cache\nerr == nil: true\nres == nil: true\nrecovered: runtime error: invalid memory address or nil pointer dereference\n",
+    "exit": 0
+   }
+  ],
+  "bite4": [
+   {
+    "show": "$ go run ./bite4",
+    "cmd": "go run ./bite4",
+    "out": "Get(url, nil): panic: assignment to entry in nil map\nGet(url, http.Header{}): 200 OK\n",
+    "exit": 0
+   }
+  ],
+  "deps": [
+   {
+    "show": "$ go list -deps ./app | grep -E '^(github.com|gopkg.in)/'",
+    "cmd": "go list -deps ./app | grep -E '^(github.com|gopkg.in)/'",
+    "out": "github.com/gojek/heimdall/v8\ngithub.com/gojek/heimdall/v8/internal\ngithub.com/davecgh/go-spew/spew\ngithub.com/pmezard/go-difflib/difflib\ngithub.com/stretchr/objx\ngopkg.in/yaml.v3\ngithub.com/stretchr/testify/assert/yaml\ngithub.com/stretchr/testify/assert\ngithub.com/stretchr/testify/mock\ngithub.com/gojek/heimdall/v8/httpclient\n",
+    "exit": 0
+   }
+  ],
+  "oldpath": [
+   {
+    "show": "$ go mod init example.com/x",
+    "cmd": "go mod init example.com/x",
+    "out": "go: creating new go.mod: module example.com/x\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go get github.com/gojek/heimdall",
+    "cmd": "go get github.com/gojek/heimdall",
+    "out": "go: added github.com/gojek/heimdall v5.0.2+incompatible\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/x\n\ngo 1.27.5\n\nrequire github.com/gojek/heimdall v5.0.2+incompatible // indirect\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy && cat go.mod",
+    "cmd": "go mod tidy && cat go.mod",
+    "out": "module example.com/heimdall\n\ngo 1.27\n\nrequire github.com/gojek/heimdall/v8 v8.0.0\n\nrequire (\n\tgithub.com/davecgh/go-spew v1.1.1 // indirect\n\tgithub.com/gojek/hystrix-go/hystrix v1.0.0 // indirect\n\tgithub.com/pmezard/go-difflib v1.0.0 // indirect\n\tgithub.com/stretchr/objx v0.5.2 // indirect\n\tgithub.com/stretchr/testify v1.11.1 // indirect\n\tgopkg.in/yaml.v3 v3.0.1 // indirect\n)\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ test -z \"$(gofmt -l .)\"",
+    "cmd": "test -z \"$(gofmt -l .)\"",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/gojek/heimdall/v8@v8.0.0 github.com/gojek/hystrix-go github.com/imroc/req/v3",
+    "cmd": "go run . -strict github.com/gojek/heimdall/v8@v8.0.0 github.com/gojek/hystrix-go github.com/imroc/req/v3",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                        USED    NEWEST   RELEASED    LICENCE     ADVISORIES  SCORECARD  REPOSITORY                   ARCHIVED  LAST PUSH\ngithub.com/gojek/heimdall/v8  v8.0.0  v8.0.0   2026-07-01  Apache-2.0  0           3.9        github.com/gojek/heimdall    unknown   unknown\ngithub.com/gojek/hystrix-go   -       v1.0.1   2026-07-06  MIT         0           none       github.com/gojek/hystrix-go  unknown   unknown\ngithub.com/imroc/req/v3       -       v3.61.0  2026-08-13  MIT         0           4.8        github.com/imroc/req         unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

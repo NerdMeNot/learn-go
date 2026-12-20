@@ -1,0 +1,135 @@
+# Code lives beside this file (main.go, main_test.go, main.py, ...). Outputs are generated, never typed.
+title: "Testing concurrent code: synctest, -race and leaks"
+seo_title: "Testing concurrent Go code: testing/synctest, fake time, -race, goroutine leaks, flaky tests"
+part: "concurrency-depth"
+layout: steps
+description: "Testing concurrent Go: testing/synctest's fake clock and Wait, -race in CI, goroutine leak checks, flaky sleep-based tests fixed, -count, -cpu and -shuffle."
+test_flags:
+  main: ["-v"]
+  sleep-wait.fail_test.go: ["-count=10"]
+  registry.fail_test.go: ["-count=2"]
+  order.fail_test.go: ["-v", "-shuffle=2"]
+  cpu.v_test.go: ["-cpu=1,2,4"]
+  deadline.fail_test.go: ["-v", "-timeout=3s"]
+output_varies:
+  - sleep-wait.fail_test.go
+intro: >-
+  How do you test that a reminder fires after ten minutes, without waiting ten minutes? You
+  cheat with time. Here we'll test code that waits and works in the background, and get the
+  same answer on every run, in no time at all.
+coming_from:
+  python: >-
+    You're used to patching `time.monotonic` (as here) or reaching for a fake-clock library.
+    In Go you wrap the test in `synctest.Test`, and the code under test keeps calling the
+    real `time.Now`, `time.Sleep` and `time.After`. You don't inject or patch anything.
+  typescript: >-
+    Think `mock.timers`, for goroutines, and you never have to call `tick`. Fake time moves
+    by itself when every goroutine in the bubble is waiting. `synctest` covers `time.Now`,
+    sleeps, timers, tickers and context deadlines alike.
+  ruby: >-
+    Ruby's standard library has no fake clock, which is why the Ruby version has to pass the
+    cache a clock to read. In Go the cache just reads `time.Now`. The test's bubble makes
+    that a fake clock that starts at midnight, 1 January 2000.
+  php: >-
+    See how the PHP version passes the cache a clock, the convention PSR-20 names? In Go you
+    get the same control without the parameter. Inside `synctest.Test`, the `time` package
+    runs on a fake clock that moves only when every goroutine is blocked.
+  java: >-
+    You know the drill: your code takes a `java.time.Clock` so that tests can pass in a fake
+    one. In Go you don't need it. Your code calls `time.Now()` and `time.Sleep`, and
+    `synctest.Test` fakes them for every goroutine the test starts, including the sleeps,
+    timers and timeouts inside the code under test.
+  kotlin: >-
+    You've got two tools for this already: `TestTimeSource` (here) fakes a clock you pass
+    in, and `runTest` from `kotlinx-coroutines-test` fakes `delay` for coroutines.
+    `synctest.Test` is closest to `runTest`. The code under test keeps its ordinary sleeps
+    and timers, and time skips ahead.
+  csharp: >-
+    In C# you'd give the code a `TimeProvider` (.NET 8), and probably pull in
+    `FakeTimeProvider` from a NuGet package for the tests. In Go there's no parameter to
+    add: `synctest.Test` fakes the `time` package itself for the goroutines in the test.
+  c: >-
+    You'd fake time by passing in a clock function, as here. Go's `synctest.Test` fakes the
+    `time` package for the test's goroutines, and it waits for them too. So you can check
+    what a background goroutine did without a sleep or a condition variable.
+  cpp: >-
+    With `<chrono>` you'd template the code on a clock to make it testable. In Go the code
+    under test just calls `time.Now` and `time.Sleep`, and `synctest.Test` swaps in a fake
+    clock for every goroutine the test starts.
+notes:
+  - >-
+    That cache calls the real `time.Now`. But the test is running inside `synctest.Test`,
+    where the `time` package uses a fake clock, so `time.Sleep(10 * time.Minute)` returns at
+    once.
+  - >-
+    Fake time moves only when every goroutine in the bubble is blocked, and when it moves,
+    it jumps to the next moment something wakes up. The bubble's clock starts at midnight
+    UTC, 1 January 2000.
+  - >-
+    So the test can check the boundary exactly, to the nanosecond. Ten minutes and a bit
+    went by, and it took `0.00s` of real time.
+gotcha:
+  title: "A leak check that counts before the goroutine has gone"
+  kind: wrong
+  expected: "leaked goroutines: 0"
+  looks_fine: >-
+    You want to be sure your watcher doesn't leak, so you do the standard thing: count the
+    goroutines before and after. The watcher returns as soon as its context is cancelled.
+    You've called `cancel()`. The count afterwards is obviously going to match.
+  go_does: >-
+    It says you have a leak, and you don't. `cancel()` only closes the context's channel and
+    marks the watcher ready to run. It doesn't wait for it, so the next line counts before
+    the watcher has had a chance to leave. And if you "fix" it with a `time.Sleep`, you get
+    a check that passes on a quiet machine and fails on a busy one.
+  why: >-
+    Nothing in the program orders the count after the goroutine's exit. So give callers a
+    way to wait (the fix returns a `done` channel, and polls the count until it settles), or
+    test inside `synctest.Test`, which waits for the bubble's goroutines and fails the test
+    if any are left blocked.
+  langs:
+    python:
+      status: wrong
+      says: >-
+        Same mistake with `asyncio`. `task.cancel()` only requests the cancellation, which
+        happens the next time the event loop runs the task, so the count includes it.
+    typescript:
+      status: wrong
+      says: >-
+        `abort()` resolves the watcher's promise, but its `finally` runs in a later
+        microtask. Your synchronous count gets there first, and finds one watcher still
+        "running".
+    ruby:
+      status: wrong
+      says: >-
+        Pushing `:stop` wakes the thread up, but it hasn't run yet when `Thread.list` counts
+        it.
+    php:
+      status: none
+      says: >-
+        PHP has no background threads to leak. A Fiber that's never resumed just stays
+        suspended until the script ends.
+    java:
+      status: wrong
+      says: >-
+        `interrupt()` sets the flag and returns, so the virtual thread is still alive when
+        you ask `isAlive()`. You fix it by calling `join()` before you check.
+    kotlin:
+      status: wrong
+      says: >-
+        `cancel()` requests cancellation and returns, and the job isn't completed yet. You
+        want `cancelAndJoin()`, which is the same idea as waiting on `done`.
+    csharp:
+      status: wrong
+      says: >-
+        `Cancel()` schedules the task's continuation, so `IsCompleted` is still false on the
+        next line. Await the task first and it's fine.
+    c:
+      status: none
+      says: >-
+        There's no standard way to count threads or ask whether one has finished, short of
+        `pthread_join`. Which is the fix anyway: wait for the thread before checking.
+    cpp:
+      status: none
+      says: >-
+        `request_stop()` on a `std::jthread` returns before the thread has seen it, and it's
+        the destructor's `join` that waits. A check between the two races with the thread.

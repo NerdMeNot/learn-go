@@ -1,0 +1,512 @@
+{
+ "id": "generics-in-depth",
+ "title": "Generics in depth",
+ "seo_title": "Go generics in depth: generic methods, constraints, inference, GC shapes and *T",
+ "part": "behaviour",
+ "layout": "steps",
+ "description": "Go generics in depth: generic methods (Go 1.27), method expressions, generic aliases, constraint design, inference, GC shape stenciling, the *T pattern.",
+ "output_varies": [
+  "dispatch.bench_test.go"
+ ],
+ "intro": "You've written a generic function or two. Now you want to keep the unpaid invoices, pull out the amounts and add them up, as three steps in a row on your own list. We'll build that, then a container of your own, then a trick for types that change themselves.",
+ "coming_from": {
+  "python": "Python 3.12's `def map[U](self, f: Callable[[T], U]) -> List[U]` is the same idea as `func (l List[T]) Map[U any](f func(T) U) List[U]`. The difference is that your hints are checked by mypy, if at all, and the program prints a plain `List`. Go checks every call when it builds. The type argument is still there at run time, too: `%T` prints `main.List[string]`.",
+  "typescript": "That `map<U>(f: (x: T) => U): List<U>` you'd put on a class is exactly what Go 1.27 now allows on a type. Unlike TypeScript, Go keeps the type arguments at run time, so `%T` prints `main.List[string]`. And where you'd write `i => i.isPaid()`, you can pass the method expression `Invoice.IsPaid`, which is already a `func(Invoice) bool`.",
+  "ruby": "You know how nice `select(&:paid?).map(&:amount).reduce(0)` is. Go 1.27's generic methods get you that same chained shape, with the types checked at build time. `Filter` keeps a `List[Invoice]`, `Map` turns it into a `List[int]`, and if you pass a function of the wrong type it doesn't build.",
+  "php": "Your `array_filter`, `array_map` and `array_reduce` will take any array and any callable, for better and worse. In Go the chain is typed at each step. `Map` on a `List[Invoice]` with a `func(Invoice) int` gives you a `List[int]`, and a callback of the wrong type is rejected before the program ever runs.",
+  "java": "You've written this: a Go generic method is your `<R> Stream<R> map(...)`, and `Invoice.IsPaid` is `Invoice::isPaid`. Now the differences. A generic method can't implement an interface method, and interfaces can't declare them. And there's no erasure: the compiler groups types by their memory layout (\"GC shape\") and passes a dictionary for the rest.",
+  "kotlin": "`fun <R> map(f: (T) -> R): List<R>` and `Invoice::isPaid` both carry over, as Go 1.27 methods with type parameters and as method expressions. What you won't find is `reified` or `T()`. When code has to make a `T` and then call a pointer method on it, you use a second type parameter, `PT interface{ *T; Set(string) error }`.",
+  "csharp": "You use generic methods every day, LINQ's `Select<TSource, TResult>` is one, and as of Go 1.27 Go has them too. What you'll miss is `where T : ISetter, new()`, which has no Go equivalent. Instead you write \"a pointer to T with these methods\" as a constraint, `interface{ *T; Set(string) error }`, and the compiler infers it.",
+  "c": "In C this is one loop per struct type, or a `void *` callback and good luck. In Go, `List[T].Map[U]` is one function. The compiler checks it for each element type and compiles it once per memory layout (\"GC shape\"), with a small table of type information passed beside the arguments.",
+  "cpp": "Try not to think of these as templates, or some of it will confuse you. One compiled body is shared by every type with the same layout (all pointer types share one), with a dictionary for type-specific operations. There's no specialisation, and no member templates that are virtual (generic methods can't satisfy interfaces either). A constraint is required and checked at the call."
+ },
+ "notes": [
+  "The interesting line is `func (l List[T]) Map[U any](f func(T) U) List[U]`. That's a generic method. `T` comes from the receiver's type, and `U` belongs to the method and is inferred fresh at each call (Go 1.27).",
+  "The calls chain because each step returns a `List`. `Filter` keeps the type, `Map` changes it, and `Fold` boils the whole list down to one value, of any type you like.",
+  "`Invoice.IsPaid` looks like a typo the first time. It's a method expression: an ordinary `func(Invoice) bool` whose first parameter is the receiver, so you can hand it straight to `Filter`.",
+  "See the `%T`? It prints `main.List[string]`. Go still knows the type arguments while the program is running."
+ ],
+ "gotcha": {
+  "title": "The pointer type satisfies the constraint, and every value is nil",
+  "kind": "panic",
+  "shows": "^panic: runtime error: invalid memory address or nil pointer dereference",
+  "looks_fine": "You tried `ParseAll[Celsius]` and Go said \"method Set has pointer receiver\". You've seen that message before, and the usual fix is to use the pointer. So you write `ParseAll[*Celsius]`. It builds! The constraint is met, and nothing in the function dereferences a pointer by hand.",
+  "go_does": "And it panics. With `T` = `*Celsius`, that innocent `make([]T, n)` is a slice of nil pointers, because nil is the zero value of a pointer type. So `out[i].Set(s)` calls `Set` with a nil receiver, and its first write through `c` dies with `invalid memory address or nil pointer dereference`, inside `main.ParseAll[...]`.",
+  "why": "A type parameter stands for one type. You said that type was `*Celsius`, its zero value is `nil`, and Go isn't going to allocate a `Celsius` behind it for you. This function really needs two types: the value type it makes (`T`) and the pointer type that has the method (`PT`). The fix writes that as `PT interface{ *T; Set(string) error }` and calls `PT(&out[i]).Set(s)`. It looks worse than it is, because the caller still writes only `ParseAll[Celsius]`. Go infers `PT` as `*Celsius` from the constraint.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\n// Setter is anything that can parse itself from text.\ntype Setter interface {\n\tSet(s string) error\n}\n\ntype Celsius float64\n\n// Set has a pointer receiver: it changes the Celsius it is called on.\nfunc (c *Celsius) Set(s string) error {\n\tv, err := strconv.ParseFloat(s, 64)\n\t*c = Celsius(v)\n\treturn err\n}\n\n// ParseAll makes one T per string and lets each parse itself.\nfunc ParseAll[T Setter](xs []string) ([]T, error) {\n\tout := make([]T, len(xs))\n\tfor i, s := range xs {\n\t\tif err := out[i].Set(s); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}\n\treturn out, nil\n}\n\nfunc main() {\n\t// ParseAll[Celsius] does not build: \"Celsius does not satisfy Setter\n\t// (method Set has pointer receiver)\". *Celsius does satisfy it.\n\ttemps, err := ParseAll[*Celsius]([]string{\"21.5\", \"19\"})\n\tfmt.Println(temps, err)\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0xa44b4]\n\ngoroutine 1 [running]:\nmain.(*Celsius).Set(0x0, {0xb00bd?, 0x············?})\n\t/home/you/example/main.go:18 +0x34\nmain.ParseAll[...]({0x············, 0x2, 0x············})\n\t/home/you/example/main.go:26 +0x80\nmain.main()\n\t/home/you/example/main.go:36 +0x50\nexit status 2\n",
+   "exit": 2
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\ntype Celsius float64\n\nfunc (c *Celsius) Set(s string) error {\n\tv, err := strconv.ParseFloat(s, 64)\n\t*c = Celsius(v)\n\treturn err\n}\n\n// ParseAll takes the value type T, and PT, \"a pointer to T with a Set method\".\n// The slice holds real T values, and PT(&out[i]) points at each one.\nfunc ParseAll[T any, PT interface {\n\t*T\n\tSet(string) error\n}](xs []string) ([]T, error) {\n\tout := make([]T, len(xs))\n\tfor i, s := range xs {\n\t\tif err := PT(&out[i]).Set(s); err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t}\n\treturn out, nil\n}\n\nfunc main() {\n\t// PT is inferred from T: only Celsius is written.\n\ttemps, err := ParseAll[Celsius]([]string{\"21.5\", \"19\"})\n\tfmt.Println(temps, err)\n}\n",
+   "cmd": "$ go run .",
+   "out": "[21.5 19] <nil>\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "runs",
+    "says": "It prints `[21.5, 19.0]`. Python has no zero value of `T` to start from. You pass the class itself, and `cls()` makes each object.",
+    "code": "from typing import Protocol\n\n\nclass Setter(Protocol):\n    def set(self, s: str) -> None: ...\n\n\nclass Celsius:\n    def __init__(self) -> None:\n        self.value = 0.0\n\n    def set(self, s: str) -> None:\n        self.value = float(s)\n\n    def __repr__(self) -> str:\n        return str(self.value)\n\n\n# Python has no zero value of T: the class itself is passed, and calling it\n# makes each new object.\ndef parse_all[T: Setter](cls: type[T], xs: list[str]) -> list[T]:\n    out = [cls() for _ in xs]\n    for o, s in zip(out, xs):\n        o.set(s)\n    return out\n\n\nprint(parse_all(Celsius, [\"21.5\", \"19\"]))\n",
+    "cmd": "$ python3 main.py",
+    "out": "[21.5, 19.0]\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "refuses",
+    "says": "`tsc` won't let you write `new T()`: `'T' only refers to a type, but is being used as a value here`. Types are erased, so you pass a constructor or a factory, which is the role `PT` plays in Go.",
+    "code": "interface Setter {\n  set(s: string): void;\n}\n\nclass Celsius implements Setter {\n  value = 0;\n  set(s: string): void {\n    this.value = parseFloat(s);\n  }\n}\n\n// T is erased when TypeScript compiles, so there is nothing to construct.\nfunction parseAll<T extends Setter>(xs: string[]): T[] {\n  const out = xs.map(() => new T());\n  out.forEach((o, i) => o.set(xs[i]));\n  return out;\n}\n\nconsole.log(parseAll<Celsius>([\"21.5\", \"19\"]).map((c) => c.value));\n",
+    "error": "main.ts(14,32): error TS2693: 'T' only refers to a type, but is being used as a value here.",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js"
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "It prints `[21.5, 19.0]`. In Ruby the class is an object, so `cls.new` makes each value and `set` fills it in.",
+    "code": "class Celsius\n  attr_reader :value\n\n  def set(s)\n    @value = Float(s)\n  end\nend\n\n# Ruby passes the class, and cls.new makes each object.\ndef parse_all(cls, xs)\n  xs.map { |s| cls.new.tap { |o| o.set(s) } }\nend\n\np parse_all(Celsius, [\"21.5\", \"19\"]).map(&:value)\n",
+    "cmd": "$ ruby main.rb",
+    "out": "[21.5, 19.0]\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "runs",
+    "says": "It runs and prints `[21.5,19]`, because `new $class()` will make you an object from a class name passed as a string.",
+    "code": "<?php\ninterface Setter\n{\n    public function set(string $s): void;\n}\n\nfinal class Celsius implements Setter\n{\n    public float $value = 0.0;\n\n    public function set(string $s): void\n    {\n        $this->value = (float) $s;\n    }\n}\n\n// PHP passes the class name, and new $class() makes each object.\n/** @param class-string<Setter> $class */\nfunction parseAll(string $class, array $xs): array\n{\n    return array_map(function (string $s) use ($class) {\n        $o = new $class();\n        $o->set($s);\n        return $o;\n    }, $xs);\n}\n\necho json_encode(array_map(fn($c) => $c->value, parseAll(Celsius::class, [\"21.5\", \"19\"]))), \"\\n\";\n",
+    "cmd": "$ php main.php",
+    "out": "[21.5,19]\n",
+    "exit": 0
+   },
+   "java": {
+    "status": "refuses",
+    "says": "`javac` refuses `new T()`. Type arguments are erased, so there's no class to construct, and you pass a `Supplier<T>` instead (`Celsius::new`).",
+    "code": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class Main {\n    interface Setter {\n        void set(String s);\n    }\n\n    static class Celsius implements Setter {\n        double value;\n\n        public void set(String s) {\n            value = Double.parseDouble(s);\n        }\n    }\n\n    // Type arguments are erased, so the method has no class to construct.\n    static <T extends Setter> List<T> parseAll(List<String> xs) {\n        List<T> out = new ArrayList<>();\n        for (String s : xs) {\n            T t = new T();\n            t.set(s);\n            out.add(t);\n        }\n        return out;\n    }\n\n    public static void main(String[] args) {\n        System.out.println(Main.<Celsius>parseAll(List.of(\"21.5\", \"19\")).size());\n    }\n}\n",
+    "error": "Main.java:21: error: unexpected type\n            T t = new T();\n                      ^\n  required: class\n  found:    type parameter T\n  where T is a type-variable:\n    T extends Setter declared in method <T>parseAll(List<String>)\n1 error",
+    "cmd": "$ javac Main.java && java Main"
+   },
+   "kotlin": {
+    "status": "refuses",
+    "says": "`T()` doesn't compile: `type parameter 'T' is not an expression`. You pass a factory (`::Celsius`), or use a `reified` type parameter with reflection.",
+    "code": "interface Setter {\n    fun set(s: String)\n}\n\nclass Celsius : Setter {\n    var value = 0.0\n    override fun set(s: String) {\n        value = s.toDouble()\n    }\n}\n\n// A type parameter is not a class, so it cannot be called to make one.\nfun <T : Setter> parseAll(xs: List<String>): List<T> {\n    val out = mutableListOf<T>()\n    for (s in xs) {\n        val t = T()\n        t.set(s)\n        out.add(t)\n    }\n    return out\n}\n\nfun main() {\n    println(parseAll<Celsius>(listOf(\"21.5\", \"19\")).map { it.value })\n}\n",
+    "error": "Main.kt:16:17: error: type parameter 'T' is not an expression.\n        val t = T()\n                ^\nMain.kt:17:9: error: type parameter 'T' cannot have or inherit a companion object, so it cannot be on the left-hand side of a dot.\n        t.set(s)\n        ^\nMain.kt:17:11: error: no value passed for parameter 'value'.\n        t.set(s)\n          ^^^\nMain.kt:17:15: error: argument type mismatch: actual type is 'String', but 'Int' was expected.\n        t.set(s)\n              ^\nMain.kt:18:17: error: type parameter 'T' is not an expression.\n        out.add(t)\n                ^",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar"
+   },
+   "csharp": {
+    "status": "runs",
+    "says": "It prints `21.5 19`. `where T : ISetter, new()` promises a parameterless constructor, so `new T()` makes a real object. Go has no constructor constraint, and `*T` in the constraint is how it gets at an addressable value.",
+    "code": "using System;\nusing System.Collections.Generic;\nusing System.Linq;\n\n// The new() constraint promises a parameterless constructor, so new T() works.\nstatic List<T> ParseAll<T>(IEnumerable<string> xs) where T : ISetter, new()\n{\n    var output = new List<T>();\n    foreach (var s in xs)\n    {\n        var t = new T();\n        t.Set(s);\n        output.Add(t);\n    }\n    return output;\n}\n\nConsole.WriteLine(string.Join(\" \", ParseAll<Celsius>([\"21.5\", \"19\"]).Select(c => c.Value)));\n\ninterface ISetter\n{\n    void Set(string s);\n}\n\nclass Celsius : ISetter\n{\n    public double Value;\n    public void Set(string s) => Value = double.Parse(s, System.Globalization.CultureInfo.InvariantCulture);\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "21.5 19\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "none",
+    "says": "C has no generics. The nearest you can get takes a `void *` array, an element size and a parse callback, and nothing checks that the three agree."
+   },
+   "cpp": {
+    "status": "runs",
+    "says": "It prints `21.5 19`. `std::vector<Celsius> out(n)` holds real `Celsius` values, and `out[i].set(s)` calls the member function on each element in place. C++ takes the address for you, where in Go it's the method sets that decide what a type parameter may call.",
+    "code": "#include <iostream>\n#include <string>\n#include <vector>\n\nstruct Celsius {\n    double value = 0;\n    void set(const std::string &s) { value = std::stod(s); }\n};\n\n// The vector holds Celsius values; out[i].set(s) calls set on each element in place.\ntemplate <typename T>\nstd::vector<T> parse_all(const std::vector<std::string> &xs) {\n    std::vector<T> out(xs.size());\n    for (std::size_t i = 0; i < xs.size(); i++) {\n        out[i].set(xs[i]);\n    }\n    return out;\n}\n\nint main() {\n    for (const auto &c : parse_all<Celsius>({\"21.5\", \"19\"})) {\n        std::cout << c.value << \" \";\n    }\n    std::cout << \"\\n\";\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "21.5 19 \n",
+    "exit": 0
+   }
+  }
+ },
+ "order": 18,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// List is a slice with methods. Map and Fold have type parameters of their own\n// (U and A), which methods may declare since Go 1.27.\ntype List[T any] []T\n\nfunc (l List[T]) Filter(keep func(T) bool) List[T] {\n\tvar out List[T]\n\tfor _, x := range l {\n\t\tif keep(x) {\n\t\t\tout = append(out, x)\n\t\t}\n\t}\n\treturn out\n}\n\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := make(List[U], 0, len(l))\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\nfunc (l List[T]) Fold[A any](init A, f func(A, T) A) A {\n\tacc := init\n\tfor _, x := range l {\n\t\tacc = f(acc, x)\n\t}\n\treturn acc\n}\n\ntype Invoice struct {\n\tID     string\n\tAmount int\n\tPaid   bool\n}\n\nfunc (i Invoice) IsPaid() bool { return i.Paid }\n\nfunc main() {\n\tinvoices := List[Invoice]{\n\t\t{\"INV-1\", 120, true},\n\t\t{\"INV-2\", 80, false},\n\t\t{\"INV-3\", 230, true},\n\t}\n\n\t// Invoice.IsPaid is a method expression: a func(Invoice) bool.\n\tpaid := invoices.Filter(Invoice.IsPaid).\n\t\tMap(func(i Invoice) int { return i.Amount }).\n\t\tFold(0, func(sum, n int) int { return sum + n })\n\tfmt.Println(\"paid total:\", paid)\n\n\tids := invoices.Map(func(i Invoice) string { return i.ID })\n\tfmt.Printf(\"ids: %v (%T)\\n\", ids, ids)\n}\n",
+   "cmd": "$ go run .",
+   "out": "paid total: 350\nids: [INV-1 INV-2 INV-3] (main.List[string])\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "# Python 3.12+ syntax: map and fold declare their own type parameters (U, A).\n# The hints are for checkers such as mypy; Python itself does not check them.\nfrom collections.abc import Callable\nfrom dataclasses import dataclass\n\n\nclass List[T](list[T]):\n    def filter(self, keep: Callable[[T], bool]) -> \"List[T]\":\n        return List(x for x in self if keep(x))\n\n    def map[U](self, f: Callable[[T], U]) -> \"List[U]\":\n        return List(f(x) for x in self)\n\n    def fold[A](self, init: A, f: Callable[[A, T], A]) -> A:\n        acc = init\n        for x in self:\n            acc = f(acc, x)\n        return acc\n\n\n@dataclass\nclass Invoice:\n    id: str\n    amount: int\n    paid: bool\n\n    def is_paid(self) -> bool:\n        return self.paid\n\n\ninvoices = List([Invoice(\"INV-1\", 120, True), Invoice(\"INV-2\", 80, False), Invoice(\"INV-3\", 230, True)])\n\n# Invoice.is_paid is a plain function that takes the invoice as self.\npaid = invoices.filter(Invoice.is_paid).map(lambda i: i.amount).fold(0, lambda s, n: s + n)\nprint(\"paid total:\", paid)\n\nids = invoices.map(lambda i: i.id)\nprint(f\"ids: {list(ids)} ({type(ids).__name__})\")\n",
+   "cmd": "$ python3 main.py",
+   "out": "paid total: 350\nids: ['INV-1', 'INV-2', 'INV-3'] (List)\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// map and fold declare their own type parameters (U, A), as generic methods do in Go 1.27.\nclass List<T> {\n  constructor(readonly items: T[]) {}\n\n  filter(keep: (x: T) => boolean): List<T> {\n    return new List(this.items.filter(keep));\n  }\n\n  map<U>(f: (x: T) => U): List<U> {\n    return new List(this.items.map(f));\n  }\n\n  fold<A>(init: A, f: (acc: A, x: T) => A): A {\n    return this.items.reduce(f, init);\n  }\n}\n\nclass Invoice {\n  constructor(readonly id: string, readonly amount: number, readonly paid: boolean) {}\n  isPaid(): boolean {\n    return this.paid;\n  }\n}\n\nconst invoices = new List([\n  new Invoice(\"INV-1\", 120, true),\n  new Invoice(\"INV-2\", 80, false),\n  new Invoice(\"INV-3\", 230, true),\n]);\n\n// No method expressions: an arrow function calls the method.\nconst paid = invoices\n  .filter((i) => i.isPaid())\n  .map((i) => i.amount)\n  .fold(0, (sum, n) => sum + n);\nconsole.log(\"paid total:\", paid);\n\nconst ids = invoices.map((i) => i.id);\nconsole.log(`ids: ${JSON.stringify(ids.items)} (${ids.constructor.name})`);\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "paid total: 350\nids: [\"INV-1\",\"INV-2\",\"INV-3\"] (List)\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "# Ruby's Enumerable already chains: select, map and sum (or reduce) on any array.\nInvoice = Struct.new(:id, :amount, :paid) do\n  def paid? = paid\nend\n\ninvoices = [\n  Invoice.new(\"INV-1\", 120, true),\n  Invoice.new(\"INV-2\", 80, false),\n  Invoice.new(\"INV-3\", 230, true),\n]\n\n# &:paid? turns the method name into a block, close to Go's Invoice.IsPaid.\npaid = invoices.select(&:paid?).map(&:amount).reduce(0) { |sum, n| sum + n }\nputs \"paid total: #{paid}\"\n\nids = invoices.map(&:id)\nputs \"ids: #{ids} (#{ids.class})\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "paid total: 350\nids: [\"INV-1\", \"INV-2\", \"INV-3\"] (Array)\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP has no generics; array_filter, array_map and array_reduce work on any array.\nfinal class Invoice\n{\n    public function __construct(\n        public string $id,\n        public int $amount,\n        public bool $paid,\n    ) {}\n\n    public function isPaid(): bool\n    {\n        return $this->paid;\n    }\n}\n\n$invoices = [\n    new Invoice(\"INV-1\", 120, true),\n    new Invoice(\"INV-2\", 80, false),\n    new Invoice(\"INV-3\", 230, true),\n];\n\n$paidOnes = array_filter($invoices, fn(Invoice $i) => $i->isPaid());\n$amounts = array_map(fn(Invoice $i) => $i->amount, $paidOnes);\n$paid = array_reduce($amounts, fn(int $sum, int $n) => $sum + $n, 0);\necho \"paid total: $paid\\n\";\n\n$ids = array_map(fn(Invoice $i) => $i->id, $invoices);\necho \"ids: [\" . implode(\" \", $ids) . \"] (\" . gettype($ids) . \")\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "paid total: 350\nids: [INV-1 INV-2 INV-3] (array)\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.List;\nimport java.util.stream.Collectors;\n\npublic class Main {\n    record Invoice(String id, int amount, boolean paid) {\n        boolean isPaid() {\n            return paid;\n        }\n    }\n\n    public static void main(String[] args) {\n        List<Invoice> invoices = List.of(\n                new Invoice(\"INV-1\", 120, true),\n                new Invoice(\"INV-2\", 80, false),\n                new Invoice(\"INV-3\", 230, true));\n\n        // Invoice::isPaid is a method reference; Stream.map is a generic method <R>.\n        int paid = invoices.stream()\n                .filter(Invoice::isPaid)\n                .map(Invoice::amount)\n                .reduce(0, Integer::sum);\n        System.out.println(\"paid total: \" + paid);\n\n        List<String> ids = invoices.stream().map(Invoice::id).collect(Collectors.toList());\n        System.out.println(\"ids: \" + ids + \" (\" + ids.getClass().getSimpleName() + \")\");\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "paid total: 350\nids: [INV-1, INV-2, INV-3] (ArrayList)\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "data class Invoice(val id: String, val amount: Int, val paid: Boolean) {\n    fun isPaid(): Boolean = paid\n}\n\nfun main() {\n    val invoices = listOf(\n        Invoice(\"INV-1\", 120, true),\n        Invoice(\"INV-2\", 80, false),\n        Invoice(\"INV-3\", 230, true),\n    )\n\n    // Invoice::isPaid is a function reference; map and fold are generic functions.\n    val paid = invoices.filter(Invoice::isPaid).map { it.amount }.fold(0) { sum, n -> sum + n }\n    println(\"paid total: $paid\")\n\n    val ids = invoices.map(Invoice::id)\n    println(\"ids: $ids (${ids::class.simpleName})\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "paid total: 350\nids: [INV-1, INV-2, INV-3] (ArrayList)\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System;\nusing System.Collections.Generic;\nusing System.Linq;\n\nvar invoices = new List<Invoice>\n{\n    new(\"INV-1\", 120, true),\n    new(\"INV-2\", 80, false),\n    new(\"INV-3\", 230, true),\n};\n\n// Select and Aggregate are generic extension methods: Select<TSource, TResult>.\nint paid = invoices.Where(i => i.IsPaid())\n    .Select(i => i.Amount)\n    .Aggregate(0, (sum, n) => sum + n);\nConsole.WriteLine($\"paid total: {paid}\");\n\nList<string> ids = invoices.Select(i => i.Id).ToList();\nConsole.WriteLine($\"ids: [{string.Join(\" \", ids)}] ({ids.GetType().Name})\");\n\nrecord Invoice(string Id, int Amount, bool Paid)\n{\n    public bool IsPaid() => Paid;\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "paid total: 350\nids: [INV-1 INV-2 INV-3] (List`1)\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdbool.h>\n#include <stdio.h>\n\n// C has no generics: each step is a loop written for this one struct type.\ntypedef struct {\n    const char *id;\n    int amount;\n    bool paid;\n} Invoice;\n\nstatic bool is_paid(const Invoice *i) { return i->paid; }\n\nint main(void) {\n    Invoice invoices[] = {\n        {\"INV-1\", 120, true},\n        {\"INV-2\", 80, false},\n        {\"INV-3\", 230, true},\n    };\n    int n = sizeof invoices / sizeof invoices[0];\n\n    int paid = 0;\n    for (int i = 0; i < n; i++) {\n        if (is_paid(&invoices[i])) {\n            paid += invoices[i].amount;\n        }\n    }\n    printf(\"paid total: %d\\n\", paid);\n\n    printf(\"ids: [\");\n    for (int i = 0; i < n; i++) {\n        printf(i ? \" %s\" : \"%s\", invoices[i].id);\n    }\n    printf(\"]\\n\");\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "paid total: 350\nids: [INV-1 INV-2 INV-3]\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <iostream>\n#include <ranges>\n#include <string>\n#include <vector>\n\nstruct Invoice {\n    std::string id;\n    int amount;\n    bool paid;\n    bool is_paid() const { return paid; }\n};\n\nint main() {\n    std::vector<Invoice> invoices{\n        {\"INV-1\", 120, true},\n        {\"INV-2\", 80, false},\n        {\"INV-3\", 230, true},\n    };\n\n    // Range adaptors are templates; &Invoice::is_paid is a member-function pointer\n    // that views::filter calls through std::invoke.\n    auto amounts = invoices | std::views::filter(&Invoice::is_paid) |\n                   std::views::transform(&Invoice::amount);\n    int paid = 0;\n    for (int n : amounts) {\n        paid += n;\n    }\n    std::cout << \"paid total: \" << paid << \"\\n\";\n\n    std::cout << \"ids: [\";\n    const char *sep = \"\";\n    for (const auto &id : invoices | std::views::transform(&Invoice::id)) {\n        std::cout << sep << id;\n        sep = \" \";\n    }\n    std::cout << \"]\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "paid total: 350\nids: [INV-1 INV-2 INV-3]\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "alias-methods.fail.go": {
+   "code": "package main\n\ntype Set[T comparable] = map[T]struct{}\n\n// An alias names an existing type; methods belong to a defined type.\nfunc (s Set[T]) Has(v T) bool {\n\t_, ok := s[v]\n\treturn ok\n}\n\nfunc main() {}\n",
+   "error": "# example\n./main.go:6:9: cannot define new methods on generic alias type Set[T comparable]",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "alias.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n\t\"slices\"\n)\n\n// Set is a generic alias: Set[string] IS map[string]struct{}, not a new type.\ntype Set[T comparable] = map[T]struct{}\n\n// Sorted takes a Set[T], and so any map[T]struct{}.\nfunc Sorted[T cmp.Ordered](s Set[T]) []T {\n\tout := make([]T, 0, len(s))\n\tfor k := range s {\n\t\tout = append(out, k)\n\t}\n\tslices.Sort(out)\n\treturn out\n}\n\nfunc main() {\n\tlangs := Set[string]{\"go\": {}, \"rust\": {}}\n\tplain := map[string]struct{}{\"c\": {}}\n\n\tplain = langs // no conversion: the two are the same type\n\tfmt.Printf(\"type: %T\\n\", langs)\n\tfmt.Println(\"sorted:\", Sorted(plain))\n}\n",
+   "cmd": "$ go run .",
+   "out": "type: map[string]struct {}\nsorted: [go rust]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "alias.go121.fail.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n\t\"slices\"\n)\n\n// Set is a generic alias: Set[string] IS map[string]struct{}, not a new type.\ntype Set[T comparable] = map[T]struct{}\n\n// Sorted takes a Set[T], and so any map[T]struct{}.\nfunc Sorted[T cmp.Ordered](s Set[T]) []T {\n\tout := make([]T, 0, len(s))\n\tfor k := range s {\n\t\tout = append(out, k)\n\t}\n\tslices.Sort(out)\n\treturn out\n}\n\nfunc main() {\n\tlangs := Set[string]{\"go\": {}, \"rust\": {}}\n\tplain := map[string]struct{}{\"c\": {}}\n\n\tplain = langs // no conversion: the two are the same type\n\tfmt.Printf(\"type: %T\\n\", langs)\n\tfmt.Println(\"sorted:\", Sorted(plain))\n}\n",
+   "error": "# example\n./main.go:10:6: generic type cannot be alias",
+   "cmd": "$ go1.21.13 run .",
+   "lang": "go",
+   "mode": "go121"
+  },
+  "chain-filter.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype Invoice struct {\n\tID     string\n\tAmount int\n\tPaid   bool\n}\n\ntype List[T any] []T\n\n// Filter keeps the items that keep says yes to.\nfunc (l List[T]) Filter(keep func(T) bool) List[T] {\n\tout := List[T]{}\n\tfor _, x := range l {\n\t\tif keep(x) {\n\t\t\tout = append(out, x)\n\t\t}\n\t}\n\treturn out\n}\n\nfunc main() {\n\tall := List[Invoice]{{\"A1\", 120, true}, {\"A2\", 80, false}, {\"A3\", 230, false}}\n\tunpaid := all.Filter(func(i Invoice) bool { return !i.Paid })\n\tfmt.Println(unpaid)\n}\n",
+   "cmd": "$ go run .",
+   "out": "[{A2 80 false} {A3 230 false}]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "chain.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype Invoice struct {\n\tID     string\n\tAmount int\n\tPaid   bool\n}\n\ntype List[T any] []T\n\n// Filter keeps the items that keep says yes to.\nfunc (l List[T]) Filter(keep func(T) bool) List[T] {\n\tout := List[T]{}\n\tfor _, x := range l {\n\t\tif keep(x) {\n\t\t\tout = append(out, x)\n\t\t}\n\t}\n\treturn out\n}\n\n// Map has a blank of its own, U: the type it turns each item into.\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := List[U]{}\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\n// Fold squeezes the list into one value of type A, starting from init.\nfunc (l List[T]) Fold[A any](init A, f func(A, T) A) A {\n\ttotal := init\n\tfor _, x := range l {\n\t\ttotal = f(total, x)\n\t}\n\treturn total\n}\n\nfunc main() {\n\tall := List[Invoice]{{\"A1\", 120, true}, {\"A2\", 80, false}, {\"A3\", 230, false}}\n\n\tunpaid := all.Filter(func(i Invoice) bool { return !i.Paid })\n\tamounts := unpaid.Map(func(i Invoice) int { return i.Amount })\n\towed := amounts.Fold(0, func(sum, n int) int { return sum + n })\n\n\tfmt.Printf(\"%T\\n\", unpaid)\n\tfmt.Printf(\"%T %v\\n\", amounts, amounts)\n\tfmt.Println(\"still owed:\", owed)\n}\n",
+   "cmd": "$ go run .",
+   "out": "main.List[main.Invoice]\nmain.List[int] [80 230]\nstill owed: 310\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "chunk.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype List[T any] []T\n\n// As a package function, Chunk is instantiated only for the T it is called\n// with, and nothing asks for List[List[List[T]]].\nfunc Chunk[T any](l List[T], n int) List[List[T]] {\n\tvar out List[List[T]]\n\tfor i := 0; i < len(l); i += n {\n\t\tout = append(out, l[i:min(i+n, len(l))])\n\t}\n\treturn out\n}\n\nfunc main() {\n\tfmt.Println(Chunk(List[int]{1, 2, 3, 4, 5}, 2))\n}\n",
+   "cmd": "$ go run .",
+   "out": "[[1 2] [3 4] [5]]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "comparable-struct.panic.go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// Key is comparable: Go allows == on it, and it satisfies comparable.\n// It is not strictly comparable: Extra is an interface, and what it holds\n// may have no ==.\ntype Key struct {\n\tName  string\n\tExtra any\n}\n\nfunc Count[K comparable](keys []K) map[K]int {\n\tm := map[K]int{}\n\tfor _, k := range keys {\n\t\tm[k]++\n\t}\n\treturn m\n}\n\nfunc main() {\n\tfmt.Println(Count([]Key{{\"a\", 1}, {\"a\", 1}, {\"b\", \"x\"}}))\n\tfmt.Println(Count([]Key{{\"c\", []string{\"x\"}}}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "map[{a 1}:2 {b x}:1]\npanic: runtime error: hash of unhashable type []string\n\ngoroutine 1 [running]:\ntype:.hash.SE(0x············, 0x82b9c?)\n\t<autogenerated>:1 +0x34\nmain.Count[...](...)\n\t/home/you/example/main.go:16\nmain.main()\n\t/home/you/example/main.go:23 +0x19c\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "constraint-both.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\n// ID asks for both: an integer underlying type (so + works) and a String method.\ntype ID interface {\n\t~int | ~int64\n\tString() string\n}\n\ntype UserID int\n\nfunc (u UserID) String() string { return \"user-\" + strconv.Itoa(int(u)) }\n\ntype OrderID int64\n\nfunc (o OrderID) String() string { return \"order-\" + strconv.FormatInt(int64(o), 10) }\n\n// Next adds 1 (from the type set) and can print the result (from the method).\nfunc Next[T ID](id T) (T, string) {\n\tn := id + 1\n\treturn n, n.String()\n}\n\nfunc main() {\n\tu, s := Next(UserID(41))\n\tfmt.Printf(\"%v %T %s\\n\", u, u, s)\n\to, s := Next(OrderID(9))\n\tfmt.Printf(\"%v %T %s\\n\", o, o, s)\n}\n",
+   "cmd": "$ go run .",
+   "out": "user-42 main.UserID user-42\norder-10 main.OrderID order-10\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "constraint-rules.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\n// A union may not contain an interface with methods, or comparable.\ntype IntOrStringer interface{ int | fmt.Stringer }\ntype ComparableOrInt interface{ comparable | int }\n\n// Two types written on separate lines must both hold: nothing is int AND string.\ntype Nothing interface {\n\tint\n\tstring\n}\n\nfunc Use[T Nothing](x T) {}\n\ntype ID interface {\n\t~int | ~int64\n\tString() string\n}\n\nfunc Next[T ID](id T) T { return id + 1 }\n\ntype UserID int\n\nfunc (u UserID) String() string { return strconv.Itoa(int(u)) }\n\nfunc main() {\n\tUse(1)\n\tfmt.Println(Next(UserID(1)), Next(41)) // a plain int has no String method\n}\n",
+   "error": "# example\n./main.go:9:37: cannot use fmt.Stringer in union (fmt.Stringer contains methods)\n./main.go:10:33: cannot use comparable in union\n./main.go:32:5: cannot satisfy Nothing (empty type set)\n./main.go:33:35: int does not satisfy ID (missing method String)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "container-heap.panic.go": {
+   "code": "package main\n\nimport (\n\t\"container/heap\"\n\t\"fmt\"\n)\n\n// IntHeap is container/heap's own example type: five methods, by hand.\ntype IntHeap []int\n\nfunc (h IntHeap) Len() int           { return len(h) }\nfunc (h IntHeap) Less(i, j int) bool { return h[i] < h[j] }\nfunc (h IntHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }\nfunc (h *IntHeap) Push(x any)        { *h = append(*h, x.(int)) }\nfunc (h *IntHeap) Pop() any {\n\told := *h\n\tx := old[len(old)-1]\n\t*h = old[:len(old)-1]\n\treturn x\n}\n\nfunc main() {\n\th := &IntHeap{5, 2, 8}\n\theap.Init(h)\n\theap.Push(h, 1)\n\tfmt.Println(\"smallest:\", heap.Pop(h).(int)) // every Pop needs an assertion\n\theap.Push(h, \"3\")                           // builds: heap.Push takes any\n\tfmt.Println(\"smallest:\", heap.Pop(h))\n}\n",
+   "cmd": "$ go run .",
+   "out": "smallest: 1\npanic: interface conversion: interface {} is string, not int\n\ngoroutine 1 [running]:\nmain.(*IntHeap).Push(0x0?, {0x············?, 0xb9910?})\n\t/home/you/example/main.go:14 +0xc0\ncontainer/heap.Push({0x············, 0x············}, {0x············?, 0xb9910?})\n\t/usr/local/go/src/container/heap/heap.go:52 +0x3c\nmain.main()\n\t/home/you/example/main.go:27 +0x140\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "core-type.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\ntype Path []string\n\nfunc (p Path) String() string { return \"/\" + strings.Join(p, \"/\") }\n\n// Upper takes []E and returns []E: a Path goes in, a plain []string comes out.\nfunc Upper[E ~string](xs []E) []E {\n\tout := make([]E, len(xs))\n\tfor i, x := range xs {\n\t\tout[i] = E(strings.ToUpper(string(x)))\n\t}\n\treturn out\n}\n\nfunc main() {\n\tp := Path{\"usr\", \"local\"}\n\tfmt.Println(Upper(p).String())\n}\n",
+   "error": "# example\n./main.go:23:23: Upper(p).String undefined (type []string has no field or method String)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "core-type.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\ntype Path []string\n\nfunc (p Path) String() string { return \"/\" + strings.Join(p, \"/\") }\n\n// S is \"some slice type whose elements are E\". Go infers S = Path from the\n// argument, then E = string from S's underlying type.\nfunc Upper[S ~[]E, E ~string](xs S) S {\n\tout := make(S, len(xs))\n\tfor i, x := range xs {\n\t\tout[i] = E(strings.ToUpper(string(x)))\n\t}\n\treturn out\n}\n\nfunc main() {\n\tp := Path{\"usr\", \"local\"}\n\tup := Upper(p)\n\tfmt.Printf(\"%v %T\\n\", up.String(), up)\n}\n",
+   "cmd": "$ go run .",
+   "out": "/USR/LOCAL main.Path\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "heap.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n)\n\n// Heap keeps its smallest item (by cmp) on top. The zero value is not ready;\n// use NewHeap.\ntype Heap[T any] struct {\n\titems []T\n\tcmp   func(a, b T) int\n}\n\nfunc NewHeap[T any](cmp func(a, b T) int) *Heap[T] { return &Heap[T]{cmp: cmp} }\n\nfunc (h *Heap[T]) Len() int { return len(h.items) }\n\nfunc (h *Heap[T]) Push(x T) {\n\th.items = append(h.items, x)\n\tfor i := len(h.items) - 1; i > 0; {\n\t\tparent := (i - 1) / 2\n\t\tif h.cmp(h.items[i], h.items[parent]) >= 0 {\n\t\t\tbreak\n\t\t}\n\t\th.items[i], h.items[parent] = h.items[parent], h.items[i]\n\t\ti = parent\n\t}\n}\n\n// Pop removes and returns the smallest item, or the zero value and false.\nfunc (h *Heap[T]) Pop() (T, bool) {\n\tvar zero T\n\tif len(h.items) == 0 {\n\t\treturn zero, false\n\t}\n\ttop := h.items[0]\n\tlast := len(h.items) - 1\n\th.items[0] = h.items[last]\n\th.items[last] = zero // let the garbage collector have it\n\th.items = h.items[:last]\n\tfor i := 0; ; {\n\t\tsmall, l, r := i, 2*i+1, 2*i+2\n\t\tif l < last && h.cmp(h.items[l], h.items[small]) < 0 {\n\t\t\tsmall = l\n\t\t}\n\t\tif r < last && h.cmp(h.items[r], h.items[small]) < 0 {\n\t\t\tsmall = r\n\t\t}\n\t\tif small == i {\n\t\t\tbreak\n\t\t}\n\t\th.items[i], h.items[small] = h.items[small], h.items[i]\n\t\ti = small\n\t}\n\treturn top, true\n}\n\ntype Task struct {\n\tName     string\n\tPriority int\n}\n\nfunc main() {\n\tnums := NewHeap(cmp.Compare[int])\n\tfor _, n := range []int{5, 2, 8, 1} {\n\t\tnums.Push(n)\n\t}\n\tfor nums.Len() > 0 {\n\t\tn, _ := nums.Pop()\n\t\tfmt.Print(n, \" \")\n\t}\n\tfmt.Println()\n\n\ttasks := NewHeap(func(a, b Task) int { return cmp.Compare(a.Priority, b.Priority) })\n\ttasks.Push(Task{\"deploy\", 2})\n\ttasks.Push(Task{\"fix outage\", 0})\n\ttop, _ := tasks.Pop()\n\tfmt.Println(\"first:\", top.Name)\n\t// tasks.Push(\"write docs\") would not build: a string is not a Task.\n\n\t_, ok := NewHeap(cmp.Compare[string]).Pop()\n\tfmt.Println(\"pop on empty:\", ok)\n}\n",
+   "cmd": "$ go run .",
+   "out": "1 2 5 8 \nfirst: fix outage\npop on empty: false\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "infer-args.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\nfunc Map[T, U any](xs []T, f func(T) U) []U {\n\tout := make([]U, 0, len(xs))\n\tfor _, x := range xs {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\nfunc Double[T ~int | ~float64](x T) T { return x * 2 }\n\n// Convert lists To first, so a call can give To and let Go infer From.\nfunc Convert[To, From ~int | ~float64](xs []From) []To {\n\tout := make([]To, len(xs))\n\tfor i, x := range xs {\n\t\tout[i] = To(x)\n\t}\n\treturn out\n}\n\nfunc main() {\n\t// T from []int; U from strconv.Itoa's result.\n\tfmt.Printf(\"%q\\n\", Map([]int{1, 2}, strconv.Itoa))\n\t// Double is generic itself: its T is inferred from Map's T (float64).\n\tfmt.Println(Map([]float64{1.5, 2}, Double))\n\t// A partial list: To is given, From is inferred from the argument.\n\tfmt.Println(Convert[float64]([]int{1, 2}))\n\t// Untyped constants of different kinds: the \"larger\" kind wins.\n\tfmt.Printf(\"%v %T\\n\", max(1, 2.5), max(1, 2.5))\n}\n",
+   "cmd": "$ go run .",
+   "out": "[\"1\" \"2\"]\n[3 4]\n[1 2]\n2.5 float64\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "infer-contexts.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n)\n\nfunc Largest[T cmp.Ordered](xs []T) T {\n\tbest := xs[0]\n\tfor _, x := range xs[1:] {\n\t\tbest = max(best, x)\n\t}\n\treturn best\n}\n\ntype Picker struct {\n\tpick func([]int) int\n}\n\nfunc pickerFor() func([]float64) float64 {\n\treturn Largest // T inferred from the function's result type\n}\n\nfunc main() {\n\tvar f func([]string) string = Largest // from the variable's type\n\tp := Picker{pick: Largest}            // from the field's type (new in Go 1.27)\n\tch := make(chan func([]int) int, 1)\n\tch <- Largest // from the channel's element type (new in Go 1.27)\n\n\tfmt.Println(f([]string{\"b\", \"c\", \"a\"}), p.pick([]int{3, 9}), pickerFor()([]float64{0.5, 2}), (<-ch)([]int{7, 1}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "c 9 2 7\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "infer-contexts.go121.fail.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n)\n\nfunc Largest[T cmp.Ordered](xs []T) T {\n\tbest := xs[0]\n\tfor _, x := range xs[1:] {\n\t\tbest = max(best, x)\n\t}\n\treturn best\n}\n\ntype Picker struct {\n\tpick func([]int) int\n}\n\nfunc pickerFor() func([]float64) float64 {\n\treturn Largest // T inferred from the function's result type\n}\n\nfunc main() {\n\tvar f func([]string) string = Largest // from the variable's type\n\tp := Picker{pick: Largest}            // from the field's type (new in Go 1.27)\n\tch := make(chan func([]int) int, 1)\n\tch <- Largest // from the channel's element type (new in Go 1.27)\n\n\tfmt.Println(f([]string{\"b\", \"c\", \"a\"}), p.pick([]int{3, 9}), pickerFor()([]float64{0.5, 2}), (<-ch)([]int{7, 1}))\n}\n",
+   "error": "# example\n./main.go:26:20: cannot use generic function Largest without instantiation\n./main.go:28:8: cannot use generic function Largest without instantiation",
+   "cmd": "$ go1.21.13 run .",
+   "lang": "go",
+   "mode": "go121"
+  },
+  "infer.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc Map[T, U any](xs []T, f func(T) U) []U { return nil }\n\nfunc Convert[To, From ~int | ~float64](xs []From) []To { return nil }\n\nfunc Pair[T any](a, b T) [2]T { return [2]T{a, b} }\n\nfunc main() {\n\tfmt.Println(Convert([]int{1, 2})) // To appears only in the result\n\tfmt.Println(Map([]int{1}, nil))   // nil says nothing about U\n\tfmt.Println(Pair(1, \"one\"))       // one T cannot be both\n\tvar n int = 2\n\tfmt.Println(Pair(n, 2.5)) // T is int from n; 2.5 is not an int\n}\n",
+   "error": "# example\n./main.go:12:21: in call to Convert, cannot infer To (declared at ./main.go:7:14)\n./main.go:13:17: in call to Map, cannot infer U (declared at ./main.go:5:13)\n./main.go:14:22: in call to Pair, mismatched types untyped int and untyped string (cannot infer T)\n./main.go:16:22: cannot use 2.5 (untyped float constant) as int value in argument to Pair (truncated)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "instantiation-cycle.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype List[T any] []T\n\n// Chunk returns a List of Lists: List[T] mentions List[List[T]], which\n// would need List[List[List[T]]], and so on without end.\nfunc (l List[T]) Chunk(n int) List[List[T]] {\n\tvar out List[List[T]]\n\tfor i := 0; i < len(l); i += n {\n\t\tout = append(out, l[i:min(i+n, len(l))])\n\t}\n\treturn out\n}\n\nfunc main() {\n\tfmt.Println(List[int]{1, 2, 3, 4, 5}.Chunk(2))\n}\n",
+   "error": "# example\n./main.go:5:11: instantiation cycle:\n\t./main.go:9:36: T instantiated as List[T]",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "interface-generic-method.fail.go": {
+   "code": "package main\n\n// An interface may not list a method with type parameters.\ntype Mapper interface {\n\tMap[U any](f func(int) U) []U\n}\n\nfunc main() {}\n",
+   "error": "# example\n./main.go:5:5: interface method must have no type parameters\n./main.go:5:25: undefined: U",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "method-expression-pointer.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype Stack[T any] struct{ items []T }\n\nfunc (s *Stack[T]) Push(x T) { s.items = append(s.items, x) }\n\nfunc main() {\n\tpush := Stack[int].Push // Push is on *Stack[int], not Stack[int]\n\tfmt.Println(push)\n}\n",
+   "error": "# example\n./main.go:10:21: invalid method expression Stack[int].Push (needs pointer receiver (*Stack[int]).Push)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "method-expressions.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n\t\"slices\"\n\t\"strconv\"\n)\n\ntype Invoice struct {\n\tID     string\n\tAmount int\n\tPaid   bool\n}\n\nfunc (i Invoice) IsPaid() bool { return i.Paid }\n\nfunc (i Invoice) Compare(other Invoice) int { return cmp.Compare(i.Amount, other.Amount) }\n\ntype List[T any] []T\n\nfunc (l List[T]) Len() int { return len(l) }\n\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := make(List[U], 0, len(l))\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\ntype Stack[T any] struct{ items []T }\n\nfunc (s *Stack[T]) Push(x T) { s.items = append(s.items, x) }\n\nfunc main() {\n\t// Method expressions: the receiver becomes the first parameter.\n\tfmt.Printf(\"Invoice.IsPaid:  %T\\n\", Invoice.IsPaid)\n\tfmt.Printf(\"Invoice.Compare: %T\\n\", Invoice.Compare)\n\n\tinvs := []Invoice{{\"INV-1\", 120, true}, {\"INV-2\", 80, false}, {\"INV-3\", 230, true}}\n\tslices.SortFunc(invs, Invoice.Compare)            // a func(a, b Invoice) int\n\tunpaid := slices.DeleteFunc(invs, Invoice.IsPaid) // a func(Invoice) bool\n\tfmt.Println(\"unpaid:\", unpaid)\n\n\t// On a generic type, name the instantiation: List[int], not List.\n\tlength := List[int].Len\n\tfmt.Printf(\"List[int].Len:   %T = %d\\n\", length, length(List[int]{1, 2, 3}))\n\tpush := (*Stack[string]).Push\n\tfmt.Printf(\"(*Stack[string]).Push: %T\\n\", push)\n\n\t// A generic method needs its own type argument too.\n\ttoText := List[int].Map[string]\n\tfmt.Printf(\"List[int].Map[string]: %T\\n\", toText)\n\tfmt.Println(\"result:\", toText(List[int]{1, 2}, strconv.Itoa))\n\n\t// A method value binds the receiver; the type argument is still needed.\n\tl := List[int]{3, 4}\n\tdouble := l.Map[int]\n\tfmt.Printf(\"l.Map[int]: %T = %v\\n\", double, double(func(x int) int { return 2 * x }))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Invoice.IsPaid:  func(main.Invoice) bool\nInvoice.Compare: func(main.Invoice, main.Invoice) int\nunpaid: [{INV-2 80 false}]\nList[int].Len:   func(main.List[int]) int = 3\n(*Stack[string]).Push: func(*main.Stack[string], string)\nList[int].Map[string]: func(main.List[int], func(int) string) main.List[string]\nresult: [1 2]\nl.Map[int]: func(func(int) int) main.List[int] = [6 8]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "method-needs-more.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype List[T any] []T\n\n// T is constrained by any (from the type), so + is not allowed.\nfunc (l List[T]) Sum() T {\n\tvar total T\n\tfor _, x := range l {\n\t\ttotal += x\n\t}\n\treturn total\n}\n\n// Nor is ==. A method cannot add a constraint to the type's own T.\nfunc (l List[T]) Contains(v T) bool {\n\tfor _, x := range l {\n\t\tif x == v {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n\nfunc main() {\n\tfmt.Println(List[int]{1, 2, 3}.Sum(), List[int]{1, 2}.Contains(2))\n}\n",
+   "error": "# example\n./main.go:11:3: invalid operation: operator + not defined on total (variable of type T constrained by any)\n./main.go:19:6: invalid operation: x == v (incomparable types in type set)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "method-value-copy.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype Invoice struct {\n\tID   string\n\tPaid bool\n}\n\nfunc (i Invoice) Status() string {\n\tif i.Paid {\n\t\treturn i.ID + \": paid\"\n\t}\n\treturn i.ID + \": due\"\n}\n\nfunc main() {\n\tinv := Invoice{ID: \"INV-1\"}\n\tstatus := inv.Status // a method value: inv is copied here, now\n\tinv.Paid = true\n\tfmt.Println(\"method value:\", status())\n\tfmt.Println(\"direct call: \", inv.Status())\n}\n",
+   "cmd": "$ go run .",
+   "out": "method value: INV-1: due\ndirect call:  INV-1: paid\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "method-value-generic.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype List[T any] []T\n\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := make(List[U], 0, len(l))\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\nfunc main() {\n\tl := List[int]{1, 2}\n\ttoAny := l.Map // which U?\n\tfmt.Println(toAny)\n}\n",
+   "error": "# example\n./main.go:17:11: cannot use generic function l.Map without instantiation",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "method-vs-type.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\n// K and V are on the type: every value in the cache has them, and every\n// method shares them.\ntype Cache[K comparable, V any] struct {\n\tm map[K]V\n}\n\nfunc NewCache[K comparable, V any]() *Cache[K, V] { return &Cache[K, V]{m: map[K]V{}} }\n\nfunc (c *Cache[K, V]) Put(k K, v V) { c.m[k] = v }\n\n// R is on the method: only this call needs it, and each call picks its own.\nfunc (c *Cache[K, V]) GetAs[R any](k K, conv func(V) R) (R, bool) {\n\tv, ok := c.m[k]\n\tif !ok {\n\t\tvar zero R\n\t\treturn zero, false\n\t}\n\treturn conv(v), true\n}\n\nfunc main() {\n\tc := NewCache[string, int]()\n\tc.Put(\"port\", 8080)\n\ttext, _ := c.GetAs(\"port\", strconv.Itoa)\n\tkilo, _ := c.GetAs(\"port\", func(v int) float64 { return float64(v) / 1000 })\n\t_, ok := c.GetAs(\"host\", strconv.Itoa)\n\tfmt.Printf(\"%q %v %v\\n\", text, kilo, ok)\n}\n",
+   "cmd": "$ go run .",
+   "out": "\"8080\" 8.08 false\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "ordered-nan.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n\t\"math\"\n\t\"slices\"\n)\n\n// Largest uses >, which cmp.Ordered allows for every float, NaN included.\nfunc Largest[T cmp.Ordered](xs []T) T {\n\tbest := xs[0]\n\tfor _, x := range xs[1:] {\n\t\tif x > best {\n\t\t\tbest = x\n\t\t}\n\t}\n\treturn best\n}\n\nfunc main() {\n\tnan := math.NaN()\n\ta := []float64{nan, 1, 2}\n\tb := []float64{1, nan, 2}\n\n\tfmt.Println(\"Largest(a), Largest(b):\", Largest(a), Largest(b))\n\tfmt.Println(\"slices.Max(a), (b):    \", slices.Max(a), slices.Max(b))\n\tfmt.Println(\"NaN > 1, NaN < 1:      \", nan > 1, nan < 1)\n\tfmt.Println(\"cmp.Compare(NaN, 1):   \", cmp.Compare(nan, 1))\n\tslices.Sort(b)\n\tfmt.Println(\"slices.Sort(b):        \", b)\n}\n",
+   "cmd": "$ go run .",
+   "out": "Largest(a), Largest(b): NaN 2\nslices.Max(a), (b):     NaN NaN\nNaN > 1, NaN < 1:       false false\ncmp.Compare(NaN, 1):    -1\nslices.Sort(b):         [NaN 1 2]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "package-functions.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\ntype List[T any] []T\n\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := make(List[U], 0, len(l))\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\n// Then passes the list to any function that takes and returns a List[T],\n// so a package function can sit in the middle of a chain.\nfunc (l List[T]) Then(f func(List[T]) List[T]) List[T] { return f(l) }\n\ntype Number interface {\n\t~int | ~int64 | ~float64\n}\n\n// Sum needs + on T, so it is a package function with its own constraint.\nfunc Sum[T Number](l List[T]) T {\n\tvar total T\n\tfor _, x := range l {\n\t\ttotal += x\n\t}\n\treturn total\n}\n\n// Distinct needs == on T.\nfunc Distinct[T comparable](l List[T]) List[T] {\n\tseen := map[T]bool{}\n\tvar out List[T]\n\tfor _, x := range l {\n\t\tif !seen[x] {\n\t\t\tseen[x] = true\n\t\t\tout = append(out, x)\n\t\t}\n\t}\n\treturn out\n}\n\nfunc main() {\n\twords := List[string]{\"Go\", \"go\", \"GO\", \"Rust\"}\n\tfmt.Println(\"distinct:\", words.Map(strings.ToLower).Then(Distinct))\n\tfmt.Println(\"sum:\", Sum(words.Map(func(w string) int { return len(w) })))\n}\n",
+   "cmd": "$ go run .",
+   "out": "distinct: [go rust]\nsum: 10\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "pipeline.go": {
+   "code": "package main\n\nimport (\n\t\"cmp\"\n\t\"fmt\"\n\t\"slices\"\n\t\"strings\"\n)\n\ntype List[T any] []T\n\nfunc (l List[T]) Filter(keep func(T) bool) List[T] {\n\tvar out List[T]\n\tfor _, x := range l {\n\t\tif keep(x) {\n\t\t\tout = append(out, x)\n\t\t}\n\t}\n\treturn out\n}\n\n// Map's U is the method's own type parameter: a new one at every call.\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := make(List[U], 0, len(l))\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\n// SortedBy's K needs <, so its constraint is cmp.Ordered. T still needs nothing.\nfunc (l List[T]) SortedBy[K cmp.Ordered](key func(T) K) List[T] {\n\tout := slices.Clone(l)\n\tslices.SortStableFunc(out, func(a, b T) int { return cmp.Compare(key(a), key(b)) })\n\treturn out\n}\n\nfunc (l List[T]) Fold[A any](init A, f func(A, T) A) A {\n\tacc := init\n\tfor _, x := range l {\n\t\tacc = f(acc, x)\n\t}\n\treturn acc\n}\n\nfunc main() {\n\twords := List[string]{\"generic\", \"go\", \"methods\", \"in\", \"release\", \"1.27\"}\n\n\tlong := words.Filter(func(w string) bool { return len(w) > 2 })\n\tbyLen := long.SortedBy(func(w string) int { return len(w) })\n\tupper := byLen.Map(strings.ToUpper)\n\tlengths := upper.Map(func(w string) int { return len(w) })\n\ttotal := lengths.Fold(0, func(sum, n int) int { return sum + n })\n\n\tfmt.Printf(\"long:    %v %T\\n\", long, long)\n\tfmt.Printf(\"byLen:   %v %T\\n\", byLen, byLen)\n\tfmt.Printf(\"upper:   %v %T\\n\", upper, upper)\n\tfmt.Printf(\"lengths: %v %T\\n\", lengths, lengths)\n\tfmt.Printf(\"total:   %v %T\\n\", total, total)\n\n\t// The same steps, chained.\n\tfmt.Println(\"chained:\", words.Filter(func(w string) bool { return len(w) > 2 }).\n\t\tSortedBy(func(w string) int { return len(w) }).\n\t\tMap(strings.ToUpper))\n}\n",
+   "cmd": "$ go run .",
+   "out": "long:    [generic methods release 1.27] main.List[string]\nbyLen:   [1.27 generic methods release] main.List[string]\nupper:   [1.27 GENERIC METHODS RELEASE] main.List[string]\nlengths: [4 7 7 7] main.List[int]\ntotal:   25 int\nchained: [1.27 GENERIC METHODS RELEASE]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "pointer-receiver.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\ntype Setter interface {\n\tSet(s string) error\n}\n\ntype Celsius float64\n\nfunc (c *Celsius) Set(s string) error {\n\tv, err := strconv.ParseFloat(s, 64)\n\t*c = Celsius(v)\n\treturn err\n}\n\nfunc ParseAll[T Setter](xs []string) []T { return make([]T, len(xs)) }\n\n// Taking the address does not help: *T is a pointer to a type parameter,\n// and it has no methods of its own.\nfunc ParseAny[T any](xs []string) []T {\n\tout := make([]T, len(xs))\n\tfor i, s := range xs {\n\t\t(&out[i]).Set(s)\n\t}\n\treturn out\n}\n\nfunc main() {\n\tfmt.Println(ParseAll[Celsius]([]string{\"21.5\"}))\n}\n",
+   "error": "# example\n./main.go:27:13: (&out[i]).Set undefined (type *T is pointer to type parameter, not type parameter)\n./main.go:33:23: Celsius does not satisfy Setter (method Set has pointer receiver)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "receiver-names.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\ntype Box[T any] struct{ v T }\n\n// [int] here declares a type parameter NAMED int. It hides the int type.\nfunc (b Box[int]) Text() string {\n\treturn strconv.Itoa(b.v)\n}\n\nfunc main() {\n\tfmt.Println(Box[int]{21}.Text())\n}\n",
+   "error": "# example\n./main.go:12:22: cannot use b.v (variable of type int /* with int declared at ./main.go:11:13 */ constrained by any) as int value in argument to strconv.Itoa",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "reflect-methods.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"reflect\"\n)\n\ntype List[T any] []T\n\nfunc (l List[T]) Len() int { return len(l) }\n\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := make(List[U], 0, len(l))\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\nfunc main() {\n\tt := reflect.TypeOf(List[int]{})\n\tfmt.Println(\"methods reflect sees:\", t.NumMethod())\n\tfor i := range t.NumMethod() {\n\t\tfmt.Println(\" \", t.Method(i).Name)\n\t}\n\t_, ok := t.MethodByName(\"Map\")\n\tfmt.Println(\"MethodByName(\\\"Map\\\") found:\", ok)\n\n\t// An interface check sees only the methods without type parameters.\n\t_, isLener := any(List[int]{}).(interface{ Len() int })\n\tfmt.Println(\"List[int] has Len() int:\", isLener)\n}\n",
+   "cmd": "$ go run .",
+   "out": "methods reflect sees: 1\n  Len\nMethodByName(\"Map\") found: false\nList[int] has Len() int: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "setter-fixed.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\ntype Setter interface {\n\tSet(s string) error\n}\n\ntype Celsius float64\n\nfunc (c *Celsius) Set(s string) error {\n\tv, err := strconv.ParseFloat(s, 64)\n\t*c = Celsius(v)\n\treturn err\n}\n\n// T is the value we store. PT is \"a pointer to T that has Set\".\nfunc ParseAll[T any, PT interface {\n\t*T\n\tSet(string) error\n}](xs []string) []T {\n\tout := make([]T, len(xs))\n\tfor i, s := range xs {\n\t\tPT(&out[i]).Set(s)\n\t}\n\treturn out\n}\n\nfunc main() {\n\tfmt.Println(ParseAll[Celsius]([]string{\"21.5\", \"19\"}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "[21.5 19]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "setter.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\ntype Setter interface {\n\tSet(s string) error\n}\n\ntype Celsius float64\n\nfunc (c *Celsius) Set(s string) error {\n\tv, err := strconv.ParseFloat(s, 64)\n\t*c = Celsius(v)\n\treturn err\n}\n\n// ParseAll makes one T for each string and lets it read itself.\nfunc ParseAll[T Setter](xs []string) []T {\n\tout := make([]T, len(xs))\n\tfor i, s := range xs {\n\t\tout[i].Set(s)\n\t}\n\treturn out\n}\n\nfunc main() {\n\tfmt.Println(ParseAll[*Celsius]([]string{\"21.5\", \"19\"}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0xa44b4]\n\ngoroutine 1 [running]:\nmain.(*Celsius).Set(0x0, {0xb00bd?, 0x············?})\n\t/home/you/example/main.go:16 +0x34\nmain.ParseAll[...]({0x············, 0x2, 0x0})\n\t/home/you/example/main.go:24 +0x60\nmain.main()\n\t/home/you/example/main.go:30 +0x4c\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "shapes.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\ntype Celsius float64\ntype UserID int\ntype Point struct{ X, Y int }\n\n// Code returns the start address of the machine code that runs Code[T].\n//\n//go:noinline\nfunc Code[T any]() uintptr {\n\tpc, _, _, _ := runtime.Caller(0)\n\treturn runtime.FuncForPC(pc).Entry()\n}\n\nfunc main() {\n\tcalls := []struct {\n\t\ttyp  string\n\t\tcode uintptr\n\t}{\n\t\t{\"int\", Code[int]()},\n\t\t{\"UserID\", Code[UserID]()},\n\t\t{\"float64\", Code[float64]()},\n\t\t{\"Celsius\", Code[Celsius]()},\n\t\t{\"string\", Code[string]()},\n\t\t{\"Point\", Code[Point]()},\n\t\t{\"*int\", Code[*int]()},\n\t\t{\"*string\", Code[*string]()},\n\t\t{\"*Point\", Code[*Point]()},\n\t\t{\"[]byte\", Code[[]byte]()},\n\t\t{\"[]Point\", Code[[]Point]()},\n\t\t{\"any\", Code[any]()},\n\t\t{\"fmt.Stringer\", Code[fmt.Stringer]()},\n\t}\n\t// Number each distinct body in the order it is first seen. The addresses\n\t// themselves change from build to build; which calls share one do not.\n\tbody := map[uintptr]int{}\n\tfor _, c := range calls {\n\t\tif _, ok := body[c.code]; !ok {\n\t\t\tbody[c.code] = len(body) + 1\n\t\t}\n\t\tfmt.Printf(\"Code[%-13s body %d\\n\", c.typ+\"]\", body[c.code])\n\t}\n\tfmt.Println(\"instantiations:\", len(calls), \" machine-code bodies:\", len(body))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Code[int]          body 1\nCode[UserID]       body 1\nCode[float64]      body 2\nCode[Celsius]      body 2\nCode[string]       body 3\nCode[Point]        body 4\nCode[*int]         body 5\nCode[*string]      body 5\nCode[*Point]       body 5\nCode[[]byte]       body 6\nCode[[]Point]      body 7\nCode[any]          body 8\nCode[fmt.Stringer] body 9\ninstantiations: 13  machine-code bodies: 9\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "three-ways.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"slices\"\n)\n\nfunc main() {\n\tids := []int{1, 2, 3}\n\tvar id int64 = 2\n\tfmt.Println(slices.Contains(ids, id)) // the generic version checks the types\n}\n",
+   "error": "# example\n./main.go:11:29: in call to slices.Contains, S (type []int) does not satisfy ~[]E",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "three-ways.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"math\"\n\t\"slices\"\n)\n\ntype Shape interface{ Area() float64 }\n\ntype Square struct{ Side float64 }\ntype Circle struct{ R float64 }\n\nfunc (s Square) Area() float64 { return s.Side * s.Side }\nfunc (c Circle) Area() float64 { return math.Pi * c.R * c.R }\n\n// 1. An interface: any mix of shapes, one dynamic call per item.\nfunc TotalArea(shapes []Shape) float64 {\n\tt := 0.0\n\tfor _, s := range shapes {\n\t\tt += s.Area()\n\t}\n\treturn t\n}\n\n// 2. A type parameter: one shape type per call, and the caller's slice as is.\nfunc TotalAreaOf[S Shape](shapes []S) float64 {\n\tt := 0.0\n\tfor _, s := range shapes {\n\t\tt += s.Area()\n\t}\n\treturn t\n}\n\n// 3. any: everything builds, and the checks move to the run.\nfunc ContainsAny(xs []any, v any) bool {\n\tfor _, x := range xs {\n\t\tif x == v {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n\nfunc main() {\n\tmixed := []Shape{Square{2}, Circle{1}}\n\tsquares := []Square{{1}, {2}}\n\n\tfmt.Printf(\"interface, mixed:   %.2f\\n\", TotalArea(mixed))\n\tfmt.Printf(\"generic, []Square:  %.2f\\n\", TotalAreaOf(squares))\n\tfmt.Printf(\"generic, []Shape:   %.2f (S is the interface)\\n\", TotalAreaOf(mixed))\n\t// TotalArea(squares) would not build: a []Square is not a []Shape.\n\n\tids := []any{1, 2, 3}\n\tvar id int64 = 2\n\tfmt.Println(\"any, int64(2) in {1,2,3}:\", ContainsAny(ids, id)) // int(2) != int64(2)\n\tfmt.Println(\"generic, 2 in {1,2,3}:   \", slices.Contains([]int{1, 2, 3}, 2))\n}\n",
+   "cmd": "$ go run .",
+   "out": "interface, mixed:   7.14\ngeneric, []Square:  5.00\ngeneric, []Shape:   7.14 (S is the interface)\nany, int64(2) in {1,2,3}: false\ngeneric, 2 in {1,2,3}:    true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "type-switch.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype UserID int\n\nfunc Describe[T ~int | ~string](v T) string {\n\tswitch any(v).(type) {\n\tcase int:\n\t\treturn \"a number\"\n\tcase string:\n\t\treturn \"a name\"\n\t}\n\treturn \"unknown\"\n}\n\nfunc main() {\n\tfmt.Println(\"42:\", Describe(42))\n\tfmt.Println(`\"ana\":`, Describe(\"ana\"))\n\tfmt.Println(\"UserID(7):\", Describe(UserID(7))) // ~int let it in; case int does not match\n}\n",
+   "cmd": "$ go run .",
+   "out": "42: a number\n\"ana\": a name\nUserID(7): unknown\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "zero.fail.go": {
+   "code": "package main\n\n// nil and 0 are not values of every type, so neither is a T.\nfunc Reset[T any](p *T) {\n\t*p = nil\n}\n\nfunc Empty[T any]() T {\n\treturn 0\n}\n\nfunc main() {}\n",
+   "error": "# example\n./main.go:5:7: cannot use nil as T value in assignment\n./main.go:9:9: cannot use 0 (untyped int constant) as T value in return statement",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "zero.go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// IsZero compares with the zero value, so T must be comparable.\nfunc IsZero[T comparable](v T) bool {\n\tvar zero T\n\treturn v == zero\n}\n\n// FirstOr returns the zero value of T for an empty slice. *new(T) is the\n// same value as var zero T, written as an expression.\nfunc FirstOr[T any](xs []T) T {\n\tif len(xs) == 0 {\n\t\treturn *new(T)\n\t}\n\treturn xs[0]\n}\n\nfunc main() {\n\tvar err error\n\tfmt.Println(\"IsZero:\", IsZero(0), IsZero(\"x\"), IsZero[*int](nil), IsZero(err))\n\tfmt.Printf(\"FirstOr: %q %v %v\\n\", FirstOr([]string{}), FirstOr([]int(nil)), FirstOr([][]int{}) == nil)\n}\n",
+   "cmd": "$ go run .",
+   "out": "IsZero: true false true true\nFirstOr: \"\" 0 true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "dispatch.bench_test.go": {
+   "code": "package dispatch\n\nimport \"testing\"\n\nconst n = 10_000\n\nvar (\n\tsquares  = make([]Square, n)\n\tpointers = make([]*Square, n)\n\tifaces   = make([]Shape, n) // each holds a copy of a Square\n\tifacePtr = make([]Shape, n) // each holds a *Square into squares\n\tfloats   = make([]float64, n)\n\tsink     float64\n)\n\nfunc init() {\n\tfor i := range n {\n\t\tsquares[i] = Square{float64(i)}\n\t\tpointers[i] = &squares[i]\n\t\tifaces[i] = squares[i]\n\t\tifacePtr[i] = &squares[i]\n\t\tfloats[i] = float64(i)\n\t}\n}\n\nfunc BenchmarkMethodConcrete(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalSquares(squares)\n\t}\n}\n\nfunc BenchmarkMethodGenericValues(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalGeneric(squares)\n\t}\n}\n\nfunc BenchmarkMethodGenericPointers(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalGeneric(pointers)\n\t}\n}\n\nfunc BenchmarkMethodInterfaceValues(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalIface(ifaces)\n\t}\n}\n\nfunc BenchmarkMethodInterfacePointers(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalIface(ifacePtr)\n\t}\n}\n\nfunc BenchmarkOperatorConcrete(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = SumFloats(floats)\n\t}\n}\n\nfunc BenchmarkOperatorGeneric(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = Sum(floats)\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkMethodConcrete-4            \t   92826\t     12402 ns/op\nBenchmarkMethodGenericValues-4       \t  109306\t     10569 ns/op\nBenchmarkMethodGenericPointers-4     \t   71942\t     15447 ns/op\nBenchmarkMethodInterfaceValues-4     \t   38596\t     28876 ns/op\nBenchmarkMethodInterfacePointers-4   \t   40827\t     31822 ns/op\nBenchmarkOperatorConcrete-4          \t  173295\t      7333 ns/op\nBenchmarkOperatorGeneric-4           \t  153855\t      7953 ns/op\nPASS\nok  \texample\t8.349s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "dispatch.go",
+     "code": "package dispatch\n\ntype Shape interface{ Area() float64 }\n\ntype Square struct{ Side float64 }\n\nfunc (s Square) Area() float64 { return s.Side * s.Side }\n\n// TotalSquares is written for one concrete type.\nfunc TotalSquares(xs []Square) float64 {\n\tt := 0.0\n\tfor _, x := range xs {\n\t\tt += x.Area()\n\t}\n\treturn t\n}\n\n// TotalIface takes interface values: each Area call is a dynamic call.\nfunc TotalIface(xs []Shape) float64 {\n\tt := 0.0\n\tfor _, x := range xs {\n\t\tt += x.Area()\n\t}\n\treturn t\n}\n\n// TotalGeneric takes a slice of one type S that has Area.\nfunc TotalGeneric[S Shape](xs []S) float64 {\n\tt := 0.0\n\tfor _, x := range xs {\n\t\tt += x.Area()\n\t}\n\treturn t\n}\n\n// Sum uses an operator, not a method.\nfunc Sum[T ~float64](xs []T) T {\n\tvar t T\n\tfor _, x := range xs {\n\t\tt += x\n\t}\n\treturn t\n}\n\nfunc SumFloats(xs []float64) float64 {\n\tt := 0.0\n\tfor _, x := range xs {\n\t\tt += x\n\t}\n\treturn t\n}\n"
+    },
+    {
+     "name": "dispatch_test.go",
+     "code": "package dispatch\n\nimport \"testing\"\n\nconst n = 10_000\n\nvar (\n\tsquares  = make([]Square, n)\n\tpointers = make([]*Square, n)\n\tifaces   = make([]Shape, n) // each holds a copy of a Square\n\tifacePtr = make([]Shape, n) // each holds a *Square into squares\n\tfloats   = make([]float64, n)\n\tsink     float64\n)\n\nfunc init() {\n\tfor i := range n {\n\t\tsquares[i] = Square{float64(i)}\n\t\tpointers[i] = &squares[i]\n\t\tifaces[i] = squares[i]\n\t\tifacePtr[i] = &squares[i]\n\t\tfloats[i] = float64(i)\n\t}\n}\n\nfunc BenchmarkMethodConcrete(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalSquares(squares)\n\t}\n}\n\nfunc BenchmarkMethodGenericValues(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalGeneric(squares)\n\t}\n}\n\nfunc BenchmarkMethodGenericPointers(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalGeneric(pointers)\n\t}\n}\n\nfunc BenchmarkMethodInterfaceValues(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalIface(ifaces)\n\t}\n}\n\nfunc BenchmarkMethodInterfacePointers(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = TotalIface(ifacePtr)\n\t}\n}\n\nfunc BenchmarkOperatorConcrete(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = SumFloats(floats)\n\t}\n}\n\nfunc BenchmarkOperatorGeneric(b *testing.B) {\n\tfor b.Loop() {\n\t\tsink = Sum(floats)\n\t}\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "heap": {
+   "starter": "package generic\n\n// Heap keeps the smallest item, by cmp, on top. Make one with NewHeap.\ntype Heap[T any] struct {\n\titems []T\n\tcmp   func(a, b T) int\n}\n\n// NewHeap returns an empty heap ordered by cmp (negative: a comes first).\nfunc NewHeap[T any](cmp func(a, b T) int) *Heap[T] {\n\treturn &Heap[T]{cmp: cmp}\n}\n\n// Len is the number of items in the heap.\nfunc (h *Heap[T]) Len() int { return len(h.items) }\n\n// Push adds x.\nfunc (h *Heap[T]) Push(x T) {\n\tpanic(\"TODO: append x, then swap it with its parent ((i-1)/2) while it is smaller\")\n}\n\n// Pop removes and returns the smallest item. On an empty heap it returns the\n// zero value of T and false.\nfunc (h *Heap[T]) Pop() (T, bool) {\n\tpanic(\"TODO: var zero T for the empty case; else move the last item to the top and sift it down\")\n}\n",
+   "test": "package generic\n\nimport (\n\t\"cmp\"\n\t\"slices\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc drain[T any](h *Heap[T]) []T {\n\tvar out []T\n\tfor h.Len() > 0 {\n\t\tx, ok := h.Pop()\n\t\tif !ok {\n\t\t\tbreak\n\t\t}\n\t\tout = append(out, x)\n\t}\n\treturn out\n}\n\nfunc TestIntsComeOutSorted(t *testing.T) {\n\th := NewHeap(cmp.Compare[int])\n\tin := []int{5, 3, 9, 1, 3, 7, 0, 3}\n\tfor _, n := range in {\n\t\th.Push(n)\n\t}\n\twant := slices.Sorted(slices.Values(in))\n\tif got := drain(h); !slices.Equal(got, want) {\n\t\tt.Errorf(\"popped %v, want %v (duplicates included)\", got, want)\n\t}\n}\n\nfunc TestStringsByLength(t *testing.T) {\n\th := NewHeap(func(a, b string) int { return cmp.Compare(len(a), len(b)) })\n\tfor _, w := range strings.Fields(\"generics need careful constraints\") {\n\t\th.Push(w)\n\t}\n\tfirst, _ := h.Pop()\n\tif first != \"need\" {\n\t\tt.Errorf(\"shortest word: got %q, want \\\"need\\\"\", first)\n\t}\n}\n\ntype task struct {\n\tname     string\n\tpriority int\n}\n\nfunc TestPushAfterPop(t *testing.T) {\n\th := NewHeap(func(a, b task) int { return cmp.Compare(a.priority, b.priority) })\n\th.Push(task{\"deploy\", 2})\n\th.Push(task{\"lunch\", 5})\n\tif top, _ := h.Pop(); top.name != \"deploy\" {\n\t\tt.Fatalf(\"first pop: got %q, want \\\"deploy\\\"\", top.name)\n\t}\n\th.Push(task{\"outage\", 0})\n\th.Push(task{\"review\", 3})\n\tvar names []string\n\tfor _, x := range drain(h) {\n\t\tnames = append(names, x.name)\n\t}\n\tif want := []string{\"outage\", \"review\", \"lunch\"}; !slices.Equal(names, want) {\n\t\tt.Errorf(\"after more pushes: got %v, want %v\", names, want)\n\t}\n}\n\nfunc TestEmptyPop(t *testing.T) {\n\th := NewHeap(cmp.Compare[string])\n\tx, ok := h.Pop()\n\tif ok || x != \"\" {\n\t\tt.Errorf(\"Pop on empty: got %q, %v; want \\\"\\\", false\", x, ok)\n\t}\n\tif h.Len() != 0 {\n\t\tt.Errorf(\"Len after an empty Pop: got %d, want 0\", h.Len())\n\t}\n}\n",
+   "starter_run": {
+    "code": "package generic\n\n// Heap keeps the smallest item, by cmp, on top. Make one with NewHeap.\ntype Heap[T any] struct {\n\titems []T\n\tcmp   func(a, b T) int\n}\n\n// NewHeap returns an empty heap ordered by cmp (negative: a comes first).\nfunc NewHeap[T any](cmp func(a, b T) int) *Heap[T] {\n\treturn &Heap[T]{cmp: cmp}\n}\n\n// Len is the number of items in the heap.\nfunc (h *Heap[T]) Len() int { return len(h.items) }\n\n// Push adds x.\nfunc (h *Heap[T]) Push(x T) {\n\tpanic(\"TODO: append x, then swap it with its parent ((i-1)/2) while it is smaller\")\n}\n\n// Pop removes and returns the smallest item. On an empty heap it returns the\n// zero value of T and false.\nfunc (h *Heap[T]) Pop() (T, bool) {\n\tpanic(\"TODO: var zero T for the empty case; else move the last item to the top and sift it down\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestIntsComeOutSorted (0.00s)\npanic: TODO: append x, then swap it with its parent ((i-1)/2) while it is smaller [recovered, repanicked]\n\ngoroutine 35 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Heap[...]).Push(...)\n\t/home/you/example/heap.go:19\nexample.TestIntsComeOutSorted(0x············?)\n\t/home/you/example/heap_test.go:26 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.025s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package generic\n\n// Heap keeps the smallest item, by cmp, on top. Make one with NewHeap.\ntype Heap[T any] struct {\n\titems []T\n\tcmp   func(a, b T) int\n}\n\n// NewHeap returns an empty heap ordered by cmp (negative: a comes first).\nfunc NewHeap[T any](cmp func(a, b T) int) *Heap[T] {\n\treturn &Heap[T]{cmp: cmp}\n}\n\n// Len is the number of items in the heap.\nfunc (h *Heap[T]) Len() int { return len(h.items) }\n\n// Push adds x.\nfunc (h *Heap[T]) Push(x T) {\n\th.items = append(h.items, x)\n\tfor i := len(h.items) - 1; i > 0; {\n\t\tparent := (i - 1) / 2\n\t\tif h.cmp(h.items[i], h.items[parent]) >= 0 {\n\t\t\tbreak\n\t\t}\n\t\th.items[i], h.items[parent] = h.items[parent], h.items[i]\n\t\ti = parent\n\t}\n}\n\n// Pop removes and returns the smallest item. On an empty heap it returns the\n// zero value of T and false.\nfunc (h *Heap[T]) Pop() (T, bool) {\n\tvar zero T\n\tif len(h.items) == 0 {\n\t\treturn zero, false\n\t}\n\ttop := h.items[0]\n\tlast := len(h.items) - 1\n\th.items[0] = h.items[last]\n\th.items[last] = zero\n\th.items = h.items[:last]\n\tfor i := 0; ; {\n\t\tsmall, l, r := i, 2*i+1, 2*i+2\n\t\tif l < last && h.cmp(h.items[l], h.items[small]) < 0 {\n\t\t\tsmall = l\n\t\t}\n\t\tif r < last && h.cmp(h.items[r], h.items[small]) < 0 {\n\t\t\tsmall = r\n\t\t}\n\t\tif small == i {\n\t\t\tbreak\n\t\t}\n\t\th.items[i], h.items[small] = h.items[small], h.items[i]\n\t\ti = small\n\t}\n\treturn top, true\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.028s\n",
+    "exit": 0
+   }
+  },
+  "list": {
+   "starter": "package generic\n\n// List is a slice with chainable methods.\ntype List[T any] []T\n\n// Filter returns the items for which keep returns true, in order.\nfunc (l List[T]) Filter(keep func(T) bool) List[T] {\n\tpanic(\"TODO: start from List[T]{}, append each x where keep(x)\")\n}\n\n// Map returns f applied to each item, in order. U is Map's own type parameter.\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tpanic(\"TODO: make(List[U], 0, len(l)), then append f(x) for each x\")\n}\n\n// Fold combines the items from left to right, starting from init.\n// An empty list gives init.\nfunc (l List[T]) Fold[A any](init A, f func(A, T) A) A {\n\tpanic(\"TODO: acc := init; acc = f(acc, x) for each x; return acc\")\n}\n",
+   "test": "package generic\n\nimport (\n\t\"slices\"\n\t\"strconv\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestChain(t *testing.T) {\n\twords := List[string]{\"go\", \"generic\", \"methods\", \"in\", \"1.27\"}\n\tgot := words.Filter(func(w string) bool { return len(w) > 2 }).\n\t\tMap(func(w string) int { return len(w) }).\n\t\tFold(0, func(sum, n int) int { return sum + n })\n\tif got != 18 {\n\t\tt.Errorf(\"total length of words longer than 2: got %d, want 18\", got)\n\t}\n}\n\nfunc TestMapChangesType(t *testing.T) {\n\tvar got List[string] = List[int]{1, 20, 300}.Map(strconv.Itoa)\n\tif want := (List[string]{\"1\", \"20\", \"300\"}); !slices.Equal(got, want) {\n\t\tt.Errorf(\"Map(strconv.Itoa): got %q, want %q\", got, want)\n\t}\n}\n\nfunc TestFoldIntoAnotherType(t *testing.T) {\n\tgot := List[int]{1, 2, 3}.Fold(\"\", func(acc string, n int) string { return acc + strconv.Itoa(n) })\n\tif got != \"123\" {\n\t\tt.Errorf(\"Fold into a string, left to right: got %q, want \\\"123\\\"\", got)\n\t}\n}\n\nfunc TestEmptyAndNil(t *testing.T) {\n\tvar none List[string]\n\tif got := none.Map(strings.ToUpper); got == nil || len(got) != 0 {\n\t\tt.Errorf(\"Map on a nil List: got %#v, want an empty, non-nil List\", got)\n\t}\n\tif got := (List[int]{1, 3}).Filter(func(n int) bool { return n%2 == 0 }); got == nil || len(got) != 0 {\n\t\tt.Errorf(\"Filter keeping nothing: got %#v, want an empty, non-nil List\", got)\n\t}\n\tif got := none.Fold(42, func(a int, _ string) int { return a + 1 }); got != 42 {\n\t\tt.Errorf(\"Fold on an empty List: got %d, want the initial value 42\", got)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package generic\n\n// List is a slice with chainable methods.\ntype List[T any] []T\n\n// Filter returns the items for which keep returns true, in order.\nfunc (l List[T]) Filter(keep func(T) bool) List[T] {\n\tpanic(\"TODO: start from List[T]{}, append each x where keep(x)\")\n}\n\n// Map returns f applied to each item, in order. U is Map's own type parameter.\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tpanic(\"TODO: make(List[U], 0, len(l)), then append f(x) for each x\")\n}\n\n// Fold combines the items from left to right, starting from init.\n// An empty list gives init.\nfunc (l List[T]) Fold[A any](init A, f func(A, T) A) A {\n\tpanic(\"TODO: acc := init; acc = f(acc, x) for each x; return acc\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestChain (0.00s)\npanic: TODO: start from List[T]{}, append each x where keep(x) [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.List[...].Filter(...)\n\t/home/you/example/list.go:8\nexample.TestChain(0x············?)\n\t/home/you/example/list_test.go:12 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.007s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package generic\n\n// List is a slice with chainable methods.\ntype List[T any] []T\n\n// Filter returns the items for which keep returns true, in order.\nfunc (l List[T]) Filter(keep func(T) bool) List[T] {\n\tout := List[T]{}\n\tfor _, x := range l {\n\t\tif keep(x) {\n\t\t\tout = append(out, x)\n\t\t}\n\t}\n\treturn out\n}\n\n// Map returns f applied to each item, in order. U is Map's own type parameter.\nfunc (l List[T]) Map[U any](f func(T) U) List[U] {\n\tout := make(List[U], 0, len(l))\n\tfor _, x := range l {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\n// Fold combines the items from left to right, starting from init.\n// An empty list gives init.\nfunc (l List[T]) Fold[A any](init A, f func(A, T) A) A {\n\tacc := init\n\tfor _, x := range l {\n\t\tacc = f(acc, x)\n\t}\n\treturn acc\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.021s\n",
+    "exit": 0
+   }
+  },
+  "parse-lines": {
+   "starter": "package generic\n\nimport \"encoding\"\n\n// ParseLines parses each non-blank line of text into a T, using the\n// UnmarshalText method that *T has (netip.Addr, time.Time and many others do).\n// On a bad line it returns an error that names the line number, counted from 1.\nfunc ParseLines[T any, PT interface {\n\t*T\n\tencoding.TextUnmarshaler\n}](text string) ([]T, error) {\n\tpanic(\"TODO: split on \\\\n, skip blank lines, PT(&v).UnmarshalText; wrap errors with the line number\")\n}\n",
+   "test": "package generic\n\nimport (\n\t\"net/netip\"\n\t\"strconv\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestAddresses(t *testing.T) {\n\tgot, err := ParseLines[netip.Addr](\"10.0.0.1\\n\\n  ::1  \\n\")\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif len(got) != 2 || got[0].String() != \"10.0.0.1\" || got[1].String() != \"::1\" {\n\t\tt.Errorf(\"got %v, want [10.0.0.1 ::1] (blank lines skipped, spaces trimmed)\", got)\n\t}\n}\n\n// Celsius parses itself, so it can be a ParseLines type argument.\ntype Celsius float64\n\nfunc (c *Celsius) UnmarshalText(b []byte) error {\n\tv, err := strconv.ParseFloat(strings.TrimSuffix(string(b), \"C\"), 64)\n\t*c = Celsius(v)\n\treturn err\n}\n\nfunc TestOwnType(t *testing.T) {\n\tgot, err := ParseLines[Celsius](\"21.5C\\n-3C\")\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif len(got) != 2 || got[0] != 21.5 || got[1] != -3 {\n\t\tt.Errorf(\"got %v, want [21.5 -3]\", got)\n\t}\n}\n\nfunc TestErrorNamesTheLine(t *testing.T) {\n\t_, err := ParseLines[netip.Addr](\"10.0.0.1\\n10.0.0.300\\n\")\n\tif err == nil || !strings.HasPrefix(err.Error(), \"line 2: \") {\n\t\tt.Errorf(\"got error %v, want one starting with \\\"line 2: \\\"\", err)\n\t}\n}\n\nfunc TestEmptyText(t *testing.T) {\n\tgot, err := ParseLines[Celsius](\"\")\n\tif err != nil || got == nil || len(got) != 0 {\n\t\tt.Errorf(\"empty text: got %#v, %v; want an empty, non-nil slice and no error\", got, err)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package generic\n\nimport \"encoding\"\n\n// ParseLines parses each non-blank line of text into a T, using the\n// UnmarshalText method that *T has (netip.Addr, time.Time and many others do).\n// On a bad line it returns an error that names the line number, counted from 1.\nfunc ParseLines[T any, PT interface {\n\t*T\n\tencoding.TextUnmarshaler\n}](text string) ([]T, error) {\n\tpanic(\"TODO: split on \\\\n, skip blank lines, PT(&v).UnmarshalText; wrap errors with the line number\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestAddresses (0.00s)\npanic: TODO: split on \\n, skip blank lines, PT(&v).UnmarshalText; wrap errors with the line number [recovered, repanicked]\n\ngoroutine 8 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.ParseLines[...](...)\n\t/home/you/example/parse-lines.go:12\nexample.TestAddresses(0x············?)\n\t/home/you/example/parse-lines_test.go:11 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.008s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package generic\n\nimport (\n\t\"encoding\"\n\t\"fmt\"\n\t\"strings\"\n)\n\n// ParseLines parses each non-blank line of text into a T, using the\n// UnmarshalText method that *T has (netip.Addr, time.Time and many others do).\n// On a bad line it returns an error that names the line number, counted from 1.\nfunc ParseLines[T any, PT interface {\n\t*T\n\tencoding.TextUnmarshaler\n}](text string) ([]T, error) {\n\tout := []T{}\n\tfor i, line := range strings.Split(text, \"\\n\") {\n\t\tline = strings.TrimSpace(line)\n\t\tif line == \"\" {\n\t\t\tcontinue\n\t\t}\n\t\tvar v T\n\t\tif err := PT(&v).UnmarshalText([]byte(line)); err != nil {\n\t\t\treturn nil, fmt.Errorf(\"line %d: %w\", i+1, err)\n\t\t}\n\t\tout = append(out, v)\n\t}\n\treturn out, nil\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.025s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

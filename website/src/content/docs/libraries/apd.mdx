@@ -1,0 +1,204 @@
+---
+title: "Handle decimals and rounding in Go with apd"
+description: "How apd does decimal arithmetic in Go: precision contexts, rounding flags and traps, a quick example, five real gotchas, and the alternatives."
+sidebar:
+  label: "apd"
+lib:
+  name: "apd"
+  job: "handle-money-and-decimals"
+  facts:
+    what: 'apd is "an arbitrary-precision decimal package for Go".'
+    source: "From its README. Its go.mod lists lib/pq, which only its tests import."
+    repo: "https://github.com/cockroachdb/apd"
+    version: "v3.2.3"
+    released: "23 Mar 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "22 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Divide 1 by 3 to five digits with apd and you get 0.33333, plus a note on the side: inexact, rounded. If you'd rather a rounded answer were an error, you can say so, and apd will return one.
+
+</div>
+
+[apd](https://github.com/cockroachdb/apd) is a decimal number type from CockroachDB. Its README says it "implements much of the decimal specification from the General Decimal Arithmetic description", the same specification that [Python's `decimal` module](https://docs.python.org/3/library/decimal.html) follows, so contexts, `quantize` and traps will look familiar if you've used it.
+
+## Why it makes sense
+
+Go has no decimal type. For prices, whole cents in an `int64` is a fine answer with nothing to install, and [`math/big`](https://pkg.go.dev/math/big) has no decimals. Cents stop being enough when you multiply by a tax rate, divide a bill or carry fractions of a cent.
+
+apd is for that case, when you want to pick the rounding rule yourself and be told when it kicked in. Its README lists operations that return errors where `math/big` would panic, a precision you set, and condition flags with traps, which make it "possible to guarantee exactness in computations, if needed".
+
+You might not need it. Whole cents are simpler, and apd has no idea what a currency is: nothing stops you adding pounds to euros. [What else is out there](#what-else-is-out-there) has libraries that do.
+
+## Is anyone still looking after it?
+
+Yes, in bursts. We used v3.2.3, released on 23 March 2026, and the last push was on 22 October. Apache-2.0, not archived, no known security advisories, all as of 18 December, with 26 open issues and pull requests.
+
+The [module proxy's list](https://proxy.golang.org/github.com/cockroachdb/apd/v3/@v/list) has a gap: v3.2.1 came out on 13 September 2023, v3.2.2 on 17 March 2026, and v3.2.3 six days after. The default branch is now 16 commits ahead of v3.2.3, and two fix bugs you can hit with money ([the last bite below](#where-it-bites)). [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Do ten dimes add up to 1? What does 1/3 to five digits come back as, and is that an error? What if we ask for one?
+
+<Files guide="libraries-apd" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-apd" run="run" />
+
+Ten dimes make 1.00. In `apd.New(10, -2)` the second argument is an exponent: 10 times 10 to the power of -2.
+
+1/3 came back as `0.33333` with `inexact` and `rounded` set and no error, because a flag is only an error if you put it in `Traps`. We did, on the next line, and the same sum now returns `inexact` as an error. The number is still written into `third`.
+
+In the basket, `Quantize(tax, tax, -2)` means "two places", and it rounded 5.3223375 to 5.32 and said so. `ErrDecimal` keeps the first error from a chain of sums, so one check at the end covers all of them.
+
+## What's unusual about it
+
+**The arithmetic isn't on the number.** The README says "there are no arithmetic operations on `Decimal`s". A `Context` has `Add`, `Mul`, `Quo` and the rest, and each writes its answer into a `Decimal` you hand over, like `math/big`. The [docs](https://github.com/cockroachdb/apd/blob/v3.2.3/context.go#L22-L25) say any argument can be both operand and result.
+
+**Precision is digits, and zero turns rounding off.** [`Precision`](https://github.com/cockroachdb/apd/blob/v3.2.3/context.go#L26-L29) is "effectively the total number of digits (before and after the decimal point)". [`BaseContext`](https://github.com/cockroachdb/apd/blob/v3.2.3/context.go#L62-L70) has precision 0, which means no rounding at all, and the docs say not to mutate it, so you copy it with `WithPrecision`.
+
+**Flags and errors are two things.** Every operation returns a `Condition` (what happened) and an `error` (what you said is unacceptable). [`DefaultTraps`](https://github.com/cockroachdb/apd/blob/v3.2.3/context.go#L47-L58) covers overflow, underflow, dividing by zero and invalid operations, but not `Inexact` or `Rounded`, so by default a context rounds quietly.
+
+**Eight ways to round.** The mode is a field on the context, and the [source](https://github.com/cockroachdb/apd/blob/v3.2.3/context.go#L42-L43) says `RoundHalfUp` is used if you set nothing. Every mode, on four halves and on two prices that are exact halves of a penny:
+
+<Files guide="libraries-apd" dir="ws" files={['rounding/main.go']} />
+
+<Session guide="libraries-apd" run="rounding" />
+
+## Where it bites
+
+<details>
+<summary>The base context can't divide or quantize, and a small precision rounds quietly</summary>
+
+Ask `apd.BaseContext` for 1/3, then for 2.50 to two places, then try contexts with two digits and twelve:
+
+<Session guide="libraries-apd" run="noprec" />
+
+`Quo` stops on a precision of 0 with [a message you can search for](https://github.com/cockroachdb/apd/blob/v3.2.3/context.go#L270-L274). `Quantize` fails with `invalid operation`. Its [source](https://github.com/cockroachdb/apd/blob/v3.2.3/context.go#L1158) turns the result into a NaN if it has more digits than `Precision`, and 2.50 has three.
+
+The opposite mistake is quieter. "Four digits, that's pennies":
+
+<Session guide="libraries-apd" run="silent" />
+
+1234.56 plus a penny came back as `1235`, with `err: <nil>`. The flags said `inexact, rounded`, and nothing looked at them. Pick a precision with room to spare and round with `Quantize`.
+
+<Files guide="libraries-apd" dir="ws" files={['noprec/main.go', 'silent/main.go']} />
+
+</details>
+
+<details>
+<summary>NewFromString accepts NaN and Infinity</summary>
+
+Four prices from a web form: a good one, one with a European comma, and the words `NaN` and `Infinity`. First we check only the error, then the number's `Form` too:
+
+<Session guide="libraries-apd" run="parse" />
+
+The comma is rejected with a [`nil` pointer](https://github.com/cockroachdb/apd/blob/v3.2.3/decimal.go#L195-L204). But the spec has NaN and infinity as values, and the [parser](https://github.com/cockroachdb/apd/blob/v3.2.3/decimal.go#L105-L125) lets them in, case-insensitively, with no error. After parsing, check `d.Form == apd.Finite`.
+
+<Files guide="libraries-apd" dir="ws" files={['parse/main.go']} />
+
+</details>
+
+<details>
+<summary>New(1999, 2) is 199900, and 100.00 can print as 1E+2</summary>
+
+You want 19.99, so you write `apd.New(1999, 2)`, for two decimal places. Then a price gets reduced:
+
+<Session guide="libraries-apd" run="exponent" />
+
+A positive exponent moves the point right, so 2 gives 199900, which `String` prints as `1.999E+5`. `Reduce` strips trailing zeros, which turned 100.00 into `1E+2`. For plain digits use `Text('f')`, and `Quantize` to put the places back.
+
+<Files guide="libraries-apd" dir="ws" files={['exponent/main.go']} />
+
+</details>
+
+<details>
+<summary>JSON only accepts a number as a string</summary>
+
+A coffee at 2.50 goes out as JSON. What does `Marshal` do with a struct that holds an `apd.Decimal` by value?
+
+<Session guide="libraries-apd" run="jsonout" />
+
+`apd.Decimal` implements [`MarshalText`](https://github.com/cockroachdb/apd/blob/v3.2.3/decimal.go#L800-L806) on a pointer, so `encoding/json` uses it only when the value is addressable. Marshal the struct itself and you get its insides, with a coefficient that comes out as `{}`. Marshal a pointer and the price is the string `"2.50"`. Coming back, [`UnmarshalText`](https://github.com/cockroachdb/apd/blob/v3.2.3/decimal.go#L794-L797) only sees JSON strings, so `1.20` without quotes is an error. The `Price` wrapper accepts both.
+
+<Files guide="libraries-apd" dir="ws" files={['jsonout/main.go']} />
+
+</details>
+
+<details>
+<summary>Rounding up goes wrong on tiny amounts in v3.2.3</summary>
+
+You want every fractional penny to count, so you set `RoundUp` and use `Ceil` in place. Here it is on v3.2.3:
+
+<Session guide="libraries-apd" run="roundup" />
+
+0.0002 should have gone up to 0.01 and came back as 0.00, with the flags still saying `inexact, rounded`. And `Ceil` of 0.01 into a new `Decimal` gave 1, but `Ceil(x, x)` gave 0. `Floor` of -0.01 does the same.
+
+Both were fixed on 22 October: [#152](https://github.com/cockroachdb/apd/pull/152) (rounding mode ignored when the value is smaller than the last place, [issue #140](https://github.com/cockroachdb/apd/issues/140)) and [#155](https://github.com/cockroachdb/apd/pull/155) (`Floor` and `Ceil` with an aliased result, [issue #154](https://github.com/cockroachdb/apd/issues/154)). Neither is in a release yet. Same program on the default branch at commit `e9c7a71a`:
+
+<Session guide="libraries-apd" run="roundup-master" />
+
+To get those fixes today you'd have to pin a commit. Otherwise, give `Floor` and `Ceil` a separate destination.
+
+<Files guide="libraries-apd" dir="ws" files={['roundup/main.go']} />
+
+</details>
+
+## What else is out there
+
+Each of these was run once, [in one program](#what-the-others-printed) below.
+
+**[shopspring/decimal](/libraries/shopspring-decimal/)** puts the methods on the number, so `a.Add(b)` returns a new value (the [source](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L122) says "It is immutable"). There's no context to carry around, so it fits when you'd rather have a smaller API.
+
+**[Rhymond/go-money](/libraries/go-money/)** works in a currency's smallest unit, so £1.00 is 100, and its README lists splitting and allocating. It fits when the leftover penny should be handed out for you.
+
+**[bojanz/currency](/libraries/currency/)** pairs an amount with a currency code and formats it for a locale. It's built on apd: its go.mod requires apd v3.2.3. It fits when you want apd's maths wrapped up as a money type.
+
+### What the others printed
+
+The same 100.00 bill, split three ways. Neither apd nor decimal has a split method that I could find, so the program works out the leftover itself:
+
+<Files guide="libraries-apd" dir="others" files={['main.go', 'go.mod']} />
+
+<Session guide="libraries-apd" run="others" />
+
+With apd the leftover penny is one `Sub` and one `Add`, and it's yours to place. decimal's three shares add up to 99.99. go-money and currency gave the extra penny to the first person.
+
+## If an AI writes your apd code
+
+An assistant won't avoid these on its own:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Build contexts with apd.BaseContext.WithPrecision(n), n around 12 or more. Never call Quo or Quantize on apd.BaseContext (precision 0 fails), and never modify BaseContext.
+- Precision counts digits, not decimal places. Round to pennies with Quantize(d, d, -2). Add apd.Inexact|apd.Rounded to Traps wherever a silent round would be a bug.
+- After NewFromString, check the error and d.Form == apd.Finite. NaN and Infinity parse without an error.
+- apd.New(coeff, exponent): 19.99 is New(1999, -2). Print with Text('f'), because String can give E+2.
+- Marshal a *struct or a *apd.Decimal, not a struct holding a Decimal by value. JSON numbers without quotes fail to unmarshal; use a wrapper type with UnmarshalJSON.
+- In v3.2.3, Quantize with RoundUp or Ceiling returns 0.00 for 0.0002, and Floor(x, x) or Ceil(x, x) give wrong answers. Use a separate destination.
+```
+
+## The health check, in full
+
+apd, with the three libraries named above for comparison:
+
+<Session guide="libraries-apd" run="health" />
+
+GitHub's rate limit left the last two columns "unknown". `gh api repos/cockroachdb/apd` on 18 December 2026 says: not archived, last push 22 October 2026, licence Apache-2.0.
+
+## Related on this site
+
+- [shopspring/decimal](/libraries/shopspring-decimal/), the same job with methods on the number
+- [Pointers](/learn/pointers/), for why every apd call takes a destination pointer
+- [Errors](/learn/errors/), for checking `err` before using the value next to it
+- [JSON](/learn/encoding-json/), for how `MarshalText` and addressability decide what `Marshal` writes
+- [Databases](/libraries/databases/), for the `database/sql` side of storing a price
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and apd v3.2.3 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The `roundup` program ran on v3.2.3 and on commit e9c7a71a of the default branch. The other three libraries (decimal v1.6.0, go-money v1.0.15, currency v1.5.1) ran once, near the end. Anything without a run next to it comes from the README or source, linked. The `database/sql` support was not run, because the runner has no database. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

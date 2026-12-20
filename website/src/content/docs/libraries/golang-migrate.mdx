@@ -1,0 +1,138 @@
+---
+title: "Run database migrations in Go with golang-migrate"
+description: "What golang-migrate does for SQL schema migrations in Go, a program that migrates itself on start-up, and the dirty flag that halts it after a failure."
+sidebar:
+  label: "golang-migrate"
+lib:
+  name: "golang-migrate"
+  job: "databases"
+  facts:
+    what: 'golang-migrate is "Database migrations written in Go. Use as CLI or import as library".'
+    source: "From its README at v4.20.1."
+    repo: "https://github.com/golang-migrate/migrate"
+    version: "v4.20.1"
+    released: "9 Sep 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A deploy runs your new migration, and the second statement in it has a typo. You fix the typo, deploy again, and the migration tool refuses to do anything at all. It isn't even looking at your fixed file. It's looking at a flag it set before your first attempt, and it won't clear that flag for you. golang-migrate is built to behave exactly like this, on purpose.
+
+</div>
+
+[golang-migrate](https://github.com/golang-migrate/migrate) applies numbered schema changes to a database in order, and keeps a record in the database of which one it got to. Each version is two files, one to go up and one to go down. You can run it as a command-line tool or import it into your program, and the same code does both.
+
+## Why it makes sense
+
+You might not need a library for this. If you have one database and one developer, a folder of `.sql` files and a shell loop will work for a surprisingly long time. The trouble starts when two people add a column in the same week and nobody knows what production has.
+
+golang-migrate's pitch is that the tool is small and strict. Its README says its drivers "don't assume things or try to correct user input. When in doubt, fail." That's the whole personality. It also supports a long list of databases (PostgreSQL, MySQL, SQLite, CockroachDB, ClickHouse, Cassandra and more), and it can read migration files from places other than your disk: a GitHub repository, GitLab, or Go's `io/fs`, which is what lets a program carry its migrations inside its own binary.
+
+Your handlers and queries never import it. Only the one file that starts your program does, so it's easy to swap later.
+
+## Is anyone still looking after it?
+
+Yes. We used v4.20.1, released on 9 September 2026, and the repository was last pushed to on 16 November. It's MIT licensed (GitHub's licence detector doesn't classify the file, but the file is the MIT text), not archived, and has no known security advisories. That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This program embeds two migrations with `embed`, applies them, tries to apply them again, then undoes the newest. It uses SQLite through the pure Go driver, so nothing needs installing. Each version is a pair of files:
+
+<Files guide="libraries-databases" dir="migrate" files={['main.go', 'migrations/000002_add_isbn.up.sql', 'migrations/000002_add_isbn.down.sql', 'go.mod']} />
+
+`iofs.New` turns the embedded folder into a source, and `NewWithSourceInstance` joins it to a database URL. After that it's `Up`, `Steps(-1)` to go down one, and `Version` to ask where you are. Here's the run:
+
+<Session guide="libraries-databases" run="migrate" only={[0]} />
+
+Both migrations went up and the `isbn` column appeared. Going down one took it away again. The second `Up` printed `no change`, and that's the first thing to watch for.
+
+## What's unusual about it
+
+**Up and down are separate files.** `000002_add_isbn.up.sql` and `000002_add_isbn.down.sql` sit side by side. A rollback is something you write on purpose, in its own file, instead of a second section tucked into the same one.
+
+**The tool and the database are separate pieces.** Both are chosen by import: `database/sqlite` for the database, `source/iofs` for where the files come from. The blank imports in the example are what register them. Leave one out and the URL scheme or source name has nothing to match.
+
+**It can stop a whole team.** The dirty flag in the next section lives in the database, not on your laptop. Once one machine marks it, every machine that connects sees it.
+
+## Where it bites
+
+Three things. The first is the one you'll remember.
+
+<details>
+<summary>After a failed migration, nothing runs until you say what state the database is in</summary>
+
+We added a third migration, `rating` first and then `isbn`, which already exists. The first statement works and the second fails:
+
+<Session guide="libraries-databases" run="migrate-bad" />
+
+The SQLite driver wraps each migration in a [transaction](https://github.com/golang-migrate/migrate/blob/v4.20.1/database/sqlite/sqlite.go#L201), so the `rating` column was rolled back, and the `columns:` line shows it isn't there. But look at `dirty: true`. The tool [sets that flag before it runs a migration](https://github.com/golang-migrate/migrate/blob/v4.20.1/migrate.go#L738) and only clears it afterwards. When the migration fails, the flag stays. From then on `Up` and `Down` both return `Dirty database version 3. Fix and force version.`
+
+The [getting-started guide](https://github.com/golang-migrate/migrate/blob/v4.20.1/GETTING_STARTED.md#forcing-your-database-version) says what's expected of you: work out whether the migration "was applied partially, or was it not applied at all", then run `migrate force VERSION` with the version the database is really at (here, 2). On SQLite that check was easy, because the transaction made the answer clean. On MySQL, where schema changes can't be rolled back, it's real detective work. In both cases the tool makes you do it before anything else, which some teams want and some find tiresome at 2 a.m.
+
+</details>
+
+<details>
+<summary>"Nothing to do" comes back as an error</summary>
+
+You saw it in the first run: the second `Up` returned `no change`. That's a value, [`migrate.ErrNoChange`](https://github.com/golang-migrate/migrate/blob/v4.20.1/migrate.go#L30), and `Up` returns it as an error. If your start-up code says `if err := m.Up(); err != nil { log.Fatal(err) }`, then your program works the first time and crashes on every restart after that. You have to write `errors.Is(err, migrate.ErrNoChange)` and carry on. It's one line, but nothing in the signature warns you.
+
+</details>
+
+<details>
+<summary>The SQLite driver asks for a 2022 version of modernc.org/sqlite</summary>
+
+golang-migrate's `database/sqlite` package is built on [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), and its own go.mod asks for an old release:
+
+<Session guide="libraries-databases" run="migrate" only={[5]} />
+
+That's v1.18.1, released in August 2022. Go picks the highest version anyone in the build asks for, and our program asked for v1.63.0, so we got the new one. A program that only imported golang-migrate would build against the 2022 SQLite. Add the SQLite version you want to your own go.mod, and check what the build is using with `go list -m modernc.org/sqlite`.
+
+</details>
+
+## What else is out there
+
+**[goose](/libraries/goose/)** does the same job with one file per version, with up and down in sections. It can also run migrations written as Go functions. On the same failing migration it left the database usable, where golang-migrate refused every command.
+
+**[sqlc](/libraries/sqlc/)** isn't a migration tool, but [its docs on schema changes](https://docs.sqlc.dev/en/stable/howto/ddl.html) list golang-migrate among the tools whose migration files it can read as your schema.
+
+**[Atlas](https://atlasgo.io/)** works from the schema you want rather than from numbered steps, and plans the changes to get there. It isn't run on this site.
+
+**[database/sql](/libraries/database-sql/)** on its own is always an option. A table with a version number and a loop over embedded files is small enough to read in one sitting.
+
+The [comparison page](/libraries/databases/#which-migration-tool) has both tools' runs side by side. The drivers they sit on are covered in [pgx](/libraries/pgx/), [the SQLite drivers](/libraries/sqlite-drivers/) and [lib/pq](/libraries/lib-pq/).
+
+## If an AI writes your golang-migrate code
+
+Your assistant will happily write the quick example and leave out the lines that matter. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After m.Up(), m.Down() or m.Steps(), treat migrate.ErrNoChange as success: errors.Is(err, migrate.ErrNoChange).
+- Never "fix" a Dirty database version error by deleting the schema_migrations row or re-running Up. Find out what state the database is really in, then run force VERSION.
+- Write each new migration so a failure leaves a state you can describe. One schema change per file when the database cannot roll back DDL.
+- Add the database driver module (for SQLite, modernc.org/sqlite) to go.mod yourself at the version you want. Do not rely on what golang-migrate requires.
+```
+
+## The health check, in full
+
+golang-migrate and the other libraries on the comparison page, from one run on 28 November 2026:
+
+<Session guide="libraries-databases" run="health" />
+
+The facts at the top of this page were re-checked on 18 December 2026 and nothing had changed for golang-migrate.
+
+## Related on this site
+
+- [Go databases and SQL](/libraries/databases/), for the same migrations in goose and the drivers underneath
+- [goose](/libraries/goose/), the other migration tool in that comparison
+- [Errors](/learn/errors/), for why `errors.Is` is the right way to compare `ErrNoChange`
+
+<Aside type="note" title="How this page was checked">
+Programs ran with Go 1.27.5 and golang-migrate v4.20.1 on Linux (arm64), using SQLite, on 19 December 2026, and the runs are reused here. No PostgreSQL or MySQL server was available, so the dirty-flag behaviour on a database that can't roll back schema changes is from the project's docs, not a run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

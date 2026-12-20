@@ -1,0 +1,144 @@
+---
+title: "Store files in S3-compatible object storage in Go with the MinIO client"
+description: "What the MinIO Go client (minio-go) does, a quick example with put, get and presigned links, two places it bites with real runs, and the alternatives."
+sidebar:
+  label: "MinIO client"
+lib:
+  name: "MinIO client"
+  job: "talk-to-redis-search-or-object-storage"
+  facts:
+    what: 'minio-go is "the MinIO Go client SDK" for "any Amazon S3 compatible object storage".'
+    source: "From its README. It is the client library only: the MinIO server is a separate project."
+    repo: "https://github.com/minio/minio-go"
+    version: "v7.4.1"
+    released: "12 Oct 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You ask for a file that doesn't exist. Your code gets the answer back, checks `err`, sees `nil`, and carries on happily. No error, no panic. A few lines later, something else falls over with "The specified key does not exist", and now you're looking in the wrong place. The MinIO client does this on purpose, and it's worth knowing before it happens to you.
+
+</div>
+
+[minio-go](https://github.com/minio/minio-go) puts files in "object storage" and gets them back. Object storage is a service where you save a blob under a name, like `2026/12.csv`, inside a bucket, and later ask for it by that name. Amazon S3 made the idea famous, and lots of other services speak the same protocol. This client talks to any of them, and you don't have to be using MinIO's server.
+
+## Why it makes sense
+
+Go's standard library has nothing for S3. You can write the HTTP requests yourself, but each one has to be signed with your secret key in a particular way, and large uploads have to be chopped into parts. That's a weekend you won't get back. The client does it for you in a package with a small surface: `PutObject`, `GetObject`, `StatObject`, `ListObjects`, `RemoveObject`.
+
+The choice is between this and the AWS SDK. minio-go is built for one job, and its README says it works with "any Amazon S3 compatible object storage". If you only store and fetch files, that's a gentle fit. If you're using other AWS services too, the [AWS SDK page](/libraries/aws-sdk/) is where to look, since one SDK for everything has its own appeal.
+
+You may not need any of it. If your files are small, few, and live on the same machine as your program, `os.WriteFile` is simpler and has no network to fail.
+
+One thing to know before you start: the MinIO *server* repository, `minio/minio`, is marked archived on GitHub as of 18 December 2026. That's the server. This client library is a different repository and is not archived. Because the client speaks the S3 protocol, you can point it at another S3-compatible server if you ever need to.
+
+## Is anyone still looking after it?
+
+Yes. We used v7.4.1, released on 12 October 2026, and someone pushed to the repository on 14 December. It's Apache-2.0 licensed, not archived, with no known security advisories. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's save a small CSV, read it back, and make a link someone else can use. To run this for real we needed a server. MinIO's old binary download returned HTTP 410 when we tried it, so we built the server from its source inside the session, which took a couple of minutes. The program below talks to that real server on `localhost:9000`, with its default throwaway credentials, so it's not a stand-in:
+
+<Files guide="libraries-minio-client" dir="ws" files={['app/main.go', 'go.mod']} />
+
+`minio.New` doesn't connect to anything, it just builds a client, so the first network call is `MakeBucket`. Everything after that takes a `ctx` first, which is the normal Go way to cancel a slow request. Here's the run:
+
+<Session guide="libraries-minio-client" run="demo" only={[3]} />
+
+The presigned link is the neat bit. `PresignedGetObject` gives back an ordinary URL with a signature in it that works for a minute. We then fetched it with a plain `http.Get` and no keys at all. That's how you let a browser download a private file without sending it through your server.
+
+## What's unusual about it
+
+**Almost every call takes the bucket name first, then the object name, both as plain strings.** There's no bucket object to hold on to. It's a little repetitive, but there's nothing else to learn.
+
+**`ListObjects` gives you a channel.** You `range` over it, and each item is an [`ObjectInfo`](https://pkg.go.dev/github.com/minio/minio-go/v7#ObjectInfo) that may carry an error instead of an object. There's also [`ListObjectsIter`](https://github.com/minio/minio-go/blob/v7.4.1/api-list.go#L878), which returns an iterator in the Go 1.23 style, and it puts errors in the same field.
+
+**`GetObject` hands you a reader, not the bytes.** Nothing is downloaded until you read from it, and it reads in pieces as you go. That's good news for a 4 GB file and surprising for a missing one. The next section is about that.
+
+## Where it bites
+
+Two things that will get you. Both compile, and `go vet` is happy with both.
+
+<details>
+<summary>GetObject on a missing file returns no error</summary>
+
+We made an empty bucket, asked for a file that isn't in it, and printed `err` twice: once right after `GetObject`, and once after reading.
+
+<Session guide="libraries-minio-client" run="demo" only={[4]} />
+
+`GetObject` returns before it has asked the server for anything. (You can see it start a goroutine and return [in the source](https://github.com/minio/minio-go/blob/v7.4.1/api-get-object.go#L32).) So `err == nil` only means "your arguments weren't nonsense". The `NoSuchKey` shows up on the first `Read`, or earlier if you call `obj.Stat()`.
+
+If you want to know whether the file exists before you start copying it into a response, call `StatObject`, or call `Stat` on the object and check that error. Also, `minio.ToErrorResponse(err).Code` gets you a string like `NoSuchKey` to compare, which beats matching on message text.
+
+<Files guide="libraries-minio-client" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>Listing a bucket that doesn't exist looks like a bucket with something in it</summary>
+
+We made a typo in the bucket name (`reprots`) and listed it two ways: counting what comes out, and looking at `Err` on each item.
+
+<Session guide="libraries-minio-client" run="demo" only={[5]} />
+
+Counted one object, in a bucket that doesn't exist. That one "object" is the error, delivered through the same channel as the files. If you only use `o.Key`, you'll print an empty key, and a loop that does something with every item does it once with garbage. Check `o.Err` first in every loop, every time.
+
+The [doc comment on `ListObjects`](https://github.com/minio/minio-go/blob/v7.4.1/api-list.go#L812-L822) has a second warning. If you stop reading early, the goroutine behind the channel can leak, so cancel the context when you break out or drain the channel. We didn't run that case, we just read it there.
+
+<Files guide="libraries-minio-client" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+## What else is out there
+
+The job on the Libraries page is "talk to Redis, search or object storage", so these are the clients and engines for the other jobs. They all showed as active in the table at the bottom. We didn't run any of them for this page.
+
+**[go-redis](/libraries/go-redis/)** is the official Redis client, for a fast key-value store with expiry. It's a different tool from object storage: small values and quick lookups, rather than files.
+
+**[rueidis](/libraries/rueidis/)** is another Redis client. Its README calls it "a fast Golang Redis client that does auto pipelining and supports server-assisted client-side caching".
+
+**[Bleve](/libraries/bleve/)** is search that lives inside your program. Its README calls it "a modern indexing + search library in GO", and there's no server to run.
+
+**[Meilisearch client](/libraries/meilisearch-client/)** is the official client for Meilisearch, a separate search server. You run the server, and this talks to it.
+
+**[Elasticsearch client](/libraries/elasticsearch-client/)** is Elastic's own Go client, for when the search engine is already Elasticsearch.
+
+**[MongoDB driver](/libraries/mongodb-driver/)** is "the MongoDB supported driver for Go", for when what you're storing is documents you want to query inside.
+
+## If an AI writes your MinIO client code
+
+An assistant will write this client cheerfully, and both mistakes above look fine in a review. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- minio-go GetObject returns a nil error for a missing key. Check the error from Read or Stat (or call StatObject first), and compare minio.ToErrorResponse(err).Code, such as "NoSuchKey".
+- In every loop over ListObjects or ListObjectsIter, check o.Err before using o.Key. A missing bucket arrives as one item with Err set.
+- Cancel the context or drain the channel when you stop reading a ListObjects result early.
+- Close the *minio.Object from GetObject when you are done with it.
+```
+
+## The health check, in full
+
+minio-go, with the other libraries named above for comparison:
+
+<Session guide="libraries-minio-client" run="health" />
+
+The table couldn't read GitHub's archived flag or last-push date for every row (the check hit GitHub's rate limit), so those columns say "unknown". Our own read of the minio-go repository, from the GitHub API on 18 December, is "not archived, last pushed 14 December".
+
+## Related on this site
+
+- [Context and cancellation](/learn/context/), for the `ctx` every call here takes first
+- [Iterators](/learn/iterators/), for what `ListObjectsIter` returns
+- [AWS SDK](/libraries/aws-sdk/), for the same job when you're on AWS
+- [Go Redis](/libraries/go-redis/), for the Redis client in this job
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and minio-go v7.4.1 on Linux (arm64), against a real MinIO server built from source in the same session. Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

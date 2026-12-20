@@ -1,0 +1,11 @@
+package text
+
+// Reverse returns s with its characters in reverse order. "héllo" becomes
+// "olléh": the é must survive, so reverse runes, not bytes.
+func Reverse(s string) string {
+	r := []rune(s)
+	for i, j := 0, len(r)-1; i < j; i, j = i+1, j-1 {
+		r[i], r[j] = r[j], r[i]
+	}
+	return string(r)
+}

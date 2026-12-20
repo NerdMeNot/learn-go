@@ -1,0 +1,172 @@
+---
+title: "Generate a Go server and client from an OpenAPI file with ogen"
+description: "How ogen turns an OpenAPI file into a typed Go server, client and Swagger UI, a quick example, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "ogen"
+lib:
+  name: "ogen"
+  job: "document-your-api"
+  facts:
+    what: 'ogen is, in its README, an "OpenAPI v3 Code Generator for Go".'
+    source: "From its README, its source at v1.27.0 and what I ran. The generator is a tool in go.mod, and the code it writes imports go-faster/jx and OpenTelemetry modules."
+    repo: "https://github.com/ogen-go/ogen"
+    version: "v1.27.0"
+    released: "2 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Send a note with a 47-character title to an API whose spec says 20, and ogen turns you away with a 400 before your code even runs. Now have your own handler return a note with a 47-character title. ogen sends it, with a cheerful 201. The same rule is checked at one door and not at the other.
+
+</div>
+
+[ogen](https://github.com/ogen-go/ogen) starts from an OpenAPI file, the YAML or JSON document that lists your paths, parameters and shapes. You run it once and it writes a Go package: the types, a router, a client, and an interface with one method per operation, which you fill in. The file is the documentation, and because Go code is made from it, it can't quietly go out of date.
+
+## Why it makes sense
+
+You can do all of this by hand with [`net/http`](/learn/net-http/) and [`encoding/json`](/learn/encoding-json/). For a small API with one or two callers that's a good plan.
+
+It pays off when somebody else needs to read the API: a mobile team, a customer, a second service. With ogen the answer to "what does `limit=0` do?" is in the file, and the file is what the server runs.
+
+The cost is size. For three operations, ogen wrote 2,817 lines of Go in 19 files, and you don't edit them. The [go.mod](#a-quick-example) also requires OpenTelemetry modules, because the generated server has tracing and metrics built in. ogen's own `go.mod` asks for Go 1.26 or newer.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.27.0, released on 2 December 2026. The two before it, v1.26.0 and v1.25.0, came on 29 and 13 November ([GitHub releases](https://github.com/ogen-go/ogen/releases)). The last push was on 18 December. It's Apache-2.0, not archived, and has no known security advisories (as of 18 December; [the full check is at the bottom](#the-health-check-in-full)). Its README carries a "stable" badge.
+
+## A quick example
+
+We'll write a small notes API. The spec, the program, then `go generate`:
+
+<Files guide="libraries-ogen" dir="ws" files={['app/openapi.yaml', 'app/main.go', 'app/generate.go', 'go.mod']} />
+
+The `go.mod` has a `tool` line, which is how you install ogen at one version for one project: `go get -tool github.com/ogen-go/ogen/cmd/ogen@v1.27.0`. The `//go:generate` line in `generate.go` is the build step.
+
+<Session guide="libraries-ogen" run="run" />
+
+The interface you're meant to implement has three methods because the spec has three `operationId`s. `GetNote` returns a `GetNoteRes`, which is "a `*Note` or a `*Problem`", because the spec has two possible answers: a note, or a 404 with a `Problem` body. The generated client hands the 404 back as a `*api.Problem` with `err` nil, since the spec lists it.
+
+Two requests at the bottom broke the spec on purpose, and neither reached our handlers. The only `handler:` line is from the first `ListNotes` call, and it says the limit was 10, though nobody sent one. The spec has `default: 10`, so ogen filled it in.
+
+## What's unusual about it
+
+**There are no pointers for optional fields.** `done` isn't in the spec's `required` list, so the generated field is an `OptBool` with `IsSet()`, `Get()` and `Or(default)`. The output above printed `done is set: false` for a note that never mentioned it. The [README's list of features](https://github.com/ogen-go/ogen/blob/v1.27.0/README.md?plain=1#L44-L46) promises "no more pointers", and says the generator uses no reflection ([README, features](https://github.com/ogen-go/ogen/blob/v1.27.0/README.md?plain=1#L35-L38)).
+
+**It can serve its own documentation.** The feature switch `server/swagger_ui` embeds your spec and a copy of Swagger UI into the generated package. Here it is on:
+
+<Files guide="libraries-ogen" dir="ws" files={['docs/main.go', 'docs/ogen.yml']} />
+
+<Session guide="libraries-ogen" run="docs" />
+
+`/docs/` is a Swagger UI page, `/docs/openapi.yaml` and `/docs/openapi.json` are your document, and the UI's JavaScript bundle (about 1.5 MB of it) comes out of the Go binary itself, so there's no CDN involved. This is the [README's "Serving the OpenAPI document and Swagger UI" section](https://github.com/ogen-go/ogen/blob/v1.27.0/README.md?plain=1#L827-L885). I did not run a browser here. I only fetched the files the page asks for.
+
+## Where it bites
+
+<details>
+<summary>The server checks requests, not responses</summary>
+
+Here's our own handler returning a title longer than the spec's `maxLength: 20`, asked for with a plain HTTP client and with the generated client. After that, the handler calls `Validate()`, a method ogen generates on every type, before it returns.
+
+<Session guide="libraries-ogen" run="bite1" />
+
+The plain client got a 201 and a title the spec forbids. The generated client read the same bytes, checked them against the spec, and refused them. If you want the server to hold itself to the spec, you have to do it yourself. Calling `Validate()` before you return (second half of the run) turns it into a 500 you'll notice in your logs.
+
+<Files guide="libraries-ogen" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>Your handler's error text goes straight to the caller</summary>
+
+You return an error from a handler. What does the caller see? Here the error looks like a real database failure:
+
+<Session guide="libraries-ogen" run="bite2" />
+
+The caller got the user name and the IP address of your database. That's [what the default handler does](https://github.com/ogen-go/ogen/blob/v1.27.0/ogenerrors/handler.go#L41-L54): it puts `err.Error()` into an `error_message` field. That helps while you're developing.
+
+`api.WithErrorHandler` replaces it. In the second half the real error went to our log and the caller got a sentence with nothing in it. This handler also gets ogen's own 400s for bad requests, and [`ogenerrors.ErrorCode(err)`](https://github.com/ogen-go/ogen/blob/v1.27.0/ogenerrors/handler.go#L17-L38) returns the status code ogen would have used, so you can keep those.
+
+Every generate step printed an INFO line saying "Convenient errors are not available", because the spec has no `default` response. ogen has a second way to do this, with your error body described in the spec. I didn't try it.
+
+<Files guide="libraries-ogen" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>A typo in a field name is silently dropped</summary>
+
+Somebody sends `"dnoe": true` instead of `"done": true`, to one endpoint with a plain schema and one with `additionalProperties: false`:
+
+<Session guide="libraries-ogen" run="bite3" />
+
+The first handler never knew `dnoe` existed, and the caller got a 204. That's OpenAPI's reading: an object accepts extra properties unless you say otherwise. The strict endpoint rejects it with a message that names the field. Add `additionalProperties: false` to request schemas if you'd rather hear about typos right away.
+
+<Files guide="libraries-ogen" dir="ws" files={['bite3/openapi.yaml', 'bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>A oneOf it can't tell apart stops generation, and the way out removes the operation</summary>
+
+A `oneOf` with a `Cat` and a `Dog` that both have just a `name`. ogen can't tell which one it was sent, and says so:
+
+<Session guide="libraries-ogen" run="bite4" />
+
+The error is clear and so is the suggested fix. The catch is what the fix does: with `ignore_not_implemented` the generator carries on, but it drops `POST /pets` altogether. The `Handler` interface has only `Health`, the two INFO lines are the only sign that anything was skipped, and a caller who posts a pet gets the router's plain `404 page not found`.
+
+The real fix is in the spec: give the `oneOf` a [discriminator](https://github.com/ogen-go/ogen/blob/v1.27.0/README.md#discriminator-inference), or make the shapes differ. I didn't try that.
+
+<Files guide="libraries-ogen" dir="ws" files={['bite4/openapi.yaml', 'bite4/ogen.yml', 'bite4/main.go']} />
+
+</details>
+
+## What else is out there
+
+These solve "describe my API" from different starting points.
+
+**[Huma](/libraries/huma/)** goes the other way round. You write typed Go handlers and Huma builds the OpenAPI document from them. Its README says it works with your choice of router and that it "generates OpenAPI". Latest release v2.41.0 (17 November 2026).
+
+**[oapi-codegen](/libraries/oapi-codegen/)** is the closest relative: it also starts from an OpenAPI file and generates a server and a client. Its README has a table of supported servers (Chi and Echo among them), a "strict server" mode, and a request/response validation middleware you add yourself. Latest release v2.9.0 (21 November 2026).
+
+**[swag](/libraries/swag/)** reads comments above your handlers and writes the document. Its README says it converts "Go annotations to Swagger Documentation 2.0". Its last v1 release was v1.16.6 on 28 July 2025. A v2 release candidate (v2.0.0-rc6) came on 13 September 2026, and the repository was pushed to on 17 December.
+
+**[gqlgen](/libraries/gqlgen/)** is for when you've chosen GraphQL. You write a schema first, and it generates the Go. Latest release v0.17.98 (22 October 2026).
+
+## If an AI writes your ogen code
+
+An assistant will happily edit the generated files, and will assume a spec constraint is enforced everywhere. Tell it where it isn't:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never edit files in the generated api package. They start with "Code generated by ogen, DO NOT EDIT". Change openapi.yaml and run go generate.
+- ogen validates requests, not what your handlers return. Call Validate() on response values in tests, or before returning them.
+- Do not return raw errors that mention databases or hosts from a handler. Install api.WithErrorHandler, log the error and send a generic body.
+- Add additionalProperties: false to request schemas when a misspelled field should be rejected. Without it unknown fields are dropped silently.
+- If generation fails on a oneOf, fix the spec with a discriminator. ignore_not_implemented removes the operation from the server.
+- Install the generator with go get -tool at a pinned version and commit go.sum.
+```
+
+## The health check, in full
+
+ogen and the four libraries above:
+
+<Session guide="libraries-ogen" run="health" />
+
+GitHub's rate limit for programs without a token is shared, so two columns may say "unknown". I asked GitHub directly on 18 December: none of the five repositories is archived. Last pushes: ogen on 18 December, gqlgen on 18 December, oapi-codegen and swag on 17 December, and Huma on 29 November. The table is one run and changes between runs.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the handlers and server the generated code is built on
+- [JSON](/learn/encoding-json/), for what `encoding/json` does with unknown fields, which is the same thing the generated decoder does
+- [chi](/libraries/chi/), for a router when you want to write the routes yourself
+- [goverter](/libraries/goverter/) and [sqlc](/libraries/sqlc/), two more tools that write Go from a file you maintain
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and ogen v1.27.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it, with servers and callers in one process on a loopback port from `httptest`. The Swagger UI page was fetched but not opened in a browser, and the `NewError` convenient errors and discriminators were not tried. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

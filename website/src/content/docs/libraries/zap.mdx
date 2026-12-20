@@ -1,0 +1,130 @@
+---
+title: "Log fast and structured in Go with zap"
+description: "What zap gives you over log/slog in Go, a quick example with typed fields and the slog handler, two places it bites with real runs, and when slog fits better."
+sidebar:
+  label: "zap"
+lib:
+  name: "zap"
+  job: "logging-observability"
+  facts:
+    what: 'zap is "structured, leveled logging in Go" from Uber.'
+    source: "From its README, v1.28.0."
+    repo: "https://github.com/uber-go/zap"
+    version: "v1.28.0"
+    released: "28 Apr 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your payment service is having a bad night. Someone on call searches the logs for order 417, a customer who was definitely charged twice, and finds nothing. No error, no gap, no sign that anything is missing. The line was never written, because the logger decided it had already heard enough of that message this second. That's a feature of zap's production setup, and you can switch it off in one line once you know it's there.
+
+</div>
+
+[zap](https://github.com/uber-go/zap) is a structured logger from Uber. "Structured" means each log line is a small JSON object with named fields, so your log tooling can search for `order=417` instead of grepping prose.
+
+## Why it makes sense
+
+The standard library now has [`log/slog`](https://pkg.go.dev/log/slog), and for most services that's the answer. If you're starting fresh and nobody has asked for anything unusual, use slog and skip this page. The [comparison page](/libraries/logging-observability/) runs slog and its siblings side by side.
+
+zap earns its place in three situations. You already have it, because you inherited a codebase from the years before slog. Or you want its built-in pieces: sampling, a log level you can change while the program runs (`AtomicLevel`), and "cores" that write one entry to several places. Or you have a hot path that logs a lot, and you want to call a logger with typed fields instead of `...any` arguments.
+
+You can also keep slog's API and let zap do the encoding underneath, through a handler called `zapslog`. That one has a catch, which we'll get to.
+
+## Is anyone still looking after it?
+
+Mostly, and quietly. We used v1.28.0, released on 28 April 2026. The last push to the repository was 16 September 2026, three months before this page was checked. It's MIT licensed, not archived, and the advisory database knows of no security advisories against it. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).) Its README says all APIs are finalized and nothing will break within v1. The slog handler is the exception: it lives in a separate module, `go.uber.org/zap/exp`, still at v0.3.0 from October 2024.
+
+## A quick example
+
+Here's a program that logs five ways. It switches off the timestamp and the caller so the output is the same on every run:
+
+<Files guide="libraries-logging-observability" dir="zap" files={['main.go']} />
+
+`zap.Logger` takes one typed field per value: `zap.Int`, `zap.String`, `zap.Duration`. `SugaredLogger` takes loose key-value pairs and `printf` formats, which feels like slog. The last two lines are the slog route: `zapslog.NewHandler` wraps zap's core, and you call `log.Info` as usual.
+
+<Session guide="libraries-logging-observability" run="zap" only={[0]} />
+
+The `save failed` line came with a stack trace we never asked for: the production config adds one to every `Error`. Notice `"took":0.0015`. We logged 1,500 microseconds, and zap's production encoder wrote it as seconds.
+
+## What's unusual about it
+
+**Every logger has its own idea of a duration.** The same `1500 * time.Microsecond` is `1500000` through slog's JSON handler, `0.0015` through zap and `1.5` through zerolog, as the [comparison page](/libraries/logging-observability/#zap) shows. If you move services between loggers, an alert on `took > 1000` will mean something different on each.
+
+**`zap.Field` is a struct, not a magic string.** `zap.Int("port", 8080)` builds a small value that already knows its type, so the encoder doesn't have to guess. That's where zap's speed claim comes from, and also where the second bite below comes from.
+
+**Setup is a config you edit, then build.** `NewProductionConfig()` hands you a plain struct with the level, the output paths, the encoder and the sampling policy. You change what you want and call `Build()`. It's verbose next to `slog.New(...)`, and every setting is in one place.
+
+## Where it bites
+
+Two things, both real runs, both with output that looks perfectly normal.
+
+<details>
+<summary>The production logger drops repeated lines</summary>
+
+This is the bite from the top of the page. zap's own docs say it, on [`NewProductionConfig`](https://github.com/uber-go/zap/blob/v1.28.0/config.go#L148): "Sampling is enabled at 100:100 by default, meaning that after the first 100 log entries with the same level and message in the same second, it will log every 100th entry with the same level and message in the same second." Let's log a thousand declined payments, each with its own order number, and count what lands in the file:
+
+<Files guide="libraries-logging-observability" dir="snippet-zap-sampling" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="zap-sampling" />
+
+A thousand warnings became 109 lines: the first hundred, then the 200th, 300th and so on. The other 891 orders aren't in the log, and nothing says lines were dropped. If "payment declined" only matters as a rate per minute, that's a sensible trade. If every line is a record someone will search by order number, it's a bug. Set `cfg.Sampling = nil` for loggers like that.
+
+</details>
+
+<details>
+<summary>A disabled Debug call still costs an allocation</summary>
+
+The cheapest log line is the one that isn't written. slog and zerolog both skip a `Debug` call at `Info` level almost for free. zap, in this benchmark, doesn't. Here is each logger writing a message with four fields to `io.Discard`, and the `Disabled` ones logging at `Debug` to a logger set to `Info`:
+
+<Files guide="libraries-logging-observability" dir="bench" files={['bench_test.go']} />
+<Session guide="libraries-logging-observability" run="bench" />
+
+Look at the `Disabled` rows. slog took about 20 ns and zerolog about 9 ns, both with 0 allocations. zap took about 750 ns and allocated 256 bytes, though nothing was written. Four `zap.Field` values at 64 bytes each is 256, so the fields are built before zap checks the level. Wrapping the call in [`Check`](https://github.com/uber-go/zap/blob/v1.28.0/logger.go#L221) (`if ce := log.Check(zap.DebugLevel, "request"); ce != nil { ce.Write(...) }`) brought it down to about 28 ns and 0 allocations.
+
+These timings are one run on a shared machine and they change from run to run. The allocation counts don't. So the lesson isn't "zap is slow". It's that a `Debug` line in a hot loop has a price, and you pay it whether or not debug logging is on. In the same run, zap's enabled call (about 1,550 ns) was slower than slog's JSON handler (about 940 ns) for this four-field line, so measure your own lines before you move to it for speed.
+
+</details>
+
+## What else is out there
+
+**[log/slog](/libraries/slog/)** is built in, and it's where to start. You get structured logging with no dependency, and you can put zap or zerolog behind it later.
+
+**[zerolog](/libraries/zerolog/)** is a fast JSON logger with a chained API: one chain per log event, ending in `Msg`. It was the fastest in the comparison's benchmark. Its slog handler is in the main module at v1, where zap's is a separate v0 module.
+
+**[OpenTelemetry](/libraries/opentelemetry/)** is for traces and metrics that you can send to almost any backend. It's a different job from a logger, and the two sit side by side.
+
+**[Prometheus](/libraries/logging-observability/#metrics-for-prometheus-client_golang)** gives you counters and histograms on a `/metrics` endpoint. If the question is "how many per minute", you probably want this and not log lines.
+
+**[pprof](/libraries/pprof/)** is built in. It shows where a running program spends its time and memory, which a log line can't.
+
+## If an AI writes your zap code
+
+Your assistant will write zap happily, and the default `NewProduction()` is the one it reaches for. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- zap.NewProduction samples (100 then every 100th per message per second). For logs that must contain every line, build from NewProductionConfig and set Sampling to nil.
+- zap's production encoder writes durations in seconds. Do not compare log values across services that use different loggers.
+- On a hot path, wrap Debug calls in logger.Check(...) so the fields are not built when the level is off.
+```
+
+## The health check, in full
+
+zap and `zap/exp`, with the other libraries from the comparison page. This one is the recorded run from 28 November. On 18 December the proxy still showed v1.28.0 and v0.3.0 as the newest releases, and the repository's last push was still 16 September:
+
+<Session guide="libraries-logging-observability" run="health" />
+
+## Related on this site
+
+- [Logging and observability](/libraries/logging-observability/), for zap next to slog, zerolog, OpenTelemetry and Prometheus
+- [Error and log style](/learn/error-log-style/), for log once, wrap with context and use `log/slog`
+- [Benchmarks and profiles](/learn/benchmarks-profiles/), for measuring a logger on your own log lines
+
+<Aside type="note" title="How this page was checked">
+The programs and every output on this page are real runs from the comparison page's guide, made with Go 1.27.5, zap v1.28.0 and zap/exp v0.3.0 on Linux (arm64) on 19 December 2026. The version, repository and advisory facts were re-read on 18 December 2026. The benchmark and health table are one run each and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,441 @@
+# "A job queue that survives kill -9": welcome emails sent by a background job queue on
+# SQLite (database/sql + modernc.org/sqlite v1.63.0, pure Go, the newest release on
+# 29 November 2026; go.mod/go.sum are the ones the Databases page pinned in the same image).
+#
+# welcome/          the finished project: the fake mail provider (cmd/mailserver), the web
+#                   app (cmd/app), a command-line signup (cmd/signup), the worker
+#                   (cmd/worker), the queue package (queue/) and chaos.sh.
+# v0-inline/ ...    earlier versions of the files that change, swapped into welcome/ with
+#                   overlay, one folder per step of the story:
+#   v0-inline       the app sends the email inside the signup request
+#   v1-channel      the app queues it on a channel for a goroutine
+#   v2-table        the jobs table: no busy_timeout, SELECT then UPDATE, no lease, no retries,
+#                   the first worker (main.go, run.go, send.go without an idempotency key)
+#   v3-tx           the claim in a (deferred) transaction
+#   v3-immediate    every transaction BEGIN IMMEDIATE (_txlock=immediate)
+#   v4-returning    the claim as one UPDATE ... RETURNING
+#   v5-lease        the lease: locked_until, a claim that takes expired leases, fenced updates
+#   v8-canceled     run.go writing the outcome with the cancelled context
+#
+# Processes are started with & inside a step, their output sent to a file, so a step can
+# kill them with kill -9 or kill -TERM at an exact moment: the fake mail server's /wait
+# answers once it has seen N requests (or delivered N messages).
+name: welcome
+sessions:
+  inline:
+    dir: welcome
+    overlay:
+      cmd/app/main.go: v0-inline/cmd/app/main.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/app
+        background: true
+        ready: listening
+      - cmd: TIMEFORMAT='took %0Rs'; time curl -s -d email=ada@example.com localhost:8080/signup
+      - cmd: ./bin/mailserver -ack-delay 2s
+        background: true
+        ready: listening
+      - cmd: TIMEFORMAT='took %0Rs'; time curl -s -d email=grace@example.com localhost:8080/signup
+
+  channel:
+    dir: welcome
+    overlay:
+      cmd/app/main.go: v1-channel/cmd/app/main.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 1s
+        background: true
+        ready: listening
+      - cmd: |
+          ./bin/app > app.log 2>&1 &
+          until curl -s localhost:8080 > /dev/null; do sleep 0.1; done
+          TIMEFORMAT='ten signups took %0Rs'
+          time for i in $(seq 10); do curl -s -d email=user$i@example.com localhost:8080/signup; done
+          curl -s 'localhost:4025/wait?delivered=3'
+          { kill $!; wait $!; } 2>/dev/null    # kill sends SIGTERM, as a deploy does
+          echo "app exited with status $?"
+          cat app.log
+      - cmd: |
+          ./bin/app > app.log 2>&1 &
+          sleep 5; curl -s localhost:4025/stats
+          kill $!
+
+  table:
+    dir: welcome
+    overlay:
+      queue/db.go: v2-table/queue/db.go
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v2-table/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: |
+          ./bin/app > app.log 2>&1 &
+          until curl -s localhost:8080 > /dev/null; do sleep 0.1; done
+          for i in $(seq 10); do curl -s -d email=user$i@example.com localhost:8080/signup; done
+          { kill -9 $!; wait $!; } 2>/dev/null
+          echo "app exited with status $?"
+      - cmd: sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'
+      - cmd: ./bin/worker -concurrency 1 -drain
+      - cmd: curl -s localhost:4025/stats
+
+  locked:
+    dir: welcome
+    overlay:
+      queue/db.go: v2-table/queue/db.go
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v2-table/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 100
+      - cmd: timeout 20 ./bin/worker -drain > worker.log 2>&1; echo "worker exited with status $?"
+      - cmd: grep -c 'database is locked' worker.log
+        varies: true
+      - cmd: grep -m 3 'database is locked' worker.log
+        varies: true
+      - cmd: sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'
+        varies: true
+      - cmd: curl -s localhost:4025/stats
+        varies: true
+
+  wal:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v2-table/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 200
+      - cmd: ./bin/worker -drain > worker.log 2>&1; tail -1 worker.log
+      - cmd: grep -c 'database is locked' worker.log
+        expect: fail
+      - cmd: curl -s localhost:4025/stats
+
+  two:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v2-table/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 200
+      - cmd: |
+          ./bin/worker -id A -drain > a.log 2>&1 &
+          ./bin/worker -id B -drain > b.log 2>&1 &
+          wait
+      - cmd: curl -s localhost:4025/stats
+        varies: true
+      - cmd: sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'
+      - cmd: |
+          twice=$(grep -h sending a.log b.log | awk '{print $3}' | sort | uniq -d | head -1)
+          grep -h "job $twice" a.log b.log
+        varies: true
+
+  tx:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v3-tx/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 200
+      - cmd: |
+          ./bin/worker -id A -drain > a.log 2>&1 &
+          ./bin/worker -id B -drain > b.log 2>&1 &
+          wait
+      - cmd: curl -s localhost:4025/stats | grep inboxes
+      - cmd: cat a.log b.log | grep -c 'database is locked'
+        varies: true
+      - cmd: cat a.log b.log | grep 'database is locked' | sed 's/^. //' | sort | uniq -c
+        varies: true
+
+  immediate:
+    dir: welcome
+    overlay:
+      queue/db.go: v3-immediate/queue/db.go
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v3-tx/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 200
+      - cmd: |
+          ./bin/worker -id A -drain > a.log 2>&1 &
+          ./bin/worker -id B -drain > b.log 2>&1 &
+          wait
+      - cmd: curl -s localhost:4025/stats | grep inboxes
+      - cmd: cat a.log b.log | grep -c 'database is locked'
+        expect: fail
+
+  returning:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v4-returning/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 200
+      - cmd: |
+          ./bin/worker -id A -drain > a.log 2>&1 &
+          ./bin/worker -id B -drain > b.log 2>&1 &
+          wait
+      - cmd: curl -s localhost:4025/stats
+      - cmd: cat a.log b.log | grep -c 'database is locked'
+        expect: fail
+      - cmd: go run ./cmd/sqlversion
+
+  stuck:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v4-returning/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 2s
+        background: true
+        ready: listening
+      - cmd: ./bin/signup ada@example.com
+      - cmd: |
+          ./bin/worker -id A > a.log 2>&1 &
+          curl -s 'localhost:4025/wait?delivered=1'
+          { kill -9 $!; wait $!; } 2>/dev/null
+          echo "worker A exited with status $?"
+          cat a.log
+      - cmd: sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'
+      - cmd: timeout 10 ./bin/worker -id B -drain; echo "worker B exited with status $?"
+      - cmd: sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'
+      - cmd: curl -s 'localhost:4025/inbox?to=ada@example.com'
+
+  lease:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v5-lease/queue/schema.sql
+      queue/claim.go: v5-lease/queue/claim.go
+      queue/finish.go: v5-lease/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 2s
+        background: true
+        ready: listening
+      - cmd: ./bin/signup ada@example.com
+      - cmd: |
+          ./bin/worker -id A > a.log 2>&1 &
+          curl -s 'localhost:4025/wait?delivered=1'
+          { kill -9 $!; wait $!; } 2>/dev/null
+          echo "worker A exited with status $?"
+          cat a.log
+      - cmd: sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'
+      - cmd: ./bin/worker -id B -drain
+      - cmd: sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'
+      - cmd: curl -s 'localhost:4025/inbox?to=ada@example.com'
+
+  idempotent:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v5-lease/queue/schema.sql
+      queue/claim.go: v5-lease/queue/claim.go
+      queue/finish.go: v5-lease/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 2s
+        background: true
+        ready: listening
+      - cmd: ./bin/signup ada@example.com
+      - cmd: |
+          ./bin/worker -id A > a.log 2>&1 &
+          curl -s 'localhost:4025/wait?delivered=1'
+          { kill -9 $!; wait $!; } 2>/dev/null
+          echo "worker A exited with status $?"
+          cat a.log
+      - cmd: sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'
+      - cmd: ./bin/worker -id B -drain
+      - cmd: curl -s 'localhost:4025/inbox?to=ada@example.com'
+      - cmd: curl -s localhost:4025/stats
+
+  retry:
+    dir: welcome
+    overlay:
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver
+        background: true
+        ready: listening
+      - cmd: ./bin/signup ada@example.com nobody@bounce.example grace@example.com
+      - cmd: ./bin/worker -concurrency 1 -drain
+      - cmd: sqlite3 jobs.db 'SELECT id, email, status, attempts, last_error FROM jobs'
+
+  shutdown:
+    dir: welcome
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 2s
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 3
+      - cmd: |
+          ./bin/worker -id A -concurrency 3 -grace 10s > a.log 2>&1 &
+          curl -s 'localhost:4025/wait?requests=3'
+          { kill -TERM $!; wait $!; } 2>/dev/null
+          echo "worker A exited with status $?"
+          cat a.log
+        varies: true
+      - cmd: sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'
+
+  release:
+    dir: welcome
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 10s
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 3
+      - cmd: |
+          ./bin/worker -id A -concurrency 3 -grace 2s > a.log 2>&1 &
+          curl -s 'localhost:4025/wait?requests=3'
+          { kill -TERM $!; wait $!; } 2>/dev/null
+          echo "worker A exited with status $?"
+          cat a.log
+        varies: true
+      - cmd: sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'
+      - cmd: ./bin/worker -id B -concurrency 1 -drain
+      - cmd: curl -s localhost:4025/stats
+
+  canceled:
+    dir: welcome
+    overlay:
+      cmd/worker/run.go: v8-canceled/cmd/worker/run.go
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 10s
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 3
+      - cmd: |
+          ./bin/worker -id A -concurrency 3 -grace 2s > a.log 2>&1 &
+          curl -s 'localhost:4025/wait?requests=3'
+          { kill -TERM $!; wait $!; } 2>/dev/null
+          echo "worker A exited with status $?"
+          cat a.log
+        varies: true
+      - cmd: sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'
+
+  chaos:
+    dir: welcome
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -flaky 0.05 -ack-delay 20ms
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 1000
+      - cmd: bash chaos.sh
+        varies: true
+      - cmd: curl -s localhost:4025/stats
+        varies: true
+      - cmd: sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'
+      - cmd: sqlite3 jobs.db 'SELECT attempts, count(*) FROM jobs GROUP BY attempts'
+        varies: true
+      - cmd: curl -s localhost:4025/stats | grep inboxes
+
+
+  # The same job, killed with kill -9 at four different moments. The worker is the one from
+  # `stuck` plus three places it can be asked to hold still (v4-moments/cmd/worker/run.go);
+  # moments.sh waits until it's there and kills it from outside.
+  moments:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v2-table/queue/schema.sql
+      queue/claim.go: v4-returning/queue/claim.go
+      queue/finish.go: v2-table/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v4-moments/cmd/worker/run.go
+      cmd/worker/send.go: v2-table/cmd/worker/send.go
+      moments.sh: v4-moments/moments.sh
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: bash moments.sh
+
+  # A worker that is paused (kill -STOP) past its lease, then resumed (kill -CONT): its
+  # late Complete matches no row.
+  zombie:
+    dir: welcome
+    overlay:
+      queue/schema.sql: v5-lease/queue/schema.sql
+      queue/claim.go: v5-lease/queue/claim.go
+      queue/finish.go: v5-lease/queue/finish.go
+      cmd/worker/main.go: v2-table/cmd/worker/main.go
+      cmd/worker/run.go: v2-table/cmd/worker/run.go
+      zombie.sh: v6-zombie/zombie.sh
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: ./bin/mailserver -ack-delay 2s
+        background: true
+        ready: listening
+      - cmd: ./bin/signup ada@example.com
+      - cmd: bash zombie.sh
+
+  # The same four deaths against the finished worker, with a second worker to pick up after it.
+  moments-fixed:
+    dir: welcome
+    overlay:
+      cmd/worker/run.go: v9-moments/cmd/worker/run.go
+      moments.sh: v9-moments/moments.sh
+    steps:
+      - cmd: go build -o bin/ ./cmd/...
+      - cmd: bash moments.sh

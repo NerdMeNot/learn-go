@@ -1,0 +1,137 @@
+---
+title: "Store data inside your program in Go with go-duckdb"
+description: "Run DuckDB inside a Go program through database/sql: a quick example, three places it bites with real runs, and when bbolt, Pebble or Badger fit better."
+sidebar:
+  label: "go-duckdb"
+lib:
+  name: "go-duckdb"
+  job: "store-data-inside-your-program"
+  facts:
+    what: 'duckdb-go "provides a database/sql driver for the DuckDB database engine". It was called marcboeker/go-duckdb until v2.5.0.'
+    source: "From its repository description and README. It links DuckDB's C++ engine into your binary with cgo."
+    repo: "https://github.com/duckdb/duckdb-go"
+    version: "v2.20001.0"
+    released: "23 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody emails you a CSV of orders and asks which region brought in the most money. You could load it into Postgres, which means a server, a password and a migration. You could write a loop and a `map[string]int`, which works until the next question is "and by item, and by month". What you actually want is to type `GROUP BY region` and get your answer, with no server anywhere. DuckDB does that, and it lives inside your program.
+
+</div>
+
+[DuckDB](https://github.com/duckdb/duckdb) is a SQL database built for analytical questions: scan a lot of rows, group them, add them up. The Go package is [duckdb-go](https://github.com/duckdb/duckdb-go), an ordinary `database/sql` driver, so `sql.Open`, `Query` and `Scan` work the way you already know. (You may see the old name, `marcboeker/go-duckdb`. The project moved to the DuckDB team's own organisation at v2.5.0, and the README has the one-line import rewrite.)
+
+## Why it makes sense
+
+DuckDB is good when you read lots of rows to produce a few numbers. It can read a CSV file by itself, so you skip the "parse, loop, add up" step, and you can keep the result in one file on disk.
+
+You might not need it, though. If your data is a few thousand rows and you ask one question, a slice, a `map` and the standard library's [`encoding/csv`](https://pkg.go.dev/encoding/csv) will do, and you won't have a C compiler in your build. If what you're after is "store this value under this key and fetch it later", that's a key-value store, and the three at the bottom of this page are better suited. If you want a general database for an app's users and sessions, look at [SQLite](/libraries/sqlite-drivers/) first.
+
+## Is anyone still looking after it?
+
+Yes. We used v2.20001.0, released on 23 November 2026, and someone pushed to the repository on 17 December. It's MIT licensed, not archived, and deps.dev lists no advisories for it. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).) The README says the DuckDB team has taken over the day-to-day work from the original author, which is a good sign for a driver.
+
+## A quick example
+
+Let's answer the email. This program writes the orders to a CSV, has DuckDB read it into a table, asks for revenue by region, then closes the file and opens it again to check the data stuck around:
+
+<Files guide="libraries-go-duckdb" dir="ws" files={['app/main.go', 'go.mod']} />
+
+The line to look at is `CREATE TABLE orders AS SELECT * FROM read_csv(...)`. DuckDB opens the file, works out that `cents` is a number, and builds the table. No struct, no `csv.Reader` loop.
+
+<Session guide="libraries-go-duckdb" run="run" />
+
+West wins. The whole database was one file, `shop.db`, and it was still there after we closed and reopened it. (We made it in a temporary folder so it cleans up after itself.)
+
+## What's unusual about it
+
+**The version number is a code.** `v2.20001.0` doesn't mean "the twentieth-thousand release". Since DuckDB 1.5, the second part is the DuckDB version squashed together, so `20001` is DuckDB 2.0.1, and the README has a table for translating older ones. The `/v2` in the import path is just Go's module rule, and the README says it is unrelated to DuckDB's own major version.
+
+**One file, or none.** `sql.Open("duckdb", "/some/path.db")` gives you a file. `sql.Open("duckdb", "")` gives you an in-memory database that disappears when the program does.
+
+**Bulk loading has its own door.** For loading many rows, the package wraps DuckDB's Appender: you get one from a connection with [`NewAppenderFromConn`](https://pkg.go.dev/github.com/duckdb/duckdb-go/v2#NewAppenderFromConn), and the README points to a complete example. We didn't run it here.
+
+## Where it bites
+
+Three things. All of them are about being a database that lives *inside* your process.
+
+<details>
+<summary>A second process can't open the same file</summary>
+
+You have a program that writes to `shop.db`, and you'd like to poke at the file from a second program while it runs. Here's one program that opens `/tmp/shop.db` and holds it, and then the same program started a second time:
+
+<Session guide="libraries-go-duckdb" run="bite2" />
+
+The second one is refused at `sql.Open`, and the message names the process that holds the lock. DuckDB's [concurrency page](https://duckdb.org/docs/2.0/connect/concurrency.html) explains the rule: one process can read and write, or several processes can read if each opens the file with `access_mode = 'READ_ONLY'`. We haven't run the read-only version here. Inside one process, many goroutines are fine. [bbolt](/libraries/bbolt/) has a similar one-process rule: its README says it takes a file lock, and that other processes wait unless you pass a timeout.
+
+<Files guide="libraries-go-duckdb" dir="ws" files={['lock/main.go']} />
+
+</details>
+
+<details>
+<summary>A TEMP table belongs to one connection, not to your <code>db</code></summary>
+
+`sql.DB` is a pool of connections, and each call can land on a different one. A regular table is shared by all of them, but a `TEMP` table is private to the connection that made it. Here we ask the pool for two connections at once, which is what two requests in flight do:
+
+<Session guide="libraries-go-duckdb" run="bite1" />
+
+The regular table is fine and the temp table doesn't exist, as far as the second connection is concerned. With one goroutine you might never see this, because `database/sql` tends to reuse an idle connection. Then you add a second goroutine and a test that used to pass can start failing. Use regular tables, or use `db.Conn(ctx)` and keep working on that one `*sql.Conn`.
+
+<Files guide="libraries-go-duckdb" dir="ws" files={['temp/main.go']} />
+
+</details>
+
+<details>
+<summary>It needs cgo, and the binary is big</summary>
+
+DuckDB is a C++ database, and the package links it into your program. So your build needs a C compiler. We built the example program above and then built it again with cgo switched off:
+
+<Session guide="libraries-go-duckdb" run="bite3" />
+
+That's 90M for a program that fits on a screen. (We didn't strip it, and the size will differ by platform.) Without cgo, Go refuses to build it, and says which package it gave up on. The README also warns that the Linux binary still depends on glibc, so build and run in the same kind of image. Cross-compiling means having a C toolchain for the target: setting `GOOS` and `GOARCH` isn't enough. If you ship a small container image, or you build on a laptop for another platform, plan for that.
+
+</details>
+
+## What else is out there
+
+All three of these store keys and values, and none of them speaks SQL. They're a different kind of tool from DuckDB, so pick by the question you're asking.
+
+**[bbolt](/libraries/bbolt/)** is a single-file key-value store, kept up by the etcd project. Its README calls it a pure Go store for "projects that don't require a full database server".
+
+**[Pebble](/libraries/pebble/)** is the storage engine CockroachDB uses. Its README says it targets the features CockroachDB needs, and that it doesn't aim to include everything RocksDB does.
+
+**[Badger](/libraries/badger/)** is an embeddable key-value store in pure Go, and its README says it is designed for SSDs.
+
+## If an AI writes your go-duckdb code
+
+An assistant will write the SQL happily, and it won't think about the process around it. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Only one process may open a DuckDB file read-write. Don't add a second program that opens the same .db file without access_mode=READ_ONLY.
+- Don't use TEMP tables through a *sql.DB pool. Use a regular table, or hold one *sql.Conn from db.Conn(ctx).
+- The package needs cgo. Keep CGO_ENABLED=1 and a C compiler in every build, and in the Dockerfile.
+```
+
+## The health check, in full
+
+go-duckdb, with the three key-value stores named above for comparison:
+
+<Session guide="libraries-go-duckdb" run="health" />
+
+## Related on this site
+
+- [Databases](/libraries/databases/), for the other ways to keep data around
+- [SQLite drivers](/libraries/sqlite-drivers/), for the general-purpose embedded SQL database, with and without cgo
+- [Goroutines](/learn/goroutines/), for why two requests can end up on two connections
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and duckdb-go v2.20001.0 (DuckDB 2.0.1) on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The checking environment turns cgo off unless a command asks for it, so the commands set `CGO_ENABLED=1`; on your machine that's the default once a C compiler is installed. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

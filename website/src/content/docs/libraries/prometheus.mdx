@@ -1,0 +1,133 @@
+---
+title: "Expose metrics for Prometheus in Go with client_golang"
+description: "How to add counters and histograms to a Go service and serve them on /metrics for Prometheus, with real runs, two gotchas, and when OpenTelemetry fits better."
+sidebar:
+  label: "Prometheus"
+lib:
+  name: "Prometheus"
+  job: "logging-observability"
+  facts:
+    what: 'client_golang is the "Prometheus instrumentation library for Go applications".'
+    source: "From its GitHub description. It is the Prometheus project's own Go client."
+    repo: "https://github.com/prometheus/client_golang"
+    version: "v1.25.0"
+    released: "8 Oct 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You write an alert that says "page me if the database error count is ever above zero". The database falls over on a Tuesday night. Your phone stays quiet, and in the morning you find out why: the alert was looking at a metric that didn't exist yet, because nothing had gone wrong before. Prometheus can't tell "zero errors" from "no such thing". Most metric bugs are like this one, small and silent.
+
+</div>
+
+[client_golang](https://github.com/prometheus/client_golang) is the Prometheus project's own library for Go. You make counters (numbers that only go up) and histograms (how long things took), and `promhttp` serves them as text on `/metrics`. Prometheus visits that address on a schedule and writes down what it sees. Your program never sends anything anywhere.
+
+## Why it makes sense
+
+If your monitoring is Prometheus, this is the direct route. The [Prometheus guide to instrumenting a Go application](https://prometheus.io/docs/guides/go-application/) uses it.
+
+The standard library can't stand in for it. [`expvar`](https://pkg.go.dev/expvar) publishes variables at `/debug/vars`, but as JSON, and Prometheus reads its own text format. There is nothing in the standard library that speaks that format.
+
+You might not need it. If your metrics go to something that takes OpenTelemetry, you can keep one library for traces and metrics. OpenTelemetry also has a [Prometheus exporter](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/prometheus), so a Prometheus server can still scrape you. And if you have one small service and a log line per request, logs may be all the "metrics" you want today.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.25.0, released on 8 October 2026, and someone pushed to the repository on 17 December. It's Apache-2.0 licensed, not archived, and the deps.dev advisory list for that version is empty. That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+It isn't a small dependency, though. The program below compiles ten modules, including Protocol Buffers (for a second exposition format) and `procfs`, and it came to a 13.5 MB binary with `net/http` in it. The numbers are in [the comparison page](/libraries/logging-observability/#dependencies).
+
+## A quick example
+
+This program serves one route, `/books/{id}`. It counts every request by route and status code, times each one in a histogram, and then scrapes its own `/metrics`, the way Prometheus would. Here it is, whole:
+
+<Files guide="libraries-logging-observability" dir="prometheus" files={['main.go']} />
+
+Look at the three metrics at the top first. Each has a name and a help string, and the counter says which labels it has (`route`, `code`). In `main`, `NewRegistry` makes a registry of our own, and `MustRegister` puts the metrics in it. The handler for `/metrics` is `promhttp.HandlerFor(reg, ...)`, so it serves that registry and nothing else.
+
+Now run it. Two requests find book 1 and one asks for book 2:
+
+<Session guide="libraries-logging-observability" run="prometheus" only={[0]} />
+
+The counter has one line for every combination of labels that has happened: two for `code="200"` and one for `code="404"`. The histogram's buckets are cumulative. `le="0.05"` means "50 milliseconds or less", and it counts all three requests, because we fed it a fixed 20 ms each time to keep the output the same on every run. A real handler would time itself. The commented-out `prometheus.NewTimer` line shows how.
+
+## What's unusual about it
+
+**Prometheus pulls.** Your program doesn't connect to a metrics server, retry, or buffer. It answers a GET. So when your service dies, nothing in your code has to notice. Prometheus sees that the scrape failed.
+
+**Every label value is a series Prometheus has to store.** Our route label is the pattern `/books/{id}`, which is one value. If we'd filled it from the real URL, every book id would be its own series. The Prometheus docs [warn about this under labels](https://prometheus.io/docs/practices/naming/#labels). Keep label values to a small, known set.
+
+**You choose the histogram buckets.** We wrote `0.01, 0.05, 0.1`. A histogram can only tell you which bucket a request fell in, so pick edges around the times you care about. The package has default buckets too, but they're picked for a typical network service, not for yours.
+
+## Where it bites
+
+Two things, both reproduced. Neither is a bug in the library. They're things the library does as designed and you'll find out about late.
+
+<details>
+<summary>A labelled counter doesn't exist until you use it</summary>
+
+Back to the alert from the top. Our program registered `books_db_errors_total`, a counter with an `op` label, and never used it. Look again at the output above and find it:
+
+<Session guide="libraries-logging-observability" run="prometheus" only={[0]} />
+
+It isn't there. Not even its `# HELP` line. A `CounterVec` has no series until you call `WithLabelValues` for some labels, so the metric stays out of `/metrics` until the first error. An alert on `rate(books_db_errors_total[5m]) > 0` gets no data, which isn't the same as zero. Prometheus has [a name for the habit that fixes this](https://prometheus.io/docs/practices/instrumentation/#avoid-missing-metrics): at start-up, call `failures.WithLabelValues("insert")` for each label value you know about, and the series begins at 0.
+
+</details>
+
+<details>
+<summary>The default registry brings 40 metrics you didn't ask for, and one panic</summary>
+
+Our program made its own registry on purpose. The shortcut is `promhttp.Handler()` plus the package-level `prometheus.MustRegister`, which use the default registry. Let's see what's in it before we add anything, and then register the same counter twice:
+
+<Files guide="libraries-logging-observability" dir="snippet-prom-default" files={['main.go']} run="prometheus-default" />
+
+The default registry already held 40 metric families: 29 `go_*`, 9 `process_*` and 2 `promhttp_*`. The package [registers them in `init`](https://github.com/prometheus/client_golang/blob/v1.25.0/prometheus/registry.go#L60-L63), a process collector and a Go collector. They're often handy, but they cost scrape time and storage on every instance, and you may not have asked for them.
+
+The panic is the nastier part. `MustRegister` panics with `duplicate metrics collector registration attempted` when the same name turns up twice. That happens when a function that registers metrics runs twice, which is exactly what a test does if it builds your server once per test case. Give each server its own registry and pass it in, and neither problem comes up. (If you want the Go and process metrics back, register `collectors.NewGoCollector()` yourself on your registry.)
+
+</details>
+
+## What else is out there
+
+**[log/slog](/libraries/slog/)** is built in and is where to start for "what happened". Logs say why one request failed. Metrics say how many failed in the last five minutes. You'll likely want both.
+
+**[OpenTelemetry](/libraries/opentelemetry/)** gives you traces and metrics you can send to almost any backend. If you already send traces, using it for metrics too means one library. It's a much bigger dependency: the [comparison page](/libraries/logging-observability/#dependencies) counts 174 `go mod graph` lines for it against 69 for client_golang.
+
+**[zap](/libraries/zap/)** and **[zerolog](/libraries/zerolog/)** are fast structured loggers. They don't do metrics. They're the answer to a different question, how to write a lot of log lines cheaply.
+
+**[pprof](/libraries/pprof/)** is built in. It shows where a running program spends its time and memory right now, where metrics show how a number moved over days. Keep it off your public port.
+
+The side-by-side of all of them, with the same program written for each, is on [the comparison page](/libraries/logging-observability/#metrics-for-prometheus-client_golang).
+
+## If an AI writes your client_golang code
+
+An assistant will happily write `promhttp.Handler()` and `prometheus.MustRegister` in a package-level `var`, because that's what most tutorials do. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Make a prometheus.NewRegistry() per server and serve it with promhttp.HandlerFor. Do not use promhttp.Handler() or the package-level prometheus.MustRegister: the default registry adds 40 metric families and MustRegister panics on a duplicate.
+- After creating a CounterVec or HistogramVec, call WithLabelValues for every label value you know at start-up, so the series exists at 0 before the first event.
+- Fill label values from a small fixed set, such as the route pattern. Never use a raw URL or a user id.
+```
+
+## The health check, in full
+
+This is the shared check for every module on the comparison page, so the table has more rows than we need. client_golang is the last one. It was run on 28 November, and the facts at the top of this page were re-checked on 18 December:
+
+<Session guide="libraries-logging-observability" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the handlers and servers these metrics sit in
+- [Benchmarks and profiles](/learn/benchmarks-profiles/), for measuring a program from a test
+- [Context and cancellation](/learn/context/), for deadlines on the requests you're timing
+- [Logging and observability](/libraries/logging-observability/), for the same job done with every library above
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and client_golang v1.25.0 on Linux (arm64). The programs and outputs are real runs from the comparison page's guide, reused here. The health table is one run and changes between runs. Nothing here ran against a real Prometheus server: the scrape is made by the program itself. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

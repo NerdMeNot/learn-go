@@ -1,0 +1,200 @@
+Your program reads a million events, and every one names a country. There are only three countries. Yet each time you read `"Germany"` out of a file you get a brand new string, so memory fills up with the same word.
+
+Go's garbage collector throws away values your program can no longer reach, and mostly you never think about it. But now and then you'd like a say. You'd like one copy of each word. You'd like to keep a big image only while somebody's using it. You'd like to hear when something has been thrown away. There's a small tool for each: `unique`, `weak` and `runtime.AddCleanup`.
+
+You'll rarely need them. The Go blog's [post on them](https://go.dev/blog/cleanups-and-weak) says "These are advanced tools with subtle semantics." They're worth knowing so you recognise them, and so you don't fall into their traps.
+
+One thing before the programs. The collector normally runs when it decides to, so these programs call `runtime.GC()` to make it run at a known point. That keeps their output the same from run to run.
+
+## One copy of each word
+
+Keeping a single shared copy of each distinct value is called **interning**. In Go you call `unique.Make`, and you get back a **handle**, a small token that stands for the value.
+
+<Snippet file="handles.go" />
+
+`a` and `b` were made from two separate copies of the word, and they're the same handle. The [package docs](https://pkg.go.dev/unique#Make) put it this way: "Handles are equal if and only if the values used to produce them are equal". `Value()` gives you the word back.
+
+A handle is one pointer. So comparing two of them compares two pointers, however long the words are.
+
+## Count what you save
+
+Now the million events. We'll keep the country for each one, first as a plain string and then as a handle, and see how much memory is in use.
+
+<Snippet file="intern-memory.go" />
+
+You save twice. A string is 16 bytes and a handle is 8. And the million copies of the text become three.
+
+`unique.Make` isn't free, though, because each call looks the value up in a table. It pays off when a few values repeat a great many times, such as country codes, label names or status words read from JSON. If most of your values are different, it adds work and saves nothing.
+
+## What you can intern
+
+A handle works for any **comparable** type, meaning a type whose values can be compared with `==`. Strings and numbers are, and so is a struct made of them. A slice isn't:
+
+<Snippet file="make-slice.fail.go" />
+
+## A pointer that doesn't hold on
+
+Second wish: keep an image only while somebody is using it.
+
+As long as your program holds a normal pointer to a value, the collector must keep that value. A **weak pointer** doesn't count. It's like having someone's old phone number: you can try it, and if they're still there you get them, but having the number isn't what keeps them there.
+
+`weak.Make(p)` makes one, and its `Value()` hands back the original pointer, or `nil` once the value has been collected ([docs](https://pkg.go.dev/weak)). We'll look at the image, let go of it, run a collection and look again. What will the second look show?
+
+<Snippet file="weak-value.go" guess />
+
+`nil`. The weak pointer `w` didn't keep the image alive. (The two weak pointers made from `img` still compare equal afterwards, so you can use them as map keys.)
+
+What's `runtime.KeepAlive(img)` doing there? A value can be collected as soon as your program will never use it again, which may be before your variable goes out of scope. `KeepAlive` says "I'm still using this up to here".
+
+## A cache that lets go
+
+Put a weak pointer in a map and you get a **cache**, a store of things you've already loaded, that doesn't hold them in memory by itself. Two parts of the program ask for `logo` and share one 1 MiB image. When both have finished with it, the megabyte can go.
+
+The catch is that the map entry would stay behind after the image has gone. So each new image also gets a **cleanup**, a function Go runs after the image has been collected, which deletes the entry. This follows the [Go blog's example](https://go.dev/blog/cleanups-and-weak):
+
+<Snippet file="weak-cache.go" />
+
+Follow the output down. The second `Get` found the image already there. Both users let go, the collector ran, and the cleanup removed the entry. So the third `Get` had to load it again. The cleanup checks that the entry is still its own before deleting, so it can't remove a newer image's entry. And the mutex is needed because cleanups run on another goroutine.
+
+Notice what this cache does *not* do. It keeps nothing around for later. If you want "keep the 1,000 most recently used", you want a cache with a size limit (see [Caching](/libraries/caching/)).
+
+## Tell me when it's gone
+
+You've just seen `runtime.AddCleanup` at work. Here it is on its own. You give it three things: the object to watch, a function, and a value to hand to that function.
+
+<Snippet file="cleanup-first.go" />
+
+After the `File` became garbage, Go called our function with `"data.txt"`, on a separate goroutine ([docs](https://pkg.go.dev/runtime#AddCleanup)). That's why `main` waits on a channel for it.
+
+The function is never given the object itself, only the third value. The usual real use is an object wrapping something from the operating system, say the number that stands for an open file. The cleanup gets the number, and closes it.
+
+## The one rule
+
+Here's the rule from the docs: "If ptr is reachable from cleanup or arg, ptr will never be collected and the cleanup will never run." In other words, if the cleanup can get to the object, the object is still in use, so it never becomes garbage.
+
+The plain mistake is to mention the object inside the function. Go catches that one:
+
+<Snippet file="cleanup-captures.panic.go" />
+
+## When the cleanup just never runs
+
+Now a sneakier one. You keep a registry of open handles, say for a debug page, and give each handle a cleanup that counts it. You're careful: the value handed to the cleanup is the registry, not the handle. Three handles are opened and dropped at once. How many get cleaned up?
+
+<Snippet file="registry.go" guess />
+
+None, with no error and no warning. Follow it round. The cleanup holds the registry. The registry holds a map. The map holds every handle. So each handle can still be reached from its own cleanup.
+
+The cure is to keep the cleanup's argument small, a number or a key. And a registry that only lists live objects should hold them through `weak.Pointer`, so that being listed doesn't keep anything alive. The fixed version of this program is folded at the bottom of the page.
+
+<Coming only="java kotlin csharp">
+`weak.Pointer` plays the part of `WeakReference`, and `AddCleanup` the part of Java's `Cleaner`, with the same warning: the action must not reach the object, directly or through a collection that holds it.
+</Coming>
+
+## A cleanup is a safety net
+
+A cleanup runs some time after the object becomes garbage, and there's no promise it runs at all. The docs say it "is not always guaranteed to run; in particular it is not guaranteed to run before program exit."
+
+So anything that *must* happen, such as flushing a buffer, saving data or releasing a lock, goes in a `Close` method that you call with `defer`. A cleanup can be a second line of defence, closing a file that somebody forgot, and it can log that it had to, which helps you find the bug.
+
+<Coming only="python ruby php typescript">
+Don't expect `__del__` or `__destruct` timing. CPython and PHP free an object the moment its last reference goes. Go has no reference counts, so nothing runs until a collection finds the object, and maybe not even then.
+</Coming>
+
+<Coming only="c cpp">
+A cleanup is not a destructor. It runs at an unknown time on another goroutine. For files and locks, write `defer f.Close()` or `defer mu.Unlock()`.
+</Coming>
+
+## Which tool, if any
+
+The Go blog advises you to "carefully consider whether you need to use them at all". As a rule of thumb:
+
+| You want | Reach for |
+|---|---|
+| a file or connection closed | `Close` and `defer`, with a cleanup only as a safety net |
+| fewer copies of values that repeat a lot | `unique.Make`, after a [heap profile](/learn/profiling-in-depth/#heap-profiles-inuse-versus-alloc) shows the copies matter |
+| to share a big value while anyone uses it | a map of `weak.Pointer` and a cleanup |
+| a cache with a size limit | a bounded cache, not weak pointers |
+| to run code when an object dies | usually nothing: decide in your code when it ends |
+
+If what you really want is less memory, try the plain things first: [smaller structs](/learn/memory-layout/) and [fewer allocations](/learn/allocations-escape-analysis/).
+
+That's the core of it. The rest is finer detail, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Small values may linger
+
+Does a weak pointer *always* turn `nil` after a collection? The docs say `Value()` "is not guaranteed to eventually return nil". One reason is that very small values with no pointers in them (about 16 bytes or less) may share one block of memory with others, and stay alive as long as their neighbours do. Here are two values with nothing pointing at them:
+
+<Snippet file="weak-tiny.go" />
+
+The 512-byte array went. In this run the 8-byte `int` didn't, because it was sharing. It rarely matters, since weak pointers are only worth using for big things.
+
+## Too early: keep the owner alive
+
+A cleanup can also run while you're still using what it cleans up. Say you read the file number out of a `File` and pass the number to something slow. Is the file still open while that runs?
+
+<Snippet file="keepalive.go" />
+
+The first time, it was closed in the middle of being used. `main` read `f.fd`, which is only an `int`, and never mentioned `f` again, so the `File` counted as finished with. The second time, `runtime.KeepAlive(g)` marked `g` as in use until after the call. Better still, give the wrapper methods such as `Read`, so nobody takes the raw number out.
+
+## AddCleanup versus SetFinalizer
+
+Before Go 1.24, the only hook was `runtime.SetFinalizer(obj, func(obj *T))`. Spot the difference: a **finalizer** is handed the object itself. Most of what's awkward about finalizers follows from that. The [Go 1.24 release notes](https://go.dev/doc/go1.24#improved-finalizers) say: "New code should prefer `AddCleanup` over `SetFinalizer`." Here are the two side by side:
+
+<Snippet file="cleanup-vs-finalizer.go" />
+
+- **Cycles.** Two objects pointing at each other, with a finalizer each, and neither ran. The [`SetFinalizer` docs](https://pkg.go.dev/runtime#SetFinalizer) say such a cycle "is not guaranteed to be garbage collected". The same cycle with cleanups was collected.
+- **Coming back from the dead.** The finalizer was handed the object and stored it in a global variable, bringing it back into use. A cleanup never receives the object, so it can't.
+- **More than one.** Two cleanups on one object both ran. A second finalizer crashes the program:
+
+<Snippet file="finalizer-twice.go" />
+
+Finalizers also delay freeing: the object has to survive one collection so the finalizer can run. And since Go 1.25, cleanups "are now executed concurrently and in parallel" ([release notes](https://go.dev/doc/go1.25#runtime)). The standard library still uses `SetFinalizer` in places. In Go 1.27.5, `os` sets one on each open file, so a forgotten file is closed when it's collected ([source](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/os/file_unix.go)). Close your files anyway.
+
+## What else Go catches, and what it misses
+
+Passing the object as the argument panics, like mentioning it inside the function:
+
+<Snippet file="cleanup-arg.panic.go" />
+
+The docs only promise this check on the argument. Go 1.27.5's [`AddCleanup`](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/mcleanup.go) also inspects what the function captures.
+
+For the indirect mistakes, like the registry, Go 1.25 added a debugging switch. Run your program with `GODEBUG=checkfinalizers=1` and the collector looks for objects that their own cleanup or finalizer can reach ([docs](https://pkg.go.dev/runtime#hdr-Environment_Variables)). This program runs the registry mistake twice, once with small handles and once with a 4 KiB buffer in each:
+
+<Snippet file="checkfinalizers.go" />
+
+For the small handles it named the type, said it was reachable from its cleanup, showed where the cleanup was created, and stopped the program. For the big ones it said nothing at all, though the bug is the same. So a clean run is a good sign and no more. It also slows the collector down, so keep it for tests and debugging.
+
+## Unused values are dropped too
+
+Interned values don't live for ever. Once no handle to a value is left, the collector can reclaim it, and Go 1.25 made that "more eagerly, more efficiently, and in parallel" ([release notes](https://go.dev/doc/go1.25#uniquepkgunique)). The standard library relies on `unique` itself: `net/netip` stores an IPv6 address's zone (the `%eth0` part) as a handle ([source](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/net/netip/netip.go)).
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Put each exercise's file and its test file in a folder, run `go mod init example` once, and run `go test`.
+
+<Exercise name="count-tags" title="Count values by interned handle">
+Write `Count(values)`, which counts how often each string appears, in a map keyed by `unique.Handle[string]` (a handle works as a map key). The tests count a value built with `strings.ToLower` as the same key as the written one, include the empty string, check that every key is the handle for its value, and want an empty map, not a `nil` one, for no input.
+</Exercise>
+
+<Exercise name="weak-cache" title="A cache that remembers only what's in use">
+Write `Get(key)` for the generic `Cache[V]`. Return the cached value if its weak pointer still gives you one. Otherwise call `load`, store `weak.Make` of the result, and return it. A key that isn't in the map gives you an empty weak pointer, whose `Value()` is `nil`, so one check covers both cases. The test checks that a value still held isn't loaded twice, and that after it's dropped and `runtime.GC()` has run, `Get` loads it again.
+</Exercise>
+
+## What you can do now
+
+- Keep one copy of values that repeat, with `unique.Make`.
+- Point at something without keeping it alive, with `weak.Pointer`.
+- Run a cleanup after an object is collected, and spot the trap where it never runs because it can still reach the object.
+- Put anything that must happen in `Close` and `defer`.
+
+That's the last lesson in Performance and memory. When a program of yours is slow or large, start by measuring it with a [profile](/learn/profiling-in-depth/).
+
+## Read more
+
+- Packages: [`unique`](https://pkg.go.dev/unique), [`weak`](https://pkg.go.dev/weak), [`runtime.AddCleanup`](https://pkg.go.dev/runtime#AddCleanup) and [`runtime.KeepAlive`](https://pkg.go.dev/runtime#KeepAlive).
+- The Go blog: [New unique package](https://go.dev/blog/unique) and [cleanups and weak pointers](https://go.dev/blog/cleanups-and-weak).
+- [A guide to the Go garbage collector](https://go.dev/doc/gc-guide#Finalizers_cleanups_and_weak_pointers), on finalizers, cleanups and weak pointers.

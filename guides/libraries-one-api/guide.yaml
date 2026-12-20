@@ -1,0 +1,181 @@
+# The One API library page (/libraries/one-api/). ws/ is one module with a folder per program:
+#   fake/   a pretend OpenAI-compatible provider that can crash, hang, return an error, or talk slowly
+#   ask/    a small client: one question (or many) to One API with a token, one readable answer
+#   admin/  the clicks of One API's web page, as API calls: add a channel, change a setting, log in
+#   data/   where One API keeps its SQLite file while a session runs
+# One API itself is the project's own prebuilt v0.6.10 binary (linux/arm64), downloaded by the first
+# step of each session and checked against its sha256. It is a server with a web page, not a package
+# you import, so go.mod needs nothing and there is no go.sum to pin. No keys, no real providers.
+name: one-api-demo
+sessions:
+  run:
+    dir: ws
+    steps:
+      # 0: pkill, and the pinned One API binary. Not shown.
+      - cmd: &setup |-
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&
+          curl -fsSL -o /usr/local/bin/one-api https://github.com/songquanpeng/one-api/releases/download/v0.6.10/one-api-arm64 &&
+          echo 'e44f678cfd15758d9d61f37b3ae5de66217f4cb8a551823c3c867c73b0a87633  /usr/local/bin/one-api' | sha256sum -c - &&
+          chmod +x /usr/local/bin/one-api
+        timeout: 600
+      - cmd: go run ./fake -name backup -port 9102
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./fake -name primary -port 9101
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api
+        cwd: data
+        background: true
+        ready: server started
+        timeout: 600
+        varies: true
+      - cmd: go run ./admin channel primary 9101 10
+      - cmd: go run ./admin channel backup 9102 1
+      - cmd: go run ./ask
+      - cmd: "pkill -9 -f 'fake -name [p]rimary'; sleep 1"
+        show: "$ pkill -9 -f 'fake -name primary'"
+      - cmd: go run ./ask
+      - cmd: go run ./admin option RetryTimes 1
+      - cmd: go run ./ask
+      - cmd: go run ./admin option RetryTimes 3
+      - cmd: go run ./ask -n 20
+        varies: true
+      - cmd: go run ./admin logs
+        varies: true
+      - cmd: go run ./admin login
+  stream:
+    dir: ws
+    steps:
+      - cmd: *setup
+        timeout: 600
+      - cmd: go run ./fake -name backup -port 9102
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./fake -name primary -port 9101 -die-after 5
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api
+        cwd: data
+        background: true
+        ready: server started
+        timeout: 600
+        varies: true
+      - cmd: go run ./admin channel primary 9101 10
+      - cmd: go run ./admin channel backup 9102 1
+      - cmd: go run ./admin option RetryTimes 10
+      - cmd: go run ./ask -stream
+      - cmd: go run ./fake -name primary -port 9101 -die-after 0
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./ask -stream
+  hang:
+    dir: ws
+    steps:
+      - cmd: *setup
+        timeout: 600
+      - cmd: go run ./fake -name backup -port 9102
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./fake -name primary -port 9101 -hang
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin one-api
+        cwd: data
+        background: true
+        ready: server started
+        timeout: 600
+        varies: true
+      - cmd: go run ./admin channel primary 9101 10
+      - cmd: go run ./admin channel backup 9102 1
+      - cmd: go run ./admin option RetryTimes 10
+      - cmd: go run ./ask -patience 20s
+      # 8: stop One API. Not shown. Its channels and settings are in the database in data/.
+      - cmd: "pkill -f '[o]ne-api'; sleep 1"
+      - cmd: RELAY_TIMEOUT=5 one-api
+        cwd: data
+        background: true
+        ready: server started
+        timeout: 600
+        varies: true
+      - cmd: go run ./ask -patience 20s
+      # 11: a slow backup, and the primary gone. Not shown.
+      - cmd: "pkill -9 -f '[f]ake -name'; sleep 1"
+      - cmd: go run ./fake -name backup -port 9102 -pause 2s
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: go run ./ask -stream -patience 20s
+  offline:
+    dir: ws
+    steps:
+      - cmd: *setup
+        timeout: 600
+      # 1: a machine that has never run One API, so no cached encodings. Not shown.
+      - cmd: rm -rf /tmp/data-gym-cache
+      - cmd: echo '127.0.0.1 openaipublic.blob.core.windows.net' >> /etc/hosts
+      - cmd: one-api
+        cwd: data
+        expect: fail
+        timeout: 120
+        varies: true
+      # 3: a machine with internet fills a folder once. Not shown.
+      - cmd: grep -v openaipublic /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts
+      - cmd: TIKTOKEN_CACHE_DIR=/srv/tiktoken one-api
+        cwd: data
+        background: true
+        ready: server started
+        timeout: 600
+        varies: true
+      - cmd: "pkill -f '[o]ne-api'; sleep 1"
+      - cmd: echo '127.0.0.1 openaipublic.blob.core.windows.net' >> /etc/hosts
+      - cmd: TIKTOKEN_CACHE_DIR=/srv/tiktoken one-api
+        cwd: data
+        background: true
+        ready: server started
+        timeout: 600
+        varies: true
+      - cmd: go run ./admin login
+      # 10: put /etc/hosts back. The sessions of one extract run share a container. Not shown.
+      - cmd: grep -v openaipublic /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts
+  build:
+    dir: ws
+    steps:
+      # On a reader's machine cgo is on when there is a C compiler. The runner switches it off by default.
+      - cmd: CGO_ENABLED=1 go install github.com/songquanpeng/one-api@v0.6.10
+        show: "$ go install github.com/songquanpeng/one-api@v0.6.10"
+        timeout: 900
+        varies: true
+      - cmd: ls -A "$(go env GOMODCACHE)/github.com/songquanpeng/one-api@v0.6.10/web/build"
+        show: "$ ls -A ~/go/pkg/mod/github.com/songquanpeng/one-api@v0.6.10/web/build"
+      - cmd: INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin "$(go env GOPATH)/bin/one-api"
+        show: "$ INITIAL_ROOT_TOKEN=demotoken INITIAL_ROOT_ACCESS_TOKEN=demoadmin ~/go/bin/one-api"
+        cwd: data
+        background: true
+        ready: server started
+        timeout: 600
+        varies: true
+      - cmd: curl -s -o /dev/null -w '%{http_code}, %{size_download} bytes\n' http://localhost:3000/
+  fmt:
+    dir: ws
+    steps:
+      - cmd: gofmt -l .
+      - cmd: go vet ./...
+  health:
+    dir: empty
+    overlay:
+      go.mod: ../libraries-health/health/go.mod
+      main.go: ../libraries-health/health/main.go
+    steps:
+      # -strict exits 1 here on purpose: One API v0.6.10 has known advisories.
+      - cmd: go run . -strict github.com/songquanpeng/one-api@v0.6.10 github.com/envoyproxy/ai-gateway github.com/alibaba/higress/v2 github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2
+        show: "$ go run ./health -strict github.com/songquanpeng/one-api@v0.6.10 github.com/envoyproxy/ai-gateway github.com/alibaba/higress/v2 github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2"
+        expect: fail
+        varies: true

@@ -1,0 +1,175 @@
+---
+title: "Search by meaning in Go with pgvector-go and Postgres"
+description: "What pgvector-go adds to pgx for storing embeddings in Postgres, a run on a real server, four places it bites, and when chromem-go or Qdrant fits better."
+sidebar:
+  label: "pgvector-go"
+lib:
+  name: "pgvector-go"
+  job: "search-by-meaning"
+  facts:
+    what: 'pgvector-go is "pgvector support for Go".'
+    source: "From its repository description. The main module needs nothing outside the standard library; the pgx module needs pgx."
+    repo: "https://github.com/pgvector/pgvector-go"
+    version: "v0.4.1"
+    released: "30 Jul 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody types "I want my money back" into your search box. You have a help page called "Refunds", and your search can't find it, because the two share no words. One fix is to turn every page into a list of numbers where similar meanings end up close together, then ask which lists are closest. If you already run Postgres, those lists can live in a column.
+
+</div>
+
+[pgvector](https://github.com/pgvector/pgvector) is a Postgres extension that adds a `vector` column type and operators for "how far apart are these two?". [pgvector-go](https://github.com/pgvector/pgvector-go) is the Go end of it: a small type that carries your `[]float32` into and out of that column. The search itself is SQL you write.
+
+The vectors below are made up by hand, two numbers each, because real embeddings need a model ([the RAG guide](/ai/rag/) does that part). Everything else ran against a real PostgreSQL with the real extension.
+
+## Why it makes sense
+
+If your notes or help pages are already in Postgres, their vectors can sit in the same row. You save a note and its embedding in one transaction and filter with the `WHERE` clause you already know, with no second database to keep in sync.
+
+You might not need the library, or even Postgres. A small collection fits in a Go loop: when [the RAG guide](/ai/rag/#step-6-keep-the-index-in-postgres) moved 229 chunks into pgvector, the query plan was a plain `Seq Scan`, and it says "at this size Postgres is doing the same loop." That guide also sends its vectors as text through plain pgx, and an insert and a select in our run below worked with the library's `Vector` type and none of its setup. What the library adds is proper types, a binary format, half-precision and sparse vectors, and `COPY`. If you don't run Postgres, look at chromem-go below.
+
+[`database/sql`](https://pkg.go.dev/database/sql) can carry the type, because `Vector` implements [`driver.Valuer`](https://github.com/pgvector/pgvector-go/blob/v0.4.1/vector.go#L130) and `sql.Scanner`.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.4.1, released on 30 July 2026, with the last push on 16 December. MIT, not archived, no known security advisories as of 18 December. The [changelog](https://github.com/pgvector/pgvector-go/blob/v0.4.1/CHANGELOG.md) shows 0.4.0 in May and 0.4.1 in July (a fix for "possible panics with `Parse` and `DecodeBinary`"). That's a quiet pace, but the core `Vector` type is a [148-line file](https://github.com/pgvector/pgvector-go/blob/v0.4.1/vector.go). [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Four arrows, each written as two numbers. We stand at `[1, 0]`, pointing right, and ask for the closest arrow three ways. One arrow is long and points almost the same way, one is short and off to the side, one is huge and points halfway between right and up, and one points the opposite way.
+
+<Files guide="libraries-pgvector-go" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-pgvector-go" run="main" only={[3, 4]} />
+
+Three operators, three answers. The straight-line distance (`<->`) picks the short arrow, the one that sits nearest. Cosine distance (`<=>`) only looks at the angle, so the long arrow wins. The inner product (`<#>`) rewards length as well as direction, so the huge arrow wins (it returns the *negative* inner product, so that smaller still means closer).
+
+Which one is right depends on what your numbers mean. [pgvector's README](https://github.com/pgvector/pgvector/blob/v0.8.0/README.md#querying) lists the operators.
+
+## What's unusual about it
+
+**It doesn't search.** Postgres does.
+
+**You register the types once per connection.** `pgxvec.RegisterTypes(ctx, conn)` teaches pgx what a `vector` is. With a pool, the README says to call it from `config.AfterConnect`. It looks up the type in the database, so the `CREATE EXTENSION` has to come first.
+
+**A bare slice doesn't work.** Wrap your `[]float32` in `NewVector` (`Slice()` unwraps it). Pass the slice itself and pgx says no, loudly:
+
+<Session guide="libraries-pgvector-go" run="main" only={[9]} />
+
+That's a clear error. The four below are quieter.
+
+**It's two modules now.** Since 0.4.0 the pgx code lives in its own module, `github.com/pgvector/pgvector-go/pgx`. The [README's upgrade note](https://github.com/pgvector/pgvector-go/blob/v0.4.1/README.md#upgrading) says to `go get` both. Here's what happens if you only do the first:
+
+<Files guide="libraries-pgvector-go" dir="upgrade" files={['main.go']} />
+
+<Session guide="libraries-pgvector-go" run="upgrade" only={[0, 1, 2, 3, 4]} />
+
+## Where it bites
+
+<details>
+<summary>A row with no embedding yet stops your scan with "invalid length"</summary>
+
+Notes get saved first and a background job adds embeddings later, so some rows have a `NULL`. Then you list them:
+
+<Session guide="libraries-pgvector-go" run="main" only={[5]} />
+
+The second note, with no embedding, stopped the loop with `invalid length`. That comes from `DecodeBinary`, which [returns exactly that error for anything shorter than four bytes](https://github.com/pgvector/pgvector-go/blob/v0.4.1/vector.go#L83-L86), and a NULL has no bytes at all. Scan into a `*pgvector.Vector` and pgx gives you `nil` for a NULL.
+
+<Files guide="libraries-pgvector-go" dir="ws" files={['nulls/main.go']} />
+
+</details>
+
+<details>
+<summary>An index for one operator is ignored by the other</summary>
+
+You build an HNSW index with `vector_l2_ops`, the first one in the README, then search by cosine distance. We ask for both plans with sequential scans switched off:
+
+<Session guide="libraries-pgvector-go" run="main" only={[6]} />
+
+It isn't. The `<=>` query reads the whole table even with sequential scans "off" ([that setting](https://www.postgresql.org/docs/17/runtime-config-query.html#GUC-ENABLE-SEQSCAN) discourages them). The README says [to add an index for each distance function you want to use](https://github.com/pgvector/pgvector/blob/v0.8.0/README.md#hnsw), and once the cosine index exists, the plan switches.
+
+This one is pgvector, not the Go library, but you'll hit it early. The rows are right either way, only slower, so look at `EXPLAIN`.
+
+<Files guide="libraries-pgvector-go" dir="ws" files={['index/main.go']} />
+
+</details>
+
+<details>
+<summary>3072 numbers fit in the column and can't be indexed</summary>
+
+Some embedding models give 3072 numbers per text. Postgres stores that happily. Then you add the index:
+
+<Session guide="libraries-pgvector-go" run="main" only={[7]} />
+
+The `vector` type [can be indexed up to 2,000 dimensions](https://github.com/pgvector/pgvector/blob/v0.8.0/README.md#hnsw), and `halfvec` up to 4,000. So the fix is a `halfvec` column and `pgvector.NewHalfVector`. The price: half precision is less exact, so `0.9405091` came back as `0.9404297`. [The README](https://github.com/pgvector/pgvector/blob/v0.8.0/README.md#what-if-i-want-to-index-vectors-with-more-than-2000-dimensions) also suggests reducing the dimensions.
+
+<Files guide="libraries-pgvector-go" dir="ws" files={['dims/main.go']} />
+
+</details>
+
+<details>
+<summary>COPY without RegisterTypes says your vector has 23,348 dimensions</summary>
+
+A plain insert and select work without `RegisterTypes` (the first two lines below). Then, for a big import, you switch to `CopyFrom`. The program tries it, then calls `RegisterTypes`, then tries again:
+
+<Session guide="libraries-pgvector-go" run="main" only={[8]} />
+
+The vector `[4,5,6]` has three dimensions, and the error says more than 16,000. pgx falls back to the type's [`Value()` method](https://github.com/jackc/pgx/blob/v5.13.0/pgtype/pgtype.go#L1320-L1342), which is the text `[4,5,6]`. A binary `COPY` reads the first two bytes of a vector as its dimensions, and `[` and `4` read that way come to 91 × 256 + 52 = 23,348. That fits the message, but it's my reading, not something the library says. After `RegisterTypes`, the same copy loads one row.
+
+So call `RegisterTypes` on every connection.
+
+<Files guide="libraries-pgvector-go" dir="ws" files={['noreg/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[chromem-go](/libraries/chromem-go/)** is a vector database that lives inside your program, with "zero third-party dependencies", in memory with optional persistence and no server. Its README says the focus is "not scale (millions of documents)". It's in beta, with breaking changes possible before v1.0.0, and its newest release is v0.7.0 from September 2024 (the repository saw a push on 5 December 2026). MPL-2.0. A fit for a CLI tool or a small collection.
+
+**[Qdrant's Go client](/libraries/qdrant-client/)** is the official client for the Qdrant vector search engine, a server you run yourself. v1.20.5 is from 13 December 2026, Apache-2.0. A database built for vectors, and a second system to operate.
+
+**[Weaviate](/libraries/weaviate/)** is a vector database whose server is itself written in Go (its README says its architecture "is built in Go"). You deploy it as a service, and its README lists generative search, reranking, multi-tenancy and role-based access control. v1.41.3 is from 10 December 2026. Its licence file says the code is "variously licensed" under BSD-3-Clause or the Weaviate License, depending on where a file lives.
+
+**[Milvus](/libraries/milvus/)** is a vector database its README calls "built for scale", with a "fully-distributed and K8s-native architecture", written in Go and C++. Apache-2.0. Its Go client is a separate module, `milvus-io/milvus/client/v2`, at v2.6.5 from May 2026, and the table below shows a `client/v3` (v3.0.1, November 2026), so check which one the docs you're following mean.
+
+None of these were run, since they need a server or a container. What this page says about them comes from their READMEs.
+
+## If an AI writes your pgvector-go code
+
+An assistant knows pgvector from the SQL side and tends to get the Go side almost right:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Scan a nullable embedding column into *pgvector.Vector, not pgvector.Vector. A NULL into the value type fails with "invalid length".
+- Build one index per distance operator you query with (vector_l2_ops for <->, vector_cosine_ops for <=>, vector_ip_ops for <#>). Check with EXPLAIN that the index is used.
+- A vector column can only be indexed up to 2000 dimensions. For a model with more, use halfvec (up to 4000) and pgvector.NewHalfVector.
+- Call pgxvec.RegisterTypes on every pgx connection (in config.AfterConnect for a pool), after CREATE EXTENSION. Without it CopyFrom fails.
+- Wrap a []float32 in pgvector.NewVector before passing it as a query argument. go get both github.com/pgvector/pgvector-go and github.com/pgvector/pgvector-go/pgx.
+```
+
+## The health check, in full
+
+pgvector-go, with the four libraries named above:
+
+<Session guide="libraries-pgvector-go" run="health" />
+
+GitHub's rate limit ran out during our run, so the Weaviate and Milvus rows show "unknown" for the repository columns. Asked directly on 18 December, GitHub said both are not archived and were pushed to that morning, Milvus under Apache-2.0 and Weaviate under a licence it couldn't classify. The Milvus row is its client module, which is why its release date is older than the repository's activity.
+
+## Related on this site
+
+- [Build a RAG search tool](/ai/rag/), which makes real embeddings and stores them in Postgres
+- [pgx](/libraries/pgx/), the driver pgvector-go plugs into
+- [Interfaces](/learn/interfaces/), for how `Vector` plugs into `database/sql` with two methods
+- [Pointers](/learn/pointers/), for why a `*pgvector.Vector` can be `nil` and a `pgvector.Vector` can't
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, pgvector-go v0.4.1, its pgx module v0.4.1 and pgx v5.13.0 on Linux (arm64), against PostgreSQL 17.12 and pgvector 0.8.0 from Debian's packages. Every program on the page is complete and every output is from a real run of it. The vectors are made up by hand. The competing databases were not run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

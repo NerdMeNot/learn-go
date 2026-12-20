@@ -1,0 +1,247 @@
+By now you start goroutines without a second thought. A hundred, a thousand, why not. But your computer has only a few **CPU cores**, the parts that actually run instructions. So how do a thousand goroutines fit?
+
+The thing your operating system puts on a core is called a **thread**. Each thread is a separate line of work with its own memory set aside, and they aren't free. In many programs, starting a thousand things at once means starting a thousand threads. What does Go do?
+
+<Snippet file="thousand.go" guess />
+
+A thousand sleeping goroutines, and only a handful of threads. (The exact number changes from run to run.) So a goroutine is not a thread. The **runtime**, the part of Go that is built into your program and runs alongside your code, shares a few threads among many goroutines. The piece of it that decides who runs where, and when, is the **scheduler**.
+
+## Orders, cooks and stoves
+
+Picture a restaurant kitchen. There are lots of orders, some cooks, and only a few stoves. The scheduler has the same three things, and it names them with letters you'll see in crash reports and traces:
+
+- A **G** is a goroutine: the order. It's the work to be done, and how far it's got.
+- An **M** is an operating system thread: the cook. Only a cook can do anything.
+- A **P** is a permit to run Go code: the stove. A cook needs one to cook.
+
+You can have many orders and even hire more cooks, but with four stoves only four are cooking at once. The number of Ps is called `GOMAXPROCS`. It limits how many goroutines run Go code at the same instant. It doesn't limit how many goroutines or threads exist.
+
+Each stove has its own rail of order tickets: every P keeps a **queue**, a waiting line, of goroutines that are ready to run. There's also one shared line for the whole kitchen.
+
+## What blocks a goroutine, and what blocks a thread
+
+Most of the time a goroutine that can't go on costs no thread at all. Say a ticket needs the fish, and the fish isn't here yet. The cook clips the ticket back with a note, "waiting for the fish", and picks up the next one. The runtime does the same, and it's called **parking** the goroutine. Waiting on a channel, a mutex, a `WaitGroup`, `select` or `time.Sleep` all park. So does waiting on the network.
+
+One kind of waiting is different. A **system call** is your program asking the operating system to do something, such as reading from a file. Some of them don't return until the data is there, and the thread is stuck inside until then. That's a cook standing at the back door waiting for a delivery. They can't cook, so they give up the stove, and another cook takes it, hired on the spot if nobody's free.
+
+So guess. We park a hundred goroutines on a channel, then a hundred on a network read, then put a hundred into a raw `read` system call. How many threads after each?
+
+<Snippet file="blocking.go" guess />
+
+The channel cost nothing. The network cost next to nothing, because the runtime asks the operating system which connections have data and wakes only those goroutines. The raw `read` cost about a hundred threads, one for each stuck call.
+
+<Flow
+  title="A parked goroutine gives its thread back; a blocked system call keeps it"
+  lanes={['G1', 'G2', 'G3']}
+  boxes={[{ name: 'the one P' }, { name: 'threads' }]}
+  beats={[
+    { say: 'One P, three goroutines. G1 has the P and runs on thread M1. G2 and G3 are ready, queued on the P, waiting their turn.',
+      lanes: [['run', 'x := compute()'], ['idle', 'in the P\'s queue', 'runnable'], ['idle', 'in the P\'s queue', 'runnable']], boxes: ['G1 on M1', 'M1'] },
+    { say: 'G1 reaches `<-ch` and nothing is there. The runtime parks it, and the same thread M1 picks up G2. No new thread.',
+      lanes: [['wait', 'v := <-ch', 'parked'], ['run', 'n := read(fd)'], ['idle', 'in the P\'s queue', 'runnable']], boxes: ['G2 on M1', 'M1'] },
+    { say: 'G2 makes a blocking `read` system call. M1 goes into the operating system with it, still holding the P.',
+      lanes: [['wait', 'v := <-ch', 'parked'], ['wait', 'syscall.Read(fd, buf)', 'in the system call'], ['idle', 'in the P\'s queue', 'runnable']], boxes: [{ v: 'stuck with M1', tone: 'warn' }, 'M1 (in read)'] },
+    { say: 'The runtime notices, takes the P back and gives it to another thread. There is no spare, so it starts M2, and G3 runs. One blocked call, one more thread.',
+      lanes: [['wait', 'v := <-ch', 'parked'], ['wait', 'syscall.Read(fd, buf)', 'in the system call'], ['run', 'y := compute()']], boxes: ['G3 on M2', { v: 'M1 (in read), M2', tone: 'warn' }] },
+    { say: 'Someone sends on `ch`. G1 doesn\'t get a thread of its own: it goes back in the P\'s queue and runs when its turn comes.',
+      lanes: [['idle', 'v := <-ch  // got it', 'runnable'], ['wait', 'syscall.Read(fd, buf)', 'in the system call'], ['run', 'y := compute()']], boxes: ['G3 on M2', 'M1 (in read), M2'] },
+  ]}
+  caption="Drawn from a script with one P, not measured. The real run is `blocking.go`, above."
+/>
+
+You'll rarely write a raw system call yourself. You meet the same cost through calls into C code, and through ordinary files. Go can't park a goroutine on a file the way it does on a network connection (Linux's waiting mechanism [won't take a regular file](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html)), so reading one is a blocking system call.
+
+## Sometimes the thread matters
+
+A goroutine can park on one thread and wake on another, and normally you'd never know. But some things are stored per thread, such as state inside certain C libraries and graphics toolkits, which [can expect calls from one particular thread](https://go.dev/wiki/LockOSThread). For those, `runtime.LockOSThread` ties the current goroutine to the thread it's on, and no other goroutine runs there until you unlock.
+
+Linux lets you give a thread a name. So this goroutine names whatever thread it's on, naps twenty times, and checks each time whether it woke up on the thread with its name:
+
+<Snippet file="lockosthread.go" />
+
+Unlocked, it sometimes woke somewhere else (how often changes from run to run). Locked, it was at home all twenty times.
+
+## GOMAXPROCS: how many Ps
+
+So how many stoves does your program get? By default, one for each CPU it's allowed to use. In a container with a CPU limit, such as one run by Docker or Kubernetes, Go 1.25 and later [count the limit too](https://go.dev/doc/go1.25#container-aware-gomaxprocs), so a program allowed 2 CPUs on a 128-core machine doesn't behave as if it had 128.
+
+You can read the number, and change it:
+
+<Snippet file="gomaxprocs-set.go" />
+
+`runtime.GOMAXPROCS(0)` only reads, and `runtime.NumCPU()` tells you how many CPUs you may use. (The machine that ran this has 4.) You can also set it with the `GOMAXPROCS` environment variable. Usually the right thing is to leave it alone.
+
+It tells you something about your own code too. If your goroutines spend their time waiting, start as many as you have things to wait for. If they spend it computing, more of them than there are Ps won't finish any sooner.
+
+## Preemption: nobody keeps the CPU
+
+Here's a worry. A parked goroutine gives up the stove by itself. What about one that never waits? Below, there's a single P, and a goroutine that loops for ever doing nothing. Does `main` ever run again?
+
+The program runs that test three ways. The second turns off a runtime setting, and the third turns it off but has the loop call `runtime.Gosched()`, which means "I'll step aside":
+
+<Snippet file="preemption.go" guess />
+
+Normally, yes. The runtime stops a goroutine that has had the CPU for about 10ms, wherever it is, and lets another have a turn. This is **preemption**: a kitchen timer on every stove. When it rings, the ticket goes back on the rail, however far the cook has got.
+
+Before [Go 1.14](https://go.dev/doc/go1.14#runtime), a loop with no function calls couldn't be stopped, which is what the second run brings back. So you don't need `Gosched` to be fair, and you shouldn't use it to put goroutines in order, since it says nothing about who runs next.
+
+<Coming only="typescript">
+A long synchronous loop [blocks your event loop](https://nodejs.org/en/learn/asynchronous-work/dont-block-the-event-loop). In Go it gets interrupted, so it can't freeze the rest. The price is that you can't assume your code runs uninterrupted.
+</Coming>
+
+<Coming only="java">
+This is where virtual-thread habits mislead: [JEP 444](https://openjdk.org/jeps/444) says their scheduler "does not currently implement time sharing". Goroutines are time-sliced, so they can be interrupted in places a virtual thread wouldn't be.
+</Coming>
+
+<Coming only="kotlin">
+A coroutine gives up its thread only at a suspension point. A goroutine has none, and can be stopped almost anywhere.
+</Coming>
+
+## One P does not make you safe
+
+Preemption has a consequence. Suppose you reason like this: "With one P, only one goroutine runs at a time. So two of them can't collide on a counter, and I don't need a lock." Here are two goroutines adding one hundred million each, on a single P. What prints?
+
+<Snippet file="one-p-counter.go" guess />
+
+Far short of 200,000,000. `counter++` is three steps: load, add one, store. A goroutine can be stopped between them.
+
+<Flow
+  title="One P doesn't make counter++ safe"
+  lanes={['A', 'B']}
+  boxes={[{ name: 'counter' }, { name: 'A\'s register' }]}
+  beats={[
+    { say: 'Only one P, so only one goroutine runs at a time. A runs `counter++` and has loaded 41 into its register, a slot inside the processor.',
+      lanes: [['run', 'load counter  // 41'], ['idle', 'in the queue', 'runnable']], boxes: ['41', '41'] },
+    { say: 'A adds one. Its register holds 42, but it hasn\'t stored it yet.',
+      lanes: [['run', 'add 1  // 42'], ['idle', 'in the queue', 'runnable']], boxes: ['41', '42'] },
+    { say: 'A\'s time is up. The runtime stops it right there, before the store, and gives the P to B.',
+      lanes: [['idle', 'store counter  // not yet', 'preempted'], ['run', 'counter++']], boxes: ['41', { v: '42', tone: 'warn' }] },
+    { say: 'B runs for its own turn and increments sixteen times. counter is 57.',
+      lanes: [['idle', 'store counter  // not yet', 'preempted'], ['run', 'counter++  // ×16']], boxes: ['57', { v: '42', tone: 'warn' }] },
+    { say: 'A gets the P back and finishes the step it was in the middle of: it stores 42. B\'s sixteen increments are gone.',
+      lanes: [['run', 'store counter  // 42'], ['idle', 'in the queue', 'runnable']], boxes: [{ v: '42', tone: 'bad' }, '42'] },
+  ]}
+  caption="Drawn from a script, one possible order, not measured. The real run is `one-p-counter.go`, above."
+/>
+
+The fix is the same as ever: a mutex or an `atomic` counter. The number of Ps changes how often a race shows, never whether it's there.
+
+## Why goroutines are cheap: small stacks
+
+Each goroutine has a **stack**, the memory that holds the local variables of the functions it's in the middle of. A thread's stack is [set aside at a fixed size](https://man7.org/linux/man-pages/man3/pthread_create.3.html). A goroutine's starts tiny, typically around 2 KiB, and grows when deeper calls need more room. Here the same function calls itself to different depths, and we measure:
+
+<Snippet file="stack-growth.go" />
+
+You pay for the depth you use. That, with sharing threads, is why a thousand goroutines are no trouble.
+
+That's the picture most Go programmers carry around. The rest of the page opens up more of the machine and shows how to watch it, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Where the next goroutine comes from
+
+A P with an empty queue doesn't sit idle. Its thread checks the shared queue, asks whether any network connections are ready, and then takes goroutines from another P's queue. The runtime calls a thread that's hunting for work like this "spinning". The source is [proc.go](https://github.com/golang/go/blob/go1.27.5/src/runtime/proc.go), and [HACKING.md](https://github.com/golang/go/blob/go1.27.5/src/runtime/HACKING.md) defines G, M and P for people working on the runtime.
+
+The `runtime/metrics` package will count goroutines by state. Here are two Ps, four goroutines that never stop computing, ten waiting on a channel and three stuck in a `read`:
+
+<Snippet file="goroutine-states.go" />
+
+**Running** means on a P right now: `main`, and one of the busy loops. **Runnable** means ready but queued, which is the other three loops. **Not in go** means inside a system call. The six threads are two holding the Ps, three stuck in the reads, and one for `sysmon`, a watchdog thread that keeps an eye on everything and needs no P. The waiting and total counts include goroutines the runtime runs for itself, which `runtime.NumGoroutine()` leaves out.
+
+## How the default number of Ps is picked
+
+The default is the smallest of three things: the machine's logical CPUs, the CPUs the operating system lets the process use, and, on Linux, the container's CPU limit rounded up ([runtime.GOMAXPROCS](https://pkg.go.dev/runtime#GOMAXPROCS) has the exact rules). Here `taskset` narrows the allowed CPUs, and the last line uses the environment variable:
+
+<Snippet file="gomaxprocs-default.go" />
+
+`cpu.max` says `max`, meaning this run had no container limit, so the limit rule isn't visible here.
+
+Two things can switch the new behaviour off without your noticing. It needs `go 1.25.0` or higher on the `go` line of your own module's `go.mod`, whichever compiler you build with. And setting `GOMAXPROCS` yourself stops the runtime from updating it when the limit changes. `runtime.SetDefaultGOMAXPROCS()` puts it back. The [Go blog](https://go.dev/blog/container-aware-gomaxprocs) tells the whole story.
+
+## Too many threads
+
+Stuck system calls can't pile up for ever. The runtime allows 10,000 threads by default ([`debug.SetMaxThreads`](https://pkg.go.dev/runtime/debug#SetMaxThreads)), and going over stops the program. We can see it by lowering the limit to 50:
+
+<Snippet file="thread-limit.panic.go" />
+
+It's a fatal error, so `recover` can't save you. If your program makes many blocking calls, limit how many run at once, with a buffered channel for instance.
+
+## The race detector doesn't need bad luck
+
+The short count above is different every run, which makes it miserable to chase. The race detector doesn't need it to go wrong. Here's the same code with far fewer turns round the loop:
+
+<Snippet file="lost-update.race.go" />
+
+The count is right, and the program still fails. The detector checks whether anything orders the two goroutines' accesses, and one P orders nothing.
+
+## More on locked threads
+
+Lock before you touch per-thread state, and stay locked while it matters. If a goroutine exits while still locked, the thread is ended rather than reused, which is handy when you've changed something about it. The second exercise uses this. And `init` functions run on the program's first thread, so locking there keeps `main` on it, which some graphical libraries require. The details are in the [`LockOSThread` documentation](https://pkg.go.dev/runtime#LockOSThread).
+
+## No goroutine IDs
+
+Sooner or later you'll want to know which goroutine you're in. So you look for the function that says:
+
+<Snippet file="goroutine-id.fail.go" />
+
+There isn't one, on purpose. The [Go FAQ](https://go.dev/doc/faq#no_goroutine_id) says "goroutines are anonymous", so that nothing gets tied to one particular goroutine. Pass what a goroutine needs as arguments, or in a `context.Context` for per-request data. The numbers you see in stack traces are for your eyes only.
+
+## Stacks that move
+
+To grow a stack, the runtime gets a bigger block of memory and copies the old stack into it. So a local variable can change address while your function is running:
+
+<Snippet file="stack-moves.go" />
+
+Go updates your pointers when it does this, so ordinary code never notices. Only an address you've kept where Go can't see it, such as a plain integer or C memory, goes stale.
+
+Growth has a limit, set by [`debug.SetMaxStack`](https://pkg.go.dev/runtime/debug#SetMaxStack), by default 1 GB on 64-bit systems. Recursion with no way out goes all the way there before stopping, with a [stack overflow](/errors/stack-overflow/):
+
+<Snippet file="stack-overflow.panic.go" />
+
+<Coming only="c cpp">
+A pointer to a local is still fine in Go, because it's updated when the stack moves. An address saved as a `uintptr` isn't.
+</Coming>
+
+## Watching the scheduler: GODEBUG=schedtrace
+
+You can ask the scheduler what it's doing. Run a program with `GODEBUG=schedtrace=100` in the environment and it prints a line every 100ms ([documentation](https://pkg.go.dev/runtime#hdr-Environment_Variables)). Here are eight busy goroutines on four Ps:
+
+<Snippet file="schedtrace.go" />
+
+`gomaxprocs` is the number of Ps and `idleprocs` how many have nothing to do. `threads` counts the Ms. `runqueue` is the length of the shared queue, and the numbers in the first square brackets are the queues of the four Ps. `schedticks` counts how many times each P has picked a goroutine, and you can watch it climb as preemption takes turns.
+
+## runtime/trace and go tool trace
+
+For the full story, the **execution tracer** records each time a goroutine is created, blocks, wakes and runs, with timestamps. Call `trace.Start` and `trace.Stop` around the part you care about, or use `go test -trace=trace.out`. You can also name your own stretches of work, as tasks and regions:
+
+<Snippet file="trace.go" />
+
+This counts the recorded events, and the counts change with every run. Normally you'd open the file with `go tool trace trace.out`, which shows timelines per P in your browser ([runtime/trace](https://pkg.go.dev/runtime/trace)). For trouble that only shows up in production, [`trace.FlightRecorder`](https://go.dev/blog/flight-recorder) (Go 1.25) keeps the last few seconds in memory and writes them out when you ask.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test` (add `-race` to check for races too).
+
+<Exercise name="parallel-map" title="As many workers as there are Ps">
+The work here is all computing, so more goroutines than Ps won't help. Write `Map(items, f)`, which calls `f` on every item in parallel and returns the results in order, with never more than `runtime.GOMAXPROCS(0)` calls at once. Start that many workers, and let each take item numbers from a channel. The tests set `GOMAXPROCS` to 3 and check that exactly three calls overlap, and that no items gives an empty slice, not `nil`.
+</Exercise>
+
+<Exercise name="os-thread" title="Every call on one OS thread">
+You have a library that must always be called from the same thread. Write `Thread`, which runs the functions given to `Do` one at a time on a single goroutine. `New` starts that goroutine, which calls `runtime.LockOSThread` and then ranges over a channel of functions. `Do` sends one and waits for it to finish, and `Close` stops the goroutine and waits. On Linux the tests check that every call ran on the same thread.
+</Exercise>
+
+## What you can do now
+
+- Say what a G, an M and a P are, and what `GOMAXPROCS` limits.
+- Tell which kinds of waiting cost a thread.
+- Explain why a shared counter still needs protecting on one P.
+
+Next, [worker pools and pipelines](/learn/worker-pools-pipelines/): putting a sensible number of goroutines to work.
+
+## Read more
+
+- [Scalable Go Scheduler Design](https://golang.org/s/go11sched), the document behind the G, M and P design.
+- [Container-aware GOMAXPROCS](https://go.dev/blog/container-aware-gomaxprocs) on the Go blog.
+- [Diagnostics](https://go.dev/doc/diagnostics), on tracing and profiling a running program.

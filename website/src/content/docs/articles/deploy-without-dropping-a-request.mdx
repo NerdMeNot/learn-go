@@ -1,0 +1,616 @@
+---
+title: "Deploying without dropping a single request"
+description: "Deploy a Go HTTP server with zero downtime: http.Server.Shutdown, SO_REUSEPORT, passing a listening socket to a new process, and a bug hiding in ExtraFiles."
+sidebar:
+  label: "Deploying without dropping a request"
+read:
+  order: 12
+  shelf: "When it's in production"
+  dek: "You have to kill the old server to start the new one. So what happens to the person who clicked Buy in between? We'll deploy a Go server over and over, and count."
+  cover: "800 orders\n   130  connection refused\n    31  charged, no answer\nrequests failed: 161"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Backlog from '../../../components/read/deploy-without-dropping-a-request/Backlog.astro'
+import Deploy from '../../../components/read/deploy-without-dropping-a-request/Deploy.astro'
+import Gap from '../../../components/read/deploy-without-dropping-a-request/Gap.astro'
+import MainLeaves from '../../../components/read/deploy-without-dropping-a-request/MainLeaves.astro'
+import Stolen from '../../../components/read/deploy-without-dropping-a-request/Stolen.astro'
+
+There's a typo on your checkout page. The button says "Comfirm order". It has said that for three weeks.
+
+So you fix it. One letter. You push it, the pipeline goes green, the new version deploys, you reload the page and the button says "Confirm order". You feel tremendous. You go and get a coffee.
+
+When you come back there's a message from support:
+
+> Customer clicked buy, got an error page, and their bank says we took the money. Did anything happen at about 11:42?
+
+You deployed at 11:42.
+
+You open the logs, and there's nothing in them. No error, no stack trace, no failed request. And of course there isn't, because the program that would have written that error down is the program you killed.
+
+To run the new version of your server you have to stop the old one. That seems completely unavoidable, and it raises a question I bet you've never looked at closely: what happens to the person who clicks Buy *during*?
+
+We're going to find out, by doing it. We'll write a small server, throw orders at it, deploy it while they're arriving and count what happened to every single one. Then we'll fix it, and the fix will make it worse, and we'll fix that. By the end we'll deploy twenty times in one minute without losing an order. There's also a bug near the end that I didn't plan to write about, and it's my favourite part.
+
+If you've written an HTTP handler in Go and you know what a goroutine is, you know enough. I'll explain the rest when we trip over it.
+
+## A server, and a way to hurt it
+
+The server has one endpoint. This is all of it:
+
+```go
+func Buy(w http.ResponseWriter, r *http.Request) {
+	order := r.FormValue("order")
+
+	charge(order) // the money has now left their account
+
+	if order == "the-slow-one" {
+		time.Sleep(3 * time.Second) // there's always one
+	} else {
+		time.Sleep(300 * time.Millisecond) // save the order, send the receipt
+	}
+
+	fmt.Fprintln(w, Version)
+}
+```
+
+It charges the card, spends 300 milliseconds doing the rest, and answers with its own version number, `v1` or `v2`, so we can tell who served whom. `charge` isn't going to call a bank. It writes the order's ID into a file called `charges.txt`, which is our payment provider for the day.
+
+One order, called `the-slow-one`, takes three seconds. Every production system has one of these, the request with the enormous basket or the bank that's thinking about it. Keep an eye on it.
+
+The server also takes a second to start up. That's a `time.Sleep` standing in for whatever yours does before it can answer anybody: connecting to the database, filling a cache, loading templates. A second is kind.
+
+Then there's a second little program that plays the internet. It sends an order every 10 milliseconds for 8 seconds, so 800 orders, each from a different person on their own connection. When they've all finished, one way or another, it counts. And for every order that didn't get an answer, it opens `charges.txt` and checks whether we took the money anyway.
+
+And a script ties it together: start v1, start the orders, wait three seconds, deploy v2. All of it is [at the bottom of the page](#run-it-yourself).
+
+## Attempt 1: turn it off and on again
+
+Our first server does nothing clever at all.
+
+```go
+func main() {
+	app.Start() // takes a second
+
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+	app.Ready()
+
+	http.HandleFunc("POST /buy", app.Buy)
+	log.Fatal(http.Serve(ln, nil))
+}
+```
+
+You've probably written `http.ListenAndServe(":8080", nil)`, which does the same thing. I've split it into its two halves, because that split is going to matter more and more as we go. `net.Listen` claims the port and gives us a **listener**, the `ln`. `http.Serve` sits on that listener and answers whoever turns up.
+
+And the deploy is the obvious one, the thing `systemctl restart` does. Stop v1. Wait for it to be gone. Start v2.
+
+Before you open this, have a guess. 800 orders, a restart that takes about a second. How many go wrong? And is there anything worse that can happen to an order than failing?
+
+<details>
+<summary>Got a number? Open this to run it</summary>
+
+<Session guide="articles-deploy-without-dropping-a-request" run="naive" />
+
+</details>
+
+161. About one order in five, for a restart that took a second.
+
+But those are two completely different disasters, so read the two lines separately.
+
+**130 got `connection refused`.** Between v1 dying and v2 finishing its startup, nothing was listening on port 8080. Those people knocked and nobody was home. It's bad. They saw an error page. But they weren't charged, they can try again in a minute, and they'll be fine.
+
+**31 got `charged, no answer`.** These people had already got in. They were inside our handler, *after* the line that takes their money and *before* the line that says thank you, when the process stopped existing. Their connection dropped. From where they're sitting that looks like an error, so what are they going to do? They're going to click Buy again.
+
+That's your support ticket, right there.
+
+And look at the last line of the output. The slow one was in there too.
+
+<Deploy
+  scene="restart"
+  title="A one-second restart, from the orders' point of view"
+  caption="A redrawing of the run above, slowed down. The totals are the ones it printed; the individual dots are drawn."
+/>
+
+So what killed them? When a deploy tool wants a process to stop, it sends it a **signal**, which is about the simplest message there is: a number, delivered by the operating system. The polite one is called `SIGTERM`. It means "I'd like you to finish now, please".
+
+And if your program has never said what it wants to do about a `SIGTERM`, the default is to die on the spot. Mid-line. No `defer`s, no cleanup, no last words. We were being asked nicely and we weren't listening.
+
+## Attempt 2: listen to the nice signal
+
+Go has this one covered. There's a method on `http.Server` called `Shutdown`, and it does exactly what a pub does at last orders: it locks the front door so nobody new comes in, lets everybody who's already inside finish their drink, and returns when the place is empty.
+
+So we wait for a `SIGTERM`, and when one comes, we call it:
+
+```go
+	srv := &http.Server{}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done() // wait here until the SIGTERM arrives
+		log.Println("got SIGTERM. finishing the requests I have...")
+		srv.Shutdown(context.Background())
+		log.Println("all finished. bye!")
+	}()
+
+	log.Println(srv.Serve(ln))
+```
+
+`signal.NotifyContext` gives us a [context](/learn/context/) that gets cancelled when the signal arrives. A goroutine waits for that, logs, calls `Shutdown`, logs again. Meanwhile `main` is down on the last line, serving.
+
+I have read this code in code review and approved it. Let's run the same deploy.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="shutdown" />
+
+162 failed. 31 charged with no answer. We have achieved *nothing*.
+
+But the clue is right there, and see if you can spot it before I say it. Look at what v1 logged. There should be three lines from it after the deploy starts. One of them is missing.
+
+It's `all finished. bye!`. It never said bye.
+
+Here's why. `srv.Serve(ln)` blocks for as long as the server is running, so it feels like the natural thing to keep `main` alive. But the moment you call `Shutdown`, `Serve` returns. Straight away, with `http: Server closed`, while the requests are still being handled. It's [in the docs](https://pkg.go.dev/net/http#Server.Shutdown), in so many words:
+
+> When Shutdown is called, Serve, ServeTLS, ListenAndServe, and ListenAndServeTLS immediately return ErrServerClosed. Make sure the program doesn't exit and waits instead for Shutdown to return.
+
+So `Serve` returned, `main` printed the error, and `main` reached its closing brace. And in Go, [when `main` returns the program is over](https://go.dev/ref/spec#Program_execution). It doesn't wait for other goroutines. Not the one running `Shutdown`, and not the thirty-one that were halfway through somebody's order.
+
+<MainLeaves title="We asked one goroutine to wait, and let the other one pull the plug" />
+
+It's like carefully asking the pub to empty out gently, and then demolishing the pub.
+
+## Attempt 3: actually wait
+
+The fix is a channel that gets closed when `Shutdown` is done, and one line at the bottom of `main` that waits for it. ([Channels](/learn/channels/), if that `<-` is new.)
+
+```go
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished) // "I'm done"
+		<-ctx.Done()
+		log.Println("got SIGTERM. finishing the requests I have...")
+		srv.Shutdown(context.Background())
+		log.Println("all finished. bye!")
+	}()
+
+	log.Println(srv.Serve(ln))
+	<-finished // don't leave until Shutdown is done
+```
+
+That's the whole change. So, prediction time again. We had 161 failures. We've now fixed graceful shutdown, properly. What does the number do?
+
+<details>
+<summary>Say it out loud first, then open</summary>
+
+<Session guide="articles-deploy-without-dropping-a-request" run="wait" />
+
+</details>
+
+It more than doubled.
+
+I love this. Read it from the bottom. `the slow one: answered by v1`. There isn't a single `charged, no answer` in the whole report. Every person who got through the door was served to the end, including the one who took three seconds. That part is completely fixed, and it was by far the scariest part.
+
+And 337 people got `connection refused`.
+
+Think about what our deploy script does. Stop v1, *wait for it to be gone*, start v2. When v1 died instantly, waiting for it to be gone took no time at all. Now v1 has manners. It locks the door and then it waits for its last customer, and its last customer is the slow one, who has about two seconds left to go. For those two seconds v1 isn't accepting anybody, v2 hasn't been started, and then v2 needs its second to boot.
+
+So we were closed for three seconds instead of one, and orders arrive a hundred a second.
+
+<Gap title="Being polite made the hole three times as wide" caption="Drawn from the two restart runs. The refused counts are what they printed; the lengths come from the second it takes to start and the two seconds the slow order had left." />
+
+One slow request is now deciding how long our site is down. If it had taken thirty seconds, we'd have been down for thirty-one.
+
+## Attempt 4: start the new one first
+
+Put like that, the answer is obvious. Why are we waiting for v1 to leave before we even *start* v2? Start v2 first. Let it take its second to boot while v1 carries on selling things. When v2 is up, then tell v1 to go.
+
+No code changes at all, just a different order in the script.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="taken" />
+
+Zero failed requests! We have achieved perfect zero-downtime deployment, by not deploying.
+
+You've met this error before, probably while you had the same app open in another terminal tab: `bind: address already in use`. When v1 called `net.Listen(":8080")`, the operating system gave it port 8080, and a port has one owner. v2 asked for the same one, was told no, and died.
+
+So this is the actual problem. All the graceful shutdown in the world won't help while the new version can't open its door until the old one has closed theirs.
+
+<Remember>Finishing the requests you have and accepting the requests that are coming are two separate problems. `Shutdown` solves the first one.</Remember>
+
+## Attempt 5: okay, share the port
+
+If you go searching for "two processes same port linux", you will find a socket option called `SO_REUSEPORT` within about four minutes, and it will feel like Christmas. From [the man page](https://man7.org/linux/man-pages/man7/socket.7.html):
+
+> Permits multiple AF_INET or AF_INET6 sockets to be bound to an identical socket address.
+
+That's precisely the thing we were just told we couldn't do. Every process that wants in sets this flag on its socket before binding, and the kernel lets them all have port 8080 and deals incoming connections out between them.
+
+In Go you set it with a `net.ListenConfig`, which is `net.Listen` with a hook that runs before the port is claimed:
+
+```go
+	lc := net.ListenConfig{
+		// Runs after the socket is created and before it's bound to the port.
+		Control: func(network, address string, c syscall.RawConn) error {
+			var err error
+			c.Control(func(fd uintptr) {
+				err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+			})
+			return err
+		},
+	}
+	ln, err := lc.Listen(context.Background(), "tcp", ":8080")
+```
+
+It looks worse than it is. There's one interesting line and it says "turn on `SO_REUSEPORT`". Everything below it stays as it was. Same deploy as last time: start v2, wait until it's up, stop v1.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="reuseport" />
+
+Oh, that's beautiful. 450 orders served by v1, 350 by v2, the slow one seen through to the end, **requests failed: 0**.
+
+If I were a different sort of person the article would end here. There are a lot of articles that end here.
+
+## I don't trust that zero
+
+Here's what bothers me. There's a moment in all this that we haven't thought about.
+
+When a client connects to your server, your program isn't involved at first. The kernel does the handshake, and puts the finished connection in a queue attached to the listening socket. It sits there until your program calls `Accept`, which is Go for shouting "next, please!" (`http.Serve` is calling it in a loop for you.) Usually the wait is microseconds, so you never notice there's a queue at all.
+
+With `SO_REUSEPORT` we have two sockets. Which means we have two queues. It's a supermarket with two tills open, each with its own line of people.
+
+So what happens to the people standing in till one's line when till one closes?
+
+Surely they move over to till two. Let's check, because it doesn't take long. This program opens two sockets on one port, connects 100 clients, and deliberately doesn't call `Accept` on either, so all hundred are standing in a queue. Then it closes v1's listener, and has v2 serve absolutely everybody it can find.
+
+How many of the hundred get an answer?
+
+<details>
+<summary>Is it a hundred?</summary>
+
+<Session guide="articles-deploy-without-dropping-a-request" run="two-sockets" />
+
+</details>
+
+It is not a hundred. 53 people had the connection slammed on them: `connection reset by peer`.
+
+They didn't move over. Each connection was dealt to one of the two queues the moment it arrived, roughly half each, and when v1's socket closed, the kernel threw its queue away. v2 was standing right there with nothing to do, and never even found out they existed.
+
+This is documented, if you know where to look. The kernel's own docs, under a setting called [`tcp_migrate_req`](https://docs.kernel.org/networking/ip-sysctl.html):
+
+> The incoming connection is tied to a specific listening socket when the initial SYN packet is received during the three-way handshake. When a listener is closed, in-flight request sockets during the handshake and established sockets in the accept queue are aborted. If the listener has SO_REUSEPORT enabled, other listeners on the same port should have been able to accept such connections.
+
+That setting exists to fix exactly this. And it's off unless somebody turns it on. This is the machine we just ran on:
+
+<Session guide="articles-deploy-without-dropping-a-request" run="migrate" />
+
+So why did our deploy say zero? Our server is idle and fast, so its queue happened to be empty at the instant we closed it. The bug was there, and nobody was standing in line for it to hit. Do the same thing on a busy afternoon, when the queue has a few hundred people in it, and you get a burst of resets on every deploy that you will never, ever reproduce on your laptop.
+
+## Attempt 6: one queue, two windows
+
+Think about how a post office solves this. There are several windows, but there's one long snaking queue, and whichever window is free takes the person at the front. If a clerk goes home, nobody is stranded, because nobody was ever in *that clerk's* queue.
+
+We can have that. The queue belongs to the socket. So we don't want two sockets on one port. We want **one socket, held by two processes**.
+
+That sounds illegal, and it's one of the oldest tricks in Unix. To your program, an open socket is a **file descriptor**, a small number like 3 that means "that thing I have open". You can make a copy of a file descriptor, and the copy refers to the same socket. And when you start another program, you can let it inherit some of yours.
+
+So v1 can start v2 itself, and hand it the listener on the way out of the door.
+
+Before we build it into the server, same experiment as before. A hundred clients in the queue, v1 closes its listener. The only difference is that v2 is holding a copy of v1's socket instead of a socket of its own.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="one-socket" />
+
+All hundred. v1 closing its copy meant nothing, because the socket isn't closed until the last copy is, and there was never a second queue for anyone to get stuck in.
+
+<Backlog title="Same hundred connections, same close. The difference is how many queues there are" caption="The two runs above. With SO_REUSEPORT the split is about half each and changes every run; in this one it was 53 and 47." />
+
+So the plan for a deploy is now:
+
+1. Put the new binary where the old one was.
+2. Send v1 a `SIGHUP`, another signal, which servers have used for ages to mean "something's changed, have a look".
+3. v1 copies its socket and starts the new binary, giving it the copy.
+4. v1 calls `Shutdown`, finishes its requests and leaves.
+5. v2 boots, finds a socket waiting for it, and starts calling `Accept`.
+
+Step 3 is about ten lines. `ExtraFiles` is how `os/exec` lets a child inherit open files:
+
+```go
+func startNewVersion(ln net.Listener) error {
+	socket, err := ln.(*net.TCPListener).File() // a copy of the listening socket
+	if err != nil {
+		return err
+	}
+	defer socket.Close()
+
+	cmd := exec.Command("./server")
+	cmd.Env = append(os.Environ(), "INHERITED=1") // "there's a socket waiting for you"
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.ExtraFiles = []*os.File{socket} // it'll find this as file number 3
+	return cmd.Start()
+}
+```
+
+(Remember that first line. It looks like the most boring line in the function.)
+
+And step 5 is the other side of it. When the server starts, it checks whether it was handed anything before it goes asking for a port:
+
+```go
+func listen() (net.Listener, error) {
+	if os.Getenv("INHERITED") == "" {
+		return net.Listen("tcp", ":8080") // first ever start: claim the port
+	}
+	f := os.NewFile(3, "socket from the old server")
+	defer f.Close() // FileListener makes its own copy
+	return net.FileListener(f)
+}
+```
+
+This is why I split `Listen` from `Serve` at the start. `http.Serve` couldn't care less where its listener came from.
+
+Orders coming in, three seconds, deploy.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="handover" />
+
+Read v1's and v2's lines together, because the order is lovely. v1 gets the signal and starts v2. v1 stops accepting. *Then* v2 finishes booting. For a whole second in there, neither of them was calling `Accept`, and it didn't matter in the slightest, because the socket was open and people just stood in the queue for a moment until v2 shouted "next". And v1 said bye last of all, once the slow order was done.
+
+331 from v1, 469 from v2, nobody refused, nobody reset, nobody charged and ignored.
+
+## You fix another typo
+
+It's a week later. You're deploying again, and this time there's a small change to `config.json` going out with it. You removed a setting, and you left the comma behind:
+
+```json
+{
+  "currency": "GBP",
+  "receipts": true,
+}
+```
+
+JSON does not allow that comma. You know that. You will know it very vividly in a moment.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="broken" />
+
+469 failed. This is the worst run of the day, and we wrote it with our best code.
+
+Follow the log. v1 started v2, and *immediately* began shutting itself down. v2 booted for a second, read its config, choked on the comma and died. By then v1 had already locked its door. The hundred people who'd queued up during that second were hung up on when the last copy of the socket disappeared, everyone after them was refused, and there is now no server at all. It will stay like that until a human notices.
+
+The old restart at least left you with a new version running. This deploys an outage.
+
+The mistake is that v1 assumed. It's on a set of monkey bars, and it let go of the bar it was holding before the other hand had caught the next one.
+
+## Attempt 7: don't let go yet
+
+v1 needs to hear back. Specifically, v2 needs some way to say "I booted, I read my config, I'm good, you can go", and v1 needs to not shut down until it's heard that.
+
+A **pipe** is perfect for this. It's two file descriptors joined together: whatever is written into one comes out of the other. And we already know how to give v2 a file descriptor. So v1 makes a pipe, keeps the reading end, and hands v2 the writing end as file number 4, right next to the socket.
+
+On v2's side, the message is one write, placed after everything that could go wrong:
+
+```go
+func tellTheOldVersion() {
+	if os.Getenv("INHERITED") == "" {
+		return
+	}
+	pipe := os.NewFile(4, "pipe to the old server")
+	pipe.WriteString("ready")
+	pipe.Close()
+}
+```
+
+And on v1's side, after starting v2, it sits and reads:
+
+```go
+	cmd.ExtraFiles = []*os.File{socket, write} // files 3 and 4, over there
+	err = cmd.Start()
+	write.Close() // now the new process holds the only writing end
+
+	// Three ways out of this read: it writes "ready", it dies (which closes
+	// the pipe), or it takes longer than we're willing to wait.
+	read.SetReadDeadline(time.Now().Add(30 * time.Second))
+	word := make([]byte, len("ready"))
+	if _, err := io.ReadFull(read, word); err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return errors.New("the new version never said it was ready")
+	}
+	return nil
+```
+
+That comment in the middle is the whole design. If v2 is fine, the read gets five bytes. If v2 crashes, for any reason at all, including reasons you haven't thought of, the operating system closes its files, one of its files is the other end of this pipe, and the read fails. If v2 hangs, the deadline goes off. We don't have to detect a bad comma. We only have to notice that nobody said `ready`.
+
+(`write.Close()` matters. If v1 kept its own copy of the writing end open, the pipe would never close when v2 died, and v1 would sit out the full thirty seconds wondering.)
+
+If it returns nil, v1 shuts down like before. If it returns an error, v1 logs it and *carries on being the server*.
+
+So let's ship that exact typo again.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="ready-broken" />
+
+`the new version never said it was ready. I'm staying`
+
+800 orders, all answered by v1. You shipped a server that cannot start, to production, under traffic, and not one customer could tell. You get a failed deploy and an error message with the comma in it, which is what a bad deploy is supposed to feel like.
+
+<details>
+<summary>Want to see that whole server?</summary>
+
+<Files guide="articles-deploy-without-dropping-a-request" dir="deploy" files={['ready/main.go']} />
+
+</details>
+
+## Let's do it twenty times
+
+That's everything. Finishes what it's doing, never closes the door, refuses to hand over to a corpse.
+
+So let's show off. Same server, but now the orders come in for a whole minute, 6,000 of them, and we deploy twenty times in a row. v1 hands to v2, v2 hands to v3, all the way up to v21. This is the victory lap.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="twenty" />
+
+Huh.
+
+Twenty deploys, and *twenty* failed requests.
+
+A race condition that bites now and then, I'd understand. This looks like something is taking exactly one person, every single time we deploy, and hanging up on them. And it's `not charged`, so whatever it is, they never reached our handler.
+
+I didn't plan this section. I wrote the victory lap, ran it, and got that.
+
+## One per deploy
+
+What do we do on every deploy that could possibly affect a listener? Not much. We copy the socket, and we start a program with the copy in `ExtraFiles`. So let's be paranoid about those two lines.
+
+There's a property of a socket called **blocking mode**. If a socket is *blocking* and you call accept while the queue is empty, the kernel puts your thread to sleep until somebody connects. If it's *non-blocking*, the kernel says "nobody yet" and returns immediately, and you go and do something else. Go keeps its sockets non-blocking. That's how it can park a goroutine that's waiting for a connection and use the thread for other work.
+
+Here's a program that does nothing but open a listener, do our two lines to it (with `true`, a program that does nothing, as the child), and ask the kernel what mode v1's socket is in after each one:
+
+<Session guide="articles-deploy-without-dropping-a-request" run="flags" />
+
+*What?*
+
+We didn't touch v1's socket. We made a copy and gave the copy away, and v1's socket changed.
+
+Two things are going on. The first is that `os/exec` calls a method called `Fd()` on each of the `ExtraFiles`, and on a file that came from `ln.File()`, `Fd()` switches it to blocking mode. That's deliberate, for compatibility with old code, and [the comment in Go's source](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/os/file_unix.go#70) says so.
+
+The second is that blocking mode doesn't belong to a file descriptor. It belongs to the socket underneath, the thing both copies point at. It's two remote controls for the same television. I press mute on mine and your programme goes quiet.
+
+Now play that forward through a deploy. It takes a few steps, so here it is slowly.
+
+<Stolen
+  title="How to lose exactly one request per deploy"
+  caption="A drawing of what happens inside each of those twenty deploys."
+/>
+
+In words. v1 starts v2, and the socket silently flips to blocking. v1 is still serving while it waits to hear `ready`, so the next time its `Accept` finds the queue empty, instead of being told "nobody yet", it goes to sleep *inside the kernel*. Then v2 says ready, and v1 calls `Shutdown`, which tries to close the listener. But v1 is asleep in accept, and the only thing that will wake it up is a connection.
+
+So the next person to click Buy wakes it up. v1 accepts them. And v1 is now a server that's shutting down.
+
+Which raises one more question, because `Shutdown` is supposed to finish serving the people it has. Shouldn't v1 just answer them?
+
+## One more, and it's a small one
+
+Let's isolate it. A server accepts my connection. I haven't sent my request yet. It calls `Shutdown`, and half a second later I send my request. Do I get an answer?
+
+Then the same thing again, except the server closes its listener first, waits, and only calls `Shutdown` afterwards.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="late" />
+
+In the first one, the handler never ran. Once `Shutdown` has been called, a request that arrives on a connection the server already accepted gets hung up on. It's [three lines in `net/http`](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/server.go#2084):
+
+```go
+if c.server.shuttingDown() {
+	return
+}
+```
+
+That check arrived in Go 1.25. ([Here's the same spot in 1.24](https://go.googlesource.com/go/+/refs/tags/go1.24.0/src/net/http/server.go#2032), without it, and [in 1.25](https://go.googlesource.com/go/+/refs/tags/go1.25.0/src/net/http/server.go#2036), with it.) So the person who woke v1 up was accepted, sent their order, and was hung up on before the handler was called. Which is why they were never charged, and why there was exactly one of them per deploy.
+
+That gives us two fixes, and they're both short.
+
+**Copy the socket without flipping it.** It's `ln.File()` that hands back the kind of file that goes blocking. If we duplicate the descriptor ourselves and wrap it with `os.NewFile`, Go leaves a non-blocking descriptor the way it found it:
+
+```go
+func copyOf(ln net.Listener) (*os.File, error) {
+	raw, err := ln.(*net.TCPListener).SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var fd int
+	var dupErr error
+	err = raw.Control(func(socket uintptr) {
+		fd, dupErr = syscall.Dup(int(socket)) // the copy
+	})
+	if err := errors.Join(err, dupErr); err != nil {
+		return nil, err
+	}
+	syscall.CloseOnExec(fd) // only hand it to children we choose
+	return os.NewFile(uintptr(fd), "listening socket"), nil
+}
+```
+
+**Close the door a moment before calling last orders.** Stop accepting, give anybody who got in a split second ago time to say what they came for, and only then call `Shutdown`:
+
+```go
+ln.Close()                         // 1. stop letting people in
+time.Sleep(500 * time.Millisecond) // 2. give the last few a moment to say what they want
+
+if err := srv.Shutdown(ctx); err != nil { // 3. now shut down
+```
+
+The first one on its own is what kills our one-per-deploy bug. The second covers the much smaller window that's there on any shutdown, for whoever happened to be accepted a millisecond before it.
+
+<details>
+<summary>The finished server</summary>
+
+<Files guide="articles-deploy-without-dropping-a-request" dir="deploy" files={['final/main.go', 'app/app.go']} />
+
+</details>
+
+Right. Twenty deploys, one minute, six thousand orders, one more time.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="twenty-fixed" />
+
+**6000 answered, by 21 different versions of the server. Requests failed: 0.**
+
+I would like to print that out and frame it.
+
+<Remember>A deploy is a handover. The old version keeps the job until the new one has proved it can do it, finishes what it started, and only then leaves. And you don't believe any of it until you've counted.</Remember>
+
+## Back to 11:42
+
+Now we can answer support.
+
+At 11:42 a customer clicked Buy. Their request reached the old version of your server, which charged their card and was about a quarter of a second away from telling them so. Then your deploy sent that process a `SIGTERM`. It had never been told what to do with one, so it stopped existing between two lines of your handler. Their browser saw the connection drop and showed them an error. Their bank saw a payment. And your logs saw nothing, because your logs were being written by the deceased.
+
+And here's that same deploy, with the server we have now. Same 800 orders, same three seconds in, same slow one.
+
+<Session guide="articles-deploy-without-dropping-a-request" run="final" />
+
+<Deploy
+  scene="handover"
+  title="The same deploy, with nobody dropped"
+  caption="A redrawing of the run above, slowed down. The totals are the ones it printed; the individual dots are drawn."
+/>
+
+## If you keep three things
+
+**Catch `SIGTERM`, call `Shutdown`, and wait for it.** All three. `Serve` returns the instant `Shutdown` is called, and if that lets `main` return, you've written a very elaborate way of crashing. If you do one thing from this article on Monday, do this one, because this is the one that stops people being charged for nothing.
+
+**Someone has to be holding the door.** A graceful shutdown with nobody to take over is a graceful outage. Either something in front of your server moves traffic to the new one before the old one stops, or the listening socket outlives the process, the way ours does.
+
+**Count.** Every wrong version in this article looked right. One of them had a zero next to it. What found the problems was a loop that sends requests during a deploy and tallies what came back, and you can point one of those at your own staging server this week.
+
+## What this doesn't handle
+
+Plenty, and you should know before you copy it.
+
+You may not need to write any of it. If you run on Kubernetes, the platform starts the new pod first and moves traffic over, and your part is mostly the first of those three things. Do read [how termination works](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) though, because taking the pod out of the load balancer happens *at the same time as* the `SIGTERM`, so requests can still arrive for a moment after you're asked to stop. On a plain Linux box, systemd can hold the socket for you with [socket activation](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html). And if you want the handover inside your own process, Cloudflare's [tableflip](https://github.com/cloudflare/tableflip) is a grown-up library for it.
+
+Our server replaces itself, so its process ID changes on every deploy. A supervisor that's watching the old ID will think it died, and needs to be told otherwise.
+
+Every order in our test came on a fresh connection. Real clients keep connections open and reuse them, and a client can send a request down an idle connection at the same instant the server closes it. WebSockets are a whole other conversation: `Shutdown` [doesn't close or wait for them](https://pkg.go.dev/net/http#Server.Shutdown).
+
+And no deploy strategy saves you from the power cable. A process can still die between charging a card and answering, for reasons that never send a signal first. The defence against that is making a retried order safe, with an idempotency key, which is half of what [the job queue that survives `kill -9`](/articles/job-queue-kill-9/) is about.
+
+If you want to go slower over any of the pieces, we have lessons on [graceful shutdown](/learn/shutdown-structured/), [net/http](/learn/net-http/), [context](/learn/context/) and [channels](/learn/channels/).
+
+The next time you fix a typo, deploy it at 11:42. Deploy it at noon on the busiest day of the year. Misspell it again on purpose so you can deploy it twice.
+
+## Run it yourself
+
+<details>
+<summary>The load generator, the script, and every version of the server</summary>
+
+`bash try.sh naive restart` is the first run. The comment at the top of `try.sh` explains the rest. It wants Linux, because of `SO_REUSEPORT`; a container is fine.
+
+<Files guide="articles-deploy-without-dropping-a-request" dir="deploy" files={['try.sh', 'load/main.go', 'app/app.go', 'config.json', 'go.mod', 'naive/main.go', 'shutdown/main.go', 'wait/main.go', 'reuseport/main.go', 'handover/main.go', 'ready/main.go', 'final/main.go']} />
+
+And the three small experiments:
+
+<Files guide="articles-deploy-without-dropping-a-request" dir="deploy" files={['backlog/main.go', 'flags/main.go', 'late/main.go']} />
+
+<Session guide="articles-deploy-without-dropping-a-request" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 and golang.org/x/sys v0.51.0 on Linux (64-bit ARM, 4 CPUs), on 19 December 2026. The signals, the sockets and the dropped connections are real. The payment provider is a text file and the one-second startup is a sleep. How many requests land on each side of a deploy changes from run to run, as does the split between two `SO_REUSEPORT` queues, and each output shows one run. Before writing up the twenty failures, we also ran the finished server with only the `copyOf` fix and without the half-second pause: that run had none. The animations and diagrams are drawings of what the code does, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

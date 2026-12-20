@@ -1,0 +1,341 @@
+{
+ "id": "net-http",
+ "title": "net/http",
+ "seo_title": "Go net/http: server and client, ServeMux patterns, timeouts and closing resp.Body",
+ "part": "std",
+ "description": "Go's net/http server and client for programmers from other languages: ServeMux patterns, http.Error, client timeouts, closing resp.Body, all run for real.",
+ "intro": "Your to-do list lives on one computer, and you'd like to reach it from somewhere else. That takes a program that sits and waits for questions, then answers them. Go comes with what you need to write it, and the program doing the asking too, with nothing to install.",
+ "layout": "steps",
+ "coming_from": {
+  "python": "If your picture is `http.server`, upgrade it: `net/http` is much closer to a framework. That router in the program (`GET /hello/{name}`) is built in, and the server is meant for production, with no WSGI or ASGI server in front. `http.Client` does the job of `requests` without an install. It returns errors instead of raising, and it has no timeout unless you set one.",
+  "typescript": "You can already read a handler. It's Node's `(req, res) => ...`, with `w` for `res`, and routing with methods and `{name}` wildcards is built in, as in Express. What's different is that each request runs in its own goroutine, so a slow handler blocks nobody else. There's no `await` either. The code just reads in order.",
+  "ruby": "Ruby's standard library has had no HTTP server since 3.0 (WEBrick became a separate gem), so this might feel a bit luxurious. Go's is built in, and Go services commonly run it directly, with no Puma in front. A handler is a Rack app's `call(env)`, split into a `ResponseWriter` and a `*Request`.",
+  "php": "The mental shift: Go isn't a script that a web server runs. Go *is* the server. Your program listens, and each request calls a handler function in the same long-running process. `http.Error` then `return` is your `http_response_code(404); echo ...; exit;`, and forgetting the `return` is the same bug as forgetting the `exit` (it's this lesson's gotcha).",
+  "java": "Think of a handler as a servlet's `doGet`, as one function, and `http.ServeMux` as the routing you'd normally get from a framework. The client is like `java.net.http.HttpClient`, right down to the default you have to watch: no timeout, so a request can wait forever ([`HttpRequest.Builder.timeout`](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html)).",
+  "kotlin": "Take the body of a Ktor route, make it a plain function with `w` to write to and `r` to read from, and you have a handler. You don't have to think about coroutines, because each request already has its own goroutine. One thing you do have to think about: the client has no timeout unless you set `Timeout`.",
+  "csharp": "This is going to look very much like a minimal API. `http.HandleFunc(\"GET /hello/{name}\", ...)` is your `app.MapGet`, and `r.PathValue(\"name\")` is the route parameter. The client is your `HttpClient`, with one difference that matters: Go's has no default timeout, where `HttpClient`'s is 100 seconds ([`HttpClient.Timeout`](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.timeout)).",
+  "c": "You know how much work this usually is. C has no HTTP or sockets in its standard library, so the C version of this program is POSIX sockets and `fork`. Go's server parses requests, runs each handler in its own goroutine, and handles keep-alive and HTTP/2. All your handler does is read a request and write a reply.",
+  "cpp": "The C++ standard library has no networking, so the C++ version here is down among the POSIX sockets. In Go, `net/http` is a full server and client in the standard library, and each request gets its own goroutine. There's no thread pool or event loop for you to set up."
+ },
+ "notes": [
+  "`\"GET /hello/{name}\"` is a pattern: the method, then a path with a wildcard in it. `r.PathValue(\"name\")` gives you whatever the wildcard matched (Go 1.22 and later).",
+  "To answer, a handler just writes, with `fmt.Fprintf(w, ...)`. If you never set a status, it's `200 OK`. And nobody wrote anything for `/bye`: it matches no pattern, so the ServeMux answers `404` by itself.",
+  "Three good habits in the client: it sets `Timeout`, it closes every `resp.Body` it opens, and it checks both errors, the request's and the read's.",
+  "`httptest.NewServer` is a real server, on `127.0.0.1` at a free port, made for tests and examples. `srv.URL` is where to find it."
+ ],
+ "gotcha": {
+  "title": "http.Error without a return",
+  "kind": "wrong",
+  "expected": "status: 401\nbody: \"unauthorized\\n\"",
+  "looks_fine": "You have an endpoint that shows a bank balance, so you check the token first, and if it's bad you call `http.Error` with a 401. That reads like \"fail the request here\", the way `abort(401)` or throwing an exception would in a framework. The balance is safe.",
+  "go_does": "The client gets the 401. It gets the word `unauthorized`. And right underneath, **it gets the balance**. `http.Error` is an ordinary function: it writes a status and a message, and then it returns, like functions do. So your handler carried on to the next line and politely wrote out the secret too.",
+  "why": "A handler is a plain function, and nothing in `net/http` stops it once a response has started. Later writes are just added to the same body. So every `http.Error` (and every early response) needs a `return` after it, as `fixed.go` has. `go vet` won't catch a missing one, which leaves it to code review and tests. If you move the check into a function that returns an error, and write the error response in one place, it gets much harder to forget.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc balance(w http.ResponseWriter, r *http.Request) {\n\tif r.Header.Get(\"Authorization\") != \"Bearer secret-token\" {\n\t\thttp.Error(w, \"unauthorized\", http.StatusUnauthorized)\n\t}\n\tfmt.Fprintln(w, \"balance: 1024.50\")\n}\n\nfunc main() {\n\tsrv := httptest.NewServer(http.HandlerFunc(balance))\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL) // no Authorization header\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tdefer resp.Body.Close()\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Printf(\"status: %d\\nbody: %q\\n\", resp.StatusCode, body)\n}\n",
+   "cmd": "$ go run .",
+   "out": "status: 401\nbody: \"unauthorized\\nbalance: 1024.50\\n\"\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc balance(w http.ResponseWriter, r *http.Request) {\n\tif r.Header.Get(\"Authorization\") != \"Bearer secret-token\" {\n\t\thttp.Error(w, \"unauthorized\", http.StatusUnauthorized)\n\t\treturn\n\t}\n\tfmt.Fprintln(w, \"balance: 1024.50\")\n}\n\nfunc main() {\n\tsrv := httptest.NewServer(http.HandlerFunc(balance))\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL) // no Authorization header\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tdefer resp.Body.Close()\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Printf(\"status: %d\\nbody: %q\\n\", resp.StatusCode, body)\n}\n",
+   "cmd": "$ go run .",
+   "out": "status: 401\nbody: \"unauthorized\\n\"\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "runs",
+    "says": "You'd probably have got away with it here. `send_error` writes a complete response (an HTML error page with a `Content-Length`), and the client reads exactly that: `status: 401` and the error page. The handler *did* carry on to `send_response(200)` (nothing stops a Python function either), but the client stopped reading at the end of the error page.",
+    "code": "import threading\nimport urllib.error\nimport urllib.request\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\n\nclass Balance(BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.headers.get(\"Authorization\") != \"Bearer secret-token\":\n            self.send_error(401, \"unauthorized\")\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b\"balance: 1024.50\\n\")\n\n    def log_message(self, *args):\n        pass  # keep the output to what the client sees\n\n\nserver = ThreadingHTTPServer((\"127.0.0.1\", 0), Balance)\nthreading.Thread(target=server.serve_forever, daemon=True).start()\n\ntry:\n    with urllib.request.urlopen(f\"http://127.0.0.1:{server.server_port}/\") as resp:\n        print(\"status:\", resp.status)\n        print(\"body:\", resp.read())\nexcept urllib.error.HTTPError as e:\n    print(\"status:\", e.code)\n    print(\"body:\", e.read())\nserver.shutdown()\n",
+    "cmd": "$ python3 main.py",
+    "out": "status: 401\nbody: b'<!DOCTYPE HTML>\\n<html lang=\"en\">\\n    <head>\\n        <meta charset=\"utf-8\">\\n        <title>Error response</title>\\n    </head>\\n    <body>\\n        <h1>Error response</h1>\\n        <p>Error code: 401</p>\\n        <p>Message: unauthorized.</p>\\n        <p>Error code explanation: 401 - No permission -- see authorization schemes.</p>\\n    </body>\\n</html>\\n'\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "crash",
+    "says": "Node won't let you. After `res.end()`, the `res.write` of the balance throws `ERR_STREAM_WRITE_AFTER_END`, an unhandled error that stops the program. You get the same bug, loud instead of quiet.",
+    "code": "import http from \"node:http\";\nimport type { AddressInfo } from \"node:net\";\n\nconst server = http.createServer((req, res) => {\n  if (req.headers[\"authorization\"] !== \"Bearer secret-token\") {\n    res.writeHead(401, { \"Content-Type\": \"text/plain\" });\n    res.end(\"unauthorized\\n\");\n  }\n  res.write(\"balance: 1024.50\\n\");\n  res.end();\n});\n\nserver.listen(0, \"127.0.0.1\", async () => {\n  const { port } = server.address() as AddressInfo;\n  const resp = await fetch(`http://127.0.0.1:${port}/`);\n  console.log(\"status:\", resp.status);\n  console.log(\"body:\", JSON.stringify(await resp.text()));\n  server.close();\n});\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "node:events:505\n    throw er; // Unhandled 'error' event\n    ^\n\nError [ERR_STREAM_WRITE_AFTER_END]: write after end\n    at write_ (node:_http_outgoing:972:11)\n    at ServerResponse.write (node:_http_outgoing:921:15)\n    at Server.<anonymous> (main.js:12:9)\n    at Server.emit (node:events:514:28)\n    at parserOnIncoming (node:_http_server:1293:12)\n    at HTTPParser.parserOnHeadersComplete (node:_http_common:125:17)\nEmitted 'error' event on ServerResponse instance at:\n    at emitErrorNt (node:_http_outgoing:944:9)\n    at process.processTicksAndRejections (node:internal/process/task_queues:91:21) {\n  code: 'ERR_STREAM_WRITE_AFTER_END'\n}\n\nNode.js v24.22.1\n",
+    "exit": 1
+   },
+   "ruby": {
+    "status": "none",
+    "says": "There's nothing to run: Ruby's standard library has had no HTTP server since 3.0, when WEBrick stopped being a default library ([Ruby 3.0 release notes](https://www.ruby-lang.org/en/news/2020/12/25/ruby-3-0-0-released/)). And in a Rack app the handler *returns* its response, so there is no \"carry on after the error\" to forget."
+   },
+   "php": {
+    "status": "none",
+    "says": "You may well have met this one already, because it's classic PHP. `header(\"Location: ...\")` without `exit` runs the rest of the script, and the manual's own example adds `exit` to \"make sure that code below does not get executed\" ([`header`](https://www.php.net/manual/en/function.header.php)). Not run here: it needs a web server in front of PHP."
+   },
+   "java": {
+    "status": "runs",
+    "says": "Java stops you. The JDK's `HttpServer` refuses the second `sendResponseHeaders` with `IOException: headers already sent`, so the balance is never written and the client gets `401` and `unauthorized`. You do have to catch the exception (or the exchange is left hanging).",
+    "code": "import com.sun.net.httpserver.HttpExchange;\nimport com.sun.net.httpserver.HttpServer;\nimport java.io.IOException;\nimport java.net.InetSocketAddress;\nimport java.net.URI;\nimport java.net.http.HttpClient;\nimport java.net.http.HttpRequest;\nimport java.net.http.HttpResponse;\n\npublic class Main {\n    static void send(HttpExchange ex, int status, String text) throws IOException {\n        byte[] b = text.getBytes();\n        ex.sendResponseHeaders(status, b.length);\n        ex.getResponseBody().write(b);\n    }\n\n    static void balance(HttpExchange ex) throws IOException {\n        if (!\"Bearer secret-token\".equals(ex.getRequestHeaders().getFirst(\"Authorization\"))) {\n            send(ex, 401, \"unauthorized\\n\");\n        }\n        send(ex, 200, \"balance: 1024.50\\n\");\n        ex.close();\n    }\n\n    public static void main(String[] args) throws Exception {\n        HttpServer server = HttpServer.create(new InetSocketAddress(\"127.0.0.1\", 0), 0);\n        server.createContext(\"/\", ex -> {\n            try {\n                balance(ex);\n            } catch (IOException e) {\n                System.out.println(\"server: \" + e);\n                ex.close();\n            }\n        });\n        server.start();\n        try (HttpClient client = HttpClient.newHttpClient()) {\n            URI uri = URI.create(\"http://127.0.0.1:\" + server.getAddress().getPort() + \"/\");\n            HttpResponse<String> resp = client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString());\n            System.out.println(\"status: \" + resp.statusCode());\n            System.out.println(\"body: \" + resp.body().replace(\"\\n\", \"\\\\n\"));\n        }\n        server.stop(0);\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "server: java.io.IOException: headers already sent\nstatus: 401\nbody: unauthorized\\n\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "Same as Java, since this is the JDK's `HttpServer`: the second `sendResponseHeaders` throws `IOException: headers already sent`, and the client gets only `unauthorized`.",
+    "code": "import com.sun.net.httpserver.HttpExchange\nimport com.sun.net.httpserver.HttpServer\nimport java.io.IOException\nimport java.net.InetSocketAddress\nimport java.net.URI\nimport java.net.http.HttpClient\nimport java.net.http.HttpRequest\nimport java.net.http.HttpResponse\n\nfun send(ex: HttpExchange, status: Int, text: String) {\n    val b = text.toByteArray()\n    ex.sendResponseHeaders(status, b.size.toLong())\n    ex.responseBody.write(b)\n}\n\nfun balance(ex: HttpExchange) {\n    if (ex.requestHeaders.getFirst(\"Authorization\") != \"Bearer secret-token\") {\n        send(ex, 401, \"unauthorized\\n\")\n    }\n    send(ex, 200, \"balance: 1024.50\\n\")\n    ex.close()\n}\n\nfun main() {\n    val server = HttpServer.create(InetSocketAddress(\"127.0.0.1\", 0), 0)\n    server.createContext(\"/\") { ex ->\n        try {\n            balance(ex)\n        } catch (e: IOException) {\n            println(\"server: $e\")\n            ex.close()\n        }\n    }\n    server.start()\n    HttpClient.newHttpClient().use { client ->\n        val uri = URI.create(\"http://127.0.0.1:${server.address.port}/\")\n        val resp = client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString())\n        println(\"status: ${resp.statusCode()}\")\n        println(\"body: ${resp.body().replace(\"\\n\", \"\\\\n\")}\")\n    }\n    server.stop(0)\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "server: java.io.IOException: headers already sent\nstatus: 401\nbody: unauthorized\\n\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "C# will do exactly what Go did. `HttpListener` keeps the 401 and adds the balance to the body, so the client reads `unauthorized\\nbalance: 1024.50\\n`.",
+    "code": "using System.Net;\nusing System.Net.Sockets;\nusing System.Text;\n\n// A free port for HttpListener, which cannot pick one itself.\nvar probe = new TcpListener(IPAddress.Loopback, 0);\nprobe.Start();\nint port = ((IPEndPoint)probe.LocalEndpoint).Port;\nprobe.Stop();\n\nvar listener = new HttpListener();\nlistener.Prefixes.Add($\"http://127.0.0.1:{port}/\");\nlistener.Start();\n\nvar server = Task.Run(async () =>\n{\n    var ctx = await listener.GetContextAsync();\n    var res = ctx.Response;\n    if (ctx.Request.Headers[\"Authorization\"] != \"Bearer secret-token\")\n    {\n        res.StatusCode = 401;\n        res.OutputStream.Write(Encoding.UTF8.GetBytes(\"unauthorized\\n\"));\n    }\n    res.OutputStream.Write(Encoding.UTF8.GetBytes(\"balance: 1024.50\\n\"));\n    res.Close();\n});\n\nusing var client = new HttpClient();\nvar resp = await client.GetAsync($\"http://127.0.0.1:{port}/\");\nConsole.WriteLine($\"status: {(int)resp.StatusCode}\");\nConsole.WriteLine($\"body: {(await resp.Content.ReadAsStringAsync()).Replace(\"\\n\", \"\\\\n\")}\");\nawait server;\nlistener.Stop();\n",
+    "cmd": "$ dotnet run",
+    "out": "status: 401\nbody: unauthorized\\nbalance: 1024.50\\n\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "none",
+    "says": "C has no HTTP server in its standard library ([the headers](https://en.cppreference.com/w/c/header)). If you write one by hand, you can make the same mistake, and nothing will stop you."
+   },
+   "cpp": {
+    "status": "none",
+    "says": "Nothing to compare: the C++ standard library has no HTTP server ([the headers](https://en.cppreference.com/w/cpp/header))."
+   }
+  }
+ },
+ "order": 42,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n)\n\nfunc hello(w http.ResponseWriter, r *http.Request) {\n\tname := r.PathValue(\"name\")\n\tfmt.Fprintf(w, \"hello, %s\\n\", name)\n}\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /hello/{name}\", hello)\n\n\tsrv := httptest.NewServer(mux) // a real server on a free port\n\tdefer srv.Close()\n\n\tclient := &http.Client{Timeout: 5 * time.Second}\n\tfor _, path := range []string{\"/hello/ana\", \"/bye\"} {\n\t\tresp, err := client.Get(srv.URL + path)\n\t\tif err != nil {\n\t\t\tfmt.Println(\"request failed:\", err)\n\t\t\treturn\n\t\t}\n\t\tbody, err := io.ReadAll(resp.Body)\n\t\tresp.Body.Close()\n\t\tif err != nil {\n\t\t\tfmt.Println(\"reading failed:\", err)\n\t\t\treturn\n\t\t}\n\t\tfmt.Printf(\"%s -> %d %q\\n\", path, resp.StatusCode, body)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "/hello/ana -> 200 \"hello, ana\\n\"\n/bye -> 404 \"404 page not found\\n\"\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import re\nimport threading\nimport urllib.error\nimport urllib.request\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        m = re.fullmatch(r\"/hello/([^/]+)\", self.path)\n        if not m:\n            self.send_error(404)\n            return\n        body = f\"hello, {m[1]}\\n\".encode()\n        self.send_response(200)\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\n    def log_message(self, *args):\n        pass\n\n\nserver = ThreadingHTTPServer((\"127.0.0.1\", 0), Handler)  # a free port\nthreading.Thread(target=server.serve_forever, daemon=True).start()\n\nfor path in [\"/hello/ana\", \"/bye\"]:\n    try:\n        with urllib.request.urlopen(f\"http://127.0.0.1:{server.server_port}{path}\", timeout=5) as resp:\n            print(f\"{path} -> {resp.status} {resp.read()!r}\")\n    except urllib.error.HTTPError as e:\n        print(f\"{path} -> {e.code} (urllib raises for an error status)\")\nserver.shutdown()\n",
+   "cmd": "$ python3 main.py",
+   "out": "/hello/ana -> 200 b'hello, ana\\n'\n/bye -> 404 (urllib raises for an error status)\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "import http from \"node:http\";\nimport type { AddressInfo } from \"node:net\";\n\nconst server = http.createServer((req, res) => {\n  const m = req.method === \"GET\" ? /^\\/hello\\/([^/]+)$/.exec(req.url ?? \"\") : null;\n  if (!m) {\n    res.writeHead(404).end(\"404 page not found\\n\");\n    return;\n  }\n  res.end(`hello, ${m[1]}\\n`);\n});\n\nserver.listen(0, \"127.0.0.1\", async () => { // port 0: a free port\n  const { port } = server.address() as AddressInfo;\n  for (const path of [\"/hello/ana\", \"/bye\"]) {\n    const resp = await fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(5000) });\n    console.log(`${path} -> ${resp.status} ${JSON.stringify(await resp.text())}`);\n  }\n  server.close();\n});\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "/hello/ana -> 200 \"hello, ana\\n\"\n/bye -> 404 \"404 page not found\\n\"\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "require \"net/http\"\nrequire \"socket\"\n\n# Ruby's standard library has an HTTP client but, since Ruby 3.0, no HTTP server\n# (WEBrick became a separate gem). This answers requests by hand on a TCP socket.\nserver = TCPServer.new(\"127.0.0.1\", 0)\nport = server.addr[1]\nThread.new do\n  loop do\n    conn = server.accept\n    path = conn.gets.split[1]\n    while (line = conn.gets) && line != \"\\r\\n\"; end # skip the headers\n    status, body = path =~ %r{\\A/hello/([^/]+)\\z} ? [200, \"hello, #{$1}\\n\"] : [404, \"404 page not found\\n\"]\n    conn.write \"HTTP/1.1 #{status} X\\r\\nContent-Length: #{body.bytesize}\\r\\nConnection: close\\r\\n\\r\\n#{body}\"\n    conn.close\n  end\nend\n\n[\"/hello/ana\", \"/bye\"].each do |path|\n  http = Net::HTTP.new(\"127.0.0.1\", port)\n  http.read_timeout = 5\n  resp = http.get(path)\n  puts \"#{path} -> #{resp.code} #{resp.body.inspect}\"\nend\n",
+   "cmd": "$ ruby main.rb",
+   "out": "/hello/ana -> 200 \"hello, ana\\n\"\n/bye -> 404 \"404 page not found\\n\"\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP is usually the handler behind a web server, not the server itself; a script\n// that is both server and client forks: the child answers, the parent asks.\n$server = stream_socket_server(\"tcp://127.0.0.1:0\");\n$port = (int) substr(strrchr(stream_socket_get_name($server, false), \":\"), 1);\n\n$paths = [\"/hello/ana\", \"/bye\"];\n$pid = pcntl_fork();\nif ($pid === 0) {\n    foreach ($paths as $_) {\n        $conn = stream_socket_accept($server);\n        $path = explode(\" \", fgets($conn))[1];\n        while (($line = fgets($conn)) !== false && $line !== \"\\r\\n\");\n        if (preg_match('#^/hello/([^/]+)$#', $path, $m)) {\n            [$status, $body] = [\"200 OK\", \"hello, {$m[1]}\\n\"];\n        } else {\n            [$status, $body] = [\"404 Not Found\", \"404 page not found\\n\"];\n        }\n        fwrite($conn, \"HTTP/1.1 $status\\r\\nContent-Length: \" . strlen($body) . \"\\r\\nConnection: close\\r\\n\\r\\n$body\");\n        fclose($conn);\n    }\n    exit(0);\n}\n\n$ctx = stream_context_create([\"http\" => [\"timeout\" => 5, \"ignore_errors\" => true]]);\nforeach ($paths as $path) {\n    $body = file_get_contents(\"http://127.0.0.1:$port$path\", false, $ctx);\n    $status = explode(\" \", http_get_last_response_headers()[0])[1];\n    echo \"$path -> $status \", json_encode($body), \"\\n\";\n}\npcntl_waitpid($pid, $st);\n",
+   "cmd": "$ php main.php",
+   "out": "/hello/ana -> 200 \"hello, ana\\n\"\n/bye -> 404 \"404 page not found\\n\"\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import com.sun.net.httpserver.HttpServer;\nimport java.net.InetSocketAddress;\nimport java.net.URI;\nimport java.net.http.HttpClient;\nimport java.net.http.HttpRequest;\nimport java.net.http.HttpResponse;\nimport java.time.Duration;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n\npublic class Main {\n    public static void main(String[] args) throws Exception {\n        HttpServer server = HttpServer.create(new InetSocketAddress(\"127.0.0.1\", 0), 0); // a free port\n        Pattern hello = Pattern.compile(\"/hello/([^/]+)\");\n        server.createContext(\"/\", ex -> {\n            Matcher m = hello.matcher(ex.getRequestURI().getPath());\n            boolean ok = ex.getRequestMethod().equals(\"GET\") && m.matches();\n            byte[] body = (ok ? \"hello, \" + m.group(1) + \"\\n\" : \"404 page not found\\n\").getBytes();\n            ex.sendResponseHeaders(ok ? 200 : 404, body.length);\n            ex.getResponseBody().write(body);\n            ex.close();\n        });\n        server.start();\n\n        try (HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {\n            for (String path : new String[] {\"/hello/ana\", \"/bye\"}) {\n                URI uri = URI.create(\"http://127.0.0.1:\" + server.getAddress().getPort() + path);\n                HttpRequest req = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();\n                HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());\n                System.out.println(path + \" -> \" + resp.statusCode() + \" \" + resp.body().replace(\"\\n\", \"\\\\n\"));\n            }\n        }\n        server.stop(0);\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "/hello/ana -> 200 hello, ana\\n\n/bye -> 404 404 page not found\\n\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import com.sun.net.httpserver.HttpServer\nimport java.net.InetSocketAddress\nimport java.net.URI\nimport java.net.http.HttpClient\nimport java.net.http.HttpRequest\nimport java.net.http.HttpResponse\nimport java.time.Duration\n\nfun main() {\n    val server = HttpServer.create(InetSocketAddress(\"127.0.0.1\", 0), 0) // a free port\n    val hello = Regex(\"/hello/([^/]+)\")\n    server.createContext(\"/\") { ex ->\n        val m = hello.matchEntire(ex.requestURI.path)\n        val ok = ex.requestMethod == \"GET\" && m != null\n        val body = (if (ok) \"hello, ${m.groupValues[1]}\\n\" else \"404 page not found\\n\").toByteArray()\n        ex.sendResponseHeaders(if (ok) 200 else 404, body.size.toLong())\n        ex.responseBody.write(body)\n        ex.close()\n    }\n    server.start()\n\n    HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build().use { client ->\n        for (path in listOf(\"/hello/ana\", \"/bye\")) {\n            val uri = URI.create(\"http://127.0.0.1:${server.address.port}$path\")\n            val req = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build()\n            val resp = client.send(req, HttpResponse.BodyHandlers.ofString())\n            println(\"$path -> ${resp.statusCode()} ${resp.body().replace(\"\\n\", \"\\\\n\")}\")\n        }\n    }\n    server.stop(0)\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "/hello/ana -> 200 hello, ana\\n\n/bye -> 404 404 page not found\\n\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Net;\nusing System.Net.Sockets;\nusing System.Text;\nusing System.Text.RegularExpressions;\n\n// HttpListener needs a port named up front; ask the OS for a free one.\nvar probe = new TcpListener(IPAddress.Loopback, 0);\nprobe.Start();\nint port = ((IPEndPoint)probe.LocalEndpoint).Port;\nprobe.Stop();\n\nvar listener = new HttpListener();\nlistener.Prefixes.Add($\"http://127.0.0.1:{port}/\");\nlistener.Start();\nstring[] paths = [\"/hello/ana\", \"/bye\"];\n\nvar server = Task.Run(async () =>\n{\n    foreach (var _ in paths)\n    {\n        var ctx = await listener.GetContextAsync();\n        var m = Regex.Match(ctx.Request.Url!.AbsolutePath, \"^/hello/([^/]+)$\");\n        bool ok = ctx.Request.HttpMethod == \"GET\" && m.Success;\n        ctx.Response.StatusCode = ok ? 200 : 404;\n        ctx.Response.OutputStream.Write(Encoding.UTF8.GetBytes(ok ? $\"hello, {m.Groups[1]}\\n\" : \"404 page not found\\n\"));\n        ctx.Response.Close();\n    }\n});\n\nusing var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };\nforeach (var path in paths)\n{\n    var resp = await client.GetAsync($\"http://127.0.0.1:{port}{path}\");\n    var body = await resp.Content.ReadAsStringAsync();\n    Console.WriteLine($\"{path} -> {(int)resp.StatusCode} {body.Replace(\"\\n\", \"\\\\n\")}\");\n}\nawait server;\nlistener.Stop();\n",
+   "cmd": "$ dotnet run",
+   "out": "/hello/ana -> 200 hello, ana\\n\n/bye -> 404 404 page not found\\n\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "// C has no HTTP in its standard library. This uses POSIX sockets (not ISO C):\n// a child process answers, the parent asks.\n#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <stdio.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\nstatic const char *paths[] = {\"/hello/ana\", \"/bye\"};\n\nstatic void serve(int ln) {\n    for (int i = 0; i < 2; i++) {\n        int c = accept(ln, NULL, NULL);\n        char req[1024] = {0}, path[256] = {0}, body[300], resp[512];\n        read(c, req, sizeof req - 1);\n        sscanf(req, \"GET %255s\", path);\n        int ok = strncmp(path, \"/hello/\", 7) == 0 && strchr(path + 7, '/') == NULL;\n        if (ok) snprintf(body, sizeof body, \"hello, %s\\n\", path + 7);\n        else snprintf(body, sizeof body, \"404 page not found\\n\");\n        int n = snprintf(resp, sizeof resp, \"HTTP/1.1 %s\\r\\nContent-Length: %zu\\r\\nConnection: close\\r\\n\\r\\n%s\",\n                         ok ? \"200 OK\" : \"404 Not Found\", strlen(body), body);\n        write(c, resp, n);\n        close(c);\n    }\n}\n\nint main(void) {\n    int ln = socket(AF_INET, SOCK_STREAM, 0);\n    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};\n    socklen_t len = sizeof addr;\n    bind(ln, (struct sockaddr *)&addr, sizeof addr); // port 0: a free port\n    listen(ln, 8);\n    getsockname(ln, (struct sockaddr *)&addr, &len);\n\n    pid_t pid = fork();\n    if (pid == 0) {\n        serve(ln);\n        return 0;\n    }\n    for (int i = 0; i < 2; i++) {\n        int s = socket(AF_INET, SOCK_STREAM, 0);\n        connect(s, (struct sockaddr *)&addr, sizeof addr);\n        char req[256], resp[1024] = {0};\n        int n = snprintf(req, sizeof req, \"GET %s HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\", paths[i]);\n        write(s, req, n);\n        size_t got = 0;\n        ssize_t r;\n        while ((r = read(s, resp + got, sizeof resp - 1 - got)) > 0) got += r;\n        close(s);\n        int status = 0;\n        sscanf(resp, \"HTTP/1.1 %d\", &status);\n        char *body = strstr(resp, \"\\r\\n\\r\\n\") + 4;\n        body[strcspn(body, \"\\n\")] = '\\0';\n        printf(\"%s -> %d %s\\\\n\\n\", paths[i], status, body);\n    }\n    waitpid(pid, NULL, 0);\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "/hello/ana -> 200 hello, ana\\n\n/bye -> 404 404 page not found\\n\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "// C++ has no HTTP (or sockets) in its standard library. This uses POSIX sockets:\n// a child process answers, the parent asks.\n#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <sys/socket.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\n#include <iostream>\n#include <regex>\n#include <string>\n\nstatic std::string answer(const std::string &request) {\n    std::smatch m;\n    std::string body = \"404 page not found\\n\", status = \"404 Not Found\";\n    if (std::regex_search(request, m, std::regex(\"^GET /hello/([^/ ]+) \"))) {\n        body = \"hello, \" + m[1].str() + \"\\n\";\n        status = \"200 OK\";\n    }\n    return \"HTTP/1.1 \" + status + \"\\r\\nContent-Length: \" + std::to_string(body.size()) +\n           \"\\r\\nConnection: close\\r\\n\\r\\n\" + body;\n}\n\nint main() {\n    const std::string paths[] = {\"/hello/ana\", \"/bye\"};\n    int ln = socket(AF_INET, SOCK_STREAM, 0);\n    sockaddr_in addr{};\n    addr.sin_family = AF_INET;\n    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);\n    socklen_t len = sizeof addr;\n    bind(ln, reinterpret_cast<sockaddr *>(&addr), sizeof addr); // port 0: a free port\n    listen(ln, 8);\n    getsockname(ln, reinterpret_cast<sockaddr *>(&addr), &len);\n\n    pid_t pid = fork();\n    if (pid == 0) {\n        for (int i = 0; i < 2; i++) {\n            int c = accept(ln, nullptr, nullptr);\n            char buf[1024] = {};\n            read(c, buf, sizeof buf - 1);\n            std::string resp = answer(buf);\n            write(c, resp.data(), resp.size());\n            close(c);\n        }\n        return 0;\n    }\n    for (const auto &path : paths) {\n        int s = socket(AF_INET, SOCK_STREAM, 0);\n        connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof addr);\n        std::string req = \"GET \" + path + \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\";\n        write(s, req.data(), req.size());\n        std::string resp;\n        char buf[512];\n        for (ssize_t r; (r = read(s, buf, sizeof buf)) > 0;) resp.append(buf, r);\n        close(s);\n        std::string body = resp.substr(resp.find(\"\\r\\n\\r\\n\") + 4);\n        body.pop_back();\n        std::cout << path << \" -> \" << resp.substr(9, 3) << \" \" << body << \"\\\\n\\n\";\n    }\n    waitpid(pid, nullptr, 0);\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "/hello/ana -> 200 hello, ana\\n\n/bye -> 404 404 page not found\\n\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "body-close.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"runtime\"\n\t\"strings\"\n\t\"sync/atomic\"\n\t\"time\"\n)\n\n// count makes 10 requests to a fresh server, handling each response with f,\n// and reports how many TCP connections the server saw.\nfunc count(f func(*http.Response)) (int32, int) {\n\tvar conns atomic.Int32\n\tsrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, strings.Repeat(\"x\", 1000))\n\t}))\n\tsrv.Config.ConnState = func(c net.Conn, s http.ConnState) {\n\t\tif s == http.StateNew {\n\t\t\tconns.Add(1)\n\t\t}\n\t}\n\tsrv.Start()\n\tdefer srv.Close()\n\tclient := srv.Client()\n\tbefore := runtime.NumGoroutine()\n\tfor range 10 {\n\t\tresp, err := client.Get(srv.URL)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tf(resp)\n\t}\n\ttime.Sleep(300 * time.Millisecond)\n\treturn conns.Load(), runtime.NumGoroutine() - before\n}\n\nfunc main() {\n\tconns, goroutines := count(func(r *http.Response) {\n\t\tio.Copy(io.Discard, r.Body)\n\t\tr.Body.Close()\n\t})\n\tfmt.Printf(\"read and close: %2d connections, %2d goroutines left\\n\", conns, goroutines)\n\tconns, goroutines = count(func(r *http.Response) {})\n\tfmt.Printf(\"never closed:   %2d connections, %2d goroutines left\\n\", conns, goroutines)\n}\n",
+   "cmd": "$ go run .",
+   "out": "read and close:  1 connections,  3 goroutines left\nnever closed:   10 connections, 30 goroutines left\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "client.go": {
+   "code": "package main\n\nimport (\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\ntype Task struct {\n\tTitle string `json:\"title\"`\n\tDone  bool   `json:\"done\"`\n}\n\nfunc fetch(url string) {\n\tresp, err := http.Get(url)\n\tif err != nil { // 1. did we get any answer?\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tdefer resp.Body.Close() // 2. close it when we're done\n\n\tif resp.StatusCode != http.StatusOK { // 3. was the answer \"yes\"?\n\t\tfmt.Println(\"server said:\", resp.Status)\n\t\treturn\n\t}\n\tvar t Task\n\terr = json.NewDecoder(resp.Body).Decode(&t) // 4. read it\n\tfmt.Printf(\"%+v %v\\n\", t, err)\n}\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /tasks/1\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, `{\"title\": \"buy milk\", \"done\": true}`)\n\t})\n\tsrv := httptest.NewServer(mux)\n\tdefer srv.Close()\n\n\tfetch(srv.URL + \"/tasks/1\")\n\tfetch(srv.URL + \"/tasks/2\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "{Title:buy milk Done:true} <nil>\nserver said: 404 Not Found\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "deadline.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n)\n\nfunc main() {\n\tslow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\ttime.Sleep(time.Second)\n\t}))\n\tdefer slow.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)\n\tdefer cancel()\n\n\treq, err := http.NewRequestWithContext(ctx, \"GET\", slow.URL, nil)\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tresp, err := http.DefaultClient.Do(req)\n\tif err != nil {\n\t\tfmt.Println(\"ran out of time:\", errors.Is(err, context.DeadlineExceeded))\n\t\treturn\n\t}\n\tresp.Body.Close()\n}\n",
+   "cmd": "$ go run .",
+   "out": "ran out of time: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "first.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc tasks(w http.ResponseWriter, r *http.Request) {\n\tfmt.Fprintln(w, \"buy milk\")\n\tfmt.Fprintln(w, \"call Ana\")\n}\n\nfunc main() {\n\tsrv := httptest.NewServer(http.HandlerFunc(tasks)) // start serving\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL) // now ask, like a browser would\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tdefer resp.Body.Close()\n\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Println(resp.Status)\n\tfmt.Print(string(body))\n}\n",
+   "cmd": "$ go run .",
+   "out": "200 OK\nbuy milk\ncall Ana\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "handler-context.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n)\n\nfunc main() {\n\tstopped := make(chan error, 1)\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tselect {\n\t\tcase <-time.After(5 * time.Second): // a slow query\n\t\t\tfmt.Fprintln(w, \"report ready\")\n\t\tcase <-r.Context().Done():\n\t\t\tstopped <- r.Context().Err()\n\t\t}\n\t}))\n\tdefer srv.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)\n\tdefer cancel()\n\treq, _ := http.NewRequestWithContext(ctx, \"GET\", srv.URL, nil)\n\tstart := time.Now()\n\t_, err := http.DefaultClient.Do(req)\n\tfmt.Println(\"client:\", err != nil, ctx.Err())\n\tfmt.Println(\"handler saw:\", <-stopped)\n\tfmt.Println(\"well under 5s:\", time.Since(start) < time.Second)\n}\n",
+   "cmd": "$ go run .",
+   "out": "client: true context deadline exceeded\nhandler saw: context canceled\nwell under 5s: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "handler-signature.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /\", func(r *http.Request, w http.ResponseWriter) { // the order of (req, res)\n\t\tfmt.Fprintln(w, \"hello\")\n\t})\n}\n",
+   "error": "# example\n./main.go:10:26: cannot use func(r *http.Request, w http.ResponseWriter) {…} (value of type func(r *http.Request, w http.ResponseWriter)) as func(http.ResponseWriter, *http.Request) value in argument to mux.HandleFunc",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "headers-after-body.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"os\"\n)\n\nfunc handler(w http.ResponseWriter, r *http.Request) {\n\tfmt.Fprintln(w, \"partial report\")\n\t// Too late: the status line and headers went out with the first write.\n\tw.Header().Set(\"X-Report-Status\", \"failed\")\n\tw.WriteHeader(http.StatusInternalServerError)\n}\n\nfunc main() {\n\tsrv := httptest.NewUnstartedServer(http.HandlerFunc(handler))\n\tsrv.Config.ErrorLog = log.New(os.Stdout, \"server log: \", 0) // the server's own log, shown here\n\tsrv.Start()\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL)\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tbody, _ := io.ReadAll(resp.Body)\n\tresp.Body.Close()\n\tfmt.Printf(\"status: %d, X-Report-Status: %q, body: %q\\n\",\n\t\tresp.StatusCode, resp.Header.Get(\"X-Report-Status\"), body)\n}\n",
+   "cmd": "$ go run .",
+   "out": "server log: http: superfluous response.WriteHeader call from main.handler (main.go:16)\nstatus: 200, X-Report-Status: \"\", body: \"partial report\\n\"\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "json-reply.go": {
+   "code": "package main\n\nimport (\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\ntype Task struct {\n\tTitle string `json:\"title\"`\n\tDone  bool   `json:\"done\"`\n}\n\nfunc add(w http.ResponseWriter, r *http.Request) {\n\tw.Header().Set(\"Content-Type\", \"application/json\") // 1. headers\n\tw.WriteHeader(http.StatusCreated)                  // 2. status\n\tjson.NewEncoder(w).Encode(Task{Title: \"fix bike\"}) // 3. body\n}\n\nfunc main() {\n\tsrv := httptest.NewServer(http.HandlerFunc(add))\n\tdefer srv.Close()\n\n\tresp, err := http.Post(srv.URL, \"text/plain\", nil)\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tdefer resp.Body.Close()\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Println(resp.Status)\n\tfmt.Println(resp.Header.Get(\"Content-Type\"))\n\tfmt.Print(string(body))\n}\n",
+   "cmd": "$ go run .",
+   "out": "201 Created\napplication/json\n{\"title\":\"fix bike\",\"done\":false}\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "mux-conflict.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /users/{id}\", func(w http.ResponseWriter, r *http.Request) {})\n\tfmt.Println(\"first pattern registered\")\n\tmux.HandleFunc(\"GET /users/{name}\", func(w http.ResponseWriter, r *http.Request) {})\n\tfmt.Println(\"never printed\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "first pattern registered\npanic: pattern \"GET /users/{name}\" (registered at /home/you/example/main.go:12) conflicts with pattern \"GET /users/{id}\" (registered at /home/you/example/main.go:10):\n\tGET /users/{name} matches the same requests as GET /users/{id}\n\ngoroutine 1 [running]:\nnet/http.(*ServeMux).register(...)\n\t/usr/local/go/src/net/http/server.go:2981\nnet/http.(*ServeMux).HandleFunc(0x············?, {0x············?, 0x············?}, 0x1?)\n\t/usr/local/go/src/net/http/server.go:2955 +0x74\nmain.main()\n\t/home/you/example/main.go:12 +0x94\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "mux-patterns-godebug.go": {
+   "code": "//go:debug httpmuxgo121=1\npackage main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /items/{id}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"item handler\")\n\t})\n\tsrv := httptest.NewServer(mux)\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL + \"/items/7\")\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tbody, _ := io.ReadAll(resp.Body)\n\tresp.Body.Close()\n\tfmt.Printf(\"GET /items/7 -> %d %q\\n\", resp.StatusCode, body)\n}\n",
+   "cmd": "$ go run .",
+   "out": "GET /items/7 -> 404 \"404 page not found\\n\"\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "mux-patterns-new.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /items/{id}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"item handler\")\n\t})\n\tsrv := httptest.NewServer(mux)\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL + \"/items/7\")\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tbody, _ := io.ReadAll(resp.Body)\n\tresp.Body.Close()\n\tfmt.Printf(\"GET /items/7 -> %d %q\\n\", resp.StatusCode, body)\n}\n",
+   "cmd": "$ go run .",
+   "out": "GET /items/7 -> 200 \"item handler\"\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "mux-patterns.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /items/{id}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintf(w, \"item %s\", r.PathValue(\"id\"))\n\t})\n\tmux.HandleFunc(\"GET /items/new\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"the form for a new item\") // more specific: wins over {id}\n\t})\n\tmux.HandleFunc(\"POST /items\", func(w http.ResponseWriter, r *http.Request) {\n\t\tw.WriteHeader(http.StatusCreated)\n\t\tfmt.Fprint(w, \"created\")\n\t})\n\tmux.HandleFunc(\"GET /files/{path...}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintf(w, \"file %s\", r.PathValue(\"path\"))\n\t})\n\tmux.HandleFunc(\"GET /{$}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"home page only\")\n\t})\n\n\tsrv := httptest.NewServer(mux)\n\tdefer srv.Close()\n\n\trequests := []struct{ method, path string }{\n\t\t{\"GET\", \"/items/42\"},\n\t\t{\"GET\", \"/items/new\"},\n\t\t{\"POST\", \"/items\"},\n\t\t{\"DELETE\", \"/items/42\"},\n\t\t{\"GET\", \"/files/docs/a.txt\"},\n\t\t{\"GET\", \"/\"},\n\t\t{\"GET\", \"/nothing-here\"},\n\t}\n\tfor _, rq := range requests {\n\t\treq, _ := http.NewRequest(rq.method, srv.URL+rq.path, nil)\n\t\tresp, err := http.DefaultClient.Do(req)\n\t\tif err != nil {\n\t\t\tfmt.Println(err)\n\t\t\treturn\n\t\t}\n\t\tbody, _ := io.ReadAll(resp.Body)\n\t\tresp.Body.Close()\n\t\tallow := resp.Header.Get(\"Allow\")\n\t\tfmt.Printf(\"%-6s %-18s %d %q %s\\n\", rq.method, rq.path, resp.StatusCode, body, allow)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "GET    /items/42          200 \"item 42\" \nGET    /items/new         200 \"the form for a new item\" \nPOST   /items             201 \"created\" \nDELETE /items/42          405 \"Method Not Allowed\\n\" GET, HEAD\nGET    /files/docs/a.txt  200 \"file docs/a.txt\" \nGET    /                  200 \"home page only\" \nGET    /nothing-here      404 \"404 page not found\\n\" \n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "mux-patterns.go121.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /items/{id}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"item handler\")\n\t})\n\tsrv := httptest.NewServer(mux)\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL + \"/items/7\")\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tbody, _ := io.ReadAll(resp.Body)\n\tresp.Body.Close()\n\tfmt.Printf(\"GET /items/7 -> %d %q\\n\", resp.StatusCode, body)\n}\n",
+   "cmd": "$ go1.21.13 run .",
+   "out": "GET /items/7 -> 404 \"404 page not found\\n\"\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "go121"
+  },
+  "nil-response.panic.vet.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc main() {\n\tsrv := httptest.NewServer(http.NotFoundHandler())\n\turl := srv.URL\n\tsrv.Close() // the server is gone\n\n\tresp, _ := http.Get(url) // the error is dropped\n\tdefer resp.Body.Close()\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Println(string(body))\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:16:8: using resp before checking for errors",
+   "out": "panic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x40 pc=0x············]\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/you/example/main.go:16 +0x60\nexit status 2\n",
+   "exit": 2,
+   "lang": "go",
+   "mode": "vet"
+  },
+  "no-return.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc tasks(w http.ResponseWriter, r *http.Request) {\n\tif r.Header.Get(\"Password\") != \"open sesame\" {\n\t\thttp.Error(w, \"who are you?\", http.StatusUnauthorized)\n\t}\n\tfmt.Fprintln(w, \"buy Ana's surprise present\")\n}\n\nfunc main() {\n\tsrv := httptest.NewServer(http.HandlerFunc(tasks))\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL) // no password\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tdefer resp.Body.Close()\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Println(resp.Status)\n\tfmt.Print(string(body))\n}\n",
+   "cmd": "$ go run .",
+   "out": "401 Unauthorized\nwho are you?\nbuy Ana's surprise present\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "not-found.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc main() {\n\t// A server that answers 404 to everything.\n\tsrv := httptest.NewServer(http.NotFoundHandler())\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL + \"/tasks\")\n\tfmt.Println(\"err:\", err)\n\tif err == nil {\n\t\tfmt.Println(\"status:\", resp.Status)\n\t\tresp.Body.Close()\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "err: <nil>\nstatus: 404 Not Found\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "routes.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /tasks\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"all the tasks\")\n\t})\n\tmux.HandleFunc(\"GET /tasks/{id}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintf(w, \"task number %s\", r.PathValue(\"id\"))\n\t})\n\n\tsrv := httptest.NewServer(mux)\n\tdefer srv.Close()\n\n\task := func(method, path string) {\n\t\treq, _ := http.NewRequest(method, srv.URL+path, nil)\n\t\tresp, err := http.DefaultClient.Do(req)\n\t\tif err != nil {\n\t\t\tfmt.Println(err)\n\t\t\treturn\n\t\t}\n\t\tdefer resp.Body.Close()\n\t\tbody, _ := io.ReadAll(resp.Body)\n\t\tfmt.Printf(\"%-6s %-9s %d %q\\n\", method, path, resp.StatusCode, body)\n\t}\n\task(\"GET\", \"/tasks\")\n\task(\"GET\", \"/tasks/7\")\n\task(\"DELETE\", \"/tasks/7\")\n\task(\"GET\", \"/shopping\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "GET    /tasks    200 \"all the tasks\"\nGET    /tasks/7  200 \"task number 7\"\nDELETE /tasks/7  405 \"Method Not Allowed\\n\"\nGET    /shopping 404 \"404 page not found\\n\"\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "shutdown.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"net\"\n\t\"net/http\"\n\t\"time\"\n)\n\nfunc main() {\n\tstarted := make(chan struct{})\n\tsrv := &http.Server{\n\t\tHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tclose(started)\n\t\t\ttime.Sleep(300 * time.Millisecond) // a request in flight\n\t\t\tfmt.Fprint(w, \"finished\")\n\t\t}),\n\t\tReadHeaderTimeout: 5 * time.Second,\n\t}\n\tln, err := net.Listen(\"tcp\", \"127.0.0.1:0\")\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tserved := make(chan error, 1)\n\tgo func() { served <- srv.Serve(ln) }()\n\n\treply := make(chan string, 1)\n\tgo func() {\n\t\tresp, err := http.Get(\"http://\" + ln.Addr().String())\n\t\tif err != nil {\n\t\t\treply <- err.Error()\n\t\t\treturn\n\t\t}\n\t\tdefer resp.Body.Close()\n\t\tb, _ := io.ReadAll(resp.Body)\n\t\treply <- string(b)\n\t}()\n\n\t<-started\n\tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)\n\tdefer cancel()\n\terr = srv.Shutdown(ctx) // stop accepting, wait for the request in flight\n\tfmt.Println(\"Shutdown returned:\", err)\n\tfmt.Println(\"the client got:\", <-reply)\n\tfmt.Println(\"Serve returned ErrServerClosed:\", errors.Is(<-served, http.ErrServerClosed))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Shutdown returned: <nil>\nthe client got: finished\nServe returned ErrServerClosed: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "slow.go": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n)\n\nfunc main() {\n\tslow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\ttime.Sleep(2 * time.Second) // imagine this never ended\n\t\tfmt.Fprint(w, \"finally\")\n\t}))\n\tdefer slow.Close()\n\n\tclient := &http.Client{Timeout: 300 * time.Millisecond}\n\t_, err := client.Get(slow.URL)\n\tfmt.Println(\"our client:\", errors.Unwrap(err))\n\n\tfmt.Println(\"default Timeout:\", http.DefaultClient.Timeout)\n\tresp, err := http.Get(slow.URL)\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\treturn\n\t}\n\tdefer resp.Body.Close()\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Println(\"default client waited and got:\", string(body))\n}\n",
+   "cmd": "$ go run .",
+   "out": "our client: context deadline exceeded (Client.Timeout exceeded while awaiting headers)\ndefault Timeout: 0s\ndefault client waited and got: finally\n",
+   "exit": 0,
+   "lang": "go"
+  }
+ },
+ "exercises": {
+  "fetch": {
+   "starter": "package fetch\n\nimport (\n\t\"context\"\n\t\"net/http\"\n)\n\n// JSON gets url with client, stopping when ctx is done, and decodes the JSON\n// body into v. A status other than 200 is an error (and v is left alone). The\n// response body is always closed.\nfunc JSON(ctx context.Context, client *http.Client, url string, v any) error {\n\tpanic(\"TODO: http.NewRequestWithContext, client.Do, defer resp.Body.Close(), check resp.StatusCode, json.NewDecoder(resp.Body).Decode(v)\")\n}\n",
+   "test": "package fetch\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"testing\"\n\t\"time\"\n)\n\ntype item struct {\n\tID   int    `json:\"id\"`\n\tName string `json:\"name\"`\n}\n\nfunc server() *httptest.Server {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /ok\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, `{\"id\": 7, \"name\": \"mug\"}`)\n\t})\n\tmux.HandleFunc(\"GET /broken\", func(w http.ResponseWriter, r *http.Request) {\n\t\thttp.Error(w, `{\"error\": \"database down\"}`, http.StatusInternalServerError)\n\t})\n\tmux.HandleFunc(\"GET /garbage\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, `{\"id\": 7,`)\n\t})\n\tmux.HandleFunc(\"GET /slow\", func(w http.ResponseWriter, r *http.Request) {\n\t\t<-r.Context().Done() // never answers while the client waits\n\t})\n\treturn httptest.NewServer(mux)\n}\n\nfunc TestJSON(t *testing.T) {\n\tsrv := server()\n\tdefer srv.Close()\n\tvar it item\n\tif err := JSON(context.Background(), srv.Client(), srv.URL+\"/ok\", &it); err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif it != (item{ID: 7, Name: \"mug\"}) {\n\t\tt.Errorf(\"got %+v\", it)\n\t}\n}\n\nfunc TestJSONErrors(t *testing.T) {\n\tsrv := server()\n\tdefer srv.Close()\n\tfor _, path := range []string{\"/broken\", \"/garbage\", \"/missing\"} {\n\t\tit := item{Name: \"untouched\"}\n\t\terr := JSON(context.Background(), srv.Client(), srv.URL+path, &it)\n\t\tif err == nil {\n\t\t\tt.Errorf(\"%s: no error\", path)\n\t\t}\n\t\tif path != \"/garbage\" && it.Name != \"untouched\" {\n\t\t\tt.Errorf(\"%s: v was changed to %+v on an error status\", path, it)\n\t\t}\n\t}\n}\n\nfunc TestJSONTimeout(t *testing.T) {\n\tsrv := server()\n\tdefer srv.Close()\n\tctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)\n\tdefer cancel()\n\tvar it item\n\terr := JSON(ctx, srv.Client(), srv.URL+\"/slow\", &it)\n\tif !errors.Is(err, context.DeadlineExceeded) {\n\t\tt.Errorf(\"err = %v, want one that wraps context.DeadlineExceeded\", err)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package fetch\n\nimport (\n\t\"context\"\n\t\"net/http\"\n)\n\n// JSON gets url with client, stopping when ctx is done, and decodes the JSON\n// body into v. A status other than 200 is an error (and v is left alone). The\n// response body is always closed.\nfunc JSON(ctx context.Context, client *http.Client, url string, v any) error {\n\tpanic(\"TODO: http.NewRequestWithContext, client.Do, defer resp.Body.Close(), check resp.StatusCode, json.NewDecoder(resp.Body).Decode(v)\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestJSON (0.00s)\npanic: TODO: http.NewRequestWithContext, client.Do, defer resp.Body.Close(), check resp.StatusCode, json.NewDecoder(resp.Body).Decode(v) [recovered, repanicked]\n\ngoroutine 8 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.JSON(...)\n\t/home/you/example/fetch.go:12\nexample.TestJSON(0x············?)\n\t/home/you/example/fetch_test.go:39 +0x78\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.003s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package fetch\n\nimport (\n\t\"context\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"net/http\"\n)\n\n// JSON gets url with client, stopping when ctx is done, and decodes the JSON\n// body into v. A status other than 200 is an error (and v is left alone). The\n// response body is always closed.\nfunc JSON(ctx context.Context, client *http.Client, url string, v any) error {\n\treq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)\n\tif err != nil {\n\t\treturn err\n\t}\n\tresp, err := client.Do(req)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer resp.Body.Close()\n\tif resp.StatusCode != http.StatusOK {\n\t\treturn fmt.Errorf(\"GET %s: %s\", url, resp.Status)\n\t}\n\treturn json.NewDecoder(resp.Body).Decode(v)\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.207s\n",
+    "exit": 0
+   }
+  },
+  "greet": {
+   "starter": "package greet\n\nimport \"net/http\"\n\n// NewMux returns a ServeMux with one route, GET /greet/{name}, which answers\n// with the JSON {\"greeting\": \"hello, <name>\"} and the Content-Type\n// application/json. Other methods get 405 and other paths 404 (the ServeMux\n// does both for you).\nfunc NewMux() *http.ServeMux {\n\tpanic(`TODO: mux.HandleFunc(\"GET /greet/{name}\", ...), r.PathValue(\"name\"), w.Header().Set before json.NewEncoder(w).Encode`)\n}\n",
+   "test": "package greet\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"testing\"\n)\n\nfunc TestGreet(t *testing.T) {\n\tsrv := httptest.NewServer(NewMux())\n\tdefer srv.Close()\n\n\tresp, err := http.Get(srv.URL + \"/greet/Zoë\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdefer resp.Body.Close()\n\tif resp.StatusCode != http.StatusOK {\n\t\tt.Fatalf(\"status %d, want 200\", resp.StatusCode)\n\t}\n\tif ct := resp.Header.Get(\"Content-Type\"); ct != \"application/json\" {\n\t\tt.Errorf(\"Content-Type %q, want application/json\", ct)\n\t}\n\tvar got map[string]string\n\tif err := json.NewDecoder(resp.Body).Decode(&got); err != nil {\n\t\tt.Fatalf(\"the body is not JSON: %v\", err)\n\t}\n\tif got[\"greeting\"] != \"hello, Zoë\" {\n\t\tt.Errorf(\"greeting %q, want %q\", got[\"greeting\"], \"hello, Zoë\")\n\t}\n}\n\nfunc TestGreetStatuses(t *testing.T) {\n\tsrv := httptest.NewServer(NewMux())\n\tdefer srv.Close()\n\n\tcases := []struct {\n\t\tmethod, path string\n\t\twant         int\n\t}{\n\t\t{\"POST\", \"/greet/ana\", http.StatusMethodNotAllowed},\n\t\t{\"GET\", \"/greet/\", http.StatusNotFound},\n\t\t{\"GET\", \"/greet/ana/extra\", http.StatusNotFound},\n\t}\n\tfor _, c := range cases {\n\t\treq, _ := http.NewRequest(c.method, srv.URL+c.path, nil)\n\t\tresp, err := http.DefaultClient.Do(req)\n\t\tif err != nil {\n\t\t\tt.Fatal(err)\n\t\t}\n\t\tresp.Body.Close()\n\t\tif resp.StatusCode != c.want {\n\t\t\tt.Errorf(\"%s %s: status %d, want %d\", c.method, c.path, resp.StatusCode, c.want)\n\t\t}\n\t}\n}\n",
+   "starter_run": {
+    "code": "package greet\n\nimport \"net/http\"\n\n// NewMux returns a ServeMux with one route, GET /greet/{name}, which answers\n// with the JSON {\"greeting\": \"hello, <name>\"} and the Content-Type\n// application/json. Other methods get 405 and other paths 404 (the ServeMux\n// does both for you).\nfunc NewMux() *http.ServeMux {\n\tpanic(`TODO: mux.HandleFunc(\"GET /greet/{name}\", ...), r.PathValue(\"name\"), w.Header().Set before json.NewEncoder(w).Encode`)\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestGreet (0.00s)\npanic: TODO: mux.HandleFunc(\"GET /greet/{name}\", ...), r.PathValue(\"name\"), w.Header().Set before json.NewEncoder(w).Encode [recovered, repanicked]\n\ngoroutine 20 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.NewMux(...)\n\t/home/you/example/greet.go:10\nexample.TestGreet(0x············?)\n\t/home/you/example/greet_test.go:11 +0x38\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.003s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package greet\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n)\n\n// NewMux returns a ServeMux with one route, GET /greet/{name}, which answers\n// with the JSON {\"greeting\": \"hello, <name>\"} and the Content-Type\n// application/json. Other methods get 405 and other paths 404 (the ServeMux\n// does both for you).\nfunc NewMux() *http.ServeMux {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /greet/{name}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tw.Header().Set(\"Content-Type\", \"application/json\") // before the first write\n\t\tjson.NewEncoder(w).Encode(map[string]string{\"greeting\": \"hello, \" + r.PathValue(\"name\")})\n\t})\n\treturn mux\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.015s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

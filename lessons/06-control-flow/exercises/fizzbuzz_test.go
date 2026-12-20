@@ -1,0 +1,24 @@
+package flow
+
+import "testing"
+
+func TestFizzBuzz(t *testing.T) {
+	cases := []struct {
+		n    int
+		want string
+	}{
+		{1, "1"},
+		{3, "Fizz"},
+		{5, "Buzz"},
+		{9, "Fizz"},
+		{10, "Buzz"},
+		{15, "FizzBuzz"},
+		{16, "16"},
+		{30, "FizzBuzz"},
+	}
+	for _, c := range cases {
+		if got := FizzBuzz(c.n); got != c.want {
+			t.Errorf("FizzBuzz(%d) = %q, want %q", c.n, got, c.want)
+		}
+	}
+}

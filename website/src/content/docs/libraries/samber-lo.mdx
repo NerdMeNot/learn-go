@@ -1,0 +1,140 @@
+---
+title: "Filter, map and group slices in Go with samber/lo"
+description: "What samber/lo adds to Go's slices and maps, a revenue-per-country example, three places it bites with real runs, and when a plain loop is the better call."
+sidebar:
+  label: "samber/lo"
+lib:
+  name: "samber/lo"
+  job: "data-pipelines"
+  facts:
+    what: 'lo is "a Lodash-style Go library based on Go 1.18+ Generics".'
+    source: "From its README and GitHub description. Its README says it has no dependencies outside the standard library, which the page tests."
+    repo: "https://github.com/samber/lo"
+    version: "v1.53.0"
+    released: "2 Mar 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You need to look up nine customers from a slow service, and you've been told it can take four calls at a time. You find `lop.Map`, a parallel map that fits in one line, and you're pleased. Then you count how many calls were in flight at the busiest moment. It was nine. The function has nowhere to put a limit, and nothing in the code you wrote looks wrong. Let's see what lo is good at first, because it is good at plenty.
+
+</div>
+
+[lo](https://github.com/samber/lo) is a big bag of helpers for slices and maps: `Filter`, `Map`, `GroupBy`, `Uniq`, `Chunk`, `Reverse`, `SumBy` and a hundred cousins. Go's own `slices` package has sorting, searching and `Contains`, but no `Filter` or `Map`. Anyone who has used Lodash or Ruby feels at home in about a minute.
+
+## Why it makes sense
+
+Here's the honest part: for one filter and one loop, you don't need it. A `for` loop with an `if` is clear to every Go reader, allocates nothing extra and doesn't add a dependency. Since Go 1.23 the standard library also has [`iter`](https://pkg.go.dev/iter), `slices.Collect` and `maps.Keys`, so lazy sequences are built in.
+
+lo pays off when you do a lot of small, boring reshaping: group these by that, take the first three, chunk into pages of fifty, find what's in A and not in B. Each of those is a loop you'd write by hand, and each loop is a place for an off-by-one. lo has them tested and named. It's also an easy thing to back out of later, because every function takes a slice and returns a slice or a map. Nothing in your types mentions lo.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.53.0, released on 2 March 2026, and someone pushed to the repository on 16 December. It's MIT licensed, not archived and has no advisories at that version. (As of 18 December. [The full check is at the bottom](#the-health-check-in-full).) The README says "This library is v1 and follows SemVer strictly", so your code should keep compiling across v1 releases.
+
+## A quick example
+
+The job: twelve orders, and we want the revenue per country for the paid ones, the three largest, and a customer lookup for each paid order. Here's lo's version of the first two and the third (the third is where it bites). A second file holds the twelve orders and a fake slow service, and a third calls these functions and prints the report. Both are on [the comparison page](/libraries/data-pipelines/#the-job-every-version-does).
+
+<Files guide="libraries-data-pipelines" dir="lo" files={['pipeline.go', 'go.mod']} />
+<Files guide="libraries-data-pipelines" dir="shared" files={['main.go']} />
+
+Look at `revenue`. It filters, groups by country, then turns the map into a slice of totals. That's three lo calls where a loop would be one, and some people find the chain easier to read and some don't. Run it:
+
+<Session guide="libraries-data-pipelines" run="lo" only={[0]} />
+
+The revenue and the three largest orders are right. The line about lookups in flight at once is the one that isn't, and it's the first bite below.
+
+## What's unusual about it
+
+**Callbacks get the index too.** `lo.Filter(orders, func(o Order, _ int) bool {...})` always takes the position as a second argument, even when you ignore it. It looks fussy until you need it, and then you're glad you don't have to rewrite a `Map` as a loop.
+
+**There are sub-packages.** [`lo/parallel`](https://pkg.go.dev/github.com/samber/lo/parallel) is the parallel variants and [`lo/it`](https://pkg.go.dev/github.com/samber/lo/it) is the same helpers over `iter.Seq`, built only on Go 1.23 or later. The main package is eager: every call that returns a slice builds one.
+
+**It's one module, not a family.** `Option` and `Result` types live in a separate project, [samber/mo](/libraries/samber-mo/), by the same author. lo itself stays at plain slices and maps.
+
+## Where it bites
+
+Three things. Each compiles and passes `go vet`.
+
+<details>
+<summary>lo/parallel has no limit, no context and no error</summary>
+
+That's the first run above: `most lookups in flight at once: 9`. The program asked for four, and `lop.Map` started all nine paid orders at once. The signature, from [`parallel/slice.go`](https://github.com/samber/lo/blob/v1.53.0/parallel/slice.go), is `func Map[T, R any](collection []T, transform func(item T, index int) R) []R`. There's no argument for a limit, and its body starts one goroutine per element.
+
+There's no context to cancel the rest when one call fails, either. The same run's last lines show the program getting around it by carrying each error inside its result and checking afterwards.
+
+With nine orders that's a curiosity. With a hundred thousand ids it's a hundred thousand calls to the same service at once. Use `lop` for CPU work on a slice you know is small. For anything remote, use a bounded map, such as `errgroup.SetLimit`.
+
+</details>
+
+<details>
+<summary>Every filter allocates room for the whole input</summary>
+
+`lo.Filter` begins with `make(Slice, 0, len(collection))` ([`slice.go`](https://github.com/samber/lo/blob/v1.53.0/slice.go)). So what do you get when you keep one order out of twelve?
+
+<Files guide="libraries-data-pipelines" dir="snippet-lo-filter" files={['main.go']} run="lo-filter" />
+
+The result has one element and room for twelve, where `slices.Collect` over a hand-written filter has room for exactly one. If most elements pass, that's the right guess. If a filter keeps a few of a large slice and you hold the result for a long time, you're keeping the big array alive.
+
+A chain makes it add up, because each step builds a slice. On the comparison page's benchmark over 10,000 orders, filter, map and sum allocated 458,760 bytes in 2 allocations with lo, against 0 for a plain loop. [The numbers are there](/libraries/data-pipelines/#what-a-chain-costs-allocations-measured). If your slices are small, don't bother.
+
+</details>
+
+<details>
+<summary>"No dependencies outside the standard library" still builds x/text</summary>
+
+The README says lo has no dependencies outside the Go standard library. Ask the build:
+
+<Session guide="libraries-data-pipelines" run="lo" only={[5, 6]} />
+
+lo's `string.go` imports `golang.org/x/text/cases` for `Capitalize`, and Go compiles a package whole, so every program importing lo gets x/text. That matters because of the version. lo v1.53.0 requires x/text v0.22.0, and unless something else asks for newer, that's what you get:
+
+<Session guide="libraries-data-pipelines" run="lo-vuln" />
+
+`govulncheck` found two advisories in that x/text version and said this program doesn't call the affected code. That sentence is about this program only. If you run user input through `unicode/norm`, you'd be affected. `go get golang.org/x/text@v0.44.0` cleared both. If you add lo, run `govulncheck` afterwards and upgrade x/text if it complains.
+
+</details>
+
+## What else is out there
+
+**[iter, slices and maps](/libraries/iter-slices-maps/)** are built in. Sorting, collecting and lazy sequences, with no dependency at all. A loop plus these covers a lot of what lo is used for.
+
+**[samber/mo](/libraries/samber-mo/)** is for `Option` and `Result` types, if you like that style in Go. Same author as lo, and a different job.
+
+**[catena](/libraries/catena/)** is for chained, lazy pipelines, with a bounded parallel map. It's our own library, so weigh what we say about it accordingly. It has far fewer users than lo.
+
+## If an AI writes your lo code
+
+An assistant that knows Lodash will reach for lo's `parallel` package whenever you say "in parallel". Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never use samber/lo/parallel for calls to a remote service. It has no concurrency limit, no context and no error return. Use errgroup with SetLimit.
+- After adding samber/lo, run govulncheck and upgrade golang.org/x/text if it reports advisories. lo v1.53.0 pulls in x/text v0.22.0.
+- Don't chain lo.Filter and lo.Map over large slices on a hot path. Each step allocates a new slice. Write the loop, or use iter.
+```
+
+## The health check, in full
+
+lo, with `golang.org/x/text` at the version we upgraded to, plus samber/mo and catena for comparison. This is the comparison page's run, made on 28 November 2026. lo was still v1.53.0 on 18 December, and the facts at the top come from a fresh check that day.
+
+<Session guide="libraries-data-pipelines" run="health" />
+
+## Related on this site
+
+- [Data pipelines compared](/libraries/data-pipelines/), for this job written five ways, side by side
+- [Iterators](/learn/iterators/), for the built-in `iter.Seq` that lo/it is built on
+- [The slices and maps packages](/learn/slices-maps/), for what's already in the standard library
+- [Worker pools and pipelines](/learn/worker-pools-pipelines/), for the bounded alternative to `lop.Map`
+- [Benchmarks and profiles](/learn/benchmarks-profiles/), for checking whether any of this matters for you
+
+<Aside type="note" title="How this page was checked">
+Every program and output on this page is a real run recorded for the data-pipelines comparison, with Go 1.27.5 and lo v1.53.0 on Linux (arm64), and nothing here was run again. The health table is from 28 November 2026; the facts at the top were re-read on 18 December. Timings in those runs change between machines. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

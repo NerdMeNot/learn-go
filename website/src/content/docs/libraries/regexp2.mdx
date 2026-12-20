@@ -1,0 +1,204 @@
+---
+title: "Use lookahead and backreferences in Go with regexp2"
+description: "Why Go's regexp has no lookahead or backreferences, what regexp2 adds, a quick example, six places it bites with real runs, and the alternatives."
+sidebar:
+  label: "regexp2"
+lib:
+  name: "regexp2"
+  job: "work-with-strings-and-text"
+  facts:
+    what: 'regexp2 is, in its README, "a feature-rich RegExp engine for Go", ported from the .NET one.'
+    source: "From its README and go.mod. It needs nothing outside the standard library."
+    repo: "https://github.com/dlclark/regexp2"
+    version: "v2.15.0"
+    released: "17 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your signup form needs a password rule: eight characters, at least one digit, at least one capital. You've written this regex in four other languages, so you type `^(?=.*\d)(?=.*[A-Z]).{8,}$` into Go's `regexp` and run it. Go refuses the pattern. The library that fixes that opens its own README by telling you that you'll probably be better off without it.
+
+</div>
+
+[regexp2](https://github.com/dlclark/regexp2) is a regular expression engine for Go that backtracks, the way Perl's and .NET's do. That buys you lookahead, lookbehind, backreferences and a few more things the standard library's `regexp` leaves out. It costs you a guarantee, and most of this page is about that.
+
+## Why it makes sense
+
+The standard [`regexp`](https://pkg.go.dev/regexp) package is built on RE2, and its docs say it's "guaranteed to run in time linear in the size of the input". To keep that promise it gives up the features that need backtracking: no `(?=...)`, no `(?<=...)`, no `\1`. Try one and the pattern is rejected when it's compiled, as we'll see in a second.
+
+Plenty of programs never miss them. If you can do the match in `regexp` and then check the rest in two lines of Go, do that: three small checks for the password rule are easier to read than one clever pattern. And if the *pattern itself* comes from a user, `regexp` is the safer engine, for reasons we'll get to under "where it bites".
+
+You reach for regexp2 when the pattern is already written. It came from a spec, a config file, a JavaScript front end or a .NET service, and it uses lookaround or backreferences. Rewriting it by hand is where the bugs come from. The README says so too: use it "if you need to write very complex patterns or require compatibility with .NET".
+
+## Is anyone still looking after it?
+
+Very much. There are two import paths, though, and that's the first thing to get straight. The project released **v2.0.0 on 3 May 2026**, and the [proxy](https://proxy.golang.org/github.com/dlclark/regexp2/v2/@v/list) lists 36 releases since. We used v2.15.0, from 17 December 2026, and the repository was pushed to the same day. It's MIT licensed, not archived, with no known security advisories. The older path, `github.com/dlclark/regexp2`, stops at v1.12.0 from 18 April. (GitHub's rate limit stopped the health table below from asking about the repository, so the pushed and archived facts come from `gh api repos/dlclark/regexp2` on 18 December.)
+
+v2 needs Go 1.25 or newer, and its README has a [list of what changed](https://github.com/dlclark/regexp2/blob/v2.15.0/README.md#changes-in-v2). A plain `go get github.com/dlclark/regexp2` still works and still hands you v1, the path that any code written before May 2026 imports. This page uses v2 and says so wherever v1 behaves differently. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Four jobs that Go's own `regexp` can't do. See if you can guess what the first line prints. Then look at the rest:
+
+<Files guide="libraries-regexp2" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-regexp2" run="run" />
+
+Right, the standard library refuses when it compiles the pattern, and tells you which feature it's missing. regexp2 takes the same syntax. `hunter2` has no capital and `correcthorse` has no digit, so only the last password gets through. Each `(?=...)` looks ahead without using up any text, so the two of them check the same password independently.
+
+`\1` means "whatever group 1 matched, again", which is how `the the` gets caught. And the comma pattern matches *nothing at all*: it finds the places between digits where a comma belongs, and `Replace` puts one in each. The two `-1`s mean "from the start, no limit".
+
+(The helper panics on an error because the only error a match should return is a timeout, per the README, and we didn't set one. Keep that in mind.)
+
+## What's unusual about it
+
+**There's no `FindAllString`.** You get a `Match` and ask for the next one with `FindNextMatch`, as the example does. A `Match` holds every group, and a group can hold *several* captures if it matched more than once. v2 also has `FindAllStringIndex` and a `Split`.
+
+**The default flavour is .NET's, not Go's.** The engine is [ported from .NET's](https://github.com/dlclark/regexp2/blob/v2.15.0/README.md#basis-of-the-engine), so `\d`, `\w` and `$` mean what they mean there. There's an [`RE2` option](https://github.com/dlclark/regexp2/blob/v2.15.0/README.md#re2-compatibility-mode) that moves several of them back to what `regexp` does. We'll see why that matters.
+
+**Options are arguments.** In v2, `regexp2.MustCompile(pattern, regexp2.IgnoreCase, regexp2.RE2)` takes as many as you like, along with tuning knobs such as `OptionMaxBacktrackingStackSize`. In v1 it took one integer.
+
+**A timeout is a field you set, and it costs a goroutine.** `re.MatchTimeout` is off by default. When you turn it on, [the README explains](https://github.com/dlclark/regexp2/blob/v2.15.0/README.md#catastrophic-backtracking-and-timeouts) that a background worker ticks a clock about every 100 milliseconds, which also means leak detectors like goleak will notice it in your tests. I didn't run that part.
+
+**There's a code generator.** [regexp2cg](https://github.com/dlclark/regexp2cg) turns patterns into Go code. Its README claims 3 to 10 times faster. I didn't measure it.
+
+## Where it bites
+
+Starting with the one that's the reason `regexp` doesn't allow any of this.
+
+<details>
+<summary>No timeout unless you ask, and the error is easy to throw away</summary>
+
+`^(a+)+$` is the textbook bad pattern. Forty a's and an exclamation mark make it try a staggering number of ways to carve up the a's before it gives up. Go's `regexp` doesn't care. Here's regexp2 with no timeout, in a goroutine so the program can stop waiting, then with one:
+
+<Session guide="libraries-regexp2" run="bite2" />
+
+The default is ["forever"](https://github.com/dlclark/regexp2/blob/v2.15.0/regexp.go#L24-L32). In a web handler, a request with the right text keeps a CPU core busy for as long as the match runs, and so does the next one.
+
+With `MatchTimeout` set you get an error that wraps `ErrMatchTimeout`, and `errors.Is` finds it. Now look at the last line. `ok, _ := re.MatchString(...)` says `false`, which is also what "no match" says. If this regexp is a blocklist, the attack text just got waved through. Always look at the error.
+
+<Files guide="libraries-regexp2" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>A plain pattern on a long string can return an error</summary>
+
+v2 added a guard: each match gets a [backtracking stack of 100,000 slots](https://github.com/dlclark/regexp2/blob/v2.15.0/options.go#L8) by default. This isn't a time limit, and the README says so: it "bounds the interpreter's backtracking stack, not total match time". It's also not only for evil patterns. Here are two spellings of the same pattern, on 10 thousand, 100 thousand and a million characters:
+
+<Session guide="libraries-regexp2" run="bite4" />
+
+The only difference is the capturing group. At 10 thousand both are fine. At 100 thousand the first one runs out of stack, returns `ErrBacktrackingStackLimit` and reports `false`, and the second version, with `(?:...)`, carries on through a million. `regexp` answered `true` every time. If your inputs can be long, check for the error. You can raise the limit with `regexp2.OptionMaxBacktrackingStackSize`, or turn it off with `-1`.
+
+<Files guide="libraries-regexp2" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+<details>
+<summary>^\d+$ lets in a newline and other alphabets</summary>
+
+You validate a quantity with `^\d+$` and then hand the string to `strconv.Atoi`. Here are three inputs: a number, a number followed by a newline (a pasted line, say) and the same number in Arabic-Indic digits. First `regexp`, then regexp2 as it comes, then regexp2 with the `RE2` option:
+
+<Session guide="libraries-regexp2" run="bite3" />
+
+By default regexp2 says yes to all three, and `Atoi` rejects the last two. That's .NET's rulebook: [`$` matches at the end or before a final `\n`](https://learn.microsoft.com/en-us/dotnet/standard/base-types/anchors-in-regular-expressions), and [`\d` is any Unicode decimal digit](https://learn.microsoft.com/en-us/dotnet/standard/base-types/character-classes-in-regular-expressions). The README says `RE2` mode changes [both](https://github.com/dlclark/regexp2/blob/v2.15.0/README.md#re2-compatibility-mode), and the run agrees. If you're validating, pass `regexp2.RE2`.
+
+<Files guide="libraries-regexp2" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>Offsets count runes, so slicing the string gives the wrong text</summary>
+
+Here's a string with an accent and an emoji before the number. `regexp` gives you byte offsets. What does regexp2 give you, and what do you get if you slice with them?
+
+<Session guide="libraries-regexp2" run="bite1" />
+
+The engine works on `[]rune`, so `RuneIndex` counts characters, and Go strings are sliced by bytes. `s[14:16]` is `e:`, with no panic and no warning. v2 at least puts "Rune" in the field names, and adds [`ByteRange()`](https://github.com/dlclark/regexp2/blob/v2.15.0/match.go#L106) for the byte offsets. Or skip offsets and use `m.String()`.
+
+<Files guide="libraries-regexp2" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>The regexp lookalike panics on a timeout</summary>
+
+v2 ships a [`compat`](https://pkg.go.dev/github.com/dlclark/regexp2/v2/compat) package with the same method signatures as `*regexp.Regexp`, plus a `Matcher` interface that both implement. So you can swap the engine under existing code. But `MatchString` there returns a bool, and a bool has nowhere to put a timeout:
+
+<Session guide="libraries-regexp2" run="bite5" />
+
+[It panics](https://github.com/dlclark/regexp2/blob/v2.15.0/compat/regexp.go#L371-L375), and the README says so. The program above recovered on purpose. Without that, a panic is a crashed request at best, and a crashed program if it happens in a goroutine you started. If you use the adapter with a timeout, recover deliberately, or call the main API where you can see the error.
+
+<Files guide="libraries-regexp2" dir="ws" files={['bite5/main.go']} />
+
+</details>
+
+<details>
+<summary>Code written for v1 doesn't compile on v2</summary>
+
+Code written for v1 imports the bare path and writes `regexp2.MustCompile(pattern, 0)`. Here's that call, with only the import changed to v2:
+
+<Session guide="libraries-regexp2" run="v1code" />
+
+At least it fails loudly, and the fix is to drop the `0`. The other direction is quieter. Under v1, the same offset problem has no hint in its name, and a timeout error [includes your entire input](https://github.com/dlclark/regexp2/blob/v1.12.0/runner.go#L1576) in its message. Here's v1.12.0:
+
+<Session guide="libraries-regexp2" run="v1" />
+
+If a user sent you that 5,001 byte string, your log line is now 5,038 bytes of it. v2's README says its timeout message "omits the input text".
+
+<Files guide="libraries-regexp2" dir="old" files={['main.go']} />
+
+</details>
+
+## What else is out there
+
+For regular expressions the alternatives are Go's own and a few lines of your own code. The libraries the site files under the same job, strings and text, mostly answer other questions, so here's what each is for.
+
+**[regexp](https://pkg.go.dev/regexp)**, the standard library, is the right answer whenever its syntax is enough. Its docs guarantee run time linear in the input, so a hostile string can't make it run away, and it's the engine your teammates already read.
+
+**[x/text](/libraries/x-text/)** is the Go team's package for Unicode, encodings, casing and languages. If your problem is "this text has accents" or "this file is in Shift JIS", that's the tool, and a regex isn't. Its last release was 9 December 2026.
+
+**[strcase](/libraries/strcase/)** converts between `snake_case`, `camelCase` and `kebab-case`. It's finished more than active, with its last commit in November 2023.
+
+**[slug](/libraries/slug/)** turns a title into a URL slug, accents and all. Its last commit was in December 2024.
+
+**[levenshtein](/libraries/levenshtein/)** measures how far apart two strings are, which is useful for "did you mean".
+
+**[fuzzy](/libraries/fuzzy/)** is fuzzy matching in the style of an editor's file finder.
+
+## If an AI writes your regexp2 code
+
+An assistant trained on older code may well write v1, and a pattern that behaves in a demo and not on real input. Give it these:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/dlclark/regexp2/v2, not the bare path, and pin the version. v2's MustCompile takes options (regexp2.RE2), not an int.
+- Use the standard library regexp unless the pattern needs lookahead, lookbehind or a backreference.
+- Set re.MatchTimeout for any pattern or input you don't control. Never write ok, _ := re.MatchString(...): check the error, with errors.Is(err, regexp2.ErrMatchTimeout) and errors.Is(err, regexp2.ErrBacktrackingStackLimit).
+- Compile validation patterns with regexp2.RE2, or the default \d matches any Unicode digit and $ matches before a final newline.
+- Slice a string with Capture.ByteRange(), never with RuneIndex. Or use m.String().
+- Don't put a compat.Regexp on a path that has a MatchTimeout unless something recovers from its panic.
+```
+
+## The health check, in full
+
+regexp2 on both import paths, with the five libraries named above for comparison. The line under the table about a newer major version is the one to read.
+
+<Session guide="libraries-regexp2" run="health" />
+
+## Related on this site
+
+- [fmt, strings and strconv](/learn/fmt-strings-strconv/), for `strconv.Atoi` and the string functions to try before reaching for a regex
+- [Strings, bytes and runes](/learn/strings-bytes-runes/), for why a Go string's byte offsets and its characters don't line up
+- [Errors](/learn/errors/), for `errors.Is` and why `ok, _ :=` is a habit to avoid
+- [x/text](/libraries/x-text/), for Unicode normalization, encodings and casing
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and regexp2 v2.15.0 (and v1.12.0 where the page says so) on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. I didn't run the goroutine clock behind `MatchTimeout`, or regexp2cg, and I didn't measure speed. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

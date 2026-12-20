@@ -1,0 +1,2 @@
+ALTER TABLE books ADD COLUMN rating REAL;
+ALTER TABLE books ADD COLUMN isbn TEXT;

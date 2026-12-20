@@ -1,0 +1,141 @@
+---
+title: "Encode Go values to compact bytes with CBOR (fxamacker/cbor)"
+description: "fxamacker/cbor in Go: encode structs to CBOR bytes, why the default drops fractions of a second, how to fix it, and when msgpack or protobuf fits better."
+sidebar:
+  label: "cbor"
+lib:
+  name: "cbor"
+  job: "binary-formats"
+  facts:
+    what: 'fxamacker/cbor is "a CBOR codec in full conformance with IETF STD 94 (RFC 8949)".'
+    source: "From its README. CBOR is the binary format for the same data JSON describes: maps, arrays, strings, numbers."
+    repo: "https://github.com/fxamacker/cbor"
+    version: "v2.10.0"
+    released: "28 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You save an order with a time of 09:30:00.25, a quarter of a second past the half hour. You read it back, and it says 09:30:00. No error, no warning. The quarter second went somewhere, and your program carried on as if nothing had happened. That's what CBOR's default settings do to a Go `time.Time`, and it's a good way to meet the library, because the fix is small once you know it's there.
+
+</div>
+
+[CBOR](https://www.rfc-editor.org/info/std94) is a binary format for the same kind of data JSON holds: maps, lists, strings, numbers, true and false. The bytes are smaller and quicker to read, and you can't open the file and read it by eye. [fxamacker/cbor](https://github.com/fxamacker/cbor) is the Go library for it, and its API follows `encoding/json` on purpose: `Marshal`, `Unmarshal`, struct tags, the lot.
+
+## Why it makes sense
+
+You want smaller messages than JSON, you don't want to write a schema file first, and you'd like a format that's an open standard (CBOR is an IETF standard, RFC 8949) so the other end can be written in anything. That's the gap CBOR fills. If both ends are Go programs and nobody else will ever read the bytes, [`encoding/gob`](https://pkg.go.dev/encoding/gob) is in the standard library and needs nothing installed. If the other side speaks MessagePack already, use that. If you have many services that all need to agree on a strict shape, you want a schema.
+
+And if your messages are small and few, JSON is fine. Binary pays off with millions of messages, or when the bytes have to fit somewhere tight.
+
+## Is anyone still looking after it?
+
+Yes. v2.10.0 came out on 28 October 2026, and there was a push to the repository on 14 December. It's MIT licensed, not archived, and the Go advisory database via deps.dev lists no advisories for this version. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).) The README says it's used in projects by Arm, Cisco, IBM, Kubernetes, Microsoft and Tailscale, among others. That's the README's claim about its users, and we didn't check it.
+
+## A quick example
+
+We'll encode one order, decode it, and ask Go whether the copy is equal to the original. Then we'll turn on two options and ask again. This is the whole program, and `order.go` next to it just defines the `Order` struct:
+
+<Files guide="libraries-binary-formats" dir="cbor" files={['main.go']} />
+
+And its output:
+
+<Session guide="libraries-binary-formats" run="cbor" only={[0]} />
+
+The order took 103 bytes where JSON took 166. But `round trip equal: false`, and the next line shows why: `09:30:00.25` came back as `09:30:00`.
+
+The second half of the program makes an encoding mode and a decoding mode with two options set, and that round trip is equal (`true`). The cost is 122 bytes instead of 103, because the time is now written as text with its fraction in it.
+
+## What's unusual about it
+
+**You make a mode once and keep it.** `cbor.EncOptions{...}.EncMode()` gives you an encoder with your settings baked in. The README says modes are safe for concurrent use, so you make them at start-up and share them everywhere. The package-level `cbor.Marshal` is just the default mode.
+
+**Struct tags can shrink the bytes.** Besides the `cbor` tag name and `omitempty`, the README lists `toarray` (write a struct as a list without the field names) and `keyasint` (use small numbers as map keys). We didn't run those here. They're how you'd squeeze the 103 bytes further, at the price of being harder to read and to change later.
+
+**The decoder has limits.** The README says it has configurable limits against hostile input, such as how deeply things can nest, and can detect duplicate map keys. If you decode bytes from strangers, that's worth reading about. We read about it, but didn't test it.
+
+**If you have only `json` tags, it falls back to them.** When a field has no `cbor` tag, this library uses the `json` one. msgpack doesn't, and [the serialization page](/libraries/serialization/#gotcha-every-library-reads-its-own-struct-tag) runs the difference.
+
+It's also light on dependencies. This program compiled with three modules in total, including itself, and was 4,587,187 bytes (see the runs under the health check).
+
+## Where it bites
+
+The program above already showed both. The first is a data-loss one and the second only an annoyance.
+
+<details>
+<summary>The default time mode keeps whole seconds only</summary>
+
+Look again at the second line of that output:
+
+```text
+placed: 2026-11-28 09:30:00.25 +0000 UTC -> 2026-11-28 09:30:00 +0000 UTC
+```
+
+The default `TimeMode` is `TimeUnix`, which [the source](https://github.com/fxamacker/cbor/blob/v2.10.0/encode.go#L321-L324) describes as "the integer format specified by RFC 8949 for whole seconds, with 1-second precision". It's doing what it says. Nothing is wrong with the library. But a `time.Time` in Go has nanoseconds, and a round trip that quietly rounds them off is the sort of bug that shows up three months later in a test that compares two structs.
+
+The fix is the one the program used: `cbor.EncOptions{Time: cbor.TimeRFC3339Nano}.EncMode()`, made once, used everywhere. The options also have `TimeUnixMicro` and `TimeUnixDynamic` if you need a smaller or more flexible encoding. We only ran `TimeRFC3339Nano`.
+
+</details>
+
+<details>
+<summary>Decoding into `any` gives you `map[interface {}]interface {}` and a `uint64`</summary>
+
+If you don't have a struct to decode into, you get a `map[any]any`, because CBOR allows map keys of any type, and the number `1042` comes back as a `uint64`. From the same run:
+
+```text
+map[interface {}]interface {}, id: 1042 (uint64)
+```
+
+You can't hand that map to `encoding/json`, which wants string keys. The decoder option [`DefaultMapType`](https://github.com/fxamacker/cbor/blob/v2.10.0/decode.go#L833-L836) fixes it: pass `reflect.TypeFor[map[string]any]()` and you get `map[string]interface {}`, which the last line of the output confirms. Or decode into a struct, and none of this comes up.
+
+</details>
+
+The other thing we looked for was a way to lose data on a struct with a plain, tagged shape. We didn't find one in these runs. The time was the only value that changed.
+
+## What else is out there
+
+**[encoding/gob](/libraries/encoding-gob/)** is built in and easy, as long as both ends are Go. It isn't designed for files you keep or for other languages.
+
+**[msgpack](/libraries/msgpack/)** (vmihailenco/msgpack) is like JSON, but binary and smaller, and it's readable from most languages. If the other side already speaks MessagePack, that decides it. Its last release is from 2023, so check that against what you need.
+
+**[Protocol Buffers](/libraries/protocol-buffers/)** have you define a schema first and generate the code. They're small and strict, and the right pick when many services share one definition.
+
+Want all of them on the same order, with sizes side by side? That's [the binary formats comparison](/libraries/binary-formats/).
+
+## If an AI writes your CBOR code
+
+An assistant will write `cbor.Marshal(v)` and be done. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- With fxamacker/cbor, make an EncMode and a DecMode once at start-up and use them everywhere. Do not call the package-level cbor.Marshal or cbor.Unmarshal for values that hold a time.Time.
+- Set EncOptions.Time to cbor.TimeRFC3339Nano if sub-second precision matters. The default keeps whole seconds and reports no error.
+- When decoding into any, set DecOptions.DefaultMapType to map[string]any, or decode into a struct instead.
+```
+
+## The health check, in full
+
+The health table for fxamacker/cbor, with msgpack and protobuf from the same page. It was run on 29 November 2026, and the facts at the top of this page were checked again on 18 December:
+
+<Session guide="libraries-binary-formats" run="health" />
+
+The dependency counts from the cbor program above:
+
+<Session guide="libraries-binary-formats" run="cbor" only={[1, 2, 3, 4]} />
+
+## Related on this site
+
+- [Binary formats compared](/libraries/binary-formats/), for the same order through msgpack, CBOR and Protocol Buffers
+- [Serialization](/libraries/serialization/), for JSON, YAML and TOML
+- [Encoding JSON](/learn/encoding-json/), for the standard library API that this one copies
+- [Time](/learn/time/), for what a `time.Time` holds
+
+<Aside type="note" title="How this page was checked">
+The runs are from the binary formats page's guide, recorded with Go 1.27.5 and fxamacker/cbor v2.10.0 on Linux (arm64). The health table is from 29 November 2026, and the version, date, licence, advisories and last push were read again on 18 December 2026. The toarray, keyasint and decoder limits come from the README and were not run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,206 @@
+---
+title: "Use sets in Go with golang-set"
+description: "What golang-set gives you over map[T]struct{}: a quick tags example, five places it bites (locks, deadlocks, JSON) with real runs, and alternatives."
+sidebar:
+  label: "golang-set"
+lib:
+  name: "golang-set"
+  job: "reach-for-another-data-structure"
+  facts:
+    what: 'golang-set is "a simple, battle-tested and generic set type for the Go language".'
+    source: "From its GitHub description. Version 3 uses nothing outside the standard library."
+    repo: "https://github.com/deckarep/golang-set"
+    version: "v3.0.0"
+    released: "15 Sep 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "2 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You edited a blog post, and you want to know which tags are new. In Python that's `after - before`. In Go it's a map, a loop, a second map, another loop, and a sort at the end, because maps forget their order. Then you do it all again for the tags that were removed.
+
+</div>
+
+[golang-set](https://github.com/deckarep/golang-set) is a set type with the verbs you'd expect: `Union`, `Intersect`, `Difference`, `IsSubset`. Its README says the author missed Python's sets and wanted them in Go. The package is called `mapset`, and that's the name you'll see in the code.
+
+## Why it makes sense
+
+Go has no set type, so everyone uses a `map[T]struct{}` and a few lines of loop. The library's own README [admits you could just do that](https://github.com/deckarep/golang-set/blob/v3.0.0/README.md#L53-L54): "ignore this repository and carry-on". For one membership test, a map is the right answer. For one "which of these are new?" you can write ten lines and move on, which we'll do in a minute.
+
+It starts paying off when you're doing set arithmetic in several places. Union, difference and subset checks are then one word each, and `Add` tells you whether the value was new, so counting first sightings needs no extra lookup.
+
+The other thing you get is a version that [locks itself](https://github.com/deckarep/golang-set/blob/v3.0.0/set.go#L31-L35). Handy, and also where most of this page's trouble lives.
+
+## Is anyone still looking after it?
+
+Yes. We used v3.0.0, released on 15 September 2026. The last push was on 2 October 2026, MIT licensed, not archived, and deps.dev lists no advisories for it. That's as of 18 December. GitHub's API shows no licence for it, but the [LICENSE file](https://github.com/deckarep/golang-set/blob/v3.0.0/LICENSE) is the MIT text and deps.dev agrees.
+
+Two things to know. First, there are two major versions in circulation: v2.9.0 came out in April 2026 and v3.0.0 about five months later, and they have [different import paths](#if-an-ai-writes-your-golang-set-code). Second, `main` is [six commits ahead of v3.0.0](https://github.com/deckarep/golang-set/compare/v3.0.0...main), including two deadlock fixes that aren't in a release yet. One of them is the `AppendFrom` bite below. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Before and after an edit, which tags were added, which were removed, and what's left alone? Then the same "added" question with a plain map, so you can compare:
+
+<Files guide="libraries-golang-set" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-golang-set" run="run" />
+
+`mapset.Sorted` is there because a set has no order, so `ToSlice` and `String()` give you the elements in whatever order the map hands them over. The package docs say [the items are "unordered and unique"](https://github.com/deckarep/golang-set/blob/v3.0.0/set.go#L26-L29). Anything you print in a test or send to a user needs sorting first.
+
+The map version is longer, but it's not hard. If this is the only place in your program that does it, you may not need the library.
+
+## What's unusual about it
+
+**Two sets in one interface.** `NewSet` gives you one that takes a lock on every call. `NewThreadUnsafeSet` gives you a bare map, for when you [handle the locking yourself](https://github.com/deckarep/golang-set/blob/v3.0.0/set.go#L31-L35). Both are a `mapset.Set[T]`, so a function can take either. That turns out to matter in the bites below.
+
+**`Each` stops on `true`.** Most callbacks in Go return `true` for "keep going". This one doesn't. [The comment says](https://github.com/deckarep/golang-set/blob/v3.0.0/set.go#L165-L167) "If passed func returns true, stop iteration at the time." Guess how many elements this visits out of four when the callback always returns `true`:
+
+<Session guide="libraries-golang-set" run="each" />
+
+One. The `Elements` helper, for Go 1.23's `for range`, [flips the bool for you](https://github.com/deckarep/golang-set/blob/v3.0.0/set.go#L279-L287), so a loop over it behaves normally. The [issue that led to it](https://github.com/deckarep/golang-set/issues/141) explains why `range mySet.Each` doesn't work.
+
+<Files guide="libraries-golang-set" dir="ws" files={['each/main.go']} />
+
+**Version 2 pulled in a MongoDB driver.** v2.9.0's `Set` interface has [BSON methods](https://github.com/deckarep/golang-set/blob/v2.9.0/set.go#L210-L215), so importing it dragged in MongoDB's `bson` packages. A one-line program on v2.9.0 and what `go list` says about it:
+
+<Session guide="libraries-golang-set" run="deps-v2" />
+
+Version 3 [removed it](https://github.com/deckarep/golang-set/blob/v3.0.0/README.md#L12-L16), and the README says why: "The community in general was not happy to bring in such a large dependency just for supporting BSON Marshaling/Unmarshaling." The same question about our v3 program:
+
+<Session guide="libraries-golang-set" run="deps" />
+
+If you're still on v2 and don't use MongoDB, moving to v3 takes those twelve other modules out of your module graph.
+
+## Where it bites
+
+Every method on a `NewSet` set takes a lock, so you'd think concurrency is covered. Mostly. These all compile and read fine.
+
+<details>
+<summary>Each call is safe, but two calls in a row aren't</summary>
+
+Eight workers all want to claim `job-7`. The careful way: check whether it's taken, do a little work, mark it as taken. Then the other way: ask `Add`, which says whether the job was new.
+
+<Session guide="libraries-golang-set" run="claim" />
+
+Every `Contains` and every `Add` took the lock, one after another, and it didn't matter. All eight looked before any of them wrote. The lock protects a single call, not the gap between two. (The `time.Sleep` stands in for whatever work you do in between.)
+
+`Add` does the check and the write inside one lock, and tells you who got there first. Whenever you write `if !s.Contains(x) { s.Add(x) }`, you almost certainly want `if s.Add(x)`.
+
+<Files guide="libraries-golang-set" dir="ws" files={['claim/main.go']} />
+
+</details>
+
+<details>
+<summary>Changing a set while you loop over it deadlocks</summary>
+
+You've got `1, 5, 9` and you want each number's neighbour in the set too. Loop with `Each`, and `Add` as you go:
+
+<Session guide="libraries-golang-set" run="loop" />
+
+`Each` holds the [read lock until the callback is done](https://github.com/deckarep/golang-set/blob/v3.0.0/threadsafe.go#L228-L236), and `Add` wants the write lock. It's waiting for itself. Go noticed because nothing else was running; in a program with other goroutines still running, Go wouldn't call it a deadlock and it would just hang.
+
+`ToSlice` takes a copy and lets go of the lock, and then you can do what you like:
+
+<Session guide="libraries-golang-set" run="loopfix" />
+
+`Iter()` has a cousin of this problem. It gives you a channel, and [a goroutine behind it holds the read lock until the channel is empty](https://github.com/deckarep/golang-set/blob/v3.0.0/threadsafe.go#L250-L262). If you `break` out of your loop early, that goroutine never finishes. The set below is stuck on the first line, and `Iterator()` with `Stop()` is the way out:
+
+<Session guide="libraries-golang-set" run="iter" />
+
+<Files guide="libraries-golang-set" dir="ws" files={['loop/main.go', 'loopfix/main.go', 'iter/main.go']} />
+
+</details>
+
+<details>
+<summary>AppendFrom on the set itself deadlocks (v3.0.0)</summary>
+
+`AppendFrom` is new in v3. It copies everything from another set into this one. When the other set is also this one, the thread-unsafe set does nothing. The thread-safe one...
+
+<Session guide="libraries-golang-set" run="selfcopy" />
+
+[It takes the write lock on the receiver and then asks for a read lock on the other set](https://github.com/deckarep/golang-set/blob/v3.0.0/threadsafe.go#L57-L66), which is the same lock. The maintainer's fix, [pull request 202](https://github.com/deckarep/golang-set/pull/202), is on `main` and not in v3.0.0. [Pull request 209](https://github.com/deckarep/golang-set/pull/209) fixes a second one, where two goroutines call `AppendFrom` in opposite directions. Neither is in a release as of 18 December.
+
+You'd hit it when two variables you thought were different sets turn out to be the same one. We didn't run the second deadlock.
+
+<Files guide="libraries-golang-set" dir="ws" files={['selfcopy/main.go']} />
+
+</details>
+
+<details>
+<summary>Mixing the two kinds of set panics</summary>
+
+Both kinds are a `mapset.Set[string]`, so this compiles:
+
+<Session guide="libraries-golang-set" run="mix" />
+
+The methods that take another set (`Union`, `Intersect`, `Difference`, `Equal`, `IsSubset` and friends) [convert it to the receiver's concrete type](https://github.com/deckarep/golang-set/blob/v3.0.0/threadsafe.go#L152-L153). If the types differ, that's a panic at run time. At least it's documented: [the interface comment](https://github.com/deckarep/golang-set/blob/v3.0.0/set.go#L200-L205) says "Otherwise, Union will panic".
+
+The fix is to use one kind everywhere in a program, or at least in anything that gets compared. A function that takes a `mapset.Set[T]` can't tell, so the mistake shows up wherever the sets finally meet.
+
+<Files guide="libraries-golang-set" dir="ws" files={['mix/main.go']} />
+
+</details>
+
+<details>
+<summary>A Set field in a struct can't be read from JSON until you fill it in</summary>
+
+Sets marshal to a JSON array, which is nice. Reading one back into a struct is another matter:
+
+<Session guide="libraries-golang-set" run="jsonset" />
+
+The field is a `mapset.Set[string]`, which is an interface, and a fresh `Post` has a nil one. There's no set there for `encoding/json` to hand the array to, so it gives up. Put an empty `NewSet` in the field first and it works, as the last line shows.
+
+<Files guide="libraries-golang-set" dir="ws" files={['jsonset/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[A plain `map[T]struct{}`](/learn/maps/)** with `slices` and `maps` from the standard library is enough when you have one or two set questions and no concurrency. The quick example above has the whole "added" function.
+
+**[gods](/libraries/gods/)** is a collection of lists, stacks, trees, heaps and maps, and its sets come in `HashSet`, `TreeSet` (kept in order) and `LinkedHashSet`. If you want a set that stays sorted, or you also need a priority queue, it's one import. The last release on the proxy is v1.18.1 from April 2022, and the last push was in March 2025.
+
+**[roaring](/libraries/roaring/)** stores sets of integers as compressed bitmaps. Its README describes sets of document or row IDs in databases and search engines as the typical use, and warns that "if you have 1000 random-looking integers, then a simple array might be the best representation".
+
+**[xsync](/libraries/xsync/)** is for when a locked map is your bottleneck. It has a concurrent `Map`, counters and queues, but no set type, so you'd use its `Map` with an empty value.
+
+**[bloom](/libraries/bloom/)** answers "have I seen this before?" in much less memory than a set, with a price: it can say yes when the answer is no. Its README says you must know the capacity up front.
+
+## If an AI writes your golang-set code
+
+The import path changed from `/v2` to `/v3`, so an assistant working from older examples will write `/v2`. The bites above also look like ordinary Go. Worth telling it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/deckarep/golang-set/v3 (as mapset). v2.9.0 pulls the MongoDB driver into the build.
+- Use `if s.Add(x)` to claim or dedupe. Never `if !s.Contains(x) { s.Add(x) }`: each call is locked, the pair is not.
+- Never call Add, Remove or AppendFrom from inside Each, or while ranging over Iter(). Copy with ToSlice() first. Each stops when the callback returns true.
+- Do not call AppendFrom with the same set as receiver and argument in v3.0.0.
+- Use NewSet or NewThreadUnsafeSet consistently. Union, Intersect, Difference and Equal panic if the two sets are different kinds.
+- Sets have no order. Use mapset.Sorted before printing or comparing output.
+- Before unmarshalling JSON into a struct, put mapset.NewSet[T]() in every Set field.
+```
+
+## The health check, in full
+
+golang-set v3.0.0, with the four libraries named above:
+
+<Session guide="libraries-golang-set" run="health" />
+
+GitHub's unauthenticated limit ran out during that run, so the archived and last-push columns say "unknown". From `gh api` on 18 December 2026: golang-set was last pushed on 2 October 2026, roaring on 12 December, xsync on 13 December, bloom on 19 November, and gods on 12 March 2025. None is archived. gods also has a [v2 on the proxy](https://pkg.go.dev/github.com/emirpasic/gods/v2), marked alpha since January 2024.
+
+## Related on this site
+
+- [Maps](/learn/maps/), for the `map[T]struct{}` that a set is built on
+- [Sync](/learn/sync/), for `RWMutex` and why holding one while calling out is risky
+- [Deadlocks and leaks](/learn/deadlocks-leaks/), for what the "all goroutines are asleep" crash means
+- [Iterators](/learn/iterators/), for range-over-func, which `Elements` is made for
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and golang-set v3.0.0 on Linux (arm64), and v2.9.0 for the dependency comparison. Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. The second `AppendFrom` deadlock and the fixes on `main` were read from the pull requests and not run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

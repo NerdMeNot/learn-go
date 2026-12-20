@@ -1,0 +1,187 @@
+---
+title: "Run a language model inside your Go program with yzma"
+description: "How yzma runs llama.cpp models from Go without cgo: a quick example with a tiny model, four real gotchas, and how it compares with Ollama and LocalAI."
+sidebar:
+  label: "yzma"
+lib:
+  name: "yzma"
+  job: "run-a-model-yourself"
+  facts:
+    what: 'yzma "lets you write Go applications that directly integrate llama.cpp for fully local inference using hardware acceleration".'
+    source: "From its README. It loads llama.cpp's shared libraries at run time through purego and ffi, so there is no cgo."
+    repo: "https://github.com/hybridgroup/yzma"
+    version: "v1.36.0"
+    released: "16 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Most ways of putting a language model into a program involve somebody else's computer. You send text over HTTPS, you wait, you get text back. yzma turns that around. The model is a file on your disk, the engine runs inside your own process, and "ask the model" is a Go function call. The strange part is how it gets in there: no cgo, no C compiler, just `go build`.
+
+</div>
+
+[yzma](https://github.com/hybridgroup/yzma) is a set of Go bindings for [llama.cpp](https://github.com/ggml-org/llama.cpp), the C++ engine that runs open models stored as GGUF files. Its README says it "lets you write Go applications that directly integrate llama.cpp for fully local inference using hardware acceleration".
+
+## Why it makes sense
+
+Pick it when the model has to be in your program: the text can't leave the machine, the machine might be offline, or you'd rather ship a binary and a model file than keep a service alive.
+
+You don't need it if a hosted model is fine. The [OpenAI SDK](/libraries/openai-sdk/) and [Anthropic SDK](/libraries/anthropic-sdk/) pages are about that, and `net/http` alone can do it, as [a first model call](/ai/first-call/) shows. The standard library can't run a model, but it can talk to one in another process. If several programs should share a model, run it once as a server. That's what the two other libraries below are for.
+
+Also be realistic about the model. The one on this page has 135 million parameters, so it runs in a few seconds on four CPUs. It will not impress you, and I haven't tried a big one.
+
+## Is anyone still looking after it?
+
+Very much. We used v1.36.0, released 16 December 2026, after v1.35.0 on 4 December and v1.34.0 on 26 November. The last push was 17 December. It's not archived, deps.dev knows of no advisories, and the licence is Apache-2.0. (GitHub's detector says "NOASSERTION", because the [LICENSE file](https://github.com/hybridgroup/yzma/blob/v1.36.0/LICENSE) is the short Apache notice, not the full text. It also says parts come from gollama.cpp under MIT.) All as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+Its README keeps [a table of which llama.cpp release each yzma release needs](https://github.com/hybridgroup/yzma/blob/v1.36.0/README.md#required-versions-of-llamacpp). It comes back below.
+
+## A quick example
+
+yzma needs three things: your Go program, llama.cpp's compiled libraries, and a model file. The first program fetches the last two, using yzma's own `download` package. The second one asks a question.
+
+What do you think a 135-million-parameter model says after "The capital of France is"? Have a guess.
+
+<Files guide="libraries-yzma" dir="ws" files={['fetch/main.go', 'app/main.go', 'go.mod']} />
+
+<Session guide="libraries-yzma" run="all" only={[0, 2]} />
+
+It knows the sentence. It doesn't know the answer. The greedy sampler takes the most likely next token every time, and a model this small loops on that. [`SamplerInitTemp`, `SamplerInitTopK` and friends](https://github.com/hybridgroup/yzma/blob/v1.36.0/pkg/llama/sampling.go) are there for when you want something less stubborn.
+
+Is it fast? Here's the same loop for 100 tokens with the tiny model, one run on a shared 4-CPU arm64 VM. A bigger model will be slower, by an amount I haven't measured.
+
+<Session guide="libraries-yzma" run="all" only={[3]} />
+
+<details>
+<summary>The timing program</summary>
+
+<Files guide="libraries-yzma" dir="ws" files={['speed/main.go']} />
+
+</details>
+
+## What's unusual about it
+
+**No cgo, but not static either.** The README says yzma "uses the purego and ffi packages so CGo is not needed". Here's the app from above, built with `CGO_ENABLED=0`, and what the dynamic linker says about it:
+
+<Session guide="libraries-yzma" run="all" only={[4, 6]} />
+
+It's a 3 MB binary, built without a C compiler, and it's still linked against glibc, so a `FROM scratch` container won't have what it needs, and I'd test Alpine before trusting it. I tried neither.
+
+**It's thin.** Almost every `llama.` function you saw is a llama.cpp C function under a Go name: `llama_decode` is `llama.Decode`, and [the ROADMAP](https://github.com/hybridgroup/yzma/blob/v1.36.0/ROADMAP.md) lists them one by one. There's no `model.Ask("question")`. You tokenise, decode, sample and turn tokens back into text yourself, in a loop you wrote. The [chat example](https://github.com/hybridgroup/yzma/blob/v1.36.0/examples/chat/main.go) shows the chat-template helpers.
+
+**The C libraries are downloaded and checked.** `lib/` is 26M and the model 101M, and none of it is in your binary:
+
+<Session guide="libraries-yzma" run="all" only={[1]} />
+
+yzma [checks every downloaded file against a SHA-256 digest](https://github.com/hybridgroup/yzma/blob/v1.36.0/pkg/download/doc.go#L28-L33) published with the release, and it can check an install again later. Here's `VerifyInstall` before and after I append one byte to `libllama.so`:
+
+<Session guide="libraries-yzma" run="all" only={[7, 8]} />
+
+The package docs are upfront about the limit: [the digests come from the same site as the files](https://github.com/hybridgroup/yzma/blob/v1.36.0/pkg/download/doc.go#L43-L46), so the check catches corruption, not a deliberate swap, unless you pin the manifest digest yourself.
+
+**Downloading from inside your app is heavy.** The fetch program above imports `download`, and that package brings in `go-getter`, which brings in a lot. Count what each program pulls in:
+
+<Session guide="libraries-yzma" run="all" only={[5]} />
+
+Ten packages for the app and 546 for the downloader, and the `ls` above shows what that does to the binary: 3 MB against 55 MB. Do the downloading in a separate tool, like [the `yzma` command the README describes](https://github.com/hybridgroup/yzma/blob/v1.36.0/README.md#installation), and your app only imports `llama`.
+
+## Where it bites
+
+Four, and the first one is the one I'd want to know about before shipping.
+
+<details>
+<summary>Decode says "no", and the error is nil</summary>
+
+You paste a long document into the prompt. The context window is 512 tokens by default, even though this model was trained on 8192. So what does `llama.Decode` tell you when the prompt doesn't fit?
+
+<Session guide="libraries-yzma" run="all" only={[12]} />
+
+`code=-1 err=<nil>`. `Decode` returns two things, and the error is only [set for an invalid context](https://github.com/hybridgroup/yzma/blob/v1.36.0/pkg/llama/context.go#L420-L429). llama.cpp's own answer is the first one, and [its header](https://github.com/ggml-org/llama.cpp/blob/v1.2.0/include/llama.h#L1004-L1016) says what the numbers mean: 0 is success, 1 means no room in the context, -1 is an invalid batch. Check only `err != nil`, the way every Go program does, and you sail past the failure.
+
+The README's hello program ignores both values. The [chat example](https://github.com/hybridgroup/yzma/blob/v1.36.0/examples/chat/main.go#L204-L207) checks only the error, and prints "the context may be full" when it's set. The quick example checks `code` too, and leaves `NCtx` alone because 20 tokens fit. In real code, set it.
+
+<Files guide="libraries-yzma" dir="ws" files={['decode/main.go']} />
+
+</details>
+
+<details>
+<summary>The README's example prints nothing and exits 0 when the model isn't there</summary>
+
+Here's the README's program as written, with `YZMA_LIB` set as it says. The model isn't in `~/models`, because I put it in `models/` next to the project. What happens?
+
+<Session guide="libraries-yzma" run="all" only={[11]} />
+
+A blank line and a happy exit status. The README throws every error away, so `ModelLoadFromFile`'s [error for a missing file](https://github.com/hybridgroup/yzma/blob/v1.36.0/pkg/llama/model.go#L422-L428) goes in the bin, and from there on everything is a zero handle that quietly does nothing. The quick example checks each one. That's four `if err != nil` blocks, and you'll want them the first time you mistype a path.
+
+<Files guide="libraries-yzma" dir="ws" files={['readme/main.go']} />
+
+</details>
+
+<details>
+<summary>A yzma release and an old llama.cpp don't fit together</summary>
+
+The Go module and the C libraries are versioned separately, so you can end up with the wrong pair. Here's yzma v1.36.0 loading llama.cpp's v1.0.0 build:
+
+<Session guide="libraries-yzma" run="all" only={[13]} />
+
+At least it's an error, and it's at load time, not three requests into production. The [README's table](https://github.com/hybridgroup/yzma/blob/v1.36.0/README.md#required-versions-of-llamacpp) says v1.0.0 goes with yzma v1.33.0, and v1.36.0 wants llama.cpp v1.2.0. An empty version in `download` gives you the right pair, which is why the fetch program above passes `""`. (The doc comment on [`Get`](https://github.com/hybridgroup/yzma/blob/v1.36.0/pkg/download/download.go#L186-L190) says an empty version means the latest, but the run above installed v1.2.0, the release the table names.) Don't ask for "latest".
+
+<Files guide="libraries-yzma" dir="ws" files={['oldlib/main.go']} />
+
+</details>
+
+<details>
+<summary>llama.cpp prints a lot, unless you ask it not to</summary>
+
+Delete the one `llama.LogSet(llama.LogSilent())` line from the quick example and run it again. Here are the first lines, and then a count of all of them:
+
+<Session guide="libraries-yzma" run="all" only={[9, 10]} />
+
+Two thousand lines for one question, in your terminal, before your own output. The README's example silences it on its second line, and the `LogSet` [doc comment](https://github.com/hybridgroup/yzma/blob/v1.36.0/pkg/llama/logs.go#L37) says to pass `llama.LogSilent()` "to turn logging off". The [chat example](https://github.com/hybridgroup/yzma/blob/v1.36.0/examples/chat/flags.go#L43) puts it behind a `-v` flag, which is a good habit.
+
+<Files guide="libraries-yzma" dir="ws" files={['noisy/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[Ollama](/libraries/ollama/)** is the one most people have heard of. It's written in Go and runs open models as a local server on your machine. Your program talks to it over HTTP, and [its `api` package](https://pkg.go.dev/github.com/ollama/ollama/api) is a Go client with `Chat`, `Embed` and more. It fits when several programs, in any language, should share one model. One thing to read first: the health table below lists nine advisories for its newest release, and [the Go vulnerability database](https://pkg.go.dev/vuln/GO-2025-3557) has all nine as affecting every version, with no fix recorded. Their titles include denial of service, an out-of-bounds read, cross-domain token exposure, [missing authentication](https://pkg.go.dev/vuln/GO-2025-4251) on model management and path traversal. Read them before you put one on a network.
+
+**[LocalAI](/libraries/localai/)** is a self-hosted server whose API [speaks the OpenAI and Anthropic formats](https://github.com/mudler/LocalAI/blob/master/README.md), for text, images, speech and more. It fits when you already have code written for a hosted API and want to point it at your own hardware, so that client code written for those formats has somewhere local to point. It isn't in the health table, because the Go proxy's newest version for its module path is v1.40.0 from October 2023, which says nothing about the project. From GitHub on 18 December: MIT, not archived, last push that day, latest release v5.2.0 on 5 December 2026.
+
+**yzma** fits when you want no server at all. In exchange, you write the loop, you ship the libraries, and every crash is in your process.
+
+## If an AI writes your yzma code
+
+An assistant will happily copy the README's hello program, `_` and all. These lines come only from what happened above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After llama.Decode, check both return values. A non-zero code (1: context full, -1: invalid batch) comes with a nil error.
+- Never discard the errors from llama.Load, ModelLoadFromFile or InitFromModel. A missing model file gives a zero handle and a program that prints nothing and exits 0.
+- Set ContextParams.NCtx explicitly. The default is 512 tokens, whatever the model was trained on.
+- Call llama.LogSet(llama.LogSilent()) right after Load, behind a flag, or llama.cpp prints thousands of lines.
+- Fetch the llama.cpp libraries with the yzma command or a separate tool, not by importing pkg/download in the app. Use the llama.cpp release the README table names for the yzma version in go.mod, never "latest".
+```
+
+## The health check, in full
+
+yzma, with Ollama from the list above (LocalAI left out, for the reason given there). GitHub's rate limit stopped the last two columns, so the pushed and archived facts on this page come from `gh api` on 18 December.
+
+<Session guide="libraries-yzma" run="health" />
+
+## Related on this site
+
+- [Errors](/learn/errors/), for why a discarded `_` costs so much more than it saves
+- [Your first model call dies mid-sentence](/ai/first-call/), for calling a model over HTTP instead of running one
+- [OpenAI SDK](/libraries/openai-sdk/) and [Anthropic SDK](/libraries/anthropic-sdk/), for the hosted side
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and yzma v1.36.0 on Linux (arm64, four CPUs, no GPU). The model is SmolLM2-135M (Q4_K_M) and the llama.cpp libraries are the release yzma v1.36.0 installs by default, both downloaded during the run. Every program on the page is complete and every output is from a real run of it. The timing and the health table are one run each and change between runs. Not run here: a GPU build, macOS or Windows, the WebAssembly build, image input, a larger model, and Ollama or LocalAI themselves. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

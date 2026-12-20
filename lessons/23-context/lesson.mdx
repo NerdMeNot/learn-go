@@ -1,0 +1,244 @@
+## Work nobody is waiting for
+
+Someone searches your site for a hotel room. Your server starts asking one booking site after another. A few seconds in, they get bored and close the tab.
+
+Your server doesn't know to care. It carries on asking, for an answer nobody will read. Multiply that by every impatient visitor and a lot of your machine is busy doing nothing useful.
+
+You want to stop that work, and Go has no way to stop a goroutine from outside ([Goroutines](/learn/goroutines/)). All you can do is **tell** it, and have it listen. In [Select](/learn/select/) you did that with a `done` channel that you closed. Go has a standard version of that idea, so that your code, the standard library and everyone else's packages agree on it. It's called a **context**.
+
+## A context carries the signal to stop
+
+A `context.Context` is a value that you pass into a function, and that the function can ask "should I still be doing this?". You make one like this:
+
+- `context.Background()` is the empty starting one. Nothing ever cancels it.
+- `context.WithCancel(parent)` makes a new one from it, a **child**, and hands you a function, `cancel`, that ends it.
+
+And the function doing the work watches one thing: `ctx.Done()`, a channel that's closed when the context ends. Here `search` checks sites forever, and 250ms in, the user closes the tab:
+
+<Snippet file="with-cancel.go" />
+
+Before `cancel`, the `ctx.Done()` case could never be chosen, so each turn of the loop asked another site. `cancel()` closed the channel, the case became ready, and `search` returned. `ctx.Err()` said why: `context canceled`.
+
+Whoever made the context holds `cancel` and decides when to stop. The code below only listens. And because `Done()` is a closed channel once cancelled, any number of goroutines can watch one context, and they all hear it at once.
+
+One thing to keep in mind: `cancel()` sends the message and returns straight away. It doesn't wait for anyone to stop. If you need them gone before you carry on, wait for them too, with a `WaitGroup` or a channel.
+
+<Coming only="typescript">
+You've done this with `fetch(url, { signal })`. A context plays the part of that signal, and in Go it goes down through your own functions too, all the way to the I/O.
+</Coming>
+
+<details>
+<summary>Could I cancel by sending on Done() myself?</summary>
+
+You're only given the receiving end of the channel, so no:
+
+<Snippet file="cancel-by-send.fail.go" />
+
+</details>
+
+## Stop after a time limit
+
+Often nobody has to close anything. You just don't want a search to take more than a quarter of a second. Change one line. `WithTimeout` makes a child that ends by itself after the time you give it, called a **timeout**:
+
+<Snippet file="with-timeout.go" />
+
+`search` didn't change at all. This time the reason is `context deadline exceeded`, a **deadline** being the moment a context will end. So the same listening code handles both "they left" and "it took too long".
+
+## Always call cancel
+
+You may have noticed `defer cancel()` in that last program. Why cancel something that ends by itself?
+
+Because a context holds on to things while it's alive, such as a timer. `cancel` lets go of them. The [package documentation](https://pkg.go.dev/context) is direct about it: "Failing to call the CancelFunc leaks the child and its children until the parent is canceled." If your search finishes in 10ms and the timeout was a minute, without `cancel` all of that sits around for the rest of the minute.
+
+So write these as a pair, every time:
+
+```go
+ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+defer cancel()
+```
+
+Cancelling after the work succeeded does no harm. There are two easy ways to forget: throwing `cancel` away with `_`, and putting a `return` above the `defer`. Both are here:
+
+<Snippet file="lostcancel.vet.go" />
+
+It ran, and the output gives no hint of a problem. `go vet` reports both. `go test` [runs only some of vet's checks](https://pkg.go.dev/cmd/go#hdr-Test_packages) and this isn't one of them, so run `go vet ./...` yourself and in your build.
+
+<Coming only="csharp">
+`defer cancel()` does what `using var cts = ...` does for your `CancellationTokenSource`. Also note the position: .NET usually puts the token last and Go puts `ctx` first.
+</Coming>
+
+## Passing ctx: the first argument, every time
+
+A context is only useful if it reaches the code that's doing the waiting. So Go has a convention, set out in the [package documentation](https://pkg.go.dev/context): a function that might take a while takes a context as its **first parameter**, called `ctx`, and passes it on to whatever it calls. You don't tuck it away in a struct.
+
+Here `main` sets one limit of 100ms, `search` passes it on, and `ask` watches it:
+
+<Snippet file="shared-budget.go" />
+
+The quick site took 10ms. The slow one didn't get a fresh 100ms of its own, it got what was left, and that wasn't enough. One context for the whole request means one budget of time, shared by everything below.
+
+This is what you'll do in real programs. An HTTP server gives you a context with each request, [`r.Context()`](https://pkg.go.dev/net/http#Request.Context), which ends when the client goes away or your handler returns. Pass that down and the closed tab from the top of this page stops your database queries and outgoing calls, as long as each of them accepts the `ctx`.
+
+## Cancellation is cooperative
+
+Here's the mistake that catches nearly everyone. This function takes a `ctx`, the caller sets a 250ms limit and even remembers `defer cancel()`. Five sites at 100ms each. What gets printed?
+
+<Snippet file="never-looks.go" guess />
+
+All five, and no error. The context ended at 250ms, right on time, and nothing was listening. **A context stops nothing by itself.** It's like the lights coming on at closing time: nobody is carried out.
+
+"Cooperative" means the code being cancelled has to join in. So watch `ctx.Done()` in the same `select` as whatever you're waiting for. Here `time.After` stands in for the waiting:
+
+<Snippet file="looks.go" />
+
+Two sites, then out. This is on purpose. If Go could halt a goroutine anywhere, it might be holding a locked mutex or be halfway through writing a file. Instead each function chooses where it's safe to stop.
+
+<Coming only="python">
+asyncio raises `CancelledError` inside your task at its next `await`, so code that never checks still stops. Go has nothing like that. Every wait you want cancellable needs its own `ctx.Done()` case, or a function that takes `ctx`.
+</Coming>
+
+<Coming only="java kotlin">
+Your waiting calls notice on their own and throw: Java's `Thread.sleep` when interrupted, Kotlin's `delay` when cancelled. In Go, `time.Sleep` and a plain channel receive ignore contexts completely.
+</Coming>
+
+<ForLang only="kotlin">
+
+<details>
+<summary>The same trap in Kotlin</summary>
+
+Kotlin's cancellation is [cooperative too](https://kotlinlang.org/docs/coroutines-cancellation.html#cancellation-is-cooperative). A timeout can't stop a blocking call or a loop that never suspends or checks `isActive`:
+
+<Snippet file="cancel-check.kt" />
+
+</details>
+
+</ForLang>
+
+What if there's nothing to wait for, and your code is just calculating? Then there's no `select` to write. Ask `ctx.Err()` every so often. It's `nil` while the context is alive:
+
+<Snippet file="cpu-loop.go" />
+
+Checking every 10,000 numbers is often enough to stop promptly without slowing the work much.
+
+## A child cannot outlive its parent
+
+You can make a child from a child, so contexts form a family tree. Say we have this one:
+
+```text
+root
+├── a
+│   └── a1
+└── b
+```
+
+If we cancel `a`, who hears about it?
+
+<Snippet file="tree.go" guess />
+
+`a` and `a1` ended. `root` above and `b` beside it carried on. **Cancelling only travels downwards.**
+
+Time limits follow the same rule. `WithDeadline` is `WithTimeout`'s twin: it takes a moment in time where `WithTimeout` takes a length of time. Here the parent has 100ms, and a child asks for 10 seconds.
+
+<Snippet file="with-deadline.go" />
+
+A child can ask for less time than its parent has, never more. So the limit you set at the top of a request holds all the way down.
+
+## The whole thing on one card
+
+| You write | What you get |
+|---|---|
+| `context.Background()` | the starting context, never cancelled |
+| `context.WithCancel(parent)` | ends when you call `cancel`, or the parent ends |
+| `context.WithTimeout(parent, d)` | also ends after `d` |
+| `context.WithDeadline(parent, t)` | also ends at the time `t` |
+| `<-ctx.Done()` | ready once the context has ended |
+| `ctx.Err()` | `nil`, then `context.Canceled` or `context.DeadlineExceeded` |
+
+That's what you need for everyday code. The rest of the page is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## A real request over HTTP
+
+The standard library's slow things accept a context: HTTP requests, database queries, running another program. Here an HTTP request gets 50ms to hear from a server that takes 300ms. (`httptest` runs a real server inside the program, and [net/http](/learn/net-http/) explains handlers. Read the two `select`s.)
+
+<Snippet file="http-timeout.go" />
+
+The client gave up and closed the connection, and that ended the server's own context, so its handler could stop too. The deadline itself doesn't travel over plain HTTP, only the hang-up does.
+
+## Context values, and their misuse
+
+A context can also carry a little data. `context.WithValue(parent, key, value)` makes a child holding one key and value, and `ctx.Value(key)` looks for it there and then up through the parents. It's meant for facts about **this request** that many layers need, such as a request ID for logs.
+
+Two keys match only if their **types** and values both match. So the habit is to make your own lowercase key type, which no other package can use, with two small functions as the way in and out:
+
+<Snippet file="values.go" />
+
+A plain `0` found nothing, although the key's number is 0. That's your protection. A string key throws it away. Two people can easily both pick `"id"`:
+
+<Snippet file="string-key.vet.go" />
+
+The user ID is still there and can't be reached, because the nearer `"id"` hides it. A checker called staticcheck warns about string keys. `go vet` doesn't.
+
+`Value` returns `any`, meaning any type, or `nil` when the key is missing. So read it with the two-result form, `v, ok := ...`, as `RequestID` does. The one-result form panics:
+
+<Snippet file="value-panic.panic.go" />
+
+It's tempting to send everything this way. Don't. The documentation says to use values "only for request-scoped data that transits processes and APIs, not for passing optional parameters to functions." A hidden value doesn't appear in the function's signature, and the compiler can't check it.
+
+## Saying why with WithCancelCause
+
+`ctx.Err()` only ever says `context canceled` or `context deadline exceeded`. If whoever cancels wants to leave a reason, `WithCancelCause` lets them pass an error, and `context.Cause(ctx)` reads it back. `WithTimeoutCause` does the same for a time limit:
+
+<Snippet file="cancel-cause.go" />
+
+`Err()` still returns the standard errors, so existing checks keep working. `WithCancelCause` arrived in Go 1.20, the timeout version in 1.21.
+
+## AfterFunc: run something when it ends
+
+Sometimes you can't wait in a `select`, because you're stuck inside something that only stops when you call a method on it, such as closing a connection. `context.AfterFunc(ctx, f)` runs `f` in its own goroutine once `ctx` ends, and gives you a `stop` function to call it off:
+
+<Snippet file="after-func.go" />
+
+`stop()` returns `true` if it prevented `f` from running. Call it when the work finishes normally, or `f` may run later.
+
+## WithoutCancel: work that must outlive the request
+
+Now and then you want the opposite. The client has gone, but you're halfway through writing a record of what happened, and that must finish. `context.WithoutCancel(ctx)` keeps the parent's values and drops its cancellation and deadline:
+
+<Snippet file="without-cancel.go" />
+
+It has no time limit at all, so you'll usually wrap it in `WithTimeout` again. This also matters for a goroutine you start from an HTTP handler: with `r.Context()` it's cancelled as soon as the handler returns.
+
+## What a context costs
+
+Very little next to a network call. `WithCancel` makes a small struct and, if the parent can be cancelled, registers with it, `WithTimeout` adds a timer, and `ctx.Value` searches up the chain one link at a time, so keep values few. There's also `context.TODO()`, the same empty context as `Background()` under a name that says "a real one should go here":
+
+<Snippet file="background.go" />
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then `go test`.
+
+<Exercise name="sleep" title="A sleep that can be cancelled">
+`time.Sleep` won't listen to anyone. Write `Sleep(ctx, d)`, which waits for `d` but returns early with `ctx.Err()` if the context ends first, and returns `nil` after a full wait. Use `t := time.NewTimer(d)`: it's a timer whose channel `t.C` receives after `d`, and `defer t.Stop()` switches it off if you leave early.
+</Exercise>
+
+<Exercise name="retry" title="Retry until it works, or until time runs out">
+Write `Do(ctx, attempts, wait, f)`, which calls `f` until it returns `nil`, at most `attempts` times, waiting `wait` between tries. Return `ctx.Err()` as soon as the context ends, even in the middle of a wait, and `f`'s last error if every try fails. The tests also check that `f` isn't called at all if the context is already cancelled, and that there's no wait after the last try.
+</Exercise>
+
+## What you can do now
+
+- Stop work with `cancel`, or with a time limit, and always `defer cancel()`.
+- Take `ctx` as the first argument, pass it down, and watch `ctx.Done()` wherever you wait.
+- Explain why a function that takes `ctx` and never looks at it can't be cancelled.
+
+Next: the tool that finds the sharing mistakes you can't see, [the race detector](/learn/race-detector/).
+
+## Read more
+
+- [The `context` package](https://pkg.go.dev/context).
+- [Go Concurrency Patterns: Context](https://go.dev/blog/context) and [Contexts and structs](https://go.dev/blog/context-and-structs) on the Go blog.

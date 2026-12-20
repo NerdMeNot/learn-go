@@ -1,0 +1,169 @@
+---
+title: "Manage files and folders in Go with afero"
+description: "What afero adds to os and io/fs in Go: an in-memory filesystem for tests, layered folders, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "afero"
+lib:
+  name: "afero"
+  job: "manage-files-and-folders"
+  facts:
+    what: 'afero is "a filesystem abstraction library for Go that works as a drop-in replacement for the standard `os` package".'
+    source: "From its README. One dependency outside the standard library: golang.org/x/text."
+    repo: "https://github.com/spf13/afero"
+    version: "v1.16.1"
+    released: "2 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a function that writes `/notes/report.txt`. We ran it, it printed the report, and afterwards there is no `/notes` folder anywhere on the machine. Nothing was cleaned up, because nothing was ever there. afero lets your code believe in a disk that lives in memory, and it believes it so well that a few things that would fail on a real disk quietly work.
+
+</div>
+
+[afero](https://github.com/spf13/afero) describes itself as "a filesystem abstraction library for Go that works as a drop-in replacement for the standard `os` package". The idea is one interface, [`afero.Fs`](https://github.com/spf13/afero/blob/v1.16.1/afero.go#L54-L102), with thirteen methods: `Create`, `Open`, `MkdirAll`, `Remove`, `Rename`, `Stat` and friends. `afero.NewOsFs()` is the real disk and `afero.NewMemMapFs()` is a pretend one in memory. Your functions take an `afero.Fs` and never find out which they got.
+
+## Why it makes sense
+
+Let's start with what Go gives you. The standard library's [`io/fs.FS`](https://pkg.go.dev/io/fs#FS) has a single method, `Open`, so it can read and nothing else. [`os.DirFS`](https://pkg.go.dev/os#DirFS) turns a folder into one, and [`fstest.MapFS`](https://pkg.go.dev/testing/fstest#MapFS) is an in-memory one for tests. If your code only *reads* files, take an `fs.FS` and you're done. No library.
+
+Writing is where it gets awkward. Go has no write interface, so you either call `os.WriteFile` directly and test against a real folder, or you invent your own interface. The real folder is a good answer more often than people admit: [`t.TempDir()`](https://pkg.go.dev/testing#T.TempDir) gives each test a folder that is "automatically removed when the test and all its subtests complete".
+
+afero starts to pay off in three situations. Your code writes, renames and deletes files, and you'd like its tests to run without a disk. Or the same code has to work on more than one kind of storage: the README lists zip and tar archives as read-only filesystems, and SFTP and Google Cloud Storage as experimental ones. Or you want to stack filesystems: a read-only view, a sandbox where writes go somewhere else, a folder the code can't leave. We'll do some of that below.
+
+The price is that every function that touches a file now takes an `afero.Fs`. And thirteen methods is a lot to fake. If all you need is "read a file, write a file", a two-method interface of your own is smaller, and [the lesson on test doubles](/learn/test-doubles/) shows how.
+
+## Is anyone still looking after it?
+
+Yes, and recently. We used v1.16.1, released on 2 December 2026, and someone pushed to the repository on 14 December. Apache-2.0, not archived, no known security advisories. One thing you can see in the release list: v1.16.0 and v1.16.1 both came out on 2 December, and the release before them was v1.15.0 in September 2025. So it's been looked after in bursts. It asks for Go 1.26 or newer ([its go.mod](https://github.com/spf13/afero/blob/v1.16.1/go.mod)), and it has a [SECURITY.md](https://github.com/spf13/afero/blob/v1.16.1/SECURITY.md) with a private way to report problems. All of that is as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's a small job: count the lines in every `.txt` file in a folder and write the counts to `report.txt`. The function takes the filesystem as an argument. Then `main` runs it twice, once in memory and once on a real folder.
+
+<Files guide="libraries-afero" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Before you run it: after the in-memory run, do you think there's a `/notes` folder on this machine? The program checks.
+
+<Session guide="libraries-afero" run="run" />
+
+Same report both times, and no `/notes`. The function never mentioned memory or disk. That's the whole trick, and it's a good one: your test builds a tiny folder with `afero.WriteFile`, calls `report`, reads the result back, and nothing is left behind.
+
+## What's unusual about it
+
+**Filesystems stack.** Most of afero's other types wrap another `Fs`. [`ReadOnlyFs`](https://github.com/spf13/afero/blob/v1.16.1/readonlyfs.go) refuses writes. [`CopyOnWriteFs`](https://github.com/spf13/afero/blob/v1.16.1/copyOnWriteFs.go) reads from one filesystem and sends writes to another. Here's one on top of the other, plus a zip file read as if it were a folder:
+
+<Files guide="libraries-afero" dir="ws" files={['layers/main.go']} />
+
+<Session guide="libraries-afero" run="layers" />
+
+The sandbox let us "edit" `/etc/motd`, and the original still says `welcome`. The README builds the same pile with `NewOsFs()` at the bottom, to sandbox tests against real config files (not run here).
+
+**`ReadFile` and `WriteFile` aren't methods.** The interface is the thirteen methods, and helpers like `afero.ReadFile`, `afero.WriteFile` and `afero.ReadDir` are plain functions that take the filesystem first. If you'd rather write `fs.ReadFile(...)`, wrap it once with the [`afero.Afero`](https://github.com/spf13/afero/blob/v1.16.1/afero.go#L33-L35) struct and they become methods.
+
+**It can talk to `io/fs`.** `afero.NewIOFS(fs)` gives you a standard `fs.FS` view of any afero filesystem, so it works with things like `fs.WalkDir` or `http.FS`.
+
+**Some features are optional.** Symlinks aren't part of the thirteen. They live in small extra interfaces that a filesystem may or may not implement. The third gotcha below is about that.
+
+## Where it bites
+
+All three of these compile, pass `go vet`, and work the first time you try them on the easy path.
+
+<details>
+<summary>The in-memory filesystem is more forgiving than a disk</summary>
+
+This is the one that matters most if you use afero for tests. The same three operations, run on `NewMemMapFs()` and then on a real folder:
+
+<Session guide="libraries-afero" run="parents" />
+
+Memory said yes to all three. Writing `/2026/log.txt` with no `/2026` folder just made the folder. That's [what the in-memory `registerWithParent` does](https://github.com/spf13/afero/blob/v1.16.1/memmap.go#L112-L139): if the parent isn't there, it makes it. A folder inside a *file* is accepted too.
+
+The last one is the strangest. Removing a folder that still has a file in it worked, and afterwards the folder is gone but `old/keep.txt` is still there and still readable. [`Remove`](https://github.com/spf13/afero/blob/v1.16.1/memmap.go#L314-L330) deletes the entry for `old` and never looks at what's under it. The real disk refused, as `os.Remove` does.
+
+So a test can pass in memory over a bug that fails the first time it meets a disk. The fix is cheap: call `MkdirAll` before you write, and keep one or two tests on `t.TempDir()` with `afero.NewOsFs()`, so a real disk gets a vote.
+
+<Files guide="libraries-afero" dir="ws" files={['parents/main.go']} />
+
+</details>
+
+<details>
+<summary>BasePathFs checks the name, and a symlink isn't a name</summary>
+
+`BasePathFs` is the "chroot" in the README: you give it a folder and your code sees that folder as `/`. The README's own check is that a `../secrets.txt` fails. Let's do that, and then put a link inside the public folder that points at a file outside it. After that, the same two files through Go's [`os.Root`](https://pkg.go.dev/os#Root), which is built for this:
+
+<Session guide="libraries-afero" run="jail" />
+
+The `../` attempt failed, as promised. But `link.txt` handed over the password. The type's own [doc comment](https://github.com/spf13/afero/blob/v1.16.1/basepath.go#L20-L27) says what it does: any name outside the base path "will be treated as non existing file". It cleans the name and checks it, in [`RealPath`](https://github.com/spf13/afero/blob/v1.16.1/basepath.go#L68-L85), and then the operating system follows the link as it always does. `os.Root` checks where a link leads, and refused with "path escapes from parent".
+
+To be fair, you need a link inside the folder for this to matter, which happens when the folder holds something unpacked from an archive or an upload. I couldn't find symlinks mentioned in the README. There's an [open issue](https://github.com/spf13/afero/issues/282) about how `BasePathFs` treats them, and an [older one](https://github.com/spf13/afero/issues/88) that was closed. If untrusted content can end up in the folder, use `os.OpenRoot`, or make sure no links can.
+
+The last line of the output is the second, smaller thing. For a file that doesn't exist, the error shows the real path, `/tmp/jail/public/missing.txt`. The doc comment warns about that too: "you may reveal the real path on errors".
+
+<Files guide="libraries-afero" dir="ws" files={['jail/main.go']} />
+
+</details>
+
+<details>
+<summary>Symlinks are optional, and memory doesn't have them</summary>
+
+Say your code makes a `current` link that points at the newest release folder. You test it with `NewMemMapFs()`:
+
+<Session guide="libraries-afero" run="links" />
+
+The in-memory filesystem isn't a [`Linker`](https://github.com/spf13/afero/blob/v1.16.1/symlink.go#L33-L39) at all. The `BasePathFs` is a stranger case: it has the method, so a type assertion says yes, and then the call fails with "symlink not supported" because the filesystem underneath can't do it. There's an open issue titled ["*IfPossible methods are confusing"](https://github.com/spf13/afero/issues/545).
+
+So code that makes or follows links can't be tested in memory. Check the error from `SymlinkIfPossible`, and test that part against a real folder.
+
+<Files guide="libraries-afero" dir="ws" files={['links/main.go']} />
+
+</details>
+
+## What else is out there
+
+Nothing on this list is a drop-in replacement for afero. Each one does a different file job, so the list is for when afero isn't the thing you needed.
+
+**[The standard library](https://pkg.go.dev/io/fs)** covers a lot: `fs.FS` and `os.DirFS` for reading, `fstest.MapFS` for fake read-only folders in tests, `t.TempDir()` for real ones, and `os.Root` for staying inside a folder. If you don't write many files, you can stop here.
+
+**[fsnotify](/libraries/fsnotify/)** tells you when a file or folder changes, which is what you want for "reload the config when it's saved". Its README lists Linux, macOS, BSD, Windows and illumos as supported.
+
+**[doublestar](/libraries/doublestar/)** adds `**` to globs, so `**/*.go` finds Go files at any depth. Its README says v4 reads files through `io/fs`.
+
+**[renameio](/libraries/renameio/)** replaces a file atomically, so a reader sees the old file or the new one and never half of one. Its README has a section on atomicity versus durability and says the package concerns itself only with atomicity.
+
+**[archives](/libraries/archives/)** does zip, tar, rar and 7z (the last two read-only) behind one API, and can show archives as `io/fs` filesystems. Its newest version is v0.1.5, so it hasn't reached 1.0.
+
+**[compress](/libraries/compress/)** is for the compression itself: zstd, S2, and replacements for the standard gzip and zlib. Its README says S2 is superseded by MinLZ.
+
+## If an AI writes your afero code
+
+An assistant will happily write `afero.NewMemMapFs()` tests that pass, and the three findings above are the places where passing means less than it looks. These lines come only from them:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Call MkdirAll before writing a file. afero's MemMapFs creates missing parent folders and OsFs does not, so a test can pass in memory over a bug.
+- Keep some tests on t.TempDir() with afero.NewOsFs(). MemMapFs also allows a folder inside a file and removing a non-empty folder, and it leaves the files inside behind.
+- Don't rely on BasePathFs to keep untrusted content out. It checks the name and then follows symlinks. For real folders use os.OpenRoot.
+- Don't test symlink code against MemMapFs. It has no symlinks, and BasePathFs returns "symlink not supported" when the filesystem below it has none.
+```
+
+## The health check, in full
+
+afero, with the five libraries named above for comparison:
+
+<Session guide="libraries-afero" run="health" />
+
+## Related on this site
+
+- [Files and I/O](/learn/os-io/), for `os.ReadFile`, `os.WriteFile` and permissions without any library
+- [Test doubles](/learn/test-doubles/), for faking a dependency with a small interface of your own
+- [Interfaces in practice](/learn/interfaces-in-practice/), for why a big interface like `afero.Fs` is harder to fake than a small one
+- [Testing helpers](/libraries/testing/), for what else goes into a Go test besides a fake filesystem
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and afero v1.16.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. SFTP and Google Cloud Storage were not run here; they are described from the README, and so is the sandbox over a real disk. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

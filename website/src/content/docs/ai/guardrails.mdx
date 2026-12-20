@@ -1,0 +1,382 @@
+---
+title: "Ten bugs, and the guards that caught them"
+description: "Ten planted bugs, every guard run against all of them. go vet and staticcheck caught none. What did, and how to make an assistant run it before it says done."
+sidebar:
+  label: "Ten bugs, and the guards that caught them"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Matrix from '../../../components/ai/guardrails/Matrix.astro'
+import Seeds from '../../../components/ai/guardrails/Seeds.astro'
+
+Here is the last message of an assistant session. I wrote it by hand, to sound like the real thing:
+
+> Done! I've added the status checker. All the tests pass and `go vet` is clean.
+
+Every word of that is true. Here are the tests and vet, on that exact code:
+
+<Session guide="ai-guardrails" run="opening" only={[0, 1]} title="what the message says" />
+
+Green and green. Now let's use the thing. (A little stand-in server is running on the same machine, with one healthy service, one limping one and one that's down.)
+
+<Session guide="ai-guardrails" run="opening" only={[3]} title="what happens when you use it" />
+
+It crashes on the first real run, with a nil map. Nothing in that message was a lie, and the code compiles and reads fine. The tests just never went near the bug, and `go vet` doesn't know what this program is supposed to do.
+
+I wrote ten bugs like that one into a small program and ran each guard on this page against all of them. `go vet` and staticcheck caught none of the ten. Nothing caught all ten, and every one was caught by something. The table that shows who caught what is in [Which guard catches which](#which-guard-catches-which); the sections before it are how I got there.
+
+You can respond to this in two ways. You can start reading every diff harder. That works until you're tired. Or you can set up a few things that are able to say no, once, and let them do the reading that machines are good at. This page is the second one: what to set up, what each piece does and doesn't catch (with real runs, no guessing), and how to make an assistant run all of it before it's allowed to say "done".
+
+If you can read a struct, a method and a `go` statement, you know enough Go for this page.
+
+## The program with the habits in it
+
+It's called `pulse`, and it's an uptime checker. You give it a file of URLs, it asks each one "how are you?", the service answers with some JSON like `{"status": "ok"}`, and `pulse` prints a report. With `-every 10s` it keeps checking until you press Ctrl-C.
+
+I wrote it, by hand, and I put in ten things on purpose. Each one is the kind of line that compiles, reads fine in a diff, and is wrong:
+
+| The habit | What the line looks like |
+| --- | --- |
+| An error swallowed | `_ = os.WriteFile(path, data, 0o644)` |
+| A goroutine that never stops | `for { time.Sleep(every); w.CheckAll(ctx, urls) }` |
+| A data race | `w.last[r.URL] = r`, with the lock taken out |
+| An unchecked type assertion | `status := body["status"].(string)` |
+| A write to a nil map | `New()` forgets `last: map[string]Result{}` |
+| A `defer` in a loop | `defer f.Close()` inside `for _, p := range paths` |
+| A response body never closed | `resp, err := w.client.Do(req)`, with no `Body.Close()` after it |
+| A context that's ignored | `http.NewRequest(...)` where `NewRequestWithContext(ctx, ...)` belongs |
+| Tests that need each other | a package variable one test sets and another test reads |
+| Messy formatting | `if err != nil{` |
+
+<Aside type="note" title="What this is and isn't">
+These ten are mine, and nothing here measures how often an assistant writes any of them. For what one actually wrote in 30 recorded sessions, read [We tried to make an AI write better Go](/articles/ai-write-better-go/): it avoided the traps we'd planned for, and the interesting part was a program that passed its own test while being wrong. This page starts one step later. Suppose the bug does arrive. Who says no?
+</Aside>
+
+There are three copies of the program in this page's folder: `all/` has all ten habits at once, `clean/` has none, and `bugs/` has ten variants of `clean/` with exactly one habit put back each. We'll need all three. Here is the clean one, if you want to read it:
+
+<details>
+<summary>The clean program</summary>
+
+<Files guide="ai-guardrails" dir="clean" files={['check.go', 'watcher.go', 'urls.go', 'main.go', 'pulse_test.go']} />
+
+</details>
+
+## What gofmt, vet and staticcheck have to say
+
+We'll go through the guards one at a time, on the program with all ten habits in it. First the three that ship with Go or are the usual first install.
+
+**gofmt** only cares about layout. On the program as I wrote it, it has nothing to say:
+
+<Session guide="ai-guardrails" run="gofmt" />
+
+On a copy where I've broken one line, it does:
+
+<Session guide="ai-guardrails" run="gofmt-messy" />
+
+That's its whole job, and it's a good one: formatting arguments never show up in a diff, because the tool settles them. It has no opinion about anything else.
+
+**`go vet`** and **staticcheck** are the two analyzers people mean when they say "run the linters". vet comes with Go and looks for code that is almost always a mistake (a `Printf` with the wrong verb, a copied lock). [staticcheck](https://staticcheck.dev/docs/checks/) is a fussier reader with many more checks. Here they are on the program with all ten habits:
+
+<Session guide="ai-guardrails" run="static" only={[1, 2]} />
+
+Nothing, from either, not even for the `_ = os.WriteFile`. That isn't a bug in them. They look for code that's wrong everywhere, and an ignored error or a missing lock is only wrong *here*. They'd be much noisier if they guessed.
+
+That doesn't make them pointless. In [the long read](/articles/ai-write-better-go/) staticcheck caught a method that changed a copy and vet didn't, so they catch real things. They just didn't catch these.
+
+## golangci-lint, and the config that matters
+
+[golangci-lint](https://golangci-lint.run) runs dozens of linters in one command. Its defaults are the sensible start, so let's see what the defaults make of our program (this is `--no-config`, with no file of mine involved):
+
+<Session guide="ai-guardrails" run="static" only={[3]} />
+
+Three findings. Look at them: a `defer f.Close()`, and two `fmt.Fprint` calls to a response writer. None of them is one of our bugs, and all three are things nobody's going to fix. A linter has a second way to fail you: it can be loud about the wrong things until everybody stops reading it.
+
+So here's a small config. It does three jobs: it turns off the noise about `Close` and `Fprint`, it switches on a handful of linters that look for exactly the habits in the table, and it makes ignoring an error with `_ =` count.
+
+<Files guide="ai-guardrails" dir="clean" files={['.golangci.yml']} />
+
+What I enabled, and why:
+
+- **`errcheck`** (already on) with `check-blank: true`, so `_ = os.WriteFile(...)` counts as ignoring an error. Without that setting it doesn't.
+- **[`bodyclose`](https://github.com/timakin/bodyclose)** finds an `http.Response` whose body is never closed. That leaks a connection every time.
+- **[`noctx`](https://github.com/sonatard/noctx)** flags an HTTP request made without a context, so it can never be cancelled.
+- **[`forcetypeassert`](https://github.com/gostaticanalysis/forcetypeassert)** flags `x.(T)` without the `, ok` form, which panics when the value is something else.
+- **`gocritic`**, with its default checks plus [`deferInLoop`](https://go-critic.com/overview.html), which is off by default because it's tagged experimental. A `defer` in a loop waits until the *function* ends, so a hundred files stay open.
+- **`nolintlint`** doesn't find a bug at all. It's for the day the assistant gets a red from the linter and "fixes" it with `//nolint`: it makes a `//nolint` comment name its linter and give a reason.
+- **`gofmt`**, as a formatter, so one command covers layout too.
+- **The `std-error-handling` exclusion preset**, which is the noise filter from a minute ago.
+
+One more thing about that config. Even with the noise gone, my "clean" copy wasn't clean the first time I ran it: `gocritic`'s default `exitAfterDefer` pointed at my `main`, which called `os.Exit` with a `defer` still waiting to run. That's a real finding, and the `run() error` shape you'll see in `main.go` is the fix. A linter you've just set up will usually have an opinion about code you thought was fine.
+
+Now the program with all ten habits:
+
+<Session guide="ai-guardrails" run="static" only={[4]} />
+
+Five findings, one from each of the five linters that look for this kind of habit: the body, the swallowed error, the type assertion, the `defer` in the loop and the request without a context. Read the messages. They're short and they point at the line. What it didn't mention: the nil map, the goroutine that never stops, the race and the tests that need each other. No static tool here has an opinion about those, and we're about to see which guard does.
+
+## Tests, one bug at a time
+
+Now the tests. I wrote a second test file (`requirements_test.go`) with one test per sentence a ticket might have said:
+
+> 1. `CheckAll` checks every URL and remembers the latest result for each.
+> 2. A service that answers with something unexpected is reported, not a crash.
+> 3. Cancelling the context stops a check that is waiting for a slow service.
+> 4. `Start` stops when its context is cancelled.
+> 5. Every response body is closed.
+> 6. `Save` tells you when it could not write the report.
+> 7. `LoadURLs` reads every file it is given.
+
+If you read [the long read](/articles/ai-write-better-go/), this is the move that got the last bug in there: a test that checks the thing you asked for, rather than the function that was written.
+
+<details>
+<summary>The requirement tests</summary>
+
+<Files guide="ai-guardrails" dir="reqs" files={['requirements_test.go']} />
+
+</details>
+
+Be careful with what I'm about to show, because I know where the bugs are. I wrote these tests *after* I'd written the bugs, which is cheating a little. Treat the results as "what's possible with a test written from the requirement", not "what a test would have caught".
+
+Run them on the program with all ten habits and you get this:
+
+<Session guide="ai-guardrails" run="reqs-all" />
+
+One test, one panic, and the run is over. The nil map in `CheckAll` kills the whole test binary before the other tests get a turn. It's a good test failure, and it hides everything behind it. So from here on I'll put one habit back at a time into the clean copy and see what the tests make of it.
+
+**The data race.** Remove the lock from `record`, and run the test for sentence 1 normally:
+
+<Session guide="ai-guardrails" run="race" only={[0]} />
+
+It passes on this run. Twenty goroutines write to one map with no lock, and the test is happy. (It doesn't always: I'll come back to how often plain `go test` notices.) The same test with the race detector switched on (`-race`; it needs cgo, and I'll come back to that):
+
+<Session guide="ai-guardrails" run="race" only={[1]} />
+
+There's the report, and the line numbers are the ones inside `record`. The detector doesn't wait for the data to come out wrong. It notices two goroutines touching the same memory with nothing ordering them, and that's true even on the runs where the answer is right.
+
+You might wonder whether plain `go test` would catch it eventually, since Go's runtime sometimes notices concurrent map writes on its own. So I ran the plain test thirty times:
+
+<Session guide="ai-guardrails" run="race-luck" />
+
+That's one run in thirty that noticed. The count moves: in six batches of thirty that I ran while checking this page, 1, 1, 2, 3, 5 and 5 runs failed. Run through `go test` directly, 1 of 15 failed. With `-race`, 30 of 30 failed. Hoping for the lucky run is not a guard.
+
+**The goroutine that never stops.** Test 4 uses [goleak](https://github.com/uber-go/goleak): start the watcher, cancel its context, then check that no goroutine it started is still around.
+
+<Session guide="ai-guardrails" run="leak" />
+
+Goleak prints the goroutine that's still there and where it was created: `watcher.go:51`, the `time.Sleep` that never looks at `ctx`. Nothing static would have told us. Everything here was fine until the program ran.
+
+**The response body.** Test 5 wraps the HTTP client's transport and counts the bodies handed out against the bodies closed:
+
+<Session guide="ai-guardrails" run="body" />
+
+`opened 1 response bodies, closed 0`. A leak that takes a day to hurt in production takes five milliseconds in a test, once you decide to count.
+
+**The `defer` in the loop.** Here, tests do nothing, because nothing is wrong yet. The code behaves. It just holds every file open until the function ends:
+
+<Session guide="ai-guardrails" run="defer" only={[0, 2]} />
+
+The tests pass, and the linter finds the loop. Test 7 reads three files and is satisfied. A test that opened thousands of files might notice, but I didn't write that one, and I doubt you'd have either.
+
+**Tests that need each other.** The last habit lives in the tests themselves. In this version, `TestLoadURLs` reads a file that `TestWriteURLFile` made. Go runs tests in the order they're written in the file, so it works, every time, for months. Then somebody adds a test, or runs `go test -run TestLoadURLs` on its own, and it doesn't. `-shuffle` runs the tests in a random order:
+
+<Session guide="ai-guardrails" run="order" only={[0, 2]} />
+
+The first run, in file order, is green. The shuffled one fails, and Go prints the seed (`-test.shuffle 3`) so anybody can ask for exactly that order again.
+
+Shuffling isn't a guarantee on one run, though. I tried seeds 1 to 10:
+
+<Seeds
+  title="Half the orders catch it, so a single random run is a coin toss"
+  caption="One real run of go test -shuffle=N for N from 1 to 10, on the version with tests that need each other."
+/>
+
+That's fine for CI, where it runs on every push. It does mean that "I ran it with `-shuffle=on` and it passed" has a bit less meaning than it sounds like.
+
+## Which guard catches which
+
+I've been going bug by bug. Let's do all of them against all of the guards, at once. A script (`matrix.sh`, in the folder) takes the clean copy, puts one habit back, runs every guard, and writes down whether each one failed. The first row is the clean program with nothing put back, and it has to pass every guard or the table means nothing.
+
+<Session guide="ai-guardrails" run="matrix" only={[1]} />
+
+That's a lot of dots. Here it is as a picture:
+
+<Matrix
+  title="Ten bugs, eight guards, and nothing catches everything"
+  caption="Each cell is a real exit code from the run above. 'Its own tests' are the three tests that came with the program; 'requirement tests' are the seven from the ticket. -race and -shuffle run the requirement tests with that flag on. The shuffle column tries seeds 1 to 10."
+/>
+
+Read it by columns first.
+
+**`go vet` and staticcheck: none of the ten.** Zero. Keep running them anyway: they cost nothing, they catch other things, and the long read has an example. On this list they just aren't the guards.
+
+**The tests that came with the program: none of the ten.** They test `Check` on a good answer and a bad one, and `LoadURLs` on a file. All of them pass, on every variant. That's the opening of this page, as a column.
+
+**golangci-lint, with that config: six of ten.** The ones it can see in the code itself: the swallowed error, the unchecked assertion, the `defer` in the loop, the body, the missing context and the formatting.
+
+**The requirement tests: six of ten, and with `-race`: seven.** They catch what happens when you run the code, and they're the only thing that catches the goroutine that never stops and the nil map. The race detector adds the one that nothing else sees.
+
+Now the rows. **Every bug was caught by something**, and five of them were caught by only one kind of guard:
+
+- the race needed `-race`, not the tests alone and not lint
+- tests that need each other needed `-shuffle`
+- the `defer` in the loop needed the linter
+- the nil map and the goroutine that never stops needed a test that runs the code, which nothing static could do
+
+The guards don't overlap much, so each one you add catches things the others can't. A linter and a test suite are not two versions of the same check.
+
+<Remember>No guard caught everything, and no bug got past all of them. Set up several, once, and make each one cheap enough that nobody skips it.</Remember>
+
+### What the table doesn't tell you
+
+I want to be careful with this, because a table looks more certain than it is.
+
+- **It's ten bugs I picked**, in a program I wrote, with tests I wrote knowing what to look for. It says what these guards can do on these bugs. It is not a rate. I can't tell you that golangci-lint catches 60% of what assistants write, and nobody should say that without a much bigger sample.
+- **The guards are only as good as their config.** The `lint` column is "golangci-lint with the six linters I chose". With its defaults it said three things and none of them were our bugs.
+- **One run.** The cells are one real run. The race in the plain-test column is the kind that can flip, as the thirty-run batch showed.
+- **A "caught" is a red light, not a diagnosis.** Several cells are a test that panics or a linter message that you still have to read.
+
+## One command
+
+Five guards are no use if nobody runs them. So we put them behind one command. A `Makefile` does it with nothing to install, and `make check` is the line you'll tell people (and assistants) to run:
+
+<Files guide="ai-guardrails" dir="clean" files={['Makefile']} lang="sh" title="Makefile" />
+
+Everything is pinned, and here's the list:
+
+<Session guide="ai-guardrails" run="versions" only={[1]} />
+
+staticcheck is pinned in `go.mod` with a `tool` directive, so `go tool staticcheck` runs that exact version on everybody's machine (that's [how `go tool` works](/tooling/go-tool/)). golangci-lint is a binary, and the install command from its docs takes a version, so the Makefile names `v2.16.0` and refuses to run if the one on the machine is different. (The docs [recommend the binary install](https://golangci-lint.run/docs/welcome/install/local/) over `go install` for this tool.) I used `make` because it's already there. If your project runs on [Task](/tooling/taskfile/), the same four targets go in a `Taskfile.yml`.
+
+The race detector needs cgo, so `test` sets `CGO_ENABLED=1` on the command itself. In the runner that builds this page cgo is off by default, and on a reader's machine it's usually on, but saying it out loud costs nothing.
+
+Here it is on the clean program:
+
+<Session guide="ai-guardrails" run="make-clean" only={[1]} />
+
+And on the one with all ten habits. `make` stops at the first target that fails, which is the linter:
+
+<Session guide="ai-guardrails" run="make-all" only={[1]} />
+
+With `make -k check` it keeps going past a failure, which is what you'd want an assistant to see: everything wrong at once, in one go. On this program that's two targets failing, `lint` and `test`:
+
+<Session guide="ai-guardrails" run="make-all" only={[2]} />
+
+There's a complete version of this idea, with a template project to copy, on [the starter kit page](/ai/starter/).
+
+## The same thing in CI
+
+Your machine isn't the last line, so run it on every push as well. This is a GitHub Actions workflow:
+
+<Files guide="ai-guardrails" dir="ci" files={['.github/workflows/ci.yml']} lang="yaml" />
+
+It checks out the code, installs the exact Go version, runs golangci-lint through [its official action](https://github.com/golangci/golangci-lint-action) at `v2.16.0` (the action handles the install and caching), and then runs `make fmt vet test`. Lint runs once, in the action, and the rest in the Makefile, so the two can't drift apart much.
+
+**I have not run this workflow on GitHub.** There's no repo and no runner here. What I did run is [actionlint](https://github.com/rhysd/actionlint) v1.7.12, a checker for workflow files that understands the syntax, the expressions and the job structure. It passes the file as written, and when I break the file (turning `runs-on` into `runs-no`) it says so:
+
+<Session guide="ai-guardrails" run="ci" only={[1, 3]} />
+
+It has limits, though. I also broke `go-version` into `go-versoin`, and it stayed silent:
+
+<Session guide="ai-guardrails" run="ci" only={[2]} />
+
+Why? I tried the same typo with the older `setup-go@v6`, and actionlint catches it and lists the real inputs:
+
+<Session guide="ai-guardrails" run="ci" only={[4]} />
+
+So, as far as I can tell from these runs, it knows the inputs of older action versions and not these newer ones. I haven't read its source to confirm that, and the page records only this one action (I saw the same on `checkout@v4` and `golangci-lint-action@v8` in a throwaway file that isn't part of the page). A clean actionlint run means the file is shaped right. It doesn't mean the workflow works. The first real push will tell you the rest. The action versions are the latest releases on 18 December 2026 (checkout v7.0.1, setup-go v7.1.0, golangci-lint-action v9.3.0, from the GitHub releases pages). Pin them by tag as I did, or by commit hash if you want to be stricter.
+
+## Making the assistant run it first
+
+Everything so far works if somebody runs it. An assistant will, if you tell it to, and it'll be much more reliable if the machine does the telling. There are two levels, and they're not the same.
+
+### Level one: tell it, in the file it reads
+
+Claude Code reads a `CLAUDE.md` at the start of each session, and it also reads [an `AGENTS.md`](https://code.claude.com/docs/en/memory) when there's no `CLAUDE.md`. If you already have an `AGENTS.md` for other tools, the docs' answer is a one-line `CLAUDE.md` that imports it. This is a small one:
+
+<Files guide="ai-guardrails" dir="agents" files={['AGENTS.md', 'CLAUDE.md']} lang="md" title="Markdown" />
+
+A few things in there are on purpose. It says what to run, and to *say what it printed*. It forbids the shortcuts a failing linter invites (editing the config, a bare `//nolint`, weakening a test). And the last section is the kind of thing only you know: "`CheckAll` is called from several goroutines" would have been worth more to the race than any lecture about locks.
+
+The docs are blunt about what this buys you. In their words, Claude "treats CLAUDE.md files as context, not enforced configuration" ([the memory docs](https://code.claude.com/docs/en/memory)): the instructions are read, and then followed or not. The same page says to aim for under 200 lines per file, because longer files "reduce adherence", and that to block an action whatever Claude decides you should use a hook instead. (Reading `AGENTS.md` directly needs Claude Code v2.1.277 or later, per those docs. I didn't check which version you have.) So this is the polite level: worth doing, but not a guard.
+
+### Level two: a hook that says no
+
+A guard is something that can refuse. In Claude Code that's a [hook](https://code.claude.com/docs/en/hooks), a command the tool runs for you at a set moment. The moment we want is `Stop`, which runs when Claude has finished responding. From the docs: exit code 2 from a `Stop` hook "prevents Claude from stopping, continues the conversation", and what the hook wrote to stderr is shown to Claude as the reason.
+
+That's the whole mechanism. Run the checks; if they fail, exit 2 and print what failed. This goes in `.claude/settings.json` (the project one you can commit), and the script is next to it:
+
+<Files guide="ai-guardrails" dir="claude" files={['settings.json', 'hooks/check.sh']} lang="sh" title="Claude Code hook" />
+
+Some choices in there:
+
+- It only runs when a Go file, `go.mod`, `go.sum`, the lint config or the Makefile has changed since the last commit, so a chat answer that touches no code costs nothing.
+- It runs `make -k check`, so Claude gets *every* failure in one message and not one per round.
+- It has a 300-second timeout. The default for a command hook is 600 seconds, and I'd rather it failed loudly than hung.
+- It doesn't look at `stop_hook_active`, the field that is `true` when Claude is already continuing because of a stop hook. The docs suggest checking it to avoid a loop on something that never resolves. I left it out because here the condition can be fixed, and the docs describe a cap: after eight consecutive continuations from stop hooks, Claude Code ends the turn anyway (the count resets each time Claude calls a tool, and an environment variable raises it). If your checks take a long time, put the check back.
+
+Does that file parse? And here is the script running, with an input I wrote by hand, on the program with all ten habits. It is a trimmed copy of the `Stop` example in the docs (`hook_event_name`, `stop_hook_active`, `last_assistant_message`; the real event also carries `session_id`, `transcript_path`, `cwd` and more, and this script reads none of it):
+
+<Session guide="ai-guardrails" run="hook-all" only={[2]} />
+
+<details>
+<summary>What the script printed</summary>
+
+<Session guide="ai-guardrails" run="hook-all" only={[3]} />
+
+</details>
+
+That's exit code 2, and the last lines of the whole run, ready to be read by something that can fix them. And on the clean program, where it has nothing to say:
+
+<Session guide="ai-guardrails" run="hook-clean" only={[3]} />
+
+Exit 0, silently: the assistant is allowed to stop.
+
+There's a hole in it, and it showed up when I tried it. The script asks git what changed since the last commit. So I committed the broken code, and ran the script again:
+
+<Session guide="ai-guardrails" run="hook-all" only={[4]} />
+
+Exit 0. An assistant that commits its work before it stops walks straight past this hook. If you let your assistant commit, compare against the branch you started from (`git diff main`, say) rather than against `HEAD`, or drop the change check and pay for a full run each time. And keep CI as the backstop, which is the other reason it's there.
+
+### What I ran, and what I didn't
+
+I want to be exact here, because this is the part where it's easy to sound surer than I am.
+
+- **Ran:** the hook script, in a container, with a hand-made `Stop` event on its stdin, on both programs, and again after a commit. The `settings.json` parsed as JSON.
+- **Read, not run:** the Claude Code docs on [hooks](https://code.claude.com/docs/en/hooks) (the `Stop` event, its input fields, exit code 2, the timeout and the eight-continuation cap) and [memory](https://code.claude.com/docs/en/memory) (`CLAUDE.md`, `AGENTS.md`, the `@` import), on 18 December 2026. The settings shape (`hooks` → `Stop` → a list of handlers with `type: command`) is what the docs show, and `Stop` takes no matcher.
+- **Did not run:** Claude Code itself. There was no model available to make this page, so I have not seen Claude read that block and fix its code, or ignore it. The script does what the docs say a hook should do. Whether an assistant makes good use of the message is something you'll learn from using it, and I'd watch the first few runs.
+
+## What to take with you
+
+**Each guard sees different bugs.** vet and staticcheck caught none of ten here, a tuned golangci-lint caught six, requirement tests six, and the race detector and `-shuffle` each found one nothing else did. Set up several.
+
+**A test written around the sentence you asked for beats a test written around the function.** The tests that came with the program caught nothing. The seven written from the ticket caught six, and with `-race` seven. (I wrote them knowing the bugs, so the real numbers will be lower.)
+
+**Put the checks where they can say no.** An instruction file is a request. A hook, a `make check` that CI also runs and a branch rule that needs it to be green are refusals. Use the first, and rely on the other two.
+
+What this still doesn't do: it can't tell you that the *requirement* is wrong, or catch a design that's tidy and mistaken, or find a bug in a path no test goes down. It says nothing about security. And a guard you've tuned for one codebase will need tuning for the next.
+
+If any of the Go went past quickly, we have lessons on the [race detector](/learn/race-detector/), [context](/learn/context/), [deadlocks and leaks](/learn/deadlocks-leaks/), [testing](/learn/testing/) and [errors](/learn/errors/). For the version of this page that starts from a template project, see [the starter kit](/ai/starter/), and for how the habits arrive in the first place, [the long read](/articles/ai-write-better-go/) and [the nil that wasn't](/articles/the-nil-that-wasnt/).
+
+Here is something to try before you set up anything. Take one line from the table at the top of this page, `_ = os.WriteFile(...)` say, and put it into a package of your own. Then run `go vet` and your tests. If both stay quiet, you know what your current guards are worth for that bug, and the Makefile above is the cheapest way to change it.
+
+## Run it yourself
+
+<details>
+<summary>All the files, and the script that makes the table</summary>
+
+The ten variants, one file each (`bugs/<habit>/`), and the clean program they're swapped into, are in this page's folder in the site's repository: `guides/ai-guardrails/`. The program with every habit is in `all/`.
+
+<Files guide="ai-guardrails" dir="matrix" files={['matrix.sh']} lang="sh" />
+
+The versions again, in one place: Go 1.27.5, staticcheck 0.8.2 (`go.mod` tool directive; it prints itself as 2026.2.2), golangci-lint 2.16.0, goleak 1.3.0, GNU Make 4.4.1, actionlint 1.7.12.
+
+<Session guide="ai-guardrails" run="versions" only={[1]} />
+
+</details>
+
+<Aside type="note" title="How this page was checked">
+Every terminal output is a real run in the site's Linux container (64-bit ARM, 4 CPUs, Go 1.27.5), on 19 December 2026, with network access to fetch golangci-lint, actionlint and the Go modules. No model was called to make this page. The program, the ten bugs, the tests and the hook script are mine, and none of it is model output. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+
+The table is one run of `matrix.sh`; the `-shuffle` column tries seeds 1 to 10 once each, so its result doesn't depend on a random seed. The plain-test result for the data race is one batch of thirty and varies between batches (six other batches gave 1 to 5 failures of 30). A second full run of `matrix.sh` produced the same table. The GitHub Actions workflow was checked with actionlint and not run on GitHub. The hook script was run with a hand-made event, not inside Claude Code. The Claude Code documentation was read on 18 December 2026. Versions of the actions were the latest on GitHub that day.
+</Aside>

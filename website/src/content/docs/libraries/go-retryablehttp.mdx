@@ -1,0 +1,137 @@
+---
+title: "Retry failed HTTP calls in Go with go-retryablehttp"
+description: "How HashiCorp's go-retryablehttp retries Go HTTP calls with backoff, a real run against a failing server, three gotchas, and when net/http or resty fits better."
+sidebar:
+  label: "go-retryablehttp"
+lib:
+  name: "go-retryablehttp"
+  job: "http-clients"
+  facts:
+    what: 'go-retryablehttp "provides a familiar HTTP client interface with automatic retries and exponential backoff".'
+    source: "From its README. It compiles in one other module, HashiCorp's go-cleanhttp."
+    repo: "https://github.com/hashicorp/go-retryablehttp"
+    version: "v0.7.8"
+    released: "18 Jun 2025"
+    licence: "MPL-2.0"
+    advisories: "0"
+    pushed: "16 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Imagine your code sends an order to a payment service, and the service answers with a 503. A retrying client sees a failure and tries again, which is exactly what you asked it to do. Now the question is whether the first attempt had already charged the card. go-retryablehttp will retry that order without asking you, and it's worth seeing why before you drop it into code that sends anything other than a GET.
+
+</div>
+
+[go-retryablehttp](https://github.com/hashicorp/go-retryablehttp) is an HTTP client from HashiCorp that retries for you. A call fails, it waits a bit, it tries again, and it waits longer each time. You write `client.Get(url)` like you always did and the retrying happens inside.
+
+## Why it makes sense
+
+You might not need it. A retry loop in plain `net/http` is about fifty lines, and [the comparison page](/libraries/http-clients/) has one you can read. If you want a loop you fully control, with its own rules for which methods are safe to repeat, write that.
+
+But often you have an existing program full of `http.Client` calls and you'd like them to survive a bad afternoon on someone else's server. This is the smallest change that does it. The library is a thin wrapper, and `StandardClient()` hands back an ordinary `*http.Client`, so code that wants one keeps working.
+
+Two reasons to look elsewhere: it has no circuit breaker (stop calling a service that's plainly down), and its licence is MPL-2.0. That one is a weak copyleft licence, where changes to its own files have to be shared under the same terms. Ask whoever approves licences where you work.
+
+## Is anyone still looking after it?
+
+Mostly yes, with a catch. The newest release is v0.7.8 from 18 June 2025, so it has gone eighteen months without one. The repository itself was pushed to on 16 November 2026, it's not archived, and it has no known security advisories. It's also still v0, so pin the version and read the release notes before you upgrade. As of 18 December 2026; [the full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This program points the client at a test server that fails in known ways: two 503s then success, a 429 with `Retry-After`, a POST, a 404, a dropped connection and a server that never recovers. [The comparison page](/libraries/http-clients/#the-server-that-fails-on-purpose) shows the server. The part that matters is `main`:
+
+<Files guide="libraries-http-clients" dir="retryablehttp" files={['main.go', 'go.mod']} />
+
+`RetryMax` is the number of retries, so 3 means four attempts. The waits are short here so the run finishes quickly. Here it is:
+
+<Session guide="libraries-http-clients" run="retryablehttp" only={[0]} />
+
+Requests 1 to 3 recovered by themselves. Request 4, the 404, wasn't retried, because only connection errors and 5xx answers (except 501) count as failures. The README says the same. Look at request 2: the server asked for one second, and the client waited at least one second, even though we set `RetryWaitMax` to 100 ms.
+
+## What's unusual about it
+
+**The server's `Retry-After` beats your maximum.** For a 429 or a 503 the default backoff [returns the server's number as it is](https://github.com/hashicorp/go-retryablehttp/blob/v0.7.8/client.go#L551-L558), which is why request 2 waited a full second. Usually that's what you want. If a server ever says "come back in an hour", though, so will your goroutine, unless the context has a deadline.
+
+**Every step is a field you can replace.** `CheckRetry` decides whether to retry, `Backoff` decides how long to wait, `RequestLogHook` runs before each attempt (the example uses it to print `client: retry 1`) and `ErrorHandler` decides what you get back when the retries run out.
+
+**Bodies can be sent again.** A normal request body is read once. The library accepts several kinds of body and keeps a way to rewind them, so the POST in request 3 arrived twice with all 5 bytes. [The README](https://github.com/hashicorp/go-retryablehttp/blob/v0.7.8/README.md) lists the options.
+
+## Where it bites
+
+Three things that will get you. The first two are in the run above, the third has a run of its own.
+
+<details>
+<summary>A POST is retried like a GET</summary>
+
+Look at request 3 in the run above. The server answered the POST with a 503, the client sent it again, and the second attempt got a 200. For this test server that's lovely. For a payment service it means the same order may have gone through twice.
+
+It's in the source. [`baseRetryPolicy`](https://github.com/hashicorp/go-retryablehttp/blob/v0.7.8/client.go#L495-L540) decides from the response or the error alone, and the `CheckRetry` function it feeds gets a context, a response and an error, with no method anywhere in the signature. A 503 on a POST and a 503 on a GET are the same thing to it. So for anything that changes data, either send an idempotency key your server honours, or write your own `CheckRetry` that gives up on methods you can't repeat.
+
+</details>
+
+<details>
+<summary>Giving up throws away the last response</summary>
+
+Request 6 is a server that answers 503 every time. After four attempts the client returned `giving up after 4 attempt(s)` and no response at all. The 503 and its body, which often says what went wrong, were [drained and dropped](https://github.com/hashicorp/go-retryablehttp/blob/v0.7.8/client.go#L824-L843).
+
+Request 7 uses the same server with `ErrorHandler` set to `retryablehttp.PassthroughErrorHandler`, and gets `503 Service Unavailable "unavailable"` back as an ordinary response. If your code reads status codes and bodies, set it. If you don't, remember that the answer to "did we get a response?" is now sometimes "no, and nothing to read".
+
+</details>
+
+<details>
+<summary>The default logger writes every request to stderr</summary>
+
+`retryablehttp.NewClient()` and the package-level `retryablehttp.Get` come with a logger already switched on. This is the smallest program that shows it, untouched:
+
+<Files guide="libraries-http-clients" dir="snippet-retryablehttp-logger" files={['main.go']} run="retryablehttp-logger" />
+
+Two lines per request that needed a retry, with a `[DEBUG]` label, in a program that never asked for logging. It also shows the default wait: `retrying in 1s (4 left)`, so the defaults are a 1 second minimum wait and 4 retries. The main example set `client.Logger = nil` to silence it. (The time and the port change between runs.)
+
+</details>
+
+## What else is out there
+
+**[net/http](/libraries/http-clients/#the-standard-library-first-nethttp)** is built in. It's fine for most calls as long as you set a timeout, and the retry loop is yours to write.
+
+**[failsafe-go](/libraries/failsafe-go/)** has retries, circuit breakers, timeouts and fallbacks that compose, and it gives you a `*http.Client` too.
+
+**[resty](/libraries/resty/)** is a friendlier client API, with retries and JSON handling.
+
+**[backoff](/libraries/backoff/)** is exponential backoff for any function, HTTP or not.
+
+**[gobreaker](/libraries/gobreaker/)** is just a circuit breaker: stop calling something that's down.
+
+All five, side by side with this one, are on [the comparison page](/libraries/http-clients/).
+
+## If an AI writes your go-retryablehttp code
+
+An assistant will wire this up in two lines and it will look fine. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- retryablehttp's default policy retries any method, POST included, on a connection error or any 5xx except 501. Before sending a request that changes data through it, decide whether a repeat is safe.
+- Set client.ErrorHandler to retryablehttp.PassthroughErrorHandler if the caller reads the status or body after the retries run out. Otherwise Do returns no response.
+- retryablehttp.NewClient() and retryablehttp.Get log every request to stderr. Set client.Logger to nil or to the program's own logger.
+- A Retry-After on a 429 or 503 overrides RetryWaitMax. Pass a context with a deadline.
+```
+
+## The health check, in full
+
+go-retryablehttp, with go-cleanhttp (which it compiles in) and the other libraries on the comparison page:
+
+<Session guide="libraries-http-clients" run="health" />
+
+## Related on this site
+
+- [Go HTTP clients compared](/libraries/http-clients/), for this library next to the others, with the same failing server
+- [net/http](/learn/net-http/), for clients, timeouts and closing bodies
+- [Context and cancellation](/learn/context/), for deadlines on a call that might wait
+- [Test doubles](/learn/test-doubles/), for `httptest` servers like the one used here
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-retryablehttp v0.7.8 on Linux (arm64). The programs and outputs are the real runs recorded for the comparison page, against a local `httptest` server, so nothing here talks to a real service. The health table was run on 28 November 2026; the version, licence and push date above were checked again on 18 December. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

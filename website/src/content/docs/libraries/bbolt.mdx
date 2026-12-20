@@ -1,0 +1,146 @@
+---
+title: "Store data inside your program in Go with bbolt"
+description: "What bbolt gives a Go program: one file of key-value data with real transactions. A quick example, three places it bites with runs, and the alternatives."
+sidebar:
+  label: "bbolt"
+lib:
+  name: "bbolt"
+  job: "store-data-inside-your-program"
+  facts:
+    what: 'bbolt is "a fork of Ben Johnson''s Bolt key/value store", a pure Go store inspired by LMDB, kept as one file on disk.'
+    source: "From its README. The repository is under etcd-io, and the README says the fork exists to give Bolt an active maintenance and development target."
+    repo: "https://github.com/etcd-io/bbolt"
+    version: "v1.5.1"
+    released: "7 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your little tool needs to remember a few thousand things between runs. A text file is fine until two goroutines write to it at once and you end up with half of one write glued to half of another. Postgres would never do that, but now your tool needs a server, a password and someone to look after both. bbolt sits between the two: it's one file, opened by your own program, and every write either lands completely or doesn't land at all.
+
+</div>
+
+[bbolt](https://github.com/etcd-io/bbolt) is a key-value store. You give it a key (some bytes) and a value (some more bytes) and it keeps them in a file. There's no SQL and no server: your program opens the file, the way it would open any other file. Inside, the data is grouped into *buckets*, which are a bit like tables, except each one is only keys and values.
+
+## Why it makes sense
+
+Here's the honest part first. If your data is a few hundred records and one program reads it, write a JSON file with [`encoding/json`](/learn/encoding-json/) and stop there. And if you need to ask questions like "all the orders from March", you want SQL, and [SQLite](/libraries/sqlite-drivers/) is the usual way to get it inside a Go program. The standard library has nothing in between: no embedded key-value store at all.
+
+bbolt is for when you look things up by key, you've got more data than you'd like to rewrite on every change, and you want a crash halfway through a write to leave the file as it was. The README says it's meant for [projects that don't need a full database server](https://github.com/etcd-io/bbolt/blob/v1.5.1/README.md), and that's a fair summary. It's a small piece with a small API.
+
+It also says what it's best at: if your application is read-heavy or does a lot of range scans, bbolt could be a good choice, and if you need high random write throughput (it says more than 10,000 writes a second), a log-structured store like the ones below could suit you better.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.5.1, released on 7 December 2026, and someone pushed to the repository on 17 December. It's MIT licensed, not archived and has no known security advisories. That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Let's count visits to pages. The count has to survive the program ending, so it goes in a file. This is the whole program:
+
+<Files guide="libraries-bbolt" dir="ws" files={['app/main.go', 'go.mod']} />
+
+`db.Update` is a read-write transaction: everything you do inside the function is saved together when it returns `nil`, and thrown away if it returns an error. `db.View` is the read-only kind. Values are plain bytes, so the program turns each count into eight bytes with `binary.BigEndian` and back again.
+
+We run it twice:
+
+<Session guide="libraries-bbolt" run="run" />
+
+The second run started where the first one stopped. Notice the `/` and `/about` come out in that order and not in the order we wrote them: bbolt keeps keys sorted by their bytes, always.
+
+## What's unusual about it
+
+**One writer at a time, as many readers as you like.** Each reader sees the data as it was when its transaction started. The [README](https://github.com/etcd-io/bbolt/blob/v1.5.1/README.md#transactions) says only one read-write transaction runs at a time, so writers queue up. Keep them short.
+
+**It's a file that one process owns.** Open it from a second process and the second one waits for the first to finish. There's no way to point two services at the same bbolt file, which is the main difference from a database server.
+
+**The memory belongs to bbolt.** The file is memory-mapped, and what `Get` hands back is a slice into it. That's what the `Put` and `Timeout` warnings below are about.
+
+## Where it bites
+
+Three things that compile, pass `go vet` and look right in a code review. I went looking for a fourth, a slice kept from `Get` and read after its transaction was over. The [docs say not to](https://github.com/etcd-io/bbolt/blob/v1.5.1/bucket.go#L435), but after 600 small writes my copy still read fine, so I can't show it going wrong and it isn't here.
+
+<details>
+<summary>A second Open of the same file waits forever, unless you say otherwise</summary>
+
+Say a stray old copy of your program is still running, and you start a new one. bbolt takes a lock on the file when it opens, so the new one has to wait. How long? Look at the [`Timeout` option](https://github.com/etcd-io/bbolt/blob/v1.5.1/db.go#L1323): "when set to zero it will wait indefinitely", and zero is what you get if you pass `nil` for the options. Here the second `Open` has a timeout of half a second, so we can watch it say no:
+
+<Session guide="libraries-bbolt" run="bite1" />
+
+I didn't run the zero-timeout version, because it would never come back. The line from the source is what I'm going on. Your program would sit there with no error and no log line. So always pass a `Timeout`, which is why the example at the top does.
+
+<Files guide="libraries-bbolt" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>Put keeps your slice, not a copy of it</summary>
+
+You've got a loop that reads names into one buffer to avoid allocating a new slice each time, and you `Put` each one:
+
+<Session guide="libraries-bbolt" run="bite2" />
+
+All three keys are there, but the values are `eds`, `edsge` and `edsger`: each one has the length of the name we meant to store, over the bytes of whatever was in the buffer last. The [documentation for `Put`](https://github.com/etcd-io/bbolt/blob/v1.5.1/bucket.go#L455) says "supplied value must remain valid for the life of the transaction", and it means it. The key gets copied, but the value does not. Hand it a fresh slice each time, or copy the buffer first.
+
+<Files guide="libraries-bbolt" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Delete everything and the file stays the same size</summary>
+
+You store about 20 MB of values, then delete all of them (here by dropping the bucket), and check the file. Last, we copy what's still alive into a new file with [`bolt.Compact`](https://github.com/etcd-io/bbolt/blob/v1.5.1/compact.go#L8):
+
+<Session guide="libraries-bbolt" run="bite3" />
+
+The file did not shrink, and I didn't test how fast the space gets reused by later writes. If you delete a lot and the size matters, the way to get the space back is a copy: compact into a new file, then swap it in once nothing has the old one open. Everything was deleted here, so the compacted copy is nearly empty.
+
+<Files guide="libraries-bbolt" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+These are all embedded: they run inside your program and keep data in local files. They store things differently, so what suits you depends on how you read and write.
+
+**[Pebble](/libraries/pebble/)** is a LevelDB and RocksDB inspired key-value store "focused on performance and internal usage by CockroachDB", according to its README. It stores data in the log-structured way the bbolt README contrasts with its own, and that README says that style suits high random write rates.
+
+**[Badger](/libraries/badger/)** is also a key-value database in pure Go, and it's the database underneath Dgraph. Its README says it supports concurrent ACID transactions, where bbolt allows one writer at a time.
+
+**[go-duckdb](/libraries/go-duckdb/)** (the repository is now called duckdb-go) is a different thing: a `database/sql` driver for DuckDB, which is a SQL database built for analytical queries over lots of rows. If you want to ask questions of your data, not fetch it by key, look here. It's built with cgo, so you need a C toolchain.
+
+None of these ran for this page. I only checked their repositories and READMEs.
+
+## If an AI writes your bbolt code
+
+An assistant will write bbolt without complaint, and it can make all three of those mistakes in code that looks fine. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Always open bbolt with Options{Timeout: ...}. A nil or zero Timeout waits forever for the file lock.
+- Never Put a slice you will reuse or change before the transaction ends. bbolt keeps the slice, so copy it first.
+- Deleting data does not shrink the file. If size matters, use bolt.Compact into a new file.
+```
+
+## The health check, in full
+
+bbolt, with the three siblings named above:
+
+<Session guide="libraries-bbolt" run="health" />
+
+## Related on this site
+
+- [Maps](/learn/maps/), for the in-memory version of keys and values
+- [encoding/json](/learn/encoding-json/), for the plain-file alternative
+- [Goroutines](/learn/goroutines/), for why two writers at once is the hard part
+- [SQLite drivers](/libraries/sqlite-drivers/), for when you want to ask questions of the data
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and bbolt v1.5.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Pebble, Badger and go-duckdb were not run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

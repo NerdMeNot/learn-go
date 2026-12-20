@@ -1,0 +1,182 @@
+---
+title: "Talk to Postgres with pgx"
+description: "What pgx is, why you'd use it to talk to PostgreSQL from Go, a quick example, where it bites and what else is out there. Every run is against a real server."
+sidebar:
+  label: "pgx"
+lib:
+  name: "pgx"
+  job: "databases"
+  facts:
+    what: 'pgx is "a pure Go driver and toolkit for PostgreSQL".'
+    source: "From its README. The standard library has no PostgreSQL driver."
+    repo: "https://github.com/jackc/pgx"
+    version: "v5.13.0"
+    released: "11 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "4 Dec 2026"
+    checked: "5 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Recorded, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You try to add two users to your database. The first one's fine. The second has an email address that's already taken, so Postgres says no. You go and look for the first user, the one that was fine, and... `user not found`. It's gone too! And that's exactly what you want. It's called a transaction, both or neither, and with pgx it's a few lines.
+
+</div>
+
+[pgx](https://github.com/jackc/pgx) is a very popular way for a Go program to talk to Postgres. It's a driver, which is the piece that knows how to actually speak to the database. We'll run it against a real one, make the three classic mistakes on purpose, and look at when you might pick something else.
+
+## Why it makes sense
+
+This surprises people, but Go doesn't know how to talk to Postgres. It has [`database/sql`](https://pkg.go.dev/database/sql), and the very docs for that say: "The sql package must be used in conjunction with a database driver." So you always need one. pgx and lib/pq are the two you'll meet most, and [we get to the others further down](#what-else-is-out-there).
+
+The nice thing about pgx is that it has two front doors. You can use it through `database/sql`, the standard way, and everything you already know keeps working. Or you can use its own API. The README tells you when: "The pgx interface is recommended when: 1. The application only targets PostgreSQL. 2. No other libraries that require `database/sql` are in use." And then, with admirable confidence: "The pgx interface is faster."
+
+So you can start with the familiar door, and switch to the other one the day you want something only Postgres can do. Same driver either way.
+
+<details>
+<summary>The same lookup through database/sql, and its run</summary>
+
+<Files guide="libraries-postgres" dir="ws" files={['std/main.go']} />
+<Session guide="libraries-postgres" run="run" only={[6]} />
+
+</details>
+
+## Is anyone still looking after it?
+
+Very much. We ran v5.13.0, the newest, from 11 November 2026, and someone had pushed to the repository the day before we looked. MIT, not archived, no known security advisories. (That was 5 December. [Full check at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+One file: connect, add some users, find one, list them all. Here's the interesting part, the bit that adds the users:
+
+```go title="app/main.go"
+// AddUsers inserts every user or none of them: BeginFunc commits when the function
+// returns nil and rolls back when it returns an error.
+func AddUsers(ctx context.Context, pool *pgxpool.Pool, users []User) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		for _, u := range users {
+			_, err := tx.Exec(ctx, `INSERT INTO users (email, name) VALUES ($1, $2)`, u.Email, u.Name)
+			if err != nil {
+				return fmt.Errorf("insert %s: %w", u.Email, err)
+			}
+		}
+		return nil
+	})
+}
+```
+
+Read `pgx.BeginFunc` as "do everything in here, or none of it". If your function returns nil, it commits. If it returns an error, it undoes the lot. There's no `Commit` for you to forget and no `Rollback` for you to forget.
+
+So let's give it two users where the second one has an email that's already taken:
+
+<Session guide="libraries-postgres" run="run" only={[5]} />
+
+`23505` is Postgres for "I already have one of those". And `new@example.com`, who had done nothing wrong, got undone along with it. While you've got the file open, there are three habits in it worth stealing:
+
+- **Make one pool and share it.** A pool is a handful of open connections that your whole program takes turns with. `pgxpool.New` once, in `main`, with `defer pool.Close()`.
+- **Let `pgx.CollectRows` read your rows.** It loops over them, scans them, closes them and gives you the error if there was one. You can't forget to close what you never opened.
+- **Translate "not found" once.** pgx says `pgx.ErrNoRows`. `UserByEmail` turns that into your own `ErrNotFound`, so the rest of your app never has to know pgx exists.
+
+<details>
+<summary>The whole file, and the table afterwards</summary>
+
+<Files guide="libraries-postgres" dir="ws" files={['app/main.go', 'app/go.mod']} />
+<Session guide="libraries-postgres" run="run" only={[7]} />
+
+</details>
+
+## What's unusual about it
+
+**You can ask an error what went wrong.** That line `batch failed: 23505 users_email_key` came from using `errors.As` to get a `*pgconn.PgError`, which has the `Code` and the `ConstraintName` on it. So "sorry, that email is taken" is a proper `if` statement, and you never have to search an error message for the word "duplicate".
+
+**You get the fun Postgres stuff.** `LISTEN` / `NOTIFY`, where the database taps you on the shoulder when something changes, and `COPY`, for shovelling in huge amounts of data. We don't run them on this page, but they're a good reason to try the other front door.
+
+**The pool comes with it.** A single [`pgx.Conn`](https://pkg.go.dev/github.com/jackc/pgx/v5#Conn) can't be used by two goroutines at once, and a web server is nothing but goroutines, so for a server you want [`pgxpool`](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool). A script that runs once and exits can get away with a single connection.
+
+## Where it bites
+
+All three of these work perfectly the first time you try them, which is the problem. Open one up to see what happens later.
+
+<details>
+<summary>Rows you don't close keep their connection</summary>
+
+<Session guide="libraries-postgres" run="run" only={[8]} />
+
+When you run a query, you borrow a connection from the pool, and you don't give it back until you close the rows. Forget to close them a couple of times and the pool is empty. So call 3 just stood there waiting. Postgres was completely fine, we'd lent out all our connections to nobody. `defer rows.Close()` fixes it, and `pgx.CollectRows` does it for you.
+
+<Files guide="libraries-postgres" dir="ws" files={['leak/main.go']} />
+
+</details>
+
+<details>
+<summary>Building SQL with Sprintf</summary>
+
+<Session guide="libraries-postgres" run="run" only={[9]} />
+
+This is the famous one. With `Sprintf`, whatever the user typed got pasted into your SQL and run *as SQL*, so they matched a row they had no business seeing. With `$1`, you hand Postgres the query and the text separately, and the text can't be anything more than text.
+
+<Files guide="libraries-postgres" dir="ws" files={['inject/main.go']} />
+
+</details>
+
+<details>
+<summary>A new pool for every request</summary>
+
+<Session guide="libraries-postgres" run="run" only={[10]} />
+
+Making a pool per request is a bit like buying a new car for every trip to the shops. It's slow, and if you never close them they pile up, until Postgres runs out of room and stops letting your app in at all. `pgxpool.New` goes in `main`, once.
+
+<Files guide="libraries-postgres" dir="ws" files={['perrequest/main.go']} />
+
+</details>
+
+And one default you should know about before you go live. If you don't put an `sslmode` in your database URL, pgx, in the words of its [pgconn docs](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn), "matches libpq and uses sslmode=prefer, which silently falls back to an unencrypted connection if the server does not offer TLS". *Silently.* If your database is across a network you don't trust, set `sslmode=verify-full` with a root certificate.
+
+## What else is out there
+
+**[lib/pq](/libraries/lib-pq/)** is the older driver. It went quiet for a while but it's being looked after again, so if your code already uses it and you're happy, stay happy.
+
+**[pgx through `database/sql`](/libraries/databases/#pgx-through-databasesql)** is that first front door. Lots of tools want a `*sql.DB` (migration tools, sqlx, test helpers), and pgx's `stdlib` package gives them one. It's a very good place to start.
+
+**[sqlc](/libraries/sqlc/)** goes on top. You write the SQL, it writes the Go, checks your queries against your tables while it's at it, and can generate code that uses pgx. Great when you know your queries ahead of time.
+
+## If an AI writes your Postgres code
+
+We actually tried this: we asked an AI for Postgres code four times and ran whatever it gave us. It was good! It got the important things right every time. The slip-ups were smaller, like guessing a column name because we hadn't shown it the table.
+
+Three lines in its instructions will help keep it that way:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Pass values to SQL as $1, $2 arguments. Never build a query with fmt.Sprintf or string concatenation.
+- Create one pgxpool.Pool at startup and pass it in. Never create a pool inside a handler.
+- Close rows with defer rows.Close(), or use pgx.CollectRows.
+```
+
+<details>
+<summary>The four recordings: what we asked, and what it answered</summary>
+
+<Recorded guide="libraries-postgres" id="lookup" />
+<Recorded guide="libraries-postgres" id="http-lookup" />
+<Recorded guide="libraries-postgres" id="batch-and-list" />
+<Recorded guide="libraries-postgres" id="vague" />
+
+</details>
+
+## The health check, in full
+
+<Session guide="libraries-postgres" run="health" />
+
+## Related on this site
+
+- [Errors](/learn/errors/), for checking things like `pgx.ErrNoRows`
+- [Defer, panic and recover](/learn/defer-panic-recover/), for `defer rows.Close()`
+- [Context and cancellation](/learn/context/), for giving a query a deadline
+- [A database workflow](/tooling/database-workflow/), for migrations and generated queries
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and pgx v5.13.0, against the PostgreSQL 17.12 package from Debian 13 (arm64), installed and started inside the same runner that builds the Go code. Every output is from a real run. The recordings are Claude Code 2.1.337 with the model `claude-sonnet-5-5`, made the same day with file tools only, one prompt each, and not edited. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

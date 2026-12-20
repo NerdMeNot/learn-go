@@ -1,0 +1,125 @@
+---
+title: "Scan rows into structs in Go with sqlx"
+description: "What sqlx adds to database/sql in Go: struct scanning, named parameters and IN lists, a real run, the SELECT * bite, and when sqlc or plain database/sql fits."
+sidebar:
+  label: "sqlx"
+lib:
+  name: "sqlx"
+  job: "databases"
+  facts:
+    what: 'sqlx is "a library which provides a set of extensions on go''s standard `database/sql` library".'
+    source: "From its README at v1.4.0. Its types leave the standard interfaces untouched."
+    repo: "https://github.com/jmoiron/sqlx"
+    version: "v1.4.0"
+    released: "15 Apr 2024"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "15 Aug 2024"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+On Tuesday you add a nullable `isbn` column to the books table. It's the safest change a database can take, and you ship it. On Wednesday every page that loads a book returns an error, because somewhere in the Go code there's a `SELECT *` into a struct that has never heard of `isbn`. Nobody touched that code. sqlx is the library that makes struct scanning pleasant, and it's also the one with this particular trapdoor.
+
+</div>
+
+[sqlx](https://github.com/jmoiron/sqlx) sits on top of `database/sql`. You still write your own SQL. What goes away is the long `rows.Scan(&b.ID, &b.Title, &b.Author, ...)` line you'd otherwise write once per query: sqlx matches columns to struct fields by their `db` tags and fills them in.
+
+## Why it makes sense
+
+Plain `database/sql` makes you list every column twice, once in the query and once in `Scan`, in the same order. Get them out of step and you get an error at run time (or worse, the wrong value in the wrong field). With sqlx you write `db.GetContext(ctx, &book, "SELECT ...")` and it does the matching by name.
+
+It also does two other small jobs. `:title` style named parameters can read from a struct (or a slice of structs, for a batch insert), and `sqlx.In` turns one `?` into as many as a slice has, which `database/sql` can't do.
+
+You might not need it. If your queries return two columns, `Scan` is fine. If you'd like the SQL checked against your schema when you build, [sqlc](/libraries/sqlc/) generates the scanning code for you and catches mistakes that sqlx only finds when the line runs. And sqlx is easy to remove: its `DB` embeds a `*sql.DB`, so your queries stay as they are.
+
+## Is anyone still looking after it?
+
+Quietly. The newest release is v1.4.0, from 15 April 2024, and the last push to the repository was on 15 August 2024. It's MIT licensed, not archived and has no known security advisories (checked 18 December 2026; [the full check is at the bottom](#the-health-check-in-full)). It builds and runs on Go 1.27.5, as you'll see below. It's small and stable and not under active development, so a bug you hit is a bug you'll probably work around yourself.
+
+## A quick example
+
+Here's a books table with three rows. It does a batch insert, reads one book, asks for a book that doesn't exist, selects a range, and then builds an `IN` list. It uses SQLite so it runs anywhere. This is the whole program:
+
+<Files guide="libraries-databases" dir="sqlx" files={['main.go']} />
+
+The interesting lines are `NamedExecContext` (a slice of three `Book` values, one insert), `GetContext` and `SelectContext` (one row into a struct, many rows into a slice), and `sqlx.In`. Here's the run:
+
+<Session guide="libraries-databases" run="sqlx" only={[0]} />
+
+The three books went in with one call. A missing row is still `sql.ErrNoRows`, so your existing `errors.Is` checks keep working. `sqlx.In` built `IN (?, ?)` for two authors, and `Rebind` is what would turn those into `$1, $2` if you were talking to PostgreSQL.
+
+## What's unusual about it
+
+**`db` tags decide everything.** There's no guessing from field names beyond a lowercase default, so a struct with `db:"id"` and `db:"title"` fields gets exactly those columns. The matching is by name, which is also where the bite below comes from.
+
+**It's a superset, not a replacement.** Its `DB`, `Tx` and `Stmt` types wrap the standard ones, so `db.QueryContext` and `db.ExecContext` still work next to the new methods. You can adopt it one function at a time.
+
+**Its build list is bigger than its footprint.** On this page's run the program has 31 modules in the build list but only 10 compiled in, and adds under 0.2 MB over the plain `database/sql` one. Most of the list is the SQLite driver's friends. sqlx's own `go.mod` also requires MySQL, lib/pq and mattn/go-sqlite3, which only its tests use.
+
+## Where it bites
+
+One thing, and it's a real one.
+
+<details>
+<summary>SELECT * breaks the day a column is added</summary>
+
+Here's the Tuesday and Wednesday from the top of the page. The program creates a table, reads a book with `SELECT *`, adds a column, and reads again. Then it reads once more through `Unsafe()`:
+
+<Files guide="libraries-databases" dir="snippet-sqlx-missing" files={['main.go']} run="sqlx-missing" />
+
+Before the migration it works. After it, you get `missing destination name isbn in *main.Book`. The error comes from [`scanAny`](https://github.com/jmoiron/sqlx/blob/v1.4.0/sqlx.go#L781-L783): sqlx refuses to drop a column it can't place, unless the DB is marked unsafe.
+
+`db.Unsafe()` makes the error go away, and also stops sqlx from noticing a real mismatch, like a typo in a `db` tag. The better fix is boring: name the columns in every query that scans into a struct, and then adding a column can't break a deployed query.
+
+</details>
+
+I looked for a second one (an empty slice in `sqlx.In`, a forgotten `Rebind`) and didn't have a recorded run for either, so they're not here. If you hit one, a test with a real database is the way to find out.
+
+## What else is out there
+
+**[database/sql on its own](/libraries/database-sql/)** is the baseline. You add a driver for your database and write the `Scan` calls yourself. It's plenty when your queries are few and narrow.
+
+**[pgx](/libraries/pgx/)** is PostgreSQL done properly, with its own pool, `COPY` and `LISTEN`/`NOTIFY`. It has its own struct helpers too, if you only talk to Postgres.
+
+**[lib/pq](/libraries/lib-pq/)** is the older PostgreSQL driver. It's fine to keep if you already use it, and sqlx works with it.
+
+**[SQLite drivers](/libraries/sqlite-drivers/)**: modernc if you want no cgo, mattn if cgo is fine. sqlx works with either, and this page used modernc.
+
+**[sqlc](/libraries/sqlc/)** goes the other way. You write the SQL in a file and it writes the Go, checked against your schema.
+
+**[squirrel](/libraries/squirrel/)** builds the query for you when the filters depend on user input. It pairs with sqlx as easily as with `database/sql`.
+
+**[goose](/libraries/goose/)** runs migrations in SQL or Go, from a CLI or inside your app. **[golang-migrate](/libraries/golang-migrate/)** runs them as up and down files, for a long list of databases.
+
+## If an AI writes your sqlx code
+
+An assistant will happily write `SELECT *` into a struct, because it works the first time you run it. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In sqlx, name the columns in every query that scans into a struct. Never SELECT * into a struct: a migration that adds a column breaks it.
+- Do not use db.Unsafe() to silence "missing destination name"; fix the query or the db tag.
+- Use sqlx.In for IN lists, and call db.Rebind on the result before running it.
+- Check errors with errors.Is(err, sql.ErrNoRows), the same as with database/sql.
+```
+
+## The health check, in full
+
+sqlx, alongside the other libraries on the comparison page. The run below is from 28 November 2026; the facts at the top of this page were checked again on 18 December.
+
+<Session guide="libraries-databases" run="health" />
+
+## Related on this site
+
+- [Go databases and SQL](/libraries/databases/), for the same books table in each of the tools above
+- [Errors](/learn/errors/), for `errors.Is` and why `sql.ErrNoRows` still works
+- [Context and cancellation](/learn/context/), for the context every `...Context` call takes
+- [Structs](/learn/structs-embedding/), for the tags the `db:"..."` names live in
+
+<Aside type="note" title="How this page was checked">
+The program and its runs are the recorded ones from the comparison page, made with Go 1.27.5 and sqlx v1.4.0 on Linux (arm64) with modernc SQLite. Every output is from a real run. The version, dates, licence and advisories were checked again on 18 December 2026. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

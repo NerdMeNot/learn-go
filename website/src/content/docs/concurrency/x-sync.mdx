@@ -1,0 +1,212 @@
+---
+title: "errgroup, semaphore, singleflight and rate limiting (golang.org/x)"
+description: "golang.org/x/sync errgroup, semaphore and singleflight, and x/time/rate: first-error cancellation, limits, deduplicated calls and token buckets, all run."
+sidebar:
+  label: "errgroup, semaphore, singleflight, rate"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+You can build a surprising amount of a service out of goroutines, channels, `sync` and `context`. Then one request fails and the other twenty carry on working for nobody, or an API tells you you're calling it too often, and you find yourself hand-rolling the same thirty lines again. There are four small packages, just outside the standard library, for exactly these jobs:
+
+- `errgroup` runs a group of tasks and stops them all at the first error.
+- `semaphore` limits how much work runs at once.
+- `singleflight` merges identical calls that are already in flight.
+- `rate` limits how often something may happen.
+
+The first three live in `golang.org/x/sync`, and `rate` in `golang.org/x/time`. Every program here ran with Go 1.27.5 against **golang.org/x/sync v0.25.0** and **golang.org/x/time v0.16.0**, the newest releases on 28 November 2026.
+
+<Remember>`errgroup` is a WaitGroup that hands you the first error and can cancel the rest. After that it's three kinds of limit: `semaphore` for how much runs at once, `singleflight` for how many identical calls run, and `rate` for how often anything runs.</Remember>
+
+## What golang.org/x is, and how stable it is
+
+That `x` looks a bit suspicious the first time you see it in an import. The Go wiki explains it in one sentence: "The `golang.org/x/...` repositories are part of the Go Project but outside the main Go tree" ([Go wiki: X-Repositories](https://go.dev/wiki/X-Repositories)). They ship on their own schedule, as ordinary modules, so you add them with `go get` like any other dependency (see [Modules and dependencies](/start/modules/)).
+
+You don't get quite the same promise as with the standard library. The [Go 1 compatibility document](https://go.dev/doc/go1compat) says: "Code in sub-repositories of the main go tree, such as golang.org/x/net, may be developed under looser compatibility requirements. However, the sub-repositories will be tagged as appropriate to identify versions that are compatible with the Go 1 point releases." The wiki adds that they "are developed under looser compatibility requirements than the Go core" and "In general, they will support the previous two releases and tip." You can see that support window in the modules themselves: both `x/sync` v0.25.0 and `x/time` v0.16.0 declare `go 1.26.0` in their `go.mod`, so they need Go 1.26 or newer.
+
+Both modules are still at v0. As pkg.go.dev puts it, "When a project reaches major version v1 it is considered stable" ([pkg.go.dev: golang.org/x/sync](https://pkg.go.dev/golang.org/x/sync)), so for x/sync it leaves its "Stable version" box unticked. In practice these four APIs change slowly. But a v0 module is allowed to break its API in a minor release, so pin a version and read the changes before you upgrade.
+
+Let's add both to a project:
+
+<Session guide="concurrency-x-sync" run="get" />
+
+`go get` marks both `// indirect` because nothing imports them yet. Don't worry about that: the first `go mod tidy` after you add an import puts it right. The last command shows the newest versions on the day of the run.
+
+## errgroup: a WaitGroup that knows about errors
+
+### The version you would write yourself
+
+You've got four pages to fetch. You want one goroutine per page, you want to wait for all of them, and if one fails there's no point finishing the others, so you want them stopped and the error reported. With only the standard library that's a `sync.WaitGroup`, a mutex around the first error, and a `context` cancel function. (The [worker pools and pipelines lesson](/learn/worker-pools-pipelines/) builds this from scratch.) Here's the short version, with four fake fetches where `b` fails after 10ms and the others would take a second:
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['waitgroup/main.go']} run="waitgroup" />
+
+It works. Each goroutine writes only its own `pages[i]`, so that slice needs no lock. "errors seen: 4" is `b`'s failure plus three `context canceled` errors from the fetches that were stopped. But look how many separate things you had to get right: `Add`/`Done` (here `wg.Go`, [new in Go 1.25](https://go.dev/doc/go1.25)), the lock, and the cancel. And if you forget the lock? It still compiles, and it still seems to work:
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['racy/main.go']} run="racy" />
+
+The [race detector](/learn/race-detector/) reports races that happen during the run it watches. This one happens on every run, because four goroutines read and write `firstErr` with nothing ordering them. Take away `-race`, though, and the program prints `an error: true` and exits 0, perfectly pleased with itself. That's how races like this survive testing.
+
+### errgroup.Group
+
+`errgroup.Group` is all of that, already written. The package doc says it's "related to sync.WaitGroup but adds handling of tasks returning errors" ([errgroup](https://pkg.go.dev/golang.org/x/sync/errgroup)). `Go` takes a `func() error`, and `Wait` "blocks until all function calls from the Go method have returned, then returns the first non-nil error (if any) from them":
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['group/main.go']} run="group" />
+
+You don't construct anything, because a zero `Group` is ready to use. The doc says it "has no limit on the number of active goroutines, and does not cancel on error". Notice that second part in the run: `Wait` returned `b`'s error, *and* all four fetches still ran to the end, because nobody told them to stop. Also, only the *first* error is kept. If you want every error, collect them yourself (a mutex and a slice, then [`errors.Join`](https://pkg.go.dev/errors#Join)), like the hand-written version did.
+
+### WithContext: the first error cancels the rest
+
+To get the stopping, you ask for it. `WithContext` returns a `Group` and a derived context. "The derived Context is canceled the first time a function passed to Go returns a non-nil error or the first time Wait returns, whichever occurs first." You pass that context to the work, and the work has to watch it:
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['withctx/main.go']} run="withctx" />
+
+That's more like it. `b` failed, the context was canceled, and `a`, `c` and `d` stopped at once instead of after a second. In v0.25.0 the context is built with `context.WithCancelCause`, so [`context.Cause`](https://pkg.go.dev/context#Cause) gives you the error that triggered the cancel, where otherwise all you'd know is `context.Canceled`. So you can log why the rest gave up. (We sort the outcomes before printing because the goroutines finish in any order. Nothing in this program depends on that order.)
+
+It's a polite request, though. A function that ignores `ctx` (a CPU loop, or a call that takes no context) keeps running, and `Wait` waits for it. The [context lesson](/learn/context/) covers how to pass and check a context.
+
+### The context ends when Wait returns
+
+This is the mistake people make most with `WithContext`. You load your users and your orders in parallel, both work, and then you go on to load a report. What do you think that last line prints?
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['afterwait/main.go']} run="afterwait" />
+
+Both loads succeeded. `Wait` returned `nil`. And the next call that used `ctx` failed with `context canceled`! Wait cancels the derived context even on success (that was the "or the first time Wait returns" in the doc). The way you fall into it is by writing `g, ctx := errgroup.WithContext(ctx)` at the top of a function, which shadows the caller's `ctx`, so everything after `Wait` is silently using a dead context. Give the group's context its own name (`g, gctx := ...`), or put the group in a function of its own that returns after `Wait`.
+
+### A panic is not an error
+
+You might hope that a library which collects errors would catch a panic for you too. `errgroup` doesn't recover panics. A panicking function crashes the program, the same as in any goroutine. And don't count on `Wait` to stop you there: the group marks a task done while its panic is still unwinding, so `Wait` can return `nil`, and your next line can run, in the moment before the program dies:
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['panics/main.go']} run="panics" />
+
+That's on purpose. A comment in the v0.25.0 source explains that passing a panic on to the goroutine that calls `Wait` "delays panics arbitrarily", "turns f's panic stack into a mere value, hiding it from crash-monitoring tools", and "risks deadlocks that hide the panic entirely" ([errgroup.go](https://cs.opensource.google/go/x/sync/+/refs/tags/v0.25.0:errgroup/errgroup.go)). If a task can panic and you'd rather have an error, `recover` inside the function you pass to `Go`. The [defer, panic and recover lesson](/learn/defer-panic-recover/) shows how.
+
+### SetLimit: a bounded worker pool in one line
+
+Ten thousand items and one goroutine each is a great way to flatten whatever you're calling. `SetLimit(n)` "limits the number of active goroutines in this group to at most n". After that, `Go` "blocks until the new goroutine can be added without the number of goroutines in the group exceeding the configured limit". We don't have to take its word for it, because this program measures the peak:
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['limit/main.go']} run="limit" />
+
+Twelve tasks, never more than three at once. That's what most hand-written worker pools are for, and you didn't need a channel of jobs. Two details from the doc matter here. `Go` blocks the *caller*, so the loop that starts your tasks waits too. You want that: it's backpressure. And "The limit must not be modified while any goroutines in the group are active". The v0.25.0 code panics if you try.
+
+### TryGo: start it only if there is room
+
+Sometimes you don't want to stand in the queue at all. `TryGo` "calls the given function in a new goroutine only if the number of active goroutines in the group is currently below the configured limit", and tells you whether it did:
+
+<Files guide="concurrency-x-sync" dir="errgroup" files={['trygo/main.go']} run="trygo" />
+
+It's for the places where waiting is the wrong answer, and you'd rather shed the work, reply "busy", or do it inline.
+
+## semaphore: limits by weight, with a context
+
+`errgroup.SetLimit` counts goroutines, and every goroutine counts as 1. That's fine until one job needs 10 MB and the next needs 80. [`semaphore.Weighted`](https://pkg.go.dev/golang.org/x/sync/semaphore) is more like the weight limit in a lift: what matters is how much you add up to, in units you choose. "NewWeighted creates a new weighted semaphore with the given maximum combined weight for concurrent access", and each `Acquire(ctx, n)` takes `n` of them. So you can put a budget on memory, or connections, or CPU:
+
+<Files guide="concurrency-x-sync" dir="semaphore" files={['weighted/main.go']} run="weighted" />
+
+The jobs asked for 320 MB between them, and no more than 100 MB was ever in use. Which jobs ran side by side depends on scheduling, so the exact peak changes from run to run. Staying within the budget doesn't.
+
+### Acquire waits for room or for the context
+
+`Acquire` blocks "until resources are available or ctx is done. On success, returns nil. On failure, returns ctx.Err() and leaves the semaphore unchanged." `TryAcquire` never blocks, and waiters are served in the order they arrived. That last rule has a consequence. There are 4 units free and you ask for 2. Do you get them?
+
+<Files guide="concurrency-x-sync" dir="semaphore" files={['timeout/main.go']} run="sem-timeout" />
+
+The first time, yes. But the last `TryAcquire(2)` failed, with the same 4 units free! By then a waiter for 8 was at the front of the queue, and the semaphore doesn't let smaller requests jump ahead. The source explains why: if they could, then under load "that could cause starvation for large requests", such as a writer that needs every unit while readers keep taking one each ([semaphore.go](https://cs.opensource.google/go/x/sync/+/refs/tags/v0.25.0:semaphore/semaphore.go)). Other languages differ here. C#'s `SemaphoreSlim` says "there is no guaranteed order, such as FIFO or LIFO, that controls when threads enter the semaphore" ([SemaphoreSlim](https://learn.microsoft.com/en-us/dotnet/api/system.threading.semaphoreslim)).
+
+### Asking for more than the size
+
+So what if you ask for 11 units from a semaphore that only has 10? That can never be granted, and you might reasonably expect an error. You don't get one. `Acquire` waits for the context, and `context.Background()` is never done:
+
+<Files guide="concurrency-x-sync" dir="semaphore" files={['doomed/main.go']} run="doomed" />
+
+We got off lightly here: the runtime caught it, because `main` was the only goroutine and it was blocked. In a server, other goroutines are running, so nothing is detected and the caller just hangs (see [deadlocks and leaks](/learn/deadlocks-leaks/)). Pass a context with a deadline, or check the weight against the size before you call `Acquire`. Going wrong in the other direction is louder: `Release` panics with "semaphore: released more than held" if you release more than you hold, so keep `Acquire` and `Release` paired with `defer`.
+
+## singleflight: one call for many callers
+
+A popular cache entry expires. In the same instant, a hundred requests look in the cache, find nothing, and each send the same slow query to your database. It's a hundred people in an office all getting up to check whether the post has come, when one of them could go and shout the answer back.
+
+[`singleflight`](https://pkg.go.dev/golang.org/x/sync/singleflight) is the sending of one person. It "provides a duplicate function call suppression mechanism". `Do` makes "sure that only one execution is in-flight for a given key at a time. If a duplicate comes in, the duplicate caller waits for the original to complete and receives the same results." Let's count the calls and see:
+
+<Files guide="concurrency-x-sync" dir="singleflight" files={['dedupe/main.go']} run="dedupe" />
+
+- Ten plain callers ran the 100ms lookup ten times. Through the group it ran once, and all ten got the result, with `shared` true.
+- The key decides what gets merged: two keys, two lookups.
+- **It is not a cache.** Once a call returns, the key is gone, and the next `Do` runs the function again. Put `singleflight` in front of a cache fill. You still need the cache.
+
+The value comes back as `any`, so you need a type assertion (`v.(string)`). [The package does not use generics](https://pkg.go.dev/golang.org/x/sync/singleflight#Group.Do).
+
+### Errors are shared too
+
+If everybody shares the result, then everybody shares the bad news:
+
+<Files guide="concurrency-x-sync" dir="singleflight" files={['sharederr/main.go']} run="sharederr" />
+
+One reset connection failed five requests. That's usually what you want (five retries against a struggling database wouldn't help anyone). The nastier version is about the context. If the shared lookup uses the first caller's request context, and that caller's request is canceled, the lookup fails for every caller waiting on it. A common fix is to run the shared call under a context of its own, for example [`context.WithoutCancel`](https://pkg.go.dev/context#WithoutCancel) plus a timeout.
+
+### Forget
+
+Suppose a call is halfway through reading your config, and right then the config changes. You don't want new callers joining it. `Forget` "tells the singleflight to forget about a key. Future calls to Do for this key will call the function rather than waiting for an earlier call to complete.":
+
+<Files guide="concurrency-x-sync" dir="singleflight" files={['forget/main.go']} run="forget" />
+
+The first caller still got its own (old) result. The second caller arrived after `Forget`, so it started a fresh call instead of joining the old one.
+
+### DoChan: stop waiting without stopping the call
+
+`Do` makes you wait however long it takes. `DoChan` "is like Do but returns a channel that will receive the results when they are ready", so you can `select` on it with a timeout:
+
+<Files guide="concurrency-x-sync" dir="singleflight" files={['dochan/main.go']} run="dochan" />
+
+The first caller gave up after 50ms, and the lookup carried on without them: one lookup started, one finished, and the second caller got its result. Giving up on the channel stops your *wait*. It doesn't stop the *work*. The doc also notes that "The returned channel will not be closed", so receive from it once and don't `range` over it.
+
+## rate: a token bucket
+
+Picture a jar with three tokens in it. To do the thing, you take a token out. If the jar's empty, you wait, and every 100ms somebody drops a new token in. That's the whole algorithm. [`rate.Limiter`](https://pkg.go.dev/golang.org/x/time/rate) "implements a "token bucket" of size b, initially full and refilled at rate r tokens per second". The burst `b` is the size of the jar (how many events can happen back to back) and the rate `r` is how fast tokens come back. `rate.Every(100*time.Millisecond)` turns an interval into a `Limit` of 10 per second. The type has three main methods, and "Most callers should use Wait":
+
+<Files guide="concurrency-x-sync" dir="rate" files={['wait/main.go']} run="rate-wait" />
+
+You can see the jar empty. The first three requests went at once (the full bucket of 3), then one every 100ms, which is 10 per second. The exact milliseconds depend on the machine and change from run to run. The spacing doesn't. `Wait` is `WaitN(ctx, 1)`, and it takes a context so a canceled request stops waiting.
+
+### Allow: drop instead of wait
+
+`Allow` "reports whether an event may happen now", and the doc says to use `AllowN` "if you intend to drop / skip events that exceed the rate limit":
+
+<Files guide="concurrency-x-sync" dir="rate" files={['allow/main.go']} run="allow" />
+
+Ten requests at once: the burst of 3 got through and 7 were refused. After 250ms, 2.5 tokens had come back, and two more got through (half a token is no use to anybody). This is the one you want in an HTTP handler that answers `429 Too Many Requests`. For a limit per client, keep one `Limiter` per key (in a map with a mutex, or a `sync.Map`). A single `Limiter` is "safe for simultaneous use by multiple goroutines".
+
+### Reserve, and the errors Wait returns at once
+
+`Reserve` books a future token and tells you how long until it's yours, and `Cancel` gives it back if you change your mind. `Wait`, meanwhile, is smart enough to check up front whether it can succeed at all:
+
+<Files guide="concurrency-x-sync" dir="rate" files={['reserve/main.go']} run="reserve" />
+
+- With the bucket empty, the next token was about 100ms away.
+- A request for more tokens than the burst can never succeed. `ReserveN` says `OK() == false`, and `WaitN` returns an error at once instead of blocking forever like the semaphore did.
+- If the context's deadline comes before the token would, `Wait` returns "would exceed context deadline" straight away. It doesn't sleep until the deadline to give you the bad news, so a request that can't be served in time fails fast.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| Run N tasks, wait for all, get the first error | `errgroup.Group` |
+| …and stop the rest when one fails | `errgroup.WithContext` |
+| …with at most N running at once | `g.SetLimit(n)` (or `TryGo` to skip when full) |
+| Limit concurrent use of a budget where jobs have different sizes | `semaphore.Weighted` |
+| Merge identical calls that are in flight at the same time | `singleflight.Group` |
+| Limit how often something happens over time | `rate.Limiter` (`Wait` to slow down, `Allow` to drop) |
+| Every task's error, not just the first | A WaitGroup, a mutex and `errors.Join` ([the hand-written version](#the-version-you-would-write-yourself)) |
+
+The pair that's easy to muddle is concurrency limits (`SetLimit`, `semaphore`) and rate limits (`rate`). "Three at a time" says nothing about how many per second. A fast task under a limit of 3 can still run thousands of times a second. Plenty of API quotas need you to use both.
+
+If you know these from other languages: Python's [`asyncio.TaskGroup`](https://docs.python.org/3/library/asyncio-task.html#task-groups) (3.11+) is the nearest thing to `errgroup.WithContext`. When one task fails, "the remaining tasks in the group are cancelled". JavaScript's [`Promise.all`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/all) rejects "with this first rejection reason" but "does not cancel the remaining operations", so that one's like a zero `errgroup.Group` without a context. Java's [`Semaphore`](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html) has `acquire(int permits)`, a weighted semaphore. We only ran the Go programs for this page.
+
+## Read more
+
+- Package docs: [errgroup](https://pkg.go.dev/golang.org/x/sync/errgroup), [semaphore](https://pkg.go.dev/golang.org/x/sync/semaphore), [singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight), [rate](https://pkg.go.dev/golang.org/x/time/rate).
+- The lessons these build on: [sync](/learn/sync/), [context](/learn/context/), [the race detector](/learn/race-detector/), [deadlocks and leaks](/learn/deadlocks-leaks/), and [worker pools and pipelines](/learn/worker-pools-pipelines/) for the standard-library versions.
+- [NerdMeNot/catena](https://github.com/NerdMeNot/catena): `iter.Seq` pipelines with a bounded parallel `Map` that takes a context. It uses the same idea as `SetLimit` plus `WithContext`, as a library API.
+
+<Aside type="note" title="How this page was checked">
+On 28 November 2026 the newest versions of golang.org/x/sync (v0.25.0, published 15 October 2026) and golang.org/x/time (v0.16.0, published 19 August 2026) were read from proxy.golang.org and pkg.go.dev, and the `get` session above confirmed them. Every program ran with Go 1.27.5 against those versions, and every output is from that run. The outputs that change between runs (the race report, the semaphore peak and the rate timings) show one real run each. Quotations from the package docs and source are from v0.25.0 and v0.16.0. The other-language comparisons quote those languages' official docs, opened on that date, and we didn't run them. A newer x/sync or x/time may change a detail; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,148 @@
+---
+title: "Wire your Go app together with samber/do"
+description: "What samber/do adds to plain constructors in Go: a typed container built on generics, a worked example, two real gotchas, and Wire, fx and dig compared."
+sidebar:
+  label: "samber/do"
+lib:
+  name: "samber/do"
+  job: "dependency-injection"
+  facts:
+    what: 'do is "A dependency injection toolkit based on Go 1.18+ Generics".'
+    source: "From its README and GitHub description. The README also says it has no dependencies outside the standard library, which the page tests."
+    repo: "https://github.com/samber/do"
+    version: "v2.1.0"
+    released: "20 Jul 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Forget to register one service and nothing complains. The program compiles, `go vet` is happy, and it starts up fine. Then the first thing that needs the missing piece asks for it, and the whole process panics. That's how samber/do fails when you slip, and it's worth knowing before you decide whether you want a container at all.
+
+</div>
+
+[samber/do](https://github.com/samber/do) is a container. You tell it how to build each of your services, and when something asks for one, it builds it (once) and passes it along. Version 2 lives at `github.com/samber/do/v2`, and every lookup is typed with generics, so `do.MustInvoke[*Greeter](i)` gives you a `*Greeter` with no type assertion.
+
+## Why it makes sense
+
+You might not need this, and most Go programs don't. If you write constructors that take their dependencies as parameters and call them in order in `main`, a forgotten dependency is a compile error. That's the standard-library-sized answer, and [the comparison page](/libraries/dependency-injection/) runs it first for exactly that reason.
+
+A container starts to pay off when `main` has grown into a hundred lines of wiring that people keep reordering, or when you'd like the same parts assembled the same way in several programs. samber/do is aimed at that, and it has the shortest build list of the containers we ran (three modules, counting ours) and one tiny dependency of its own.
+
+Its README lists a lot beyond lookups: named services, scopes, services built fresh on every request, shutdown in dependency order, health checks, and a web page that draws your dependency graph. We only ran the first part, the plain "provide, then invoke" flow. Treat the rest as the README's word, not ours.
+
+## Is anyone still looking after it?
+
+Yes. We used v2.1.0, released on 20 July 2026, and someone pushed to the repository on 17 December. It's MIT licensed, not archived, and has no known security advisories. That's as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+We wired a small application five ways on the comparison page: a config, a logger, a store of two users, a greeter that needs the config and the store, and an HTTP handler that needs the greeter and the logger. The greeter asks for a `Users` interface instead of a `*Store`, so a test can pass a fake. Here is the samber/do version of `main`:
+
+<Files guide="libraries-dependency-injection" dir="do" files={['main.go']} />
+
+Each provider is a small function that takes the injector and pulls out what it needs. `do.ProvideValue` registers a value you already have. `do.MustAs[*Store, Users]` says "when someone asks for `Users`, give them the store", which is one line that wiring by hand never needs. The last `MustInvoke` asks for the mux, and that builds everything the mux depends on, each one once.
+
+The application itself (the config, store, greeter and handler) is the same for every version, and none of it knows a container exists:
+
+<details>
+<summary>The shared application code</summary>
+
+<Files guide="libraries-dependency-injection" dir="shared" files={['app.go', 'demo.go']} />
+
+</details>
+
+Let's run it:
+
+<Session guide="libraries-dependency-injection" run="do" only={[0]} />
+
+"store ready" shows up before the first request, because asking for the mux was what built the store. Two requests, one greeting and one polite 404. It works, and the cost is visible in `main`: every provider is a wrapper that reaches into the injector. That's the service-locator style, where your wiring code depends on the container itself.
+
+## What's unusual about it
+
+**Lookups are typed, with no reflection on your constructors.** Wire reads signatures at generate time and fx and dig read them with reflection at start-up. Here you write the `func(do.Injector) (T, error)` yourself, and the type parameter does the matching. More typing for you, nothing magic for the next reader.
+
+**It has two ways to ask.** `do.Invoke` returns an error. `do.MustInvoke` panics instead. Inside providers the `Must` form is the usual style, because a panic there is how an error report travels up the chain.
+
+**Interfaces are opt in.** The README lists "implicit" aliasing (provide a struct, invoke an interface) and "explicit" aliasing (bind it first). Our program used the explicit `MustAs`, and we didn't test the implicit one.
+
+## Where it bites
+
+Two things, both with real runs.
+
+<details>
+<summary>A forgotten service is a panic at run time</summary>
+
+This is the program from the top of the page. Same `main`, but the store is never provided, so nothing can supply `Users`:
+
+<Files guide="libraries-dependency-injection" dir="snippet-do-missing" files={['main.go']} />
+
+It compiles. Then:
+
+<Session guide="libraries-dependency-injection" run="do-missing" />
+
+The message is a good one. It lists every service the injector knows about and the path that led to the hole: the mux wanted the greeter, and the greeter wanted `main.Users`. Everything after that is a stack trace, from the `Must` helper in [`utils.go`](https://github.com/samber/do/blob/v2.1.0/utils.go). So the lesson is where this surfaces: at the first `MustInvoke` that walks into the gap, not at build time. Hand wiring is the only version where the compiler checks the whole graph.
+
+If the program should exit cleanly instead of panicking, use `do.Invoke` in `main` and handle the error. And put a test in your project that builds the whole graph once, so a missing provider fails in CI and not on a Friday deploy.
+
+</details>
+
+<details>
+<summary>"No dependencies" is not quite true</summary>
+
+The README says "This library has no dependencies except the Go std lib" ([README, v2.1.0](https://github.com/samber/do/blob/v2.1.0/README.md)). We built the program above and asked Go which modules it compiled in:
+
+<Session guide="libraries-dependency-injection" run="do" only={[4, 5]} />
+
+Three modules: our own, samber/do, and `github.com/samber/go-type-to-string`, by the same author. The library's own [`go.mod`](https://github.com/samber/do/blob/v2.1.0/go.mod) requires it, and a comment in that file says dependencies are "excluded from releases". It's a small, MIT-licensed package from the same author and not something to lose sleep over. It does mean "zero dependencies" is a little loose, and your `go.sum` has one more line than you'd guess.
+
+</details>
+
+We went looking for more. Scopes, shutdown order and the health-check interfaces are in the README and not on this page, because we didn't run them.
+
+## What else is out there
+
+**By hand** is the right answer more often than anyone selling a container will admit. Constructors with parameters, called in order in `main`, and the compiler checks all of it. The [comparison page](/libraries/dependency-injection/#by-hand-first-the-composition-root-in-main) runs it first.
+
+**[Wire](/libraries/wire/)** generates the wiring code you would have written by hand, so mistakes show up when you run the generator, and there's no container at run time. Its repository is archived, which the comparison page's health check says plainly.
+
+**[fx](/libraries/dependency-injection/#fx-an-application-framework-built-on-di)** wires your app at start-up and also manages starting and stopping it. It's the heaviest of the four here, and it's from Uber.
+
+**[dig](/libraries/dig/)** is the container underneath fx, if you want it without the framework. It reads constructor signatures, so providers don't take an injector.
+
+For all five side by side, with program sizes and dependency counts, read [the comparison](/libraries/dependency-injection/).
+
+## If an AI writes your samber/do code
+
+An assistant will write this happily, and a missing provider looks fine in a pull request. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- With samber/do, a service nobody provided is a run-time panic from MustInvoke, not a compile error. Add a test that builds the whole graph once.
+- Use do.Invoke and handle the error in main. Keep MustInvoke for providers.
+- Import github.com/samber/do/v2, not the v1 path.
+- A Greeter that needs an interface needs a do.As binding. Add one line per interface.
+```
+
+## The health check, in full
+
+samber/do next to fx and dig, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run). This table was run on 28 November 2026, and the version, date, licence and push date above were re-checked on 18 December:
+
+<Session guide="libraries-dependency-injection" run="health" />
+
+## Related on this site
+
+- [Dependency injection compared](/libraries/dependency-injection/), for the same app wired by hand, with Wire, fx, dig and samber/do
+- [Wire](/libraries/wire/), for the generated version
+- [Constructors and options](/learn/constructors-options/), for the style every container here depends on
+- [Interfaces](/learn/interfaces/), for why the greeter asks for `Users`
+- [Test doubles](/learn/test-doubles/), for the fake that wiring by hand makes easy
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and samber/do v2.1.0 on Linux (arm64). The programs and outputs are the recorded runs from the comparison page, nothing new was run for this one. The health table is from 28 November and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

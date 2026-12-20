@@ -1,0 +1,196 @@
+---
+title: "Crawl a website in Go with Katana"
+description: "How to crawl a site from Go with Katana's library API: a quick example on a local site, six places it bites with real runs, and the alternatives."
+sidebar:
+  label: "Katana"
+lib:
+  name: "Katana"
+  job: "scrape-or-drive-a-website"
+  facts:
+    what: 'Katana is "a next-generation crawling and spidering framework".'
+    source: "From its README. It is a command-line tool first; using it as a library is one section of the README."
+    repo: "https://github.com/projectdiscovery/katana"
+    version: "v1.9.0"
+    released: "2 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Picture a shop whose product pages all come back from the server as the same empty shell, and a script fills in the real content later. You point Katana at it. It reads the front page, reads one product page, and reports that it's done. The other four never show up and no error comes back. Katana looked at the second shell, thought "I've seen this one", and quietly threw it away.
+
+</div>
+
+[Katana](https://github.com/projectdiscovery/katana) crawls a website: you give it a starting URL and it follows the links, depth by depth, and hands you every URL it finds. It comes from ProjectDiscovery, mostly as a command-line tool, but the README has [a section on using it as a library](https://github.com/projectdiscovery/katana/blob/v1.9.0/README.md#katana-as-a-library).
+
+## Why it makes sense
+
+If you want a handful of pages, you don't need a crawler. `net/http` fetches a page and [goquery](/libraries/goquery/) picks things out of it with CSS selectors.
+
+Katana is for "what URLs does this whole site have?", with scope rules, depth limits, de-duplication, rate limits and a queue ready-made. The standard mode uses `net/http` and goquery under the hood, per [its package doc](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/engine/standard/doc.go). The README also describes a headless mode that drives Chrome, not run here.
+
+It's a big thing to import. After `go mod tidy`, our go.mod pulled in cloud SDKs for AWS and Azure:
+
+<Session guide="libraries-katana" run="deps" />
+
+## Is anyone still looking after it?
+
+Yes. We used v1.9.0, from 2 December 2026. On 18 December the last push to the repository had landed early that day (UTC), it wasn't archived, the licence is MIT, and the Go module proxy and deps.dev showed no advisories. I found no compatibility promise for the library packages, so pin the version. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Let's crawl a small site we make up with `httptest`. It has a front page, an about page linking to a missing team page, a products section, a script, and a link to a partner's site on a different hostname.
+
+<Files guide="libraries-katana" dir="ws" files={['app/main.go']} />
+
+<Session guide="libraries-katana" run="run" />
+
+Katana printed the six URLs itself, then our own callback printed what it was handed. The partner's site isn't in either list, because `FieldScope: "rdn"` keeps the crawl on the host you started from. The missing team page *is* there, with a 404, because Katana reports what it found, not only what worked.
+
+## What's unusual about it
+
+**The defaults live in the command-line flags, not the struct.** The CLI's help says [`-field-scope` defaults to `rdn`](https://github.com/projectdiscovery/katana/blob/v1.9.0/README.md#L201) and [`-timeout` to 10](https://github.com/projectdiscovery/katana/blob/v1.9.0/README.md#L137). When you build `types.Options` yourself, every field you skip is Go's zero value. Two of the bites below come from this.
+
+**It prints results on its own.** Giving it an `OnResult` doesn't stop that. The output writer [writes each result to stdout](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/output/output.go#L273) through the logger's "silent" level, and [`Silent: true`](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/types/options.go#L329-L331) sets the logger to that level. So the example had `Silent: true` and the six lines still came out. To get the terminal back, swap the writer of `gologger`'s global logger. Every program below starts with that:
+
+<Files guide="libraries-katana" dir="ws" files={['scope/main.go']} />
+
+**A crawl keeps its list of seen URLs on disk.** The "have I seen this?" filter is built on [a store with a disk option](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/utils/filters/simple.go#L28-L29). We gave a program its own temp folder and looked inside it before, during and after:
+
+<Session guide="libraries-katana" run="tmpdir" />
+
+So close both the `CrawlerOptions` and the crawler.
+
+## Where it bites
+
+All six compile and `go vet` is happy with all of them.
+
+<details>
+<summary>Leave FieldScope empty and the crawl wanders off your site</summary>
+
+A page has two links: `/about` on the same site, and one to a partner on `localhost` (we're on `127.0.0.1`, so they're different hosts). First with `rdn`, then with the field left out:
+
+<Session guide="libraries-katana" run="scope" />
+
+An empty `FieldScope` isn't `rdn`, `dn` or `fqdn`, so Katana [takes it for a regular expression](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/utils/scope/scope.go#L43-L44). The empty string is a valid one, and it matches every hostname. So the crawler goes wherever the links go. 
+
+</details>
+
+<details>
+<summary>Pages with the same body are dropped, and so are their links</summary>
+
+This is the shop from the top: five byte-for-byte identical product pages and a front page linking to them. We crawl twice, the second time with `DisableUniqueFilter` on:
+
+<Session guide="libraries-katana" run="dupes" />
+
+[After fetching a page](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/engine/standard/crawl.go#L115-L118), Katana checks whether it has seen that exact body before. If it has, the page is not reported and its links aren't followed. That hurts with a single-page app, where every URL gets the same shell. There's a flag for it, `-duf` in [the CLI help](https://github.com/projectdiscovery/katana/blob/v1.9.0/README.md#L215), and a field in the struct. (One worker, to keep the count steady.)
+
+<Files guide="libraries-katana" dir="ws" files={['dupes/main.go']} />
+
+</details>
+
+<details>
+<summary>Not every result is a page, and Response can be nil</summary>
+
+The README's callback only reads `result.Request.URL`, so it never finds this out. `/` links to `/a`, which links to `/b`, which links to `/c`. We set `MaxDepth: 1`. What happens at `/b`?
+
+<Session guide="libraries-katana" run="depth" only={[0]} />
+
+Past the depth limit, Katana still reports what it found, [without fetching](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/engine/common/base.go#L138-L141). You get the URLs just past your limit, but no response, only an `Error` saying why. Write the callback as if every result has a status code and you get this:
+
+<Session guide="libraries-katana" run="depth" only={[1]} />
+
+The panic takes the whole program down. Check `r.Response != nil` first, and read `r.Error`. A request that fails comes through with an `Error` too.
+
+<Files guide="libraries-katana" dir="ws" files={['depth/main.go']} />
+
+</details>
+
+<details>
+<summary>OnResult runs on several goroutines at once</summary>
+
+You append each URL to a slice. A front page with 40 links, ten workers, and the race detector on. I cut the output to the first 14 lines:
+
+<Session guide="libraries-katana" run="race" />
+
+`Concurrency` workers each call your function, so it's called from several goroutines at once. The README example only logs, so it gets away with it. If you collect results, take a lock, as the quick example does, or use a channel.
+
+<Files guide="libraries-katana" dir="ws" files={['race/main.go']} />
+
+</details>
+
+<details>
+<summary>Timeout of 5 seconds, and the crawler waits 30</summary>
+
+The `Timeout` field is the time to wait for a request, in seconds. A page that never answers, with `Timeout: 5`:
+
+<Session guide="libraries-katana" run="timeout" />
+
+It gave up after 30 seconds, not 5. Katana builds its HTTP client with your timeout, then hands it to the `retryablehttp` package, whose default options [say 30 seconds](https://github.com/projectdiscovery/retryablehttp-go/blob/v1.3.37/client.go#L93). That package [overwrites the client's timeout with its own](https://github.com/projectdiscovery/retryablehttp-go/blob/v1.3.37/client.go#L143-L146), as long as its value is above zero. So in v1.9.0 and for the standard crawler, the effective limit per request is 30 seconds whatever you put in. I didn't test the headless mode or a value above 30. `Options.Context` and `CrawlDuration` stop the crawl as a whole, but I didn't run those.
+
+<Files guide="libraries-katana" dir="ws" files={['timeout/main.go']} />
+
+</details>
+
+<details>
+<summary>BodyReadSize of zero reads zero bytes</summary>
+
+The README example sets `BodyReadSize: math.MaxInt`. Skip it and Katana [reads that many bytes of the body](https://github.com/projectdiscovery/katana/blob/v1.9.0/pkg/engine/standard/crawl.go#L95), which is zero. A front page with three links, crawled twice:
+
+<Session guide="libraries-katana" run="zero" />
+
+The first page comes back 200, but there's nothing in it to find links in, so the crawl ends there. No error.
+
+<Files guide="libraries-katana" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[goquery](/libraries/goquery/)** is "a little like that j-thing, only in Go". You give it HTML and it finds elements with CSS selectors; it fetches nothing. Its latest release is v1.14.0 from 15 November 2026.
+
+**[Colly](/libraries/colly/)** describes itself as an "Elegant Scraper and Crawler Framework for Golang". You register callbacks and it handles the visiting. Its newest release is v2.3.0, from December 2025.
+
+**[chromedp](/libraries/chromedp/)** drives Chrome over the DevTools protocol, so the page's JavaScript runs. It needs a Chrome installed. Its latest release is v0.24.8 from 8 December 2026.
+
+**[Rod](/libraries/rod/)** is another Chrome driver, "for web automation and scraping". Its latest tagged release is v0.116.2 from July 2024, and the repository was last pushed to in August 2026. Not archived.
+
+**[playwright-go](/libraries/playwright-go/)** is Playwright for Go: it controls Chromium, Firefox and WebKit with one API. Its latest release is v0.6401.0 from 4 November 2026.
+
+We didn't run any of these five.
+
+## If an AI writes your Katana code
+
+The README's example sets ten fields, and an assistant that trims it down will hit the first and last bites. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- When building katana types.Options by hand, set every field the README example sets. FieldScope "" matches every hostname, so the crawl leaves the site. BodyReadSize 0 reads no body, so no links are found.
+- OnResult is called from several goroutines. Lock around anything it shares, or use a channel.
+- In OnResult, check r.Response != nil before using it. Results past MaxDepth have no Response, and r.Error says why.
+- Pages with identical bodies are dropped, links included, unless DisableUniqueFilter is true. Never use the number of results as the number of pages.
+- Options.Timeout does not shorten the standard crawler's 30 second request limit in v1.9.0. Use Options.Context to stop a crawl.
+- Katana writes every result to stdout by itself. Swap gologger.DefaultLogger's writer if you do not want that, and Close both the CrawlerOptions and the crawler.
+```
+
+## The health check, in full
+
+Katana, with the five libraries named above. GitHub's rate limit stopped the last two columns filling in, so these come from asking GitHub directly on 18 December 2026: Katana last pushed 18 December and isn't archived; goquery 15 December; colly 1 December; chromedp 8 December; Rod 11 August; playwright-go 5 November; none of the six is archived.
+
+<Session guide="libraries-katana" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for what the standard crawler is built on
+- [Race detector](/learn/race-detector/), for reading the report in the race bite
+- [Context](/learn/context/), for stopping a slow crawl
+- [HTTP clients and resilience](/libraries/http-clients/), for timeouts and retries on your own requests
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Katana v1.9.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. All of them crawl small sites we made up on the runner; nothing was crawled over the internet. Headless mode and the other five libraries were not run here. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

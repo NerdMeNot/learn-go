@@ -1,0 +1,144 @@
+---
+title: "Store data inside your program in Go with Pebble"
+description: "Pebble is a key-value store that lives inside your Go program: a batch example, three places it bites with real runs, and when bbolt or Badger fits better."
+sidebar:
+  label: "Pebble"
+lib:
+  name: "Pebble"
+  job: "store-data-inside-your-program"
+  facts:
+    what: 'Pebble is a "RocksDB/LevelDB inspired key-value database in Go".'
+    source: "From its GitHub description. Its README says it was built for CockroachDB's own use."
+    repo: "https://github.com/cockroachdb/pebble"
+    version: "v2.1.7"
+    released: "24 Aug 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your program keeps its notes in a map, and then you restart it and the map is empty. So you write the map out as JSON when the program exits. That works until someone kills the process halfway through the write, or until the file gets big enough that rewriting all of it to add one note starts to feel silly. What you want is a place to put things that lives inside your program and remembers them next time. Pebble is one.
+
+</div>
+
+[Pebble](https://github.com/cockroachdb/pebble) is a key-value store. You give it a key and a value, both just bytes, and it saves them in a directory on disk. There's no server and no separate process. It's a package you import, and it's what CockroachDB uses for its own storage.
+
+## Why it makes sense
+
+First, you may not need it. If your data is small and you only write it now and then, a JSON file is fine, and [renameio](/libraries/renameio/) makes that write safe against a crash. If you want tables, queries and joins, you want SQLite, and the [SQLite drivers page](/libraries/sqlite-drivers/) covers it. Pebble has no tables and no query language. The README lists transactions among the RocksDB features it doesn't have.
+
+What it does have is keys kept in sorted order, which is useful when your data looks like "everything under this prefix", for example all of one user's notes, or a log of events you read back in order. And a [batch](https://pkg.go.dev/github.com/cockroachdb/pebble/v2#Batch) is applied atomically, so several keys land together or not at all.
+
+One thing to know up front: the README says Pebble "intentionally does not aspire to include every feature in RocksDB" and targets what CockroachDB needs. If a feature you want is missing, that's by design.
+
+## Is anyone still looking after it?
+
+Yes. We used v2.1.7, released on 24 August 2026, and someone pushed to the repository on 18 December. It's BSD-3-Clause licensed on GitHub (the health table below also lists Apache and MIT), not archived, and has no known advisories. The last release was four months before that push, so most of the recent work is on the main branch rather than in a tagged version. It scores 3.6 on the OpenSSF Scorecard, lower than the two siblings below. That score measures how a repository is run, not how the code behaves. (All of this is as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's save some notes, close the store, open it again and read them back. This is the whole program:
+
+<Files guide="libraries-pebble" dir="ws" files={['app/main.go', 'go.mod']} />
+
+The batch writes four keys at once, and `pebble.Sync` makes `Commit` wait until they're on disk. After `db.Close()` we open the same directory again, like a second run of your program would. The last part scans every key that starts with `note:`, using a lower and an upper bound.
+
+<Session guide="libraries-pebble" run="run" />
+
+The notes came back from disk, a missing key gave `ErrNotFound`, and the scan skipped `user:1`. The three log lines at the top are Pebble talking: it's reading its write-ahead log to get back what we saved, and it printed that through the standard `log` package. If that's noise in your program, [`Options.Logger`](https://pkg.go.dev/github.com/cockroachdb/pebble/v2#Options) is where you change it.
+
+## What's unusual about it
+
+**Keys are bytes, and they sort as bytes.** Look at the scan above: `note:1`, then `note:10`, then `note:2`. That's the right order for strings and the wrong one for numbers. If you want 2 before 10, pad the number (`note:0002`) or write it as a big-endian integer.
+
+**Reading a value comes with a receipt.** [`db.Get`](https://github.com/cockroachdb/pebble/blob/v2.1.7/db.go#L541-L546) hands back the value and an `io.Closer`, and the value is only good until you close it. Copy the bytes if you need them later. The docs say that forgetting `Close` is a memory leak.
+
+**You can run it with no disk at all.** `pebble.Open("", &pebble.Options{FS: vfs.NewMem()})` keeps everything in memory, which is how the programs below run, and handy in tests.
+
+## Where it bites
+
+Three things that will get you. All of them compile, and `go vet` is happy with all of them.
+
+<details>
+<summary>The key you kept isn't the key you saw</summary>
+
+You loop over an iterator and collect the keys into a slice. Then you print them. Here's `kept`, which stores `iter.Key()` directly, next to `copied`, which copies the bytes first:
+
+<Session guide="libraries-pebble" run="bite1" />
+
+Every kept key is the last one. The [docs for `Key`](https://github.com/cockroachdb/pebble/blob/v2.1.7/iterator.go#L2252-L2254) say its contents may change on the next call to `Next`, and in our run they did: the iterator reuses one buffer, so all three slices point at the same bytes. Copy with `append([]byte(nil), iter.Key()...)`, or convert to a `string`. The same goes for `Value`.
+
+<Files guide="libraries-pebble" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A prefix scan with no upper bound doesn't stop at the prefix</summary>
+
+You want every key that starts with `user:`, so you seek to `user:` and walk forward until the iterator runs out. There's another key, `zebra:1`, sitting after them:
+
+<Session guide="libraries-pebble" run="bite2" />
+
+Without a bound, the iterator walks to the end of the whole store. Pebble's own [doc comment](https://github.com/cockroachdb/pebble/blob/v2.1.7/iterator.go#L1393-L1400) tells you to set `LowerBound` and `UpperBound` for this, where the upper bound is the prefix with its last byte plus one (`user;` after `user:`). Checking `bytes.HasPrefix` inside the loop also works.
+
+<Files guide="libraries-pebble" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>The directory belongs to one Open at a time</summary>
+
+You open the store in `main`, and later some other part of the program opens the same directory too:
+
+<Session guide="libraries-pebble" run="bite3" />
+
+The second `Open` fails, because Pebble takes a lock on the directory (the message comes from [its file lock code](https://github.com/cockroachdb/pebble/blob/v2.1.7/vfs/file_lock_unix.go#L49)). That's good, since two writers on one directory would be a mess. It also means this is a store for one process: if you want several programs to share data, you want a database with a server. Open once, and pass the `*pebble.DB` around.
+
+<Files guide="libraries-pebble" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[bbolt](/libraries/bbolt/)** is a single-file key-value store, and it's what etcd uses. Its README calls it a fork of Bolt, kept up so the Go community has an active version of it. It's the one to compare if you'd like a single file on disk.
+
+**[Badger](/libraries/badger/)** is an embeddable key-value store written for SSDs. Its README says it supports concurrent ACID transactions, which Pebble's README says it doesn't. It's the engine under Dgraph.
+
+**[go-duckdb](/libraries/go-duckdb/)** is a different kind of thing: DuckDB running inside your program, for analytical queries in SQL. If you want to ask "how many notes per user", not "give me note 7", look there.
+
+I only ran Pebble for this page. The other three are described from their READMEs and repository pages, and none of their code was run here.
+
+## If an AI writes your Pebble code
+
+Your AI assistant will write Pebble code that compiles and looks tidy, and it can hit all three of those. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Copy iter.Key() and iter.Value() (append([]byte(nil), b...)) before keeping them past the next Next() or iter.Close().
+- Scan a prefix with IterOptions LowerBound and UpperBound, never a bare SeekGE loop.
+- Open each Pebble directory once per process and share the *pebble.DB. A second Open fails with a lock error.
+- Call closer.Close() after every db.Get, and iter.Close() after every iterator.
+```
+
+## The health check, in full
+
+Pebble, with the three siblings named above for comparison:
+
+<Session guide="libraries-pebble" run="health" />
+
+## Related on this site
+
+- [Slices in depth](/learn/slices-in-depth/), for why two slices can share one buffer
+- [Errors](/learn/errors/), for `errors.Is` on `ErrNotFound`
+- [Defer, panic and recover](/learn/defer-panic-recover/), for closing things the moment you're done with them
+- [Files and I/O](/learn/os-io/), for what a Pebble directory is made of
+- [SQLite drivers](/libraries/sqlite-drivers/), when you want tables and queries
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Pebble v2.1.7 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Writes were never tested against a crash or a full disk. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

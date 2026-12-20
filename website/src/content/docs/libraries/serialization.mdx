@@ -1,0 +1,245 @@
+---
+title: "Go serialization libraries: JSON, json/v2, YAML and TOML"
+description: "encoding/json and json/v2 first, then goccy/go-json and sonic measured, go-yaml v3 and v4, and BurntSushi/toml against go-toml v2, each run."
+sidebar:
+  label: "Serialization"
+library:
+  order: 7
+  group: "Work with data"
+  need: "Read and write JSON or YAML"
+  libs:
+    - { name: "encoding/json", at: "the-standard-library-first-encodingjson-and-encodingjsonv2", about: "Built in, with json/v2 for stricter decoding. Start here." }
+    - { name: "goccy/go-json", at: "goccygo-json", about: "A faster near drop-in, for when a profile says JSON is the cost." }
+    - { name: "sonic", at: "sonic-and-what-it-does-on-arm64", about: "ByteDance's JSON library. Very fast, but check how it behaves on your CPU first." }
+    - { name: "gjson", url: "https://github.com/tidwall/gjson", about: "Pull one value out of a big JSON document with a path. No structs needed." }
+    - { name: "easyjson", url: "https://github.com/mailru/easyjson", about: "Generates the JSON code for your structs, so there's no reflection at runtime." }
+    - { name: "fastjson", url: "https://github.com/valyala/fastjson", about: "Parse and validate JSON with no structs, no code generation and no reflection." }
+    - { name: "jsonparser", url: "https://github.com/buger/jsonparser", about: "Reads fields straight out of the raw bytes, without decoding the whole document." }
+    - { name: "go-yaml", at: "yaml-goyamlinyaml-not-gopkginyaml", about: "YAML. Use go.yaml.in/yaml, the old gopkg.in module is archived." }
+    - { name: "TOML", at: "toml-burntsushitoml-or-pelletiergo-tomlv2", about: "BurntSushi/toml or go-toml v2, both good for config files." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Turning a Go value into bytes and back is easy until the bytes come from someone else. Here one value, an order with two items and a timestamp, goes through the text formats Go developers ask about: JSON with the standard library and two faster libraries, then YAML and TOML. Each program encodes the order, decodes it back and checks that it got the same value. Then it gets the kind of input that goes wrong in real systems: a key typed twice, a misspelt key, a value that looks like a number. MessagePack, CBOR and Protocol Buffers get the same order on [their own page](/libraries/binary-formats/).
+
+The short answer: the standard library for JSON, `go.yaml.in/yaml` for YAML and go-toml v2 for TOML. The versions are **goccy/go-json v0.12.0**, **sonic v1.15.5**, **go.yaml.in/yaml v3.0.6 and v4.0.0**, **BurntSushi/toml v1.6.0** and **pelletier/go-toml v2.4.3**.
+
+<Remember>Use `encoding/json`, or `encoding/json/v2` for new code that wants strict decoding. Reach for a faster JSON library only after a profile says JSON is the cost. For YAML use `go.yaml.in/yaml`, not the archived `gopkg.in/yaml`. Every format library reads its own struct tag, so a struct with only `json` tags is encoded differently by most of them.</Remember>
+
+## The value every program encodes
+
+`shared/order.go` is copied into every program, here and on the [binary formats page](/libraries/binary-formats/). Each format reads its own struct tag (`json`, `yaml`, `toml`, `msgpack`, `cbor`), so every field carries one of each. The time has a quarter of a second in it on purpose, so a format that drops fractions of a second shows up in the round trip:
+
+<Files guide="libraries-serialization" dir="shared" files={['order.go']} />
+
+## The standard library first: encoding/json and encoding/json/v2
+
+Go 1.27 has two JSON packages. [`encoding/json`](https://pkg.go.dev/encoding/json) is the one every Go program has used, and [`encoding/json/v2`](https://pkg.go.dev/encoding/json/v2) became part of the standard library in Go 1.27, after Go 1.25 shipped it as an experiment behind `GOEXPERIMENT=jsonv2` ([Go 1.27 release notes](https://go.dev/doc/go1.27)). `encoding/json` is now built on the v2 code and keeps its old behaviour. The [JSON lesson](/learn/encoding-json/) covers struct tags, `omitempty`, streaming and both versions in depth. Here is the order through both, with input another system wrote:
+
+<Files guide="libraries-serialization" dir="std" files={['main.go']} />
+<Session guide="libraries-serialization" run="std" only={[0]} />
+
+- **The round trip worked**, with the fraction of a second kept (`"placed":"2026-11-28T09:30:00.25Z"`). This is the baseline every other format is held to.
+- **An order with no items** is `"items":null` in v1 and `"items":[]` in v2. A JavaScript client that does `order.items.length` breaks on the first.
+- **The same key twice** (`"id": 1, "id": 2`): v1 kept the last value and returned no error. v2 refused it: `jsontext: duplicate object member name "id"`. This matters when two systems read the same JSON: if one takes the first key and the other the last, they disagree about the value. v2 removes the question.
+- **A key in another case** (`"Customer": "Bob"`): v1 matched it to the `customer` field, because v1 matches names without regard to case. v2 matches exactly and ignored it.
+- **A misspelt key** (`"custmer"`) was ignored by both, with no error. v2 refuses it with `RejectUnknownMembers(true)`, and v1 with [`Decoder.DisallowUnknownFields`](https://pkg.go.dev/encoding/json#Decoder.DisallowUnknownFields).
+
+### When the standard library is enough
+
+For JSON, almost always. A JSON API, a config file, a message on a queue: the standard library handles them, with no dependency and a 3.8 MB program ([the numbers](#dependencies)). For a new service, v2's stricter decoding is the better default. It catches duplicate keys and case mismatches, and it writes empty slices as `[]`.
+
+The standard library has no YAML or TOML, so those formats need a library. It has a binary format of its own, `encoding/gob`, but only Go reads it; the [binary formats page](/libraries/binary-formats/#the-standard-library-first-encodinggob) says when that's enough.
+
+## When a faster JSON library matters
+
+Two libraries promise faster JSON. **goccy/go-json** says it is a "Fast JSON encoder/decoder compatible with encoding/json for Go" and a "Drop-in replacement of `encoding/json`" ([go-json README, v0.12.0](https://github.com/goccy/go-json/blob/v0.12.0/README.md)). **sonic**, from ByteDance, is "A blazingly fast JSON serializing & deserializing library, accelerated by JIT (just-in-time compiling) and SIMD (single-instruction-multiple-data)" ([sonic README, v1.15.5](https://github.com/bytedance/sonic/blob/v1.15.5/README.md)). The third name you'll find, **json-iterator**, is archived; it's in the [second health table](#health-as-of-the-run). It's still the most imported of the three (8,933 known importing modules on pkg.go.dev on 28 November 2026, against 2,636 for goccy/go-json and 1,632 for sonic). Archived code keeps its importers.
+
+### goccy/go-json
+
+Changing the import is all it takes, and that is the point:
+
+<Files guide="libraries-serialization" dir="goccy" files={['main.go']} />
+<Session guide="libraries-serialization" run="goccy" only={[0]} />
+
+The output is byte for byte what `encoding/json` printed, and the awkward input gave the same answer as v1 (`id=2`, `customer="Bob"`), HTML escaping included. The README says why: values are decoded "as `encoding/json` of Go 1.27 (built on `encoding/json/v2`) does". There's also a `github.com/goccy/go-json/v2` that copies `encoding/json/v2`.
+
+Two things to weigh. It's a v0 module, so by the [index's criteria](/libraries/how-we-pick/#how-a-library-is-picked) it "makes no stability or backward compatibility guarantees". And it compiles nothing outside itself, but the program grew from 3.8 MB to 6.3 MB.
+
+### sonic, and what it does on arm64
+
+<Files guide="libraries-serialization" dir="sonic" files={['main.go']} />
+<Session guide="libraries-serialization" run="sonic" only={[0]} />
+
+The order round-tripped, and the awkward input was decoded as v1 decodes it. Two differences come from sonic's defaults, not from bugs, and both can bite you after a switch. `ConfigDefault` is "the default config of APIs, aiming at efficiency and safety", and `ConfigStd` is the one "aiming at being compatible with encoding/json" ([sonic api.go](https://github.com/bytedance/sonic/blob/v1.15.5/api.go)). `ConfigStd` turns on `EscapeHTML` and `SortMapKeys`, so the default turns both off:
+
+- **No HTML escaping.** `<b>Tom & Jerry</b>` was written as it is. `encoding/json` writes `\u003cb\u003e`, so the JSON can be put inside an HTML page's `<script>` safely. Switching to sonic's default changes that.
+- **Map keys in random order.** One map of 20 keys marshalled 50 times gave many different outputs with `ConfigDefault` (the count changes between runs) and 1 with `ConfigStd`. That breaks a test that compares JSON output as a string, a cache keyed on the JSON, or a signature over it.
+
+The README lists the CPUs as "AMD64 / (ARM64, need go1.20 above)". The site's runner is arm64, so the fair question is what sonic does there. Its source answers it: which files build depends on the build constraints.
+
+<Session guide="libraries-serialization" run="sonic" only={[1, 2, 3]} />
+
+On arm64 with Go 1.27, `sonic.go` (the fast path) is built. On another architecture such as riscv64, or on **Go 1.28 and later** (`!go1.28`), `compat.go` is built instead, which hands the work to `encoding/json`. A sonic release supports the Go versions it was tested with. On a newer Go your program still compiles and runs, but without the speed you chose it for.
+
+The fast path is also not the same on both CPUs. The JIT the README describes lives in `internal/decoder/jitdec` and `internal/encoder/x86`, in files that build only on amd64. On arm64, `internal/decoder/api/decoder_arm64.go` selects a different decoder (`optdec`), with NEON routines in `internal/native/neon`. So the benchmark below measures sonic's arm64 path, not its JIT.
+
+### The measured difference
+
+The four packages marshal and unmarshal the same 200 orders (33 KB of JSON), then 400 items without the orders around them, so no `time.Time`. Timings depend on the machine and on what else was running, so this is one run, on 4 arm64 CPUs. The allocation counts were the same in every run:
+
+<Files guide="libraries-serialization" dir="jsonbench" files={['bench_test.go']} />
+<Session guide="libraries-serialization" run="jsonbench" />
+
+The benchmark ran four times while this page was written, twice while other programs were using the same machine. The shape held in every run; the exact ratios did not:
+
+- **goccy/go-json was the fastest at marshalling in every run**, three to six times `encoding/json` on the orders and the items, with the same bytes allocated.
+- **sonic marshalled the orders with 203 allocations against 3.** The 200 extra are one per order: without the `time.Time` (the items benchmark), sonic needed 3 like the others. Its marshalling time on arm64 was close to `encoding/json`'s, a little faster in the run shown and slower in others, and never near goccy's.
+- **Unmarshalling, goccy and sonic were faster than v1 in every run**, with more allocations (808 and 606 against 410).
+- **v1 and v2 are close**, which is expected: since Go 1.27 v1 runs on the v2 code. Which of the two was faster changed from run to run.
+
+Many JSON services spend more time waiting on a database than encoding JSON, so profile first (the [benchmarks and profiles lesson](/learn/benchmarks-profiles/) shows how). If JSON is the cost, goccy/go-json is the change with the least risk. It behaves like `encoding/json`, and it's one import line to undo. sonic's README benchmarks are from amd64, where its JIT runs. Benchmark it on your own CPU and your own types before adopting it. Use `ConfigStd` unless you've checked that random key order and unescaped HTML are fine.
+
+## YAML: go.yaml.in/yaml, not gopkg.in/yaml
+
+For years YAML in Go meant `gopkg.in/yaml.v3`. Its repository, github.com/go-yaml/yaml, was archived in April 2025, after its author labelled it unmaintained (the GitHub API reported `"archived": true` on the day this page was checked). The YAML organization took it over: in its README's words, "The YAML team took over ongoing maintenance and development of the project after discussion with go-yaml's author, @niemeyer, following his decision to label the project repository as "unmaintained" in April 2025" ([go.yaml.in/yaml/v3 README](https://github.com/yaml/go-yaml/blob/v3.0.6/README.md)). The module path is now `go.yaml.in/yaml/v3`, with the same API, so moving is only a change of import path. Few have moved yet: on 28 November 2026 pkg.go.dev listed 42,641 known modules importing `gopkg.in/yaml.v3`, against 1,658 for `go.yaml.in/yaml/v3` and 541 for v4.
+
+```diff
+-import "gopkg.in/yaml.v3"
++import "go.yaml.in/yaml/v3"
+```
+
+The [shared health check](#health-as-of-the-run) can't see the archive. `gopkg.in` is not GitHub, so the table prints `n/a` for archived, and the old module's newest release, v3.0.1, is from 2022. The index warns about exactly this case: a table can't tell "finished" from "abandoned", so this page has to.
+
+There is also a v4. Its README says "v4.0.0 is the stable release", and "v2 and v3 remain stable. Their APIs are frozen, and their branches receive security fixes only. New features and routine bug fixes are developed in v4" ([v4 README](https://github.com/yaml/go-yaml/blob/v4.0.0/README.md)). The health table notes the newer major version. v3, with the classic API:
+
+<Files guide="libraries-serialization" dir="yaml3" files={['main.go']} />
+<Session guide="libraries-serialization" run="yaml3" only={[0]} />
+
+And v4, with its new `Load` and `Dump`, which take options:
+
+<Files guide="libraries-serialization" dir="yaml4" files={['main.go']} />
+<Session guide="libraries-serialization" run="yaml4" only={[0]} />
+
+Both round-tripped the order. v4's `Dump` indents by 2 and does not indent list items, so its output is 152 bytes against v3's 176. A misspelt key is ignored by default in both. It's refused, with the line number, by `KnownFields(true)` in v3 or `WithKnownFields()` in v4. Turn that on for every config file a person types.
+
+**The pick for new code is v4**, because v3 gets security fixes only. v4.0.0 was released on 4 November 2026, so it's new. Code moving from `gopkg.in/yaml.v3` can change the import to `go.yaml.in/yaml/v3` today, and move to v4 with the [migration guide](https://github.com/yaml/go-yaml/blob/v4.0.0/docs/v3-to-v4-migration.md) when it is ready.
+
+### Gotcha: values that look like numbers
+
+The last four lines of both runs are the same, and they are the reason YAML config files cause incidents:
+
+- **`version: 1.10` became the float 1.1.** Unquoted, it is a number, and 1.10 and 1.1 are the same number.
+- **`zip: 01234` became the integer 668.** A leading zero is an octal number. The v3 README says so: it "Supports octals encoded and decoded as `0777` per YAML 1.1, rather than `0o777` as specified in YAML 1.2, because most parsers still use the old format", and v4's README says it keeps "legacy octal notation".
+- **`country: no` stayed the string `"no"` in a `map[string]any`, and became `false` in a `bool` field**, with no error. The v3 README: it "Supports YAML 1.1 bools (`yes`/`no`, `on`/`off`) as long as they are being decoded into a typed bool value. Otherwise they behave as a string."
+
+A Go struct with a `string` field gets the text as typed, so decoding into structs, not `map[string]any`, avoids the first two. The safe rule for a YAML file: quote every value that's meant to be a string, as in `version: "1.10"` and `zip: "01234"`.
+
+## TOML: BurntSushi/toml or pelletier/go-toml/v2
+
+TOML writes into its syntax the types YAML guesses at: a string is quoted, a date is not, and a number can't start with zero. Both libraries support TOML v1.1.0, and the community uses both. BurntSushi/toml is the older and by far the more imported (18,879 known importing modules on pkg.go.dev on 28 November 2026, against 3,940 for go-toml v2). go-toml v2 is the one Viper compiles in ([the CLI page](/libraries/viper/)). BurntSushi first:
+
+<Files guide="libraries-serialization" dir="toml-bs" files={['main.go']} />
+<Session guide="libraries-serialization" run="toml-bs" only={[0]} />
+
+And go-toml v2:
+
+<Files guide="libraries-serialization" dir="toml-pelletier" files={['main.go']} />
+<Session guide="libraries-serialization" run="toml-pelletier" only={[0]} />
+
+- **Both moved `items` to the end.** TOML requires a table (`[[items]]`) to come after the plain keys, so the output order is not the struct's order.
+- **The YAML traps are gone.** `"1.10"` and `"01234"` are strings because they are quoted, and an unquoted `01234` is an error in both: `cannot have leading zeroes`.
+- **A misspelt key is ignored by default in both.** BurntSushi reports it in the metadata `Decode` returns (`md.Undecoded()` printed `[custmer]`), which you have to remember to check. go-toml's `DisallowUnknownFields` makes it an error, and its `StrictMissingError` points at the key in the document.
+- **A local date** (`day = 2026-11-28`, no time and no zone) has no Go type of its own. BurntSushi gave a `time.Time` at midnight in a location it names `date-local`. go-toml gave its own `toml.LocalDate`. Code that switches on the type of a value from a `map[string]any` has to know which library produced it.
+
+This page leans to **go-toml v2** for config files a person writes, because its strict mode gives an error. BurntSushi is just as sound, and its `Undecoded()` does the same job with a line of your own.
+
+## How big the order is in each text format
+
+The sizes from the runs on this page:
+
+| Format | Library | Bytes |
+| --- | --- | --- |
+| JSON | `encoding/json` | 166 |
+| YAML | go.yaml.in/yaml v3 / v4 | 176 / 152 |
+| TOML | BurntSushi / go-toml v2 | 183 / 171 |
+
+For one small order the differences are small. If size is the reason you're looking, the [binary formats](/libraries/binary-formats/#how-much-smaller-than-json) are where the savings are.
+
+## Gotcha: every library reads its own struct tag
+
+Every program above has a tag per format on every field. Real code often has only `json` tags, added when the type was first sent as JSON. Here is a struct with `json:"full_name"` and `json:"vip,omitempty"`, encoded by each library on this page and the two schema-less ones from the [binary formats page](/libraries/binary-formats/), and the keys each wrote:
+
+<Files guide="libraries-serialization" dir="tags" files={['main.go']} />
+<Session guide="libraries-serialization" run="tags" />
+
+Only CBOR read the `json` tag. fxamacker/cbor documents it: "If "cbor" key is absent, Marshal uses "json" key" ([encode.go](https://github.com/fxamacker/cbor/blob/v2.10.0/encode.go)). YAML lowercased the field name (`fullname`), and both TOML libraries and msgpack used the Go names (`FullName`, `VIP`). Every one except CBOR also ignored `omitempty`, because it was in a tag they don't read, so `vip` was written although it's false.
+
+Nothing failed, which is the problem. A file written this way reads back fine in the same program and has the wrong keys for everyone else. Add the tag for each format a type is encoded in, or check the encoded keys in a test.
+
+## Dependencies
+
+Each session ended with the same four commands as the other Libraries pages: the size of the built program in bytes, `go mod graph | wc -l` (edges in the module requirement graph), `go list -m all | wc -l` (the build list, this module included) and the number of modules that provide a package compiled into the program. For the standard library:
+
+<Session guide="libraries-serialization" run="std" only={[1, 2, 3, 4]} />
+
+A module with no dependencies has 2 graph lines, for the `go` and `toolchain` requirements ([the CLI page](/libraries/cli-config/#dependencies) shows them). For sonic:
+
+<Session guide="libraries-serialization" run="sonic" only={[4, 5, 6, 7, 8]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| encoding/json (v1 and v2) | 3,802,169 | 2 | 1 | 1 |
+| goccy/go-json v0.12.0 | 6,331,604 | 4 | 2 | 2 |
+| sonic v1.15.5 | 4,753,671 | 65 | 19 | 4 |
+| go.yaml.in/yaml/v3 v3.0.6 | 3,477,434 | 3 | 2 | 2 |
+| go.yaml.in/yaml/v4 v4.0.0 | 3,881,087 | 3 | 2 | 2 |
+| BurntSushi/toml v1.6.0 | 3,147,327 | 3 | 2 | 2 |
+| pelletier/go-toml/v2 v2.4.3 | 3,370,111 | 4 | 2 | 2 |
+
+<Session guide="libraries-serialization" run="goccy" only={[1, 2, 3, 4]} title="goccy/go-json" />
+<Session guide="libraries-serialization" run="yaml3" only={[1, 2, 3, 4]} title="yaml/v3" />
+<Session guide="libraries-serialization" run="yaml4" only={[1, 2, 3, 4]} title="yaml/v4" />
+<Session guide="libraries-serialization" run="toml-bs" only={[1, 2, 3, 4]} title="BurntSushi/toml" />
+<Session guide="libraries-serialization" run="toml-pelletier" only={[1, 2, 3, 4]} title="go-toml/v2" />
+
+Every library here is light. The YAML and TOML programs are even smaller than the JSON one, because `encoding/json` and its reflection code are not in them. sonic's large graph is mostly test requirements of its dependencies; it compiles ByteDance's `gopkg`, `golang.org/x/arch` and itself. goccy/go-json compiles nothing outside itself, but it makes the largest program on this page.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for every library this page recommends or shows, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-serialization" run="health" />
+
+The two this page names only to warn against, in a check without `-strict`:
+
+<Session guide="libraries-serialization" run="health-old" />
+
+Everything recommended is maintained and none has an advisory. Each table's first line gives the day it ran. The one note, the "newer major version exists" for **go.yaml.in/yaml/v3**, is this page's advice too: v4 for new code.
+
+Both tables come from runs of the health check with an authenticated GitHub API call (the site's builds pass a token: GitHub allows 60 unauthenticated requests an hour per address, which a page of libraries can use up), so every GitHub row has its archived status and last push.
+
+In the second table, `gopkg.in/yaml.v3` shows `n/a`, because gopkg.in is not GitHub. Its real repository, github.com/go-yaml/yaml, was archived with a last push on 1 April 2025 (read from the GitHub API the day that table ran), and the table shows json-iterator/go archived, last pushed 27 May 2024. Neither has an advisory. An archived module has none until someone finds a bug, and then no one fixes it.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| JSON | `encoding/json`; `encoding/json/v2` for new code that wants strict decoding |
+| JSON faster, after a profile says JSON is the cost | goccy/go-json (same behaviour, one import to undo) |
+| sonic's speed on amd64 | sonic with `ConfigStd`, benchmarked on your CPU, and re-checked on each Go release |
+| YAML | `go.yaml.in/yaml/v4`; `go.yaml.in/yaml/v3` to move off `gopkg.in/yaml.v3` with no other change |
+| TOML | go-toml v2 with `DisallowUnknownFields`, or BurntSushi/toml with `Undecoded()` checked |
+| MessagePack, CBOR or Protocol Buffers | the [binary formats page](/libraries/binary-formats/#which-one-to-use) |
+
+## Read more
+
+- [The JSON lesson](/learn/encoding-json/): struct tags, `omitempty`, streaming, and v1 against v2 in depth. [Benchmarks and profiles](/learn/benchmarks-profiles/): measuring before choosing a faster library.
+- [encoding/json](https://pkg.go.dev/encoding/json), [encoding/json/v2](https://pkg.go.dev/encoding/json/v2), [goccy/go-json](https://pkg.go.dev/github.com/goccy/go-json), [sonic](https://pkg.go.dev/github.com/bytedance/sonic), [go.yaml.in/yaml/v4](https://pkg.go.dev/go.yaml.in/yaml/v4), [go.yaml.in/yaml/v3](https://pkg.go.dev/go.yaml.in/yaml/v3), [BurntSushi/toml](https://pkg.go.dev/github.com/BurntSushi/toml) and [go-toml/v2](https://pkg.go.dev/github.com/pelletier/go-toml/v2).
+- [How this section picks libraries](/libraries/how-we-pick/), the [binary formats page](/libraries/binary-formats/) for MessagePack, CBOR and Protocol Buffers, the [validation page](/libraries/validation/) for checking decoded values, and the [command line and configuration page](/libraries/cli-config/) for loading config files.
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 (UTC) in the site's runner image (Go 1.27.5, linux/arm64), against the newest releases on proxy.golang.org on 28 November 2026: goccy/go-json v0.12.0, sonic v1.15.5, go.yaml.in/yaml v3.0.6 and v4.0.0, BurntSushi/toml v1.6.0 and pelletier/go-toml v2.4.3. The versions are pinned in each folder's `go.mod` and `go.sum`, and every output shown is from those runs. The benchmark, the sonic map-order count and the health tables change between runs and are one run each. What sonic builds on each architecture was read from its source at v1.15.5 (the build constraints shown, and the `_amd64` and `_arm64` files named). The first health table ran on 29 November 2026 and the second on 28 November, both with an authenticated GitHub API request; github.com/go-yaml/yaml, which gopkg.in/yaml.v3 points to, was read from the same API on 28 November. The "Imported by" counts were read from pkg.go.dev on the same day. Quotations are from each project's README and source at the pinned tag and from the package docs at those versions. The health tables are re-run weekly. A newer release may change a detail here, and a detail found out of date is a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

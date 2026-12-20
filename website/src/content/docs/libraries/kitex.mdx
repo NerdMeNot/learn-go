@@ -1,0 +1,142 @@
+---
+title: "Build Thrift RPC services in Go with Kitex"
+description: "Kitex is CloudWeGo's Go RPC framework: a Thrift quick example, errors that vanish without TTHeader, missing timeouts, and how it runs on Go 1.27."
+sidebar:
+  label: "Kitex"
+lib:
+  name: "Kitex"
+  job: "messaging-rpc"
+  facts:
+    what: 'Kitex is "a high-performance and strong-extensibility Go RPC framework that helps developers build microservices".'
+    source: "From its README. It comes with a code generator, and supports Thrift, Protobuf and gRPC."
+    repo: "https://github.com/cloudwego/kitex"
+    version: "v0.16.4"
+    released: "22 Sep 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "2 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your server looks for a note, doesn't find it and returns a tidy 404 error. Your client calls it and gets back no note and no error. Nothing. It all compiles, and the next line of your code is about to read a field on a nil pointer. That's Kitex with half of a setting missing, and it's the first thing to know about it.
+
+</div>
+
+[Kitex](https://github.com/cloudwego/kitex) is an RPC framework from CloudWeGo. RPC means calling a function that happens to live in another program. You describe the functions in a small file, usually in [Thrift](https://thrift.apache.org/) (an interface language), a tool writes the Go code for both ends, and you fill in what the functions do.
+
+## Why it makes sense
+
+It suits a company with lots of Go services talking to each other, especially if they already speak Thrift. Besides the calls themselves, the [README](https://github.com/cloudwego/kitex/blob/v0.16.4/README.md) lists service discovery, load balancing, retries, circuit breaking and rate limiting, plus its own network library, Netpoll. That's a lot of plumbing you don't have to assemble.
+
+You probably don't need it if you have two services, or if the caller is a browser. `net/http` and `encoding/json` will do, and there's nothing to generate. The standard library also has [`net/rpc`](https://pkg.go.dev/net/rpc), but its own docs say it's frozen. And if your company writes Protobuf, look at gRPC or Connect first.
+
+## Is anyone still looking after it?
+
+Yes. v0.16.4 came out on 22 September 2026, and the repository was last pushed to on 2 December. It's Apache-2.0, not archived, with no known security advisories. It's still a 0.x version, so read the release notes before you upgrade. (Checked 19 December, [full table below](#the-health-check-in-full).)
+
+## A quick example
+
+A notes service with one call. We write the `.thrift` file, a server and a client. Everything under `kitex_gen/` comes from the generator.
+
+<Files guide="libraries-kitex" dir="ws" files={['notes.thrift', 'server/main.go', 'client/main.go']} />
+
+The part you write is small. The generator gives you an interface with a `Get` method, you write a type that has it, and `NewServer` plugs that in. The client takes a service name and somewhere to find it. Here that's a fixed address; in a bigger setup you'd plug in service discovery instead. One thing to know before you copy this to a real machine: leave out `WithServiceAddr` and the server listens on [port 8888 on every network interface](https://github.com/cloudwego/kitex/blob/v0.16.4/internal/server/config.go#L32).
+
+Generate, start the server, call it:
+
+<Session guide="libraries-kitex" run="run" />
+
+That worked. Two things to notice. Fourteen lines of Thrift became 827 lines of Go, which you'll be committing and reviewing. And the plain `fmt.Errorf` from the server arrived on the other side as text, with `remote or network error` stuck on the front. The error value itself didn't travel.
+
+## What's unusual about it
+
+**The generator is part of the deal.** `kitex` is a command you install and run every time the `.thrift` file changes, and it refuses to work with a Kitex in your `go.mod` that's [too old for it](https://github.com/cloudwego/kitex/blob/v0.16.4/tool/cmd/kitex/main.go). Its output leans on more than the standard library: our server compiles in code from this many modules.
+
+<Session guide="libraries-kitex" run="size" only={[1]} />
+
+**It speaks more than one wire format.** A Thrift client sends a bare "framed" message [by default](https://github.com/cloudwego/kitex/blob/v0.16.4/internal/client/option.go#L250), with a length and then the call. There's also TTHeader, which adds a header for extra information, and gRPC. Which one you pick changes what can cross the wire, as you're about to see.
+
+**It grumbles on Go 1.27.** Both `WARNING` lines above come from libraries Kitex depends on for JSON and dynamic Thrift. On our arm64 machine they say they'll run slower paths. Upgrading `sonic` silenced one of them. `dynamicgo` still says it only supports amd64 and older Go.
+
+<Session guide="libraries-kitex" run="newer" only={[1, 3]} />
+
+## Where it bites
+
+<details>
+<summary>A business error can turn into no error at all</summary>
+
+Kitex has a type for "the call worked, the answer is no": [`kerrors.NewBizStatusError`](https://pkg.go.dev/github.com/cloudwego/kitex/pkg/kerrors#NewBizStatusError), with a code and a message. The server [keeps that error aside and returns success](https://github.com/cloudwego/kitex/blob/v0.16.4/server/server.go#L378-L382), expecting the code to travel in the TTHeader. Neither end writes or reads it unless you ask. We tried all four combinations:
+
+<Session guide="libraries-kitex" run="bizerr" only={[1]} />
+
+Only the last one works. The other three give you `nil, nil`, so your `if err != nil` waves the call through and you're holding a note that isn't there. You need the transport and the header handler on the client, and the handler on the server, which [isn't added by default](https://github.com/cloudwego/kitex/blob/v0.16.4/internal/server/option.go#L201):
+
+<Files guide="libraries-kitex" dir="ws" files={['bizerr/main.go']} />
+
+</details>
+
+<details>
+<summary>There's no call timeout until you set one</summary>
+
+The [default RPC timeout is zero](https://github.com/cloudwego/kitex/blob/v0.16.4/pkg/rpcinfo/rpcconfig.go#L37-L38), meaning none. Our handler takes three seconds to answer. A client with `context.Background()` and no options sits there for all three, and it'd sit there just as happily for an hour.
+
+<Session guide="libraries-kitex" run="timeout" only={[1]} />
+
+Either `client.WithRPCTimeout` or a context with a deadline fixes it. The same lines of source give the other default, 50 milliseconds to open a connection, which is worth raising if your services are far apart.
+
+<Files guide="libraries-kitex" dir="ws" files={['timeout/main.go']} />
+
+</details>
+
+<details>
+<summary>Pass the handler by value and it panics with a riddle</summary>
+
+`NewServer` wants `&handler{}`. Give it `handler{}` and it compiles, because the methods are there, then dies on start:
+
+<Session guide="libraries-kitex" run="value" only={[1]} />
+
+The [check for a nil handler](https://github.com/cloudwego/kitex/blob/v0.16.4/server/server.go#L185) asks `reflect` whether your struct is nil, which a struct can't be. The message mentions neither your handler nor pointers. We hit this ourselves while writing the examples.
+
+</details>
+
+## What else is out there
+
+**[gRPC-Go](/libraries/grpc-go/)** is the gRPC project's Go library. Protobuf schemas, streaming, and clients in many other languages.
+
+**[Connect](/libraries/connect/)** uses Protobuf too and runs as an ordinary `http.Handler`, so it can be called with `curl` and from browsers.
+
+**[net/http](/learn/net-http/) with JSON** needs no generator and no dependency, and you write the client yourself.
+
+There's a longer side by side in [messaging and RPC](/libraries/messaging-rpc/).
+
+## If an AI writes your Kitex code
+
+```text title="AGENTS.md or CLAUDE.md"
+- Pass Kitex handlers to NewServer as pointers (&impl{}), never as struct values.
+- Give every Kitex client client.WithRPCTimeout, or call it with a context that has a deadline.
+- If a handler returns kerrors.NewBizStatusError, set client.WithTransportProtocol(transport.TTHeader) and client.WithMetaHandler(transmeta.ClientTTHeaderHandler) on the client, and server.WithMetaHandler(transmeta.ServerTTHeaderHandler) on the server.
+- After a Kitex call, don't assume err == nil means the response is non-nil.
+```
+
+## The health check, in full
+
+Kitex, with the two RPC libraries named above (the table's date is UTC):
+
+<Session guide="libraries-kitex" run="health" />
+
+## Related on this site
+
+- [Frugal](/libraries/frugal/), a Thrift serializer that Kitex depends on
+- [Messaging and RPC](/libraries/messaging-rpc/), the wider choice
+- [Context and cancellation](/learn/context/), for deadlines
+- [Errors](/learn/errors/), for what an error value is and why it doesn't cross a network by itself
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Kitex v0.16.4 on Linux (arm64). Every output is from a real run, with client and server on one machine; the code in `kitex_gen/` was generated by the pinned tool before each run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+We didn't run service discovery, streaming, gRPC or anything on amd64.
+</Aside>

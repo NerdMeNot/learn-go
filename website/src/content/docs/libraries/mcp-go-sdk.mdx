@@ -1,0 +1,177 @@
+---
+title: "Speak MCP in Go with the MCP Go SDK"
+description: "Write MCP servers and clients in Go with the official SDK: typed tools, stdio and HTTP, runnable examples, four real gotchas and the alternatives."
+sidebar:
+  label: "MCP Go SDK"
+lib:
+  name: "MCP Go SDK"
+  job: "speak-mcp"
+  facts:
+    what: 'The MCP Go SDK is "an implementation of the official Go software development kit (SDK) for the Model Context Protocol (MCP)".'
+    source: "From its README. It needs a few modules beyond the standard library, such as google/jsonschema-go and segmentio/encoding (see the go.mod tab)."
+    repo: "https://github.com/modelcontextprotocol/go-sdk"
+    version: "v1.9.1"
+    released: "7 Dec 2026"
+    licence: "Apache-2.0 for new code, MIT for older code"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+To let an AI assistant use your code, you tell it three things about each tool: its name, what arguments it takes, and what it gives back. In MCP the middle one is a JSON Schema, and nobody enjoys writing that by hand. In this SDK you write a Go struct, and the schema falls out of it.
+
+</div>
+
+The [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk) is the official Go implementation of the Model Context Protocol, the protocol assistants use to find and call tools, read resources and fetch prompts from another program. One package, `mcp`, does both sides: a server for an assistant to call, or a client that calls someone else's.
+
+## Why it makes sense
+
+MCP is JSON-RPC underneath, with a handshake, a schema for every tool, a few transports and a spec that keeps getting new dates. You *can* do all that by hand with `encoding/json` and `net/http`, and [another page on this site](/ai/mcp-server/) does exactly that. For one tool it's fine. For five, you'd be writing an SDK. The SDK does the boring parts: the handshake, the schemas, checking the arguments before your code sees them, and the transports.
+
+You may not need it if you're only *calling* a model's API (that's [a different kind of library](/libraries/anthropic-sdk/)), or if what you want the assistant to run is already a command line program. MCP earns its keep when the assistant should discover the tool by itself, with typed arguments, over a connection.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.9.1, released 7 December 2026, with a push on 17 December. It isn't archived, and deps.dev lists no advisories for that version. That's as of 18 December ([full check at the bottom](#the-health-check-in-full)).
+
+It lives in the `modelcontextprotocol` GitHub organisation, "maintained in collaboration with Google" per its GitHub description. v1.0.0 came out on 30 September 2025. [v1.7.0 and later](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/README.md#version-compatibility) speak the newest MCP spec, `2026-07-28`, and still the older ones. It needs Go 1.25 or newer.
+
+The licence is in transition: [the LICENSE file](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/LICENSE) says new contributions are Apache-2.0 and older code stays MIT, so GitHub's API reports no single licence and deps.dev lists several.
+
+The maintainers keep [a public list of API choices they'd redo in a v2](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/docs/rough_edges.md). One of the bites below is on it.
+
+## A quick example
+
+A server with one tool that counts words. You never write a schema anywhere, so what does a client think the tool takes?
+
+<Files guide="libraries-mcp-go-sdk" dir="ws" files={['app/main.go', 'go.mod']} />
+
+(The server and client sit in one program, joined by `mcp.NewInMemoryTransports()`, which is also how you'd test a server.)
+
+<Session guide="libraries-mcp-go-sdk" run="run" />
+
+All of that came from the two structs. `text` has no `omitempty`, so it's required; `unique` has it, so it isn't. The text in `jsonschema:"..."` became the description a model reads when it decides whether to call your tool. And the answer comes back twice: as structured data, and as a line of text for clients that only read text.
+
+## What's unusual about it
+
+**The Go types are the schema.** [`AddTool`](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/server.go#L608-L627) takes the schema from the input and output types. [`google/jsonschema-go`](https://github.com/google/jsonschema-go/blob/v0.4.3/jsonschema/infer.go#L58-L62) decides what's optional: a field marked `omitempty` or `omitzero` is optional and every other one is required.
+
+**Your handler returns three things:** a result you can usually leave `nil` (the SDK fills it in from the output value), your output value, and an error. [The docs for `ToolHandlerFor`](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/tool.go#L35-L60) list what it does for you, including checking the input against the schema before your function runs.
+
+**An error you return is a tool result, not a protocol error.** Same docs: "An error result is treated as a tool error, rather than a protocol error". The model can read a tool error and try again, which is also what the second bite below is about.
+
+**The MCP endpoint is an `http.Handler`.** Over HTTP you hand `NewStreamableHTTPHandler` a function that picks a server, and mount it like any other route. Stdio and the older SSE transport exist too ([protocol docs](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/docs/protocol.md#transports)).
+
+<Files guide="libraries-mcp-go-sdk" dir="ws" files={['http/main.go']} />
+
+<Session guide="libraries-mcp-go-sdk" run="http" />
+
+That's a real HTTP server on a local port through `httptest`, with no TLS and no login. The SDK has [an `auth` package](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/auth) for that, which isn't run here.
+
+## Where it bites
+
+<details>
+<summary>One stray Println and the server is dead</summary>
+
+A server over stdio talks to its client through its standard input and output. What happens when your server prints "starting ping server..." as it starts? Here's a client that starts the server as a child process:
+
+<Session guide="libraries-mcp-go-sdk" run="bite1" />
+
+The server's first line wasn't JSON, so the client gave up before the handshake finished. The error names the culprit character (`s`, from "starting"), but nothing points at your `Println`. [`StdioTransport` is wired straight to `os.Stdout`](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/transport.go#L136-L138), so the SDK can't tell your print from its own.
+
+The fix is `fmt.Fprintln(os.Stderr, ...)`, or the `log` package, which writes to stderr by default. The fixed file is the second tab.
+
+<Files guide="libraries-mcp-go-sdk" dir="ws" files={['stdio/server/main.go', 'stdio/fixed/main.go', 'stdio/client/main.go']} />
+
+</details>
+
+<details>
+<summary>A tool that fails still returns err == nil</summary>
+
+You write the client the usual way: `res, err := session.CallTool(...)`, then `if err != nil`. Here are five calls. One works, and four fail in different ways. Which of the four set `err`?
+
+<Session guide="libraries-mcp-go-sdk" run="bite2" />
+
+Only the last one, the tool that doesn't exist. A handler error, a missing argument and a wrong type all come back with `err == nil` and `IsError: true`. The argument checks happen in the generated wrapper, [which packs their failure into a tool result](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/server.go#L425-L431), so the model gets the message and can fix its call.
+
+If you're writing the client, check `res.IsError` as well as `err`, as the README's example does. Otherwise a failed tool looks like a success.
+
+<Files guide="libraries-mcp-go-sdk" dir="ws" files={['failures/main.go']} />
+
+</details>
+
+<details>
+<summary>The jsonschema tag is only a description</summary>
+
+Another Go JSON Schema library may have taught you tags like `jsonschema:"required"` or `jsonschema:"required,description=..."`, and an assistant will write them too. Here are both, on two tools:
+
+<Session guide="libraries-mcp-go-sdk" run="bite4" />
+
+In this SDK the whole tag is the description. `jsonschema:"required"` didn't fail: it told the model that `text` is described by the word "required". The tag with `description=` is refused outright, with a panic when the server is built. [The rule is in `jsonschema-go`](https://github.com/google/jsonschema-go/blob/v0.4.3/jsonschema/infer.go#L329-L337): a tag can't start with `WORD=`, to keep that syntax free for later.
+
+The panic is the kinder outcome. Required-ness comes from `omitempty` and nothing else.
+
+<Files guide="libraries-mcp-go-sdk" dir="ws" files={['tags/main.go']} />
+
+</details>
+
+<details>
+<summary>A bad tool name is accepted, and by default nobody says so</summary>
+
+MCP has a rule for tool names ([the SDK's check](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/tool.go#L259-L292) allows letters, digits, `_`, `-` and `.`). Here's a tool called `get weather`, first with the default options, then with a logger:
+
+<Session guide="libraries-mcp-go-sdk" run="bite3" />
+
+With the default options, nothing. The tool is listed with its space in it. With a logger there's one `ERROR` line. [`AddTool` only logs the bad name](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/server.go#L339-L341), and [the default logger throws everything away](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/logging.go#L126-L131). [Their v2 list](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/docs/rough_edges.md) says they'd panic here instead, but couldn't without breaking v1.
+
+I only checked that the SDK lists the tool, not what an assistant app does with such a name.
+
+<Files guide="libraries-mcp-go-sdk" dir="ws" files={['names/main.go']} />
+
+</details>
+
+I ran nothing against the stateless protocol version beyond the calls above, and nothing against the HTTP transport beyond its one call.
+
+## What else is out there
+
+**[mark3labs/mcp-go](/libraries/mcp-go/)** is the community SDK, and it got there first: its first tag, v0.1.0, is from 28 November 2024, and the official SDK's is from 1 July 2025. The official README [credits it and its author](https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/README.md#acknowledgements--alternatives), and says third-party SDKs "continue to be viable alternatives". It's MIT, and v1.10.0 came out on 15 December 2026.
+
+Its README builds tools with functions: `mcp.NewTool("hello_world", mcp.WithString("name", mcp.Required(), mcp.Description(...)))`, and the handler reads the argument with `request.RequireString("name")`. If that suits you, there's no reason to move. It can also derive a schema from a struct: [`WithInputSchema[T]`](https://github.com/mark3labs/mcp-go/blob/v1.10.0/mcp/tools.go#L1372-L1374). I did not run it; this is from its README and source.
+
+**By hand** is the other option, with `net/http` and `encoding/json`, as on [the other MCP page](/ai/mcp-server/). It's a good way to learn the protocol, and fine for one tool with zero dependencies.
+
+The official README also lists [`mcp-golang`](https://github.com/metoro-io/mcp-golang) and [`go-mcp`](https://github.com/ThinkInAIXYZ/go-mcp). I haven't looked at either.
+
+## If an AI writes your MCP Go SDK code
+
+An assistant is unlikely to get these right unprompted:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In a server that uses mcp.StdioTransport, never write to stdout: no fmt.Println, no log output to stdout. Log to stderr.
+- After session.CallTool, check res.IsError as well as err. A handler error and invalid arguments both come back with err == nil.
+- A field is a required tool argument unless it has omitempty or omitzero. A jsonschema struct tag holds only the description text: no "required", no "description=".
+- Name tools with letters, digits, _, - and . only, and set ServerOptions.Logger so that mistakes at AddTool are visible.
+```
+
+## The health check, in full
+
+The MCP Go SDK, with the other SDK named above for comparison:
+
+<Session guide="libraries-mcp-go-sdk" run="health" />
+
+## Related on this site
+
+- [Write an MCP server, then break it five ways](/ai/mcp-server/), for the protocol by hand, and for what an assistant does when a server misbehaves
+- [net/http](/learn/net-http/), for handlers and muxes, which is all the HTTP transport needs
+- [encoding/json](/learn/encoding-json/), for the `json` tags the schemas are built from
+- [Errors](/learn/errors/), for the `err != nil` habit that bite two breaks
+- [Generics](/learn/generics/), for the type parameters in `AddTool[In, Out]`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and MCP Go SDK v1.9.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The server and client run in one process (in memory, or over a local `httptest` server), and the stdio bite starts a child process. Not run: any real assistant app, any login, and mcp-go. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

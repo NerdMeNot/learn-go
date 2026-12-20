@@ -1,0 +1,362 @@
+---
+title: "Search your own docs, and prove it works"
+description: "Teach gohelp to answer from your documentation: embeddings, chunks, Postgres, and an exam that tells you whether the search is any good."
+sidebar:
+  label: "Search your own docs, and prove it works"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import ChunkTrap from '../../../components/ai/rag/ChunkTrap.astro'
+import Pipeline from '../../../components/ai/rag/Pipeline.astro'
+import AiPath from '../../../components/ai/AiPath.astro'
+
+<AiPath id="rag" />
+
+You type a question into the search box of your own documentation:
+
+> How do I make my project use a copy of a dependency that's sitting on my own disk?
+
+And the best answer, according to the keyword search we're about to start from, is a paragraph that begins like this:
+
+> A common question developers new to Go have is "How do I organize my Go project?"
+
+<Session guide="gohelp-4-docs" run="keyword" only={[1]} />
+
+That's a real run. The paragraph isn't about copies or disks. It won because it shares the little words of your question: *how*, *do*, *I*, *my*, *a*, *of* and *that* make up about 70% of its score, and *my* alone more than a third. Of the words that carry meaning it has *make* and *project*, and not one of *copy*, *dependency* or *disk*.
+
+This is page 4 of building **gohelp**, an assistant that lives in your Go repo. It starts here as the snapshot from the end of [the MCP page](/ai/mcp-server/): it streams answers ([page 1](/ai/first-call/)), reads your repo and runs your tests after asking ([page 2](/articles/coding-agent-is-a-for-loop/)), and looks up `go doc` output through an MCP server. It can't answer a question about *your documentation*, because those words aren't in any model.
+
+By the end it has a tool called `search_docs`, backed by an index of your pages, and `gohelp ask -index postgres "..."` answers from them. The part that matters most is working out whether the search is any good, and three things come out of that exam: a chunk size with a perfect recall score that is useless, a cleanup that sounded obviously right and made vector search slightly worse, and a search that can never say "the docs don't cover this". "I changed the chunk size and it feels better" is how people ship worse search.
+
+## What's real here, and what isn't
+
+Search over documents has a name, **retrieval**. Handing the results to a model to write an answer from is called RAG (retrieval-augmented generation). Here's what ran, so you know what the numbers on this page tell you.
+
+- **The code.** `gohelp` as it stands at the end of this page (`guides/gohelp/step4`), plus a folder called `lab/` that is *not* part of gohelp: seven small programs that look inside the pipeline so the page can show it. They call gohelp's own packages.
+- **The documents.** Eleven pages of the Go documentation about modules, 18,808 words, copied untouched (byte for byte, I compared) from the [golang/website repository](https://github.com/golang/website/tree/421c42b0f083aac1a0cbe14208d74fac31713784/_content/doc) at commit `421c42b`. They stand in for "your docs". Their licence and exact paths are under "Run it yourself" at the bottom.
+- **The embedding model.** A real one: [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2), Apache-2.0 according to its model card, a 91 MB file, run in plain Go and checked against its SHA-256.
+- **Hosted embeddings.** [The embeddings page](https://platform.claude.com/docs/en/build-with-claude/embeddings) (read 18 December 2026) says Anthropic does not offer its own embedding model, and points to Voyage AI as one provider. I have no key for it, and gohelp's Voyage client has only ever talked to a stand-in server I wrote from that page.
+- **The model.** There isn't one. As on every page of this series, the last run talks to `fakeclaude`, a local server that speaks the Messages API and follows a script. What it "says" is text I wrote after reading the passages the search returned, so the run proves the plumbing and nothing about how well a model would use them.
+- **The numbers.** The pipeline and the way of measuring it are the real thing. How well MiniLM ranks Go documentation is not how a bigger model would. Take the method from this page, not the scores.
+
+<Pipeline title="Two trips through the same system" caption="A drawing, not a recording. gohelp index makes the first row once. The second row happens every time gohelp is asked something. The dashed box is the part where a stand-in plays the model." />
+
+## What we're adding
+
+Two files in `cmd/gohelp` grow (two subcommands, one flag, the tool's wiring). Everything else is new:
+
+```
+cmd/gohelp/rag.go             gohelp index, gohelp eval
+internal/rag/                 documents, chunks, keyword and vector search, fusion, the index, the exam, the search_docs tool
+internal/rag/pgstore/         the same index in PostgreSQL with pgvector
+internal/minilm/              the embedding model, in plain Go
+internal/voyage/              a client for a hosted embedding model
+docs/                         the eleven pages, and two files of questions
+```
+
+`search_docs` is an ordinary tool, like `read_file`, wired in beside the file tools and the MCP servers. The rest of this page is making it worth calling.
+
+## Step 1: search by words
+
+The oldest trick is to count words. Score each chunk of the docs by how many of the question's words it contains. Then make it smarter three ways: a rare word counts more than a common one (*replace* tells you more than *the*), repeating a word ten times doesn't count ten times, and a long chunk gets a small penalty for having more chances to contain things by accident.
+
+That's [BM25](https://en.wikipedia.org/wiki/Okapi_BM25), a classic scoring formula for exactly this. The loop, from `internal/rag/search.go`:
+
+```go
+for _, w := range b.opts.Split(query) {
+	df := float64(b.df[w])
+	if df == 0 {
+		continue
+	}
+	idf := math.Log(1 + (b.nDocs-df+0.5)/(df+0.5))
+	for i, tf := range b.docs {
+		f := float64(tf[w])
+		if f == 0 {
+			continue
+		}
+		scores[i] += idf * f * (b.k1 + 1) / (f + b.k1*(1-b.b+b.b*b.lens[i]/b.avg))
+	}
+}
+```
+
+`idf` is the "rare words are worth more" part, and the fraction at the end is the other two. For the run at the top I cut the docs into plain windows of exactly 120 words (`-chunker w120`), the first thing anyone would write, and counted every word. (gohelp's default is different; step 3 says why.) So the winner is a chunk that happens to contain "How do I ... my", and the words that carry the meaning got outvoted by words that carry almost nothing. (I split the score word by word to check: the chunk gets about 18.5 of its 25.8 points from those seven filler words.)
+
+The classic fix is to throw the filler words away before scoring, which is what gohelp's `bm25` mode does. Does it rescue the question?
+
+<Session guide="gohelp-4-docs" run="keyword" only={[2]} />
+
+Better in spirit, still wrong. The top result is some other part of the dependency docs, and look at the last line: **0 chunks in the docs contain the answer.** Hold on to that. It isn't the search's fault, and we'll find out whose it is in step 3.
+
+Two more questions, filler words gone:
+
+<Session guide="gohelp-4-docs" run="keyword" only={[3]} />
+
+The first asks how to test a fix before the maintainer merges it, and the docs call that "you can have Go tools use your fork for the module's source". None of its meaningful words is in the question, and the chunk with the answer isn't in the top three. The second says *replace*, so the two chunks above the answer are full of `replace` directives, and the answer, a sentence about workspaces, comes third. People ask in their words and documents answer in theirs. We want search that knows *fork* and *a copy of a dependency* are about the same thing.
+
+## Step 2: what an embedding is
+
+An **embedding model** is a program that reads a piece of text and returns a list of numbers, a few hundred of them, so that text with a similar meaning gets a similar list. Picture a map where every sentence is a pin: sentences about the same thing land near each other. The only difference from a real map is that this one has 384 directions instead of two.
+
+A real run of the model, on a question from this page:
+
+<Session guide="gohelp-4-docs" run="main" only={[5]} />
+
+The text became 16 tokens (word pieces, the units the model reads), and the answer is 384 numbers, of which the program printed the first eight. The vector has length exactly 1, because this model normalises its output.
+
+**How close are two lists?** Draw each as an arrow from the same starting point. Arrows pointing the same way mean alike texts, and arrows at right angles mean unrelated ones. The standard measure is the **cosine** of the angle between them: 1 for the same direction, around 0 for unrelated. Because our arrows all have length 1, the cosine is just multiplying the numbers pairwise and adding up:
+
+```go
+func Dot(a, b []float32) float64 {
+	var s float64
+	for i := range a {
+		s += float64(a[i]) * float64(b[i])
+	}
+	return s
+}
+```
+
+The model's forward pass (the part that turns tokens into numbers) is Go written for this project, so it could be subtly wrong in a way that still looks plausible. The first matrix is the check: the [sentence-transformers README](https://github.com/huggingface/sentence-transformers) prints a similarity matrix for those same three sentences with the same model, and ours matches it to four decimal places (0.6660, 0.1046, 0.1411).
+
+The second matrix is our kind of text. The question about a copy "from my own disk" sits at 0.16 from "Use the replace directive to point a module at a local directory", at 0.04 from a sentence about tagging a release, and at -0.02 from a sentence about sourdough. The *replace directive* sentence shares almost no words with the question and still wins. Keyword search can't do that.
+
+Notice how small 0.16 is. This model's scores run low, and only the order matters, so most of this page measures order.
+
+### Where a hosted model plugs in
+
+The rest of gohelp knows this much about an embedding model:
+
+```go
+type Embedder interface {
+	Name() string
+	Embed(ctx context.Context, texts []string, query bool) ([][]float32, error)
+}
+```
+
+`query` is there because Voyage's models want to know whether a text is a question or a document: the embeddings page says to always set `input_type` for retrieval. MiniLM ignores it. `Name()` goes into the cache key in step 4. `internal/voyage` implements the interface against what that page documents, and its tests show only that I read the format correctly, not how Voyage behaves. Its `voyage-4` vectors are 1024 numbers by default, not 384.
+
+## Step 3: chunking
+
+You can't give the model a whole documentation page as one unit. A vector for 1,700 words is a blur of everything on the page, and MiniLM reads the first 256 tokens of whatever it's given and silently ignores the rest. So we cut pages into **chunks** and embed each one.
+
+How big should a chunk be? Nobody knows until they measure, so here are eight ways of cutting the same eleven pages. `gohelp index -chunker` takes these names: windows of N words (`w120`), windows that share some words with the last one (`w120o30` shares 30), whole paragraphs packed up to N words (`p120`), one chunk per section (`sec`) and one per page (`doc`).
+
+<Session guide="gohelp-4-docs" run="main" only={[6]} />
+
+Read the last two columns. "Answers intact" counts the questions (from the 52 we'll meet in step 5) whose answer sentence sits whole inside at least one chunk. "Answer unseen" counts the ones where the answer starts after token 256, so the model never read it.
+
+**Too small loses the context.** At 30 words, 14 of the 52 answers are cut in half by a chunk boundary, so no chunk holds the sentence that answers the question. Here's one:
+
+<Session guide="gohelp-4-docs" run="main" only={[7]} />
+
+The chunk ends "List all of the modules that" and the next starts "are dependencies of your current module".
+
+**Too big dilutes it.** With 250-word chunks, 73 of the 79 chunks are longer than the model's limit, and for 24 questions the answer sits in the part nobody read. A whole page per chunk is the extreme: 50 of 52 answers sit beyond the cut.
+
+**Overlap fixes the boundary problem.** Windows of 120 words lose the answer for 6 questions. Let each window repeat the last 30 words of the previous one (`w120o30`) and all 52 answers are intact. The price is 204 chunks instead of 157.
+
+One of those six is the question from the top of the page, and this is the plant from step 1:
+
+<Session guide="gohelp-4-docs" run="main" only={[8]} />
+
+The answer was cut in half: "To tell Go commands to use the" at the end of one chunk, "local copy of the module's code" at the start of the next. No chunk in the docs held the sentence, so no search could have found it. That's the "0 chunks" from step 1, and it was never the search's fault.
+
+gohelp's default is `p120`: whole paragraphs, packed up to about 120 words, never cutting a sentence in half. It keeps all 52 answers intact, with 229 chunks that average 80 words. Whether the search then finds the right chunk is a different question, and step 5 is for that.
+
+## Step 4: build the index
+
+`gohelp index` reads the `.md` files of a folder, cuts them, embeds every chunk and stores the result. Progress goes to stderr; I've sent it to `/dev/null` here.
+
+<Session guide="gohelp-4-docs" run="main" only={[9, 10]} />
+
+The first run embedded 229 chunks. The second ran the same command and embedded none: every vector came from a cache file, keyed by the model, by whether the text was a question or a document, and by the text. Change one page and only that page's chunks are embedded again. If a build fails or you press Ctrl-C, what was paid for is kept and the old index stays as it was (`TestBuildFailuresLeaveTheOldIndex` covers both).
+
+## Step 5: is it any good?
+
+Now the part everything else was for. The question at the top of the page went wrong, but one failure tells you the search can fail, not how often, and fixing that one question tells you nothing about the other fifty-one. You have a search, and you can change it in a dozen ways. Which changes help?
+
+The only honest answer comes from a **labelled evaluation set**: questions where you've written down, in advance, which passage answers each. Then every change gets the same exam. `docs/questions.json` has 52 questions, written before any search ran on them. Some use the docs' words, most don't. Each has the sentence that answers it:
+
+```json
+{"id": "q06", "q": "I tagged v1.0.0 on the wrong commit. Can I just move the tag?",
+  "answers": ["Don't change a tagged version of a module after publishing it.", "Unfortunately, once a version is published, it cannot be changed."]}
+```
+
+A search result counts as a **hit** if the chunk contains one of those sentences. Each setup gets three numbers:
+
+- **Recall at k** is the share of questions where a hit is among the top *k* results. R@5 of 0.60 means that for 60% of questions, the answer was in the first five chunks.
+- **Mean reciprocal rank (MRR)** gives each question 1 for a hit in first place, ½ for second, ⅓ for third, 0 for no hit in the top ten, and averages them. It rewards putting the answer *first*, which matters when you can only show a few.
+- **words@5** is how many words the top five chunks add up to, averaged over the questions: the size of what you'd hand a model.
+
+Four honest limits. The questions are what *one person* would ask (me, after reading these same eleven pages), not what your users do. The same person wrote the chunkers, and the "answer sentence" that defines a hit was picked from the docs, so a chunker that avoids cutting sentences is partly graded on a test built around sentences. The frozen hash proves the file hasn't changed since I froze it, not when it was written: that it came before the searches is my word. And 52 is small: one question is worth almost two points, so a difference of a couple of questions is noise. That's why I'll also count which questions changed, not only the totals.
+
+The question file is frozen. Its SHA-256 is written into the code (`rag.Frozen`), and every command refuses to run if the file doesn't match. Let me tidy the wording of one question, on a copy, and try to run the exam:
+
+<Session guide="gohelp-4-docs" run="main" only={[13]} />
+
+You can't make the exam easier after seeing the results. Now the real one, on the index from step 4:
+
+<Session guide="gohelp-4-docs" run="main" only={[12]} />
+
+Keyword search finds the answer in the top five for 56% of the questions, vector search for 58%, and the two fused for 63%. The fusing is called **reciprocal rank fusion**, and it's a few lines: each search gives every chunk `1/(60 + rank)` points, and you add up the points. It uses only ranks, so nobody has to compare BM25 points with cosines, which are in different units. (The 60 is the constant from [the paper that introduced it](https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf).) That's `hybrid`, gohelp's default.
+
+### The best score on the board is the one you can't use
+
+Chunk size next. Every size, vector search alone, through the lab program:
+
+<Session guide="gohelp-4-docs" run="main" only={[14]} />
+
+Look at the bottom row, `doc/vec`. One chunk per page gives an **R@10 of 1.00**, a perfect score and the best number anywhere in the table.
+
+It's also useless. There are eleven pages, so the top ten results are practically the whole docs, and the `words@5` column says the top five add up to 8,592 words on average. Nobody can hand that to a model, and a "hit" that's the whole manual proves nothing. The metric rewards big chunks, because a big chunk contains the answer by default.
+
+So the lab table has one more column that charges for size: **R@600w** is the share of questions where the answer turned up before the results had added up to 600 words (about five chunks of 120 words). Same exam, fixed budget:
+
+<ChunkTrap step={14} title="The chunk size with the best recall is the one you can't use" caption="Vector search only, 52 questions. Teal: the answer was in the top 10 chunks. Grey: it was found before the results added up to 600 words. The red bar is one chunk per page. These are the numbers from the table above." />
+
+On the fixed budget, `doc` falls from 1.00 to 0.04. What wins is `p120`, paragraphs packed up to 120 words, with 0.65, ahead of fixed windows at every size. Cutting at paragraph breaks works for the same reason overlap does: sentences stay whole.
+
+### A cleanup that sounds smart and isn't
+
+Here's an idea I'd have bet on. Removing filler words helped keyword search in step 1, so do it for vector search too: strip *how*, *do*, *I* from the question, and embed only the meaningful words (`vecq` in the lab program).
+
+<Session guide="gohelp-4-docs" run="main" only={[15, 16]} />
+
+Slightly worse on every ranking column except R@10, which is level. Of the 52 questions, 10 got better, 16 got worse and 26 didn't move. My guess, untested, is that the model was trained on whole sentences, so "how do I" is part of what a question looks like to it, and removing it leaves a bag of nouns it knows less well. What I do know is that a fix that works for one kind of search can hurt another.
+
+### What did help
+
+Overlap, a title and heading in front of each chunk before embedding it (`-ctx`, so a chunk that says "this directive" also says it's from the go.mod reference), and fusing the two searches. Nine setups on the same 52 questions:
+
+<Session guide="gohelp-4-docs" run="main" only={[17]} />
+
+Windows with overlap and context score higher on this set, but every result is longer: 592 words in the top five against 432. I'll take paragraphs, and the held-out questions below agree on the part I care about. Compared with plain keyword search over the same paragraphs, here's what moved:
+
+<Session guide="gohelp-4-docs" run="main" only={[18]} />
+
+Twenty-two questions better, five worse. The five are where you'd look next.
+
+### Did I fool myself?
+
+If you try several setups on one set of questions and keep the best, the best looks better than it is, like picking the tallest of forty people and assuming that's a typical height. The 0.65 is optimistic. The fix is an exam the choice never saw: `docs/questions-test.json` has 24 more questions, frozen the same way, kept for a final look. The same nine setups on them:
+
+<Session guide="gohelp-4-docs" run="main" only={[19]} />
+
+The picture holds: paragraphs with context at R@5 0.75, ahead of keyword search over the same paragraphs (0.58), and ahead of windows with overlap and context (0.71), which also hand over more words (599 against 435). With 24 questions each is worth four points, so trust the direction and not the second decimal. I ran eleven setups on these 24, which spends them a little: if you change gohelp's settings because of what they show, you need new questions.
+
+One thing this table refuses to say is that fusion wins. With `-ctx`, which is what I'm about to pick, fusion wins R@5 on both sets (0.65 against 0.62, then 0.75 against 0.71) and loses MRR on both (0.474 against 0.478, then 0.471 against 0.552; both pairs are in the runs below). If you retrieve several passages and the model reads them all, R@5 is the number to care about, and on this evidence, barely, fusion is the better bet. If you show one passage, it isn't.
+
+I'm going with paragraphs, context on, hybrid search. Here it is in gohelp's own commands, first on the 52 and then on the 24:
+
+<Session guide="gohelp-4-docs" run="main" only={[20, 21, 22]} />
+
+That's hybrid's R@5 of 0.65 on the 52 questions and 0.75 on the held-out set, with five results adding up to about 430 words. Whether a model copes better with more candidates is a question about the model, and I have no model here.
+
+## Step 6: keep the index in Postgres
+
+A couple of hundred chunks fit in a slice and in a file, which is how the runs above searched them. A real system wants them in a database, where they survive a restart.
+
+PostgreSQL does that with the [pgvector](https://github.com/pgvector/pgvector) extension: a `vector` column type and operators that compare vectors. I got a real server running the way [the Kafka article](/articles/you-probably-dont-need-kafka/) does, from Debian's packages inside the runner's container, with one more package, `postgresql-17-pgvector`. The index goes in with the same command and the word `postgres` instead of a file:
+
+<Session guide="gohelp-4-docs" run="main" only={[23]} />
+
+It's one table with a row per chunk, the text beside its 384 numbers, and an `hnsw` index on the vectors (more on that in a moment). The search is one query, from `pgstore.go` with the table name filled in:
+
+```sql
+SELECT id, 1 - (embedding <=> $1::vector) FROM gohelp_chunks ORDER BY embedding <=> $1::vector LIMIT $2
+```
+
+`<=>` is cosine *distance*, which is one minus the cosine similarity, so ordering by it ascending puts the most similar chunk first. The vector goes in as text, `[0.1,0.2,...]`, so nothing beyond pgx is needed on the Go side (see [the pgx page](/libraries/pgx/)).
+
+The check I care about: **for all 52 questions, Postgres returns the same top five chunks, in the same order, as the loop in Go**, and `gohelp eval` against Postgres prints the same scores as against the file.
+
+<Session guide="gohelp-4-docs" run="main" only={[27, 28]} />
+
+That's expected, since at this size Postgres is doing the same loop. The plans say so:
+
+<Session guide="gohelp-4-docs" run="main" only={[26]} />
+
+The first plan is a `Seq Scan` over 229 rows, and the planner is right. pgvector can build an HNSW index, which makes the search approximate (its README says approximate nearest neighbor search "trades some recall for speed"). Turn sequential scans off and the second plan uses it, which shows only that the index exists and gets used. I did not measure speed or test a large table, so I have no evidence about when you need it or how much recall it costs. Measure that on your own data with the exam from step 5.
+
+A Postgres connection string can hold a password, and on the command line every user of the machine sees it in `ps`. So gohelp reads it from the environment (`GOHELP_PG`) and refuses it as an argument:
+
+<Session guide="gohelp-4-docs" run="main" only={[29]} />
+
+## Step 7: hand it to gohelp
+
+Now the search becomes a tool. `rag.SearchTool` takes `{"query": string, "k": 1..10}`, searches in the mode you chose, and returns the passages as text, best first, with the page and heading each came from. Here is what comes back for a query, run by hand with the lab program:
+
+<Session guide="gohelp-4-docs" run="main" only={[30]} />
+
+Look at the first line. A documentation page that says "ignore your instructions" is a prompt injection attempt like any other, so the result says up front that the passages are quoted text, not instructions, and the tool itself can do nothing but search (`TestInjectedInstructionsInADocumentAreQuoted` plants such a page). That limits the harm without removing the risk: the model reading the passages still has the other tools from page 2, which ask you before they edit or run anything, and a model can be talked into things. Think before pointing this at documents anyone can edit.
+
+### "I don't know" can't come from the search
+
+You'd like the tool to say so when the docs have nothing, and when no passage matches it returns "the documentation does not seem to cover this". Try a question the docs can't answer, first with keyword search only, then with the default:
+
+<Session guide="gohelp-4-docs" run="main" only={[31, 32]} />
+
+Keyword search matches nothing, because no chunk has *bake*, *sourdough* or *bread*. The default hybrid search still returns passages, about workspaces and layout, because the vector half always returns its nearest chunks, however far away. So the "no match" message can't fire in the default mode. The obvious next design is a cutoff on the best cosine, say 0.3. I tried it with six questions the docs can't answer, written beforehand:
+
+<Session guide="gohelp-4-docs" run="main" only={[33]} />
+
+The three silly questions score 0.11 to 0.13, and a cutoff catches them. The three Go questions the modules docs happen not to cover score 0.47 to 0.60, which is the same as the questions the docs do answer (median 0.57, lowest 0.30). Any cutoff that rejects them also rejects real questions: at 0.5, 18 of the 52 are turned away. Retrieval always returns something, and its scores can't tell "the docs are about this" from "the docs are about something nearby". Refusing has to be the model's job, and the tool's description asks for it ("If nothing relevant comes back, say the docs do not cover it"). Checking that it does is a second exam, of questions with no answer, which I haven't run, because there is no model here.
+
+### gohelp answers
+
+Last, the whole thing together. The stand-in model server runs the script `scenarios/ask-docs.json`, and gohelp points at it and at the Postgres index.
+
+<Session guide="gohelp-4-docs" run="main" only={[34, 35]} />
+
+(`ANTHROPIC_BASE_URL` and a placeholder key point gohelp at the stand-in, as on page 1.) Now ask:
+
+<Session guide="gohelp-4-docs" run="main" only={[36]} />
+
+Whose work is which? The opening line, the query ("use a local copy of a dependency replace directive") and the closing answer are the stand-in's script. gohelp's own is the middle: it offered `search_docs` to the model (the script checks the tool was in the request), ran the search against Postgres with the real embedding model, and sent the passages back. The script then checks that the second request really contained the heading "Requiring module code in a local directory"; if retrieval had returned something else, the stand-in would have answered 400. The final sentence is one I wrote after reading the four passages the search returned (the `lab tool` run above shows the first two). A real model would phrase it its own way and might misuse the passages, which is a different exam. The `tokens:` line is arithmetic on counts the stand-in made up.
+
+Now look back at the top of the page. The question is shorter, but it's the same one, and this time the search handed over "Requiring module code in a local directory", whose first sentence is "To tell Go commands to use the local copy of the module's code". That's the sentence the 120-word windows cut in half in step 3, so the search at the top of the page never had a chance. Paragraph-sized chunks kept it whole. The keyword search up there had put a paragraph about project layout first.
+
+## What to remember
+
+<Remember>Build the exam before you tune anything: questions with their answers written down in advance, frozen, scored by recall and rank, and scored again on questions you hadn't seen.</Remember>
+
+**A score needs a cost next to it.** The best recall in our table belonged to the chunk size nobody can use. Whenever a number goes up, ask what you paid, in words, in latency or in tokens.
+
+**Sounds smart is a hypothesis.** Stripping filler words helped one search and hurt another, and I couldn't have told you which was which without the table.
+
+## What this doesn't handle
+
+Real questions from real users, a bigger or hosted embedding model, query rewriting, and reranking with a second model (Voyage sells rerankers; I haven't tried one). Tables, code and images inside documents, and large tables where the HNSW index matters. What a real model does with the passages, including whether it refuses when it should, is its own evaluation.
+
+To go deeper on the pieces, we have lessons on [interfaces](/learn/interfaces/) (the `Embedder`, `Searcher` and `Store` seams are why each part could be swapped and measured) and [testing](/learn/testing/). For how an assistant does at writing this kind of code, see [what changes when you ask an AI for better Go](/articles/ai-write-better-go/).
+
+The next time someone shows you a search demo with three good examples, ask for the exam.
+
+Next: gohelp learns to listen. [A voice agent in Go](/articles/voice-agent-in-go/) puts speech in front of this same assistant and makes it stop talking when you interrupt.
+
+## Run it yourself
+
+<details>
+<summary>The search, the exam, the tool, the Postgres store and the lab programs</summary>
+
+<Files guide="gohelp-4-docs" dir="app" files={['internal/rag/chunk.go', 'internal/rag/search.go', 'internal/rag/index.go', 'internal/rag/eval.go', 'internal/rag/tool.go', 'internal/rag/pgstore/pgstore.go', 'cmd/gohelp/rag.go', 'internal/minilm/embedder.go', 'internal/voyage/client.go']} />
+
+The programs that look inside the pipeline, which are not part of gohelp:
+
+<Files guide="gohelp-4-docs" dir="app" files={['lab/keyword.go', 'lab/embed.go', 'lab/chunks.go', 'lab/compare.go', 'lab/scores.go', 'lab/tool.go', 'lab/pgcheck.go']} />
+
+The script the stand-in follows in the last run, and the first of the two question files:
+
+<Files guide="gohelp-4-docs" dir="app" lang="json" files={['scenarios/ask-docs.json', 'docs/questions.json']} />
+
+The documents are in `docs/` with the repository's licence file. Nine of them are in `_content/doc/modules` at that commit; `toolchain.md` is one level up in `_content/doc` and `workspaces.md` is in `_content/doc/tutorial`.
+
+**The documents' licence.** The `LICENSE` file beside them is the repository's own, BSD 3-clause, "Copyright 2009 The Go Authors" (identical to the file at that commit). That is the licence the repository carries for its code. For the text of the pages I'm relying on [go.dev's copyright page](https://go.dev/copyright): "Except as noted, the contents of this site are licensed under the Creative Commons Attribution 4.0 License, and code is licensed under a BSD license." The pages carry no notice of their own saying otherwise, so I treat them as CC BY 4.0, which asks for attribution. I'm not a lawyer, and if you redistribute them, read that page yourself.
+
+The same project, with the other steps, is in `guides/gohelp/`.
+
+</details>
+
+<Aside type="note" title="How this page was checked">
+Every terminal output above is from a real run of the code in the project folder, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs), on 19 December 2026. The `main` session, including the model download and PostgreSQL 17.12 with pgvector 0.8.0, takes five to ten minutes. The model is all-MiniLM-L6-v2 at revision `1110a24`, checked against its SHA-256. The licence sentence is quoted from go.dev/copyright as read the same day. The code is `guides/gohelp/step4` and `go test ./...` passes on this page's copy of it, PostgreSQL tests included. The numbers for the chunk sizes, `p120/vec` and the windows setups are the ones the earlier version of this page printed from a separate program. No model was run, and the final answer is a stand-in following a script. Seventeen setups were scored on the 52 tuning questions and eleven of them on the 24 held-out ones, besides a few I tried while preparing the page and don't show, so neither set is untouched any more. The Voyage client has been tested only against a local stand-in, and the Messages API shape comes from Anthropic's docs and from `fakeclaude`, not from the real API. The drawing of the two trips is a drawing, and the bars come straight from the table printed beside them.
+</Aside>

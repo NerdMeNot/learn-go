@@ -1,0 +1,121 @@
+---
+title: "Stop calling a failing service in Go with gobreaker"
+description: "How sony/gobreaker v2 stops your Go code calling a service that's down, a real run, a gotcha where 404s trip it, and when to pick another tool."
+sidebar:
+  label: "gobreaker"
+lib:
+  name: "gobreaker"
+  job: "http-clients"
+  facts:
+    what: 'gobreaker "implements the Circuit Breaker pattern in Go".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/sony/gobreaker"
+    version: "v2.4.0"
+    released: "1 Jan 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "7 Feb 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+The payments service is down, and your checkout page calls it on every request. Each call waits ten seconds for a timeout, so a thousand shoppers means a thousand goroutines sitting around waiting for an answer that isn't coming. By the time payments recovers, you've fallen over too. A circuit breaker is the fix, and it works the way the one in your fuse box does: after enough failures it flips off, and for a while nothing goes through.
+
+</div>
+
+[gobreaker](https://github.com/sony/gobreaker) is Sony's circuit breaker for Go. You wrap a function in it. While the function works, calls pass straight through. After enough errors the breaker "opens", and calls fail at once with an error, without running your function. After a pause it lets one call through to see if things have mended.
+
+## Why it makes sense
+
+If the service you call is slow or flaky, a retry makes things worse, because every retry is one more request to something that's struggling. A breaker adds the opposite instinct: stop asking, and give it room to recover. Callers get a fast `circuit breaker is open` error, so you can show a fallback instead of a spinner.
+
+You might not need one. If you make a few calls a minute, or the service is yours and sits right next to your code, a timeout does the job. A breaker earns its keep when many callers share one slow dependency.
+
+There's no standard library version of this. If you want one piece rather than several, gobreaker is just that piece: no retries, no timeouts, no HTTP. [failsafe-go](/libraries/failsafe-go/) has a breaker too, alongside retries and timeouts, if you want them composed in one place.
+
+## Is anyone still looking after it?
+
+It's quiet. We used v2.4.0, released on 1 January 2026, and the last push to the repository was on 7 February 2026, a one-line fix to a CI workflow's permissions. That's about ten months without a push as of 18 December 2026. The repository isn't archived, the licence is MIT, and deps.dev lists no advisories for this version. It's a small library that does one thing, so quiet isn't alarming, but nobody is going to answer your issue overnight. ([The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+This program calls a test server that fails on purpose, through a breaker that opens after three failures in a row and stays open for 200 milliseconds. Here it is, complete:
+
+<Files guide="libraries-http-clients" dir="gobreaker" files={['main.go']} />
+
+`NewCircuitBreaker[[]byte]` says the wrapped function returns bytes. `Execute` runs it. The `OnStateChange` function prints every transition, so you can watch the breaker think:
+
+<Session guide="libraries-http-clients" run="gobreaker" only={[0]} />
+
+Read the first block. Three 503s, and on the third the breaker goes from `closed` to `open`. The fourth call returns `circuit breaker is open`, and notice there's no `server:` line for it, because the server never saw that request. In block 2, after the pause, it goes `half-open`, lets one call through, sees a 200 and goes back to `closed`. Blocks 3 and 4 are the gotcha below.
+
+## What's unusual about it
+
+**The type parameter is the return type.** In v2, `CircuitBreaker[T]` is generic, so `Execute` hands back the `[]byte` (or whatever `T` is) with no type assertion. That's the whole reason to use v2's import path, `github.com/sony/gobreaker/v2`, rather than the old one.
+
+**You decide what a failure is.** The default `IsSuccessful` is `return err == nil`, so every error counts ([source](https://github.com/sony/gobreaker/blob/v2.4.0/v2/gobreaker.go#L181-L183)). You can replace it, and there's also an `IsExcluded` hook for errors that should count as neither a success nor a failure, such as a cancelled context. The README gives that exact example.
+
+**The defaults are slow to trip.** Per the README, the default `ReadyToTrip` "returns true when the number of consecutive failures is more than 5", and a `Timeout` of 0 means 60 seconds in the open state. Our run used 3 and 200 milliseconds so the output is short. Pick numbers for your own traffic.
+
+## Where it bites
+
+One thing, and we reproduced it.
+
+<details>
+<summary>Your caller's mistakes open the breaker for everyone</summary>
+
+Look at blocks 3 and 4 of the run above. The `get` function returns an error for every status from 400 up. With the default `IsSuccessful`, three 404s in a row (we asked for a page that doesn't exist) opened the breaker, exactly as three 503s did. Now imagine a client with a bug that sends bad requests: it cuts itself off from a perfectly healthy service, and so does everything else using the same breaker.
+
+Block 4 uses a second breaker whose `IsSuccessful` says a 4xx is the caller's problem, not the service's. Same three 404s, and `state: closed`. Decide which answers mean "the service is unwell" (5xx, timeouts, refused connections) and count only those.
+
+</details>
+
+Two more things we looked for and did not run. The README says that with `Interval` at 0 the counts are never cleared while the breaker is closed, so a `ReadyToTrip` that looks at totals instead of consecutive failures would eventually be comparing against the whole life of the process. And the README says a panic inside the wrapped function is counted as an error and then panics again. Both come from the README at v2.4.0, so check them against your own settings before you rely on them.
+
+## What else is out there
+
+**[net/http](/libraries/http-clients/#the-standard-library-first-nethttp)** on its own is fine for most calls, as long as you set a timeout. Timeouts stop one call hanging, and a breaker stops the next thousand starting.
+
+**[failsafe-go](/libraries/failsafe-go/)** has retries, circuit breakers, timeouts and fallbacks that compose into one policy. The breaker there has the same "what counts as a failure" question.
+
+**[go-retryablehttp](/libraries/go-retryablehttp/)** is an HTTP client that retries for you. It's from HashiCorp, and it has no breaker.
+
+**[resty](/libraries/resty/)** is a friendlier client API with retries and JSON handling, and no breaker.
+
+**[backoff](/libraries/backoff/)** is exponential backoff for any function, HTTP or not. It pairs with gobreaker: retry a few times, and let the breaker stop the retrying when the service is plainly gone.
+
+## If an AI writes your gobreaker code
+
+Your AI assistant will wrap a call in a breaker and leave the default `IsSuccessful`, which is the mistake above. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/sony/gobreaker/v2 and use the generic CircuitBreaker[T].
+- Always set IsSuccessful. By default every non-nil error counts as a failure, so 4xx answers and bad input will open the breaker.
+- Set Timeout and ReadyToTrip on purpose. The defaults are 60 seconds open and more than 5 consecutive failures.
+- Use IsExcluded for errors that say nothing about the service, such as a cancelled context.
+```
+
+## The health check, in full
+
+gobreaker, with the other libraries from the comparison page. This table was recorded on 28 November 2026. The numbers in the sections above were re-checked on 18 December:
+
+<Session guide="libraries-http-clients" run="health" />
+
+The size of what gobreaker pulls in, from the same guide:
+
+<Session guide="libraries-http-clients" run="gobreaker" only={[4, 5]} title="gobreaker" />
+
+## Related on this site
+
+- [HTTP clients and resilience](/libraries/http-clients/), for gobreaker next to five other approaches against the same failing server
+- [net/http](/learn/net-http/), for clients, timeouts and transports from the start
+- [Context and cancellation](/learn/context/), for giving every call a deadline
+- [Errors](/learn/errors/), for `errors.As`, which the `IsSuccessful` function uses
+
+<Aside type="note" title="How this page was checked">
+Recorded with Go 1.27.5 and gobreaker v2.4.0 on Linux (arm64), against a local test server, as part of the comparison page. Every output is from a real run. The release, push and advisory facts were checked on 18 December 2026. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

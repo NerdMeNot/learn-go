@@ -1,0 +1,215 @@
+In [Pointers](/learn/pointers/) you saw that a function can make a value, return its address, and the caller can still use it. The function has finished, so where was that value kept?
+
+That question is worth a lesson because one answer is free and the other costs time. (Outputs come from Go 1.27.5 on Linux (64-bit ARM). Nothing on this page is a timing: it counts allocations, which come out the same every run.)
+
+## Two places a value can live
+
+Every function call gets its own patch of memory for its variables, called its **stack** space. When the function returns, the whole patch is handed back at once. Think of the worktop a cook uses for one order: you wipe it down and it's ready for the next. That costs next to nothing.
+
+The **heap** is the shared pantry. It's memory for the whole program, and what you put there stays until the **garbage collector**, the part of Go that finds memory nobody can reach any more, comes round to clear it. That takes work.
+
+Asking for a piece of the heap is called an **allocation**. When a value has to go there and not on the stack, we say it **escapes**.
+
+## The compiler decides
+
+In some languages the way you write a value tells you where it goes. Not in Go. The **compiler**, which turns your code into a program, looks at how the value is used and decides. It puts a value on the stack only when it can prove nothing needs it after the function returns.
+
+And you can ask it what it decided, by building with `-gcflags=-m`. Below, `Sum` uses `new(Point)`, which makes a `Point` and gives you a pointer to it. `Counter` declares a plain `var n int`. Which of the two allocates?
+
+<Snippet file="decides.v" guess />
+
+The `new` cost nothing and the plain `var` went to the heap. The `Sum:` and `Counter:` lines are the counts, from [`testing.AllocsPerRun`](https://pkg.go.dev/testing#AllocsPerRun), which runs a function many times and gives the average number of allocations. The lines before them are the compiler talking:
+
+| Line | Means |
+|---|---|
+| `can inline Sum` | small enough to be copied into whoever calls it, instead of being called |
+| `new(Point) does not escape` | the `Point` stays on the stack: 0 allocations |
+| `moved to heap: n` | `n` lives on the heap, because its address leaves the function: 1 allocation |
+
+`Sum` uses its `Point` and forgets it. `Counter` hands the address of `n` to its caller, who may hang on to it, so `n` can't be wiped away with the rest of `Counter`'s worktop.
+
+The flag in that command is `example/where=-m`, which means "tell me about that one package". The [Go FAQ](https://go.dev/doc/faq#stack_or_heap) says that for correctness you don't need to know any of this. It matters when you care about speed.
+
+<Coming only="c cpp">
+Returning `&local` is a bug where you come from. In Go it's ordinary code: the compiler sees the address leave and puts the variable on the heap.
+</Coming>
+
+<Coming only="python ruby php">
+You're used to every object living on the heap ([CPython says so](https://docs.python.org/3/c-api/memory.html)). In Go a value goes there only if it has to.
+</Coming>
+
+## What sends a value to the heap
+
+One rule covers it: a value escapes if something might still reach it after the function returns, or if the compiler can't tell. You've seen the first case, returning a pointer. Storing a pointer in a package variable, a map or a channel does the same. The next three are less obvious.
+
+## Putting a number in an `any`
+
+An `any` is an interface that can hold a value of any type. Inside, it keeps two things: what type the value is, and a pointer to the data. A pointer fits straight in. A plain `int` has to be copied somewhere so there's something to point at, and if the `any` escapes, that copy is on the heap. This is called **boxing**.
+
+So does putting a `7` in an `any` allocate? Does a `1000`?
+
+<Snippet file="boxing.go" guess />
+
+Same type, different answers. Go keeps a ready-made table of the numbers 0 to 255 and points into it for a `7` (`staticuint64s` in [iface.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/iface.go)). A constant is prepared when the program is built. The empty string, pointers and `struct{}{}` need no copy either.
+
+The variables are outside `main` on purpose. If the compiler can see a variable's value never changes, it treats it like a constant, and your quick test says "0" while your real program allocates.
+
+## A function you hand back
+
+A **closure**, as [Functions](/learn/functions/) showed, is a function that uses variables from the function around it. It shares them. It doesn't copy them. If the closure never leaves, everything can stay on the stack. If you return it, it will want those variables later, after the outer function has gone:
+
+<Snippet file="closure.v" />
+
+`Next` costs two allocations a call: one for the returned function (`func literal escapes to heap`) and one for `count` (`moved to heap`). `Twice` keeps its closure to itself and costs none.
+
+## Say how big it will be
+
+Now that you can spot allocations, you can remove some. The easiest is a slice you fill with `append`. When it runs out of room, `append` gets a bigger array and copies everything across ([Slices in depth](/learn/slices-in-depth/)). If you know how many items are coming, ask for that much room at the start, with `make([]int, 0, n)`:
+
+<Snippet file="prealloc.go" />
+
+A whole series of allocations became one. Maps work the same way: `make(map[string]int, n)`.
+
+## Build strings in one buffer
+
+A string can't change, so every `s += w` makes a new one. A [`strings.Builder`](https://pkg.go.dev/strings#Builder) adds to one growing buffer (a stretch of bytes set aside for the job) and hands it over as the string at the end, without copying. Its `Grow` method reserves the room in advance:
+
+<Snippet file="builder.go" />
+
+`strings.Join` works out the size for you, so it's as good as the Builder with `Grow`.
+
+## Reuse one buffer
+
+When you format many small lines, you can write them all into the same `[]byte`. `buf[:0]` means "length zero, same array": the old contents are forgotten and the room is kept. The `strconv.Append...` functions add a number straight into such a slice, with no string in between:
+
+<Snippet file="reuse.go" />
+
+Returning `buf` matters. If `append` ever had to grow it, the caller keeps the bigger one for next time.
+
+## Look up with bytes, without making a string
+
+Turning a `[]byte` into a string with `string(b)` normally copies the bytes, because a string must never change and somebody could still edit the slice. In some places the compiler can tell nobody would notice, and skips the copy ([Go wiki](https://go.dev/wiki/CompilerOptimizations)). Looking up a map key is one:
+
+<Snippet file="conversions.go" />
+
+`prices[string(key)]` to read, and comparing with `==` or `switch`, are free. Keeping the string, or storing a new entry under it, allocates, because now something holds on to it.
+
+## A log line that's switched off still costs
+
+Here's one that surprises people. `debugf` takes `args ...any`, and when logging is off it returns at once. So calling it should be free. What do you think?
+
+<Snippet file="quiet-log.go" guess />
+
+The order number has to be boxed into an `any` *before* `debugf` can be called, and since `Printf` might keep what it's given, the box goes on the heap. By the time `debugf` checks the switch, you've paid. Checking `on` before the call avoids it. In a busy loop that's the difference between nothing and an allocation every time round.
+
+## When not to bother
+
+Usually, don't. Most allocations are cheap, and Go cleans up mostly while your program keeps running. Run `-m` on anything and you'll see plenty escaping that doesn't matter. Twisting clear code to avoid it buys you code that's harder to read.
+
+Reach for these tricks when a [profile](/learn/benchmarks-profiles/#cpu-profiles-from-tests) points at one spot allocating in a loop, or shows real time in `runtime.mallocgc` (the function that allocates) or the garbage collector. Start with the cheap ones above. Then use an [allocation test](/learn/benchmarks-profiles/#counting-allocations-in-a-test) so the win doesn't quietly disappear. And measure again after upgrading Go: [Go 1.26](https://go.dev/doc/go1.26#compiler) put more slices on the stack and [Go 1.27](https://go.dev/doc/go1.27#runtime) made small allocations cheaper.
+
+That's the working knowledge. You can stop here and go to the [exercises](#your-turn).
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Asking why something escaped
+
+`-m=2` makes the compiler explain itself. In this program, `Lookup` makes an `Entry` as a plain local variable and passes its address to `Remember`, which keeps the pointer in a list:
+
+<Snippet file="flow.v" />
+
+It's a lot of text, and the `flow:` lines are the trail. Follow the block for `e`: `&e` is passed to `Remember`, whose parameter `leaks to {heap}` because `append` stores it in `recent`, and `recent` outlives the call. So `e` is `moved to heap`. When you can't see why something escaped, this names the line. The [GC guide](https://go.dev/doc/gc-guide#Escape_analysis) suggests `-m=3` for even more.
+
+## Stacks can move
+
+A goroutine starts with a small stack, at least 2 KB, and since Go 1.19 sized from what goroutines have been using ([release notes](https://go.dev/doc/go1.19#runtime)). When it needs more, Go gets a bigger one, copies everything across and corrects every pointer into it. So a local variable can change address while you're using it:
+
+<Snippet file="stack-moves.go" />
+
+`x` moved, `p` was updated to follow, and `*p` still reads 42. This works because Go knows where every pointer into a stack is. A `uintptr` is a plain number that happens to hold an address, so Go won't update it. This program uses one only to print the address.
+
+## Interfaces hide what a call does
+
+The compiler keeps notes on each function: does it hang on to what you pass in? But when you call a method through an interface, such as `io.Writer`, it doesn't know which method will run, so it assumes the worst:
+
+<Snippet file="writer.v" />
+
+The two functions do the same thing with the same 20-byte array. `ToWriter` must allow that some `Write` method keeps the slice, so `buf` is moved to the heap on every call. `ToTally` names the concrete type, so the compiler reads that `Write`, sees `p does not escape`, and leaves `buf` on the stack. This is no reason to avoid interfaces. When a profile does point here, the usual fix is a buffer that lives longer, such as a struct field you reuse.
+
+The notes you see in `-m` output read like this:
+
+| Message | What it tells the caller |
+|---|---|
+| `p does not escape` | safe to pass a pointer to your own stack variable |
+| `leaking param: p` | whatever `p` points to goes to the heap |
+| `leaking param: p to result ~r0 level=0` | `p` only comes back out in the result, so it depends what you do with that |
+| `leaking param content: args` | the things *inside* `args` escape, the slice itself doesn't |
+
+That last one is what happens to `debugf`'s arguments. The analysis is also redone wherever a function is inlined, which is how the same call can get two answers.
+
+## Slices whose size isn't known
+
+Go decides how much stack a function needs when it's built. `make([]byte, 64)` is easy. With `make([]byte, n)` nobody knows `n` yet. Since Go 1.25 the compiler sets aside a small space on the stack (32 bytes by default, `VariableMakeThreshold` in [flag.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/cmd/compile/internal/base/flag.go)), uses it if the size fits, and takes the heap if not ([release notes](https://go.dev/doc/go1.25#compiler)):
+
+<Snippet file="sizes.v" />
+
+`Sized(16)` fitted and `Sized(1000)` didn't. `Kept` stores the slice in a package variable, so it escapes at any size. `Large` has a known size that's too big: `new`, `&T{}` and `make` stay on the stack only up to 64 KB, and declared arrays up to 128 KB ([cfg.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/cmd/compile/internal/ir/cfg.go)). The same package built with the older Go 1.21:
+
+<Snippet file="sizes.go121.v" />
+
+Back then `Sized(16)` cost an allocation. Code tuned for an old Go may be working around something that's gone. An array's length, for its part, has to be a constant:
+
+<Snippet file="vla.fail.go" />
+
+## A Builder mustn't be copied
+
+A `strings.Builder` keeps a pointer to itself, so that it can notice when it has been copied after writing. It's easy to do by accident, because nothing on the line that copies says "Builder":
+
+<Snippet file="builder-copy.panic.go" />
+
+Pass a `*strings.Builder` around, or keep it in a struct you only use through a pointer.
+
+## Logging without boxing
+
+`log/slog`, the standard logging package, has a method made for busy code. `LogAttrs` takes typed values such as `slog.Int`, not `any` ([performance notes](https://pkg.go.dev/log/slog#hdr-Performance_considerations)). Here are four ways to write a debug line that's switched off:
+
+<Snippet file="slog-disabled.go" />
+
+The first two boxed something into an `any`, even the second, which looks typed. `LogAttrs` and checking `Enabled` first cost nothing.
+
+## Why Go decides ahead of time
+
+Because the decision is made when the program is built, it can't watch the program run, so it has to be cautious, and some values escape that didn't strictly need to. In exchange the answer is the same on every run, and you can read it. It errs only one way: a value that must outlive its function never stays on the stack. Rick Hudson, one of the collector's designers, describes how this [shaped the garbage collector](https://go.dev/blog/ismmkeynote): in Go, "the young objects live and die young on the stack".
+
+<Coming only="java kotlin">
+You've had escape analysis all along. [HotSpot does it](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html) while the program runs, on code that gets busy. Go does it once, at build time.
+</Coming>
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test`. The tests count allocations, so a right answer that allocates too much still fails.
+
+<Exercise name="join-ids" title="Join ids with one allocation">
+Write `JoinIDs(ids)`, which turns a list of numbers into one string, separated by commas, with at most one allocation: the string it returns. `strings.Join` with `strconv.Itoa` would make a string per id. Instead, add each id with `strconv.AppendInt` into one `[]byte` and convert it once at the end. A local array sliced to length 0 (`var room [256]byte`, then `room[:0]`) gives you space on the stack. An empty list returns `""` without allocating.
+</Exercise>
+
+<Exercise name="tally" title="Count known words without allocating">
+`Tally.Add(text)` counts the words of `text` (separated by spaces) that are on the tally's list, and skips the rest, with no allocations at all. Find the words yourself by walking the bytes and noting where each starts and ends, and look each one up with `t.index[string(word)]`. The tests include an accented word, doubled spaces and empty input.
+</Exercise>
+
+## What you can do now
+
+- Say what the stack and the heap are, and what "escapes" means.
+- Ask the compiler with `-gcflags=-m`, and count with `testing.AllocsPerRun`.
+- Cut the common allocations, and leave the rest alone.
+
+Next: [the garbage collector](/learn/garbage-collector/), which cleans up whatever did escape.
+
+## Read more
+
+- [A guide to the Go garbage collector](https://go.dev/doc/gc-guide): [where Go values live](https://go.dev/doc/gc-guide#Where_Go_Values_Live) and [eliminating heap allocations](https://go.dev/doc/gc-guide#Eliminating_heap_allocations).
+- The Go FAQ: [stack or heap?](https://go.dev/doc/faq#stack_or_heap)
+- [Compiler optimizations](https://go.dev/wiki/CompilerOptimizations) on the Go wiki.
+- [`cmd/compile`](https://pkg.go.dev/cmd/compile), for the flags.

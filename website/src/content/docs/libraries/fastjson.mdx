@@ -1,0 +1,140 @@
+---
+title: "Read JSON fields in Go without structs using fastjson"
+description: "fastjson parses JSON in Go with no structs, code generation or reflection. A quick example, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "fastjson"
+lib:
+  name: "fastjson"
+  job: "serialization"
+  facts:
+    what: 'fastjson is a "fast JSON parser and validator for Go. No custom structs, no code generation, no reflection".'
+    source: "From its repository description. It has no dependencies outside the standard library."
+    repo: "https://github.com/valyala/fastjson"
+    version: "v1.6.10"
+    released: "21 Feb 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "21 Feb 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You read a user's name out of a request and hang on to it. Another request comes in. Now the first user is called `bob",`, quote and comma included, and their role has vanished. Nobody assigned anything! fastjson gets its speed partly by reusing memory, and if you know that going in, it's a lovely little library.
+
+</div>
+
+[fastjson](https://github.com/valyala/fastjson) parses a JSON document into a tree of values that you poke at with paths: give me `user`, then `email`. You don't declare a struct and nothing is generated. It comes from the same author as [fasthttp](/libraries/fasthttp/), and it shares that library's habit of recycling buffers.
+
+## Why it makes sense
+
+Some JSON doesn't fit a struct. Think of an event stream where each type has its own fields, or a large webhook body where you want three things and couldn't care less about the rest. With fastjson you read the `type`, then go fetch whatever that type has. Its README also pitches it for reading several unrelated fields, since it parses the document once.
+
+You don't need it if you know the shape. A struct naming only the fields you want works fine with [`encoding/json`](https://pkg.go.dev/encoding/json), which ignores the others. For unknown shapes the standard library will decode into a `map[string]any`, which means type assertions all the way down but no surprises about memory. Reach for fastjson when a profile says that's too slow.
+
+## Is anyone still looking after it?
+
+It's quiet. We used v1.6.10, released on 21 February 2026, and nothing has been pushed since that day, ten months ago. The last changes before that were about releasing memory properly. It isn't archived, it's MIT licensed and has no known security advisories. (As of 19 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Three events arrive. Two are fine, one got cut off halfway:
+
+<Files guide="libraries-fastjson" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-fastjson" run="run" />
+
+`GetStringBytes("user", "email")` walks down the tree, and `"tags", "0"` shows that an array index is one more step in the path. The truncated event comes back as an error from `Parse`, so the loop carries on. One `Parser` handles all three, which is the point: it keeps its memory and uses it again.
+
+## What's unusual about it
+
+**It's built to be reused.** Keep one `Parser` per goroutine, or take them from a [`ParserPool`](https://pkg.go.dev/github.com/valyala/fastjson#ParserPool). For a single field there are one-liners such as [`fastjson.GetString(data, "user", "email")`](https://pkg.go.dev/github.com/valyala/fastjson#GetString), which hand you a copy but parse the whole document again on every call.
+
+**It can edit, too.** [`Set` and `Del`](https://pkg.go.dev/github.com/valyala/fastjson#Value.Set) change a parsed value and `MarshalTo` writes it back out, so you can tweak a payload without modelling it.
+
+**It wants the whole document.** There's no `io.Reader` support. The README also says parsing can take memory in proportion to the input's length, many times over, so cap the size of anything a stranger sends you.
+
+## Where it bites
+
+<details>
+<summary>Everything you got from the last Parse goes bad at the next one</summary>
+
+We parse a request, keep the user's name, then parse a second request with the same parser:
+
+<Session guide="libraries-fastjson" run="reuse" />
+
+`Parse` copies the input into a buffer it owns, and the next `Parse` writes over that buffer. `user` is five bytes at a fixed spot in it, so it now reads five bytes of bob's request. `v` searches for keys that were also in that buffer, so it can't find `role` any more. The docs [say this plainly](https://github.com/valyala/fastjson/blob/v1.6.10/parser.go#L26-L28): the value is valid until the next call.
+
+The symptom moves around with the size of the next body. When we made the second one longer, `user` survived and `role` turned into `guest`, which is worse, because it looks sensible. The cure is the third line: `string(...)` makes a copy, and copies stay put. The same rule applies the moment you `Put` a parser back in a pool.
+
+<Files guide="libraries-fastjson" dir="ws" files={['reuse/main.go']} />
+
+</details>
+
+<details>
+<summary>Parse accepts things that aren't JSON</summary>
+
+The README says fastjson validates. It does, if you call `Validate`. `Parse` is more relaxed, and also disagrees with `encoding/json` about a repeated key:
+
+<Session guide="libraries-fastjson" run="strict" />
+
+`1.2.3` and `\q` sail through `Parse` with a nil error. With `role` sent twice, fastjson hands you the first one and `encoding/json` the last. If one service checks a request with fastjson and another acts on it with the standard library, they can disagree about who's an admin. Call [`fastjson.Validate`](https://pkg.go.dev/github.com/valyala/fastjson#Validate) on input you don't trust, and note it's happy with duplicate keys too.
+
+<Files guide="libraries-fastjson" dir="ws" files={['strict/main.go']} />
+
+</details>
+
+<details>
+<summary>Missing, mistyped and zero all look the same</summary>
+
+A client sends an amount as a string and a quantity with a fraction:
+
+<Session guide="libraries-fastjson" run="zero" />
+
+`GetInt` gives `0` all three times. The docs promise that for a missing or wrong-typed field, and a fraction gets the same treatment. Fine for a counter, less fine for a price. When the difference matters, fetch the field with `Get` and convert it with `Int()`, which returns an error. Check for `nil` first: `Int()` on a missing field [reads through a nil pointer](https://github.com/valyala/fastjson/blob/v1.6.10/parser.go#L930-L933) and panics.
+
+<Files guide="libraries-fastjson" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[gjson](/libraries/gjson/)** fetches values with a path written as one string, with no parser object to manage.
+
+**[jsonparser](/libraries/jsonparser/)** also needs no schema and works directly on your byte slice.
+
+**`encoding/json`** is in the standard library, strict about syntax and already in your program.
+
+**[easyjson](/libraries/easyjson/)** goes the other way: you do have structs, and it generates their decoding code.
+
+The [serialization comparison](/libraries/serialization/) covers the wider set of JSON and other formats.
+
+## If an AI writes your fastjson code
+
+The reuse bug reads perfectly well in review, so an assistant can easily write it. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never keep a fastjson *Value or []byte past the next Parse or ParserPool.Put. Copy strings with string(...) first.
+- Use one fastjson.Parser per goroutine, or a ParserPool.
+- Call fastjson.Validate on untrusted input. Parse alone accepts some invalid JSON.
+- Where a missing or mistyped field must be an error, use Get, check for nil, then Int() or StringBytes().
+```
+
+## The health check, in full
+
+fastjson, with two of the libraries above for comparison. The table stamps its date in UTC.
+
+<Session guide="libraries-fastjson" run="health" />
+
+## Related on this site
+
+- [encoding/json](/learn/encoding-json/), for structs, maps and tags from the start
+- [Slices in depth](/learn/slices-in-depth/), for why a reused buffer changes a slice you kept
+- [easyjson](/libraries/easyjson/), for generated code instead of paths
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and fastjson v1.6.10 on Linux (arm64). Every program is complete and every output is from a real run. We didn't benchmark it. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

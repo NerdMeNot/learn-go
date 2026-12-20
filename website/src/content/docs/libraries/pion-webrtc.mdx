@@ -1,0 +1,191 @@
+---
+title: "Send audio, video and data peer to peer in Go with Pion WebRTC"
+description: "What Pion WebRTC does in Go, a quick example of two peers talking in one program, five places it bites with real runs, and when LiveKit or quic-go fits."
+sidebar:
+  label: "Pion WebRTC"
+lib:
+  name: "Pion WebRTC"
+  job: "do-audio-video-or-low-level-networking"
+  facts:
+    what: 'Pion WebRTC is "a pure Go implementation of the WebRTC API".'
+    source: "From its README, which lists \"No Cgo usage\". The v4.2.30 go.mod asks for Go 1.24.0 and for other Pion modules."
+    repo: "https://github.com/pion/webrtc"
+    version: "v4.2.30"
+    released: "13 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Every WebRTC tutorial starts with a browser, a camera and a permission popup. Pion starts with one function, `NewPeerConnection`, and nothing says you can only call it once. So you can make two peers inside the same Go program, have them find each other, and chat.
+
+</div>
+
+[Pion WebRTC](https://github.com/pion/webrtc) is WebRTC written in Go. WebRTC is what browsers use for video calls: two peers agree on how to talk, find a network path to each other, and then send audio, video or arbitrary bytes straight across, encrypted. Pion lets a Go program be one of those peers, so a browser can call your server, or two Go programs can call each other.
+
+## Why it makes sense
+
+Go's standard library has no WebRTC. If a browser has to send your Go program live audio or video, or the other way round, you need a library that speaks the whole stack. The README says Pion does and lists "No Cgo usage".
+
+Ask what you're sending first. If it's text or JSON from a server to a browser, a WebSocket is simpler (see [gorilla/websocket](/libraries/gorilla-websocket/)). WebRTC earns its keep for media, for unreliable-but-fast delivery, or when the two ends should talk without your server in the middle.
+
+Pion moves media. It doesn't capture it or encode it. The README says capturing from a camera is a separate project that [needs cgo](https://github.com/pion/webrtc/blob/v4.2.30/README.md#media). If you only need to cut or convert files, [ffmpeg-go](/libraries/ffmpeg-go/) is closer to the job.
+
+## Is anyone still looking after it?
+
+Yes. We used v4.2.30, released on 13 December 2026, and the repository was pushed to on 18 December. It isn't archived, it's MIT licensed, and deps.dev lists no security advisories for that version (as of 18 December, [full check at the bottom](#the-health-check-in-full)).
+
+GitHub counted 76 open issues and pull requests that day. There's also a v5 on the way: `v5.0.0-rc.5` was published on 27 November 2026 under a new import path, `github.com/pion/webrtc/v5`. v4 kept getting releases after that. We ran v4.
+
+## A quick example
+
+Two peers in one program. The first makes a data channel called `chat` and says "ping" when it opens. The second answers "pong". Between them sits signaling, which here is two function calls. In real life those descriptions would travel over a WebSocket or an HTTP request.
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-pion-webrtc" run="run" />
+
+The `m=` line is a piece of the offer, which is plain text (SDP) that says what the peer wants to send: here one section, a data channel. Waiting for `GatheringCompletePromise` makes sure the offer lists the network addresses the peer found. The library's own doc comment says that [it's better to trickle candidates instead](https://github.com/pion/webrtc/blob/v4.2.30/gathering_complete_promise.go#L10-L16). I used it to keep the example short, and one of the bites below is what happens without it.
+
+## What's unusual about it
+
+**You write the signaling.** Pion makes an offer and reads an answer. Getting that text to the other side is up to your program.
+
+**Media is RTP, not audio.** You hand Pion RTP packets, not a microphone. Here's a track labelled Opus that carries three packets of plain bytes, which Pion passes along without looking inside:
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['media/main.go', 'pair/pair.go']} />
+
+<Session guide="libraries-pion-webrtc" run="media" />
+
+The codec, payload type 111, came out of the negotiation. The `sender.Read` loop is there because Pion's own [play-from-disk example](https://github.com/pion/webrtc/blob/v4.2.30/examples/play-from-disk/main.go#L101-L103) says incoming RTCP is processed by interceptors when it's read: "For things like NACK this needs to be called".
+
+**A connected pair is a crowd.** This program counts goroutines before it starts, with one connected pair, and after `Close` on both:
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['leak/main.go']} />
+
+<Session guide="libraries-pion-webrtc" run="leak" />
+
+Forty-three goroutines for two peers and one channel. `Close` took every one of them away again, so close each `PeerConnection`. The number is one run.
+
+## Where it bites
+
+Every program below uses a small helper, `pair`, which makes two peers and swaps complete descriptions (the file shown above).
+
+<details>
+<summary>SendText right after CreateDataChannel returns "closed pipe"</summary>
+
+<Session guide="libraries-pion-webrtc" run="early" />
+
+A new channel is `connecting` until the two peers have negotiated and the channel has opened. [`Send` and `SendText` check that first](https://github.com/pion/webrtc/blob/v4.2.30/datachannel.go#L457-L486) and return `io.ErrClosedPipe`, which reads like something was closed. It just isn't open yet. Send from `OnOpen`, or after it has run.
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['early/main.go']} />
+
+</details>
+
+<details>
+<summary>An answerer without OnDataChannel closes the channel that was opened to it</summary>
+
+Same error, different cause. This time the offering side waits for `OnOpen`, but the answering side never says it wants channels.
+
+<Session guide="libraries-pion-webrtc" run="nohandler" />
+
+`OnOpen` fired, and by the time we looked the channel was already `closed`. If there's no handler, Pion's default one [closes the channel](https://github.com/pion/webrtc/blob/v4.2.30/peerconnection.go#L319-L327) (its message calls it an "undeclared DataChannel"), and the offering side's channel is closed too. The fix is a handler on the answering side, set before the offer is applied.
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['nohandler/main.go']} />
+
+</details>
+
+<details>
+<summary>Messages that arrive before OnMessage is set are dropped</summary>
+
+The answering side gets its channel from `OnDataChannel`, but it hands the channel to another part of the program that sets `OnMessage` half a second later. The offerer sends "first" the moment the channel opens, and "second" a second later. Which does the answerer see?
+
+<Session guide="libraries-pion-webrtc" run="latehandler" />
+
+"Second". "First" arrived with nobody listening, and [the handler code](https://github.com/pion/webrtc/blob/v4.2.30/datachannel.go#L325-L339) simply returns when there isn't one. There's no error and no queue. Set `OnMessage` inside the `OnDataChannel` callback, before anything else happens.
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['latehandler/main.go']} />
+
+</details>
+
+<details>
+<summary>A connection that sits at "connecting" forever</summary>
+
+I could reproduce two causes. First, skip the wait for gathering from the quick example, so the descriptions go out with no addresses in them.
+
+<Session guide="libraries-pion-webrtc" run="nogather" />
+
+Both sides were still `checking` after five seconds, with no error.
+
+The second cause is trickle ICE done the obvious way: hand each candidate over the moment it's found, while the offer and answer take a second each to arrive. [`AddICECandidate` needs a remote description](https://github.com/pion/webrtc/blob/v4.2.30/peerconnection.go#L2467-L2475) and refuses to work without one. The program runs twice, the second time holding candidates back.
+
+<Session guide="libraries-pion-webrtc" run="trickle" />
+
+In the first run the candidates that outran their description were refused, and nothing connected. The second one queued them and connected. If you trickle, queue candidates until `SetRemoteDescription` has returned.
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['nogather/main.go', 'trickle/main.go']} />
+
+</details>
+
+<details>
+<summary>A message over 1 MiB never arrives, and Send says nothing</summary>
+
+The SDP Pion writes says a peer will accept messages of up to [1073741823 bytes](https://github.com/pion/webrtc/blob/v4.2.30/constants.go#L28). So send a big one. Each size gets a fresh pair, and the program waits three seconds for it.
+
+<Session guide="libraries-pion-webrtc" run="bigmsg" />
+
+Half a megabyte and one megabyte arrived. Two megabytes didn't, and `Send` returned `nil` anyway. The receiving side's SCTP receive buffer [defaults to 1 MiB](https://github.com/pion/sctp/blob/v1.12.3/association.go#L80), and [`SetSCTPMaxReceiveBufferSize`](https://github.com/pion/webrtc/blob/v4.2.30/settingengine.go#L611-L614) changes it. With 16 MiB on both peers, 8 MiB went through. The point where a message stops fitting sits between 1 and 2 MiB with the default.
+
+<Files guide="libraries-pion-webrtc" dir="ws" files={['bigmsg/main.go']} />
+
+</details>
+
+## What else is out there
+
+These five aren't replacements for Pion. They're the other libraries listed for audio, video and low-level networking.
+
+**[LiveKit's Go SDK](/libraries/livekit-sdk/)** is for your backend talking to a LiveKit server: rooms, access tokens, and managing the participants in them. Its v2.20.1 requires Pion's v4.2.26 in `go.mod`. It's the right start if a media server handles the calls and your program steers them.
+
+**[quic-go](/libraries/quic-go/)** is QUIC and HTTP/3, in Go. It's for fast, multiplexed connections over UDP between programs you control. It isn't a WebRTC stack.
+
+**[gnet](/libraries/gnet/)** is an event-loop networking framework for very many connections, where you handle events instead of starting a goroutine per connection. Its last release, v2.10.0, is from 3 July 2026.
+
+**[fasthttp](/libraries/fasthttp/)** is an HTTP implementation tuned for throughput. It isn't `net/http` compatible, so handlers and middleware don't carry over.
+
+**[miekg/dns](/libraries/miekg-dns/)** builds and parses DNS messages. Its README says DNS version 2 now lives on Codeberg and that "at some point this repo will be archived".
+
+## If an AI writes your Pion code
+
+An assistant can get every bite above wrong without anything failing loudly. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Send on a *webrtc.DataChannel only after OnOpen has fired. SendText and Send return io.ErrClosedPipe before that.
+- On the answering PeerConnection, call OnDataChannel before SetRemoteDescription. With no handler, Pion closes the channels the other side opens.
+- Set OnMessage inside the OnDataChannel callback, or before the channel can open. Messages that arrive with no handler are dropped without an error.
+- Without trickle ICE, wait for webrtc.GatheringCompletePromise before reading LocalDescription. With trickle, queue AddICECandidate calls until SetRemoteDescription has returned.
+- Messages over 1 MiB need SetSCTPMaxReceiveBufferSize on the receiving side. Send returns nil even when the message never arrives.
+- Close every PeerConnection. One connected pair with one data channel was 43 goroutines.
+```
+
+## The health check, in full
+
+Pion WebRTC, with the five libraries named above for comparison. GitHub's rate limit ran out during this run, so the archived and last-push columns say "unknown". A separate GitHub API lookup on 18 December found none of the six repositories archived. Their last pushes were pion/webrtc on 18 December, livekit/server-sdk-go on 15 December, quic-go on 18 December, gnet on 9 July, fasthttp on 18 December and miekg/dns on 2 December.
+
+<Session guide="libraries-pion-webrtc" run="health" />
+
+## Related on this site
+
+- [Goroutines](/learn/goroutines/) and [channels](/learn/channels/), for what the callbacks above are running on
+- [Context](/learn/context/), for the timeouts and cancellation you'd put around waits like these
+- [Deadlocks and leaks](/learn/deadlocks-leaks/), for finding goroutines that never went away
+- [gorilla/websocket](/libraries/gorilla-websocket/), for the signaling channel that most WebRTC apps use
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Pion WebRTC v4.2.30 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. Both peers are always in one process, on the runner's own network, so nothing was tried against a browser, a TURN or STUN server, a camera or the internet. The audio in the media example is placeholder bytes. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

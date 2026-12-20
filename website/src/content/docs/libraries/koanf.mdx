@@ -1,0 +1,134 @@
+---
+title: "Layer config files, env vars and flags in Go with koanf"
+description: "What koanf does for Go config files, env vars and flags, a worked loader with real runs, two places it bites, and when Viper or caarlos0/env fits better."
+sidebar:
+  label: "koanf"
+lib:
+  name: "koanf"
+  job: "cli-config"
+  facts:
+    what: 'koanf is "a library for reading configuration from different sources in different formats in Go applications".'
+    source: "From its README. The core is small, and each provider and parser is a separate module."
+    repo: "https://github.com/knadh/koanf"
+    version: "v2.4.1"
+    released: "18 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your `config.json` says `"port": 8000`. You start the program with no flags at all, and it listens on 8080. Nothing failed, nothing warned you, and the file was read fine. A command-line flag you never typed quietly overruled it. koanf has a one-line fix for this, and it's easy to miss because the code without the fix looks just as tidy.
+
+</div>
+
+[koanf](https://github.com/knadh/koanf) merges configuration from several places into one set of keys: defaults, a file, environment variables, flags. You load each source in turn, the later one wins, and then you read values out or copy them into a struct. It was written as a lighter alternative to Viper, and its README says so in its first paragraph.
+
+## Why it makes sense
+
+You might not need it. If your service reads environment variables only, [caarlos0/env](/libraries/caarlos0-env/) turns them into a struct in a few lines. If you've got one config file and a couple of overrides, the standard library does it: `os.LookupEnv`, `flag` and `encoding/json` fit in about sixty lines, and [the comparison page](/libraries/cli-config/#configuration-environment-variables-first) shows that loader running.
+
+koanf starts to pay for itself when you've got several sources and want the merge order written where you can read it. The order of your `Load` calls is the precedence, top to bottom. There's no hidden rule about which source beats which. You add a provider for each place config can come from and a parser for each file format you really use. A program that reads JSON only compiles in the JSON parser, and that's the "lighter" part of the pitch. [The numbers are below](#whats-unusual-about-it).
+
+It's also a library you can walk away from. Your config lives in a plain struct with `koanf` tags, and `k.Unmarshal("", &cfg)` fills it once at start-up. The rest of your program never imports koanf.
+
+## Is anyone still looking after it?
+
+Yes. We used v2.4.1, released on 18 October 2026, and someone pushed to the repository on 12 December. It's MIT licensed, not archived and has no known security advisories. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).) One thing to know: providers and parsers have their own version numbers, so your `go.mod` will list the core plus one line for each source and format you use.
+
+## A quick example
+
+The loader below does four things in order. It sets defaults, reads `config.json`, reads `APP_*` environment variables, then reads flags. Here's the complete program and its `go.mod`:
+
+<Files guide="libraries-cli-config" dir="koanf" files={['main.go', 'go.mod']} />
+
+Each `k.Load` call takes a provider (where the values come from) and, for files, a parser (what format they're in). Defaults and the environment need no parser. Here it is run four times, with the same `config.json` and a different environment each time:
+
+<Session guide="libraries-cli-config" run="koanf" only={[2, 3, 4, 5, 6]} />
+
+Read the runs top to bottom. The file's 8000 replaced the default 8080. `APP_LEVEL=debug` and `APP_TOKEN=s3cret` both came through, and the token never gets printed, only whether it arrived. `--port 7070` beat `APP_PORT=9090`, and that matches the order of the `Load` calls in the code. The last run is a bad value, `APP_PORT=nine`, and the error names the key.
+
+## What's unusual about it
+
+**Where values come from and what format they're in are separate things.** The core module knows nothing about JSON, YAML or environment variables. Each provider (file, env, flags, a map) and each parser is its own module, and the README says "All external dependencies in providers and parsers are detached from the core". Here's what got compiled into the program above:
+
+<Session guide="libraries-cli-config" run="koanf" only={[9, 10]} />
+
+That's 13 modules, which sounds like a lot, but 7 of them are koanf's own and one is the example itself. Viper's version of the same program compiles 14, and 12 of those come from outside Viper. The binary is 4.8 MB against 8.2 MB. koanf is lighter, though "far fewer dependencies" is a stretch when the module list is that close.
+
+**Keys are case-sensitive.** The README says `app.server.port` and `APP.SERVER.port` are different keys. Viper lowercases everything, and koanf lists that as one of its reasons for existing. It's the right call for JSON and YAML, where case matters, and it explains the second bite below.
+
+**Loading has no built-in order.** The README says koanf "does not impose any ordering on loading config from various providers". Every `Load` merges into what's already there, so you can put the environment first and the file on top if you want. That freedom is what makes the order of your own code the only rule.
+
+## Where it bites
+
+I went looking for gotchas in the flag and environment providers, since that's where the merge order lives. Two turned up, and both compile, pass `go vet` and look right in review.
+
+<details>
+<summary>Flag defaults overrule your config file</summary>
+
+This is the surprise from the top of the page. Same `config.json` (port 8000), no `--port` flag passed, and the `basicflag` provider loaded twice: once plain, once with `KeyMap`.
+
+<Session guide="libraries-koanf" run="keymap" />
+
+The provider loads every flag the program defines, whether or not the user typed it, so the default of 8080 lands on top of the file's 8000. Passing `&basicflag.Opt{KeyMap: k}` hands it your koanf instance. Then, [in its source](https://github.com/knadh/koanf/blob/providers/basicflag/v1.1.1/providers/basicflag/basicflag.go#L124-L128), a flag the user didn't set is skipped if the key already exists. The main example above does this, and it's why `./app` with no flags printed 8000.
+
+<Files guide="libraries-koanf" dir="ws" files={['bite1/main.go', 'bite1/config.json']} />
+
+</details>
+
+<details>
+<summary>The environment provider keeps the prefix, so your key doesn't match</summary>
+
+You set `APP_TOKEN` and your struct has a field tagged `koanf:"token"`. The env provider filters by `Prefix: "APP_"`, but it [keeps the whole variable name as the key](https://github.com/knadh/koanf/blob/providers/env/v2.0.2/providers/env/env.go#L74-L81). Keys are case-sensitive, so `APP_TOKEN` is not `token`:
+
+<Session guide="libraries-koanf" run="envkeys" />
+
+`Unmarshal` found nothing for `token` and returned no error, so a service would start without its secret. The fix is the `TransformFunc` in the main example: strip the prefix, lowercase the rest. That's two lines of code you'll write once, and an empty token is a bad thing to find out in production.
+
+<Files guide="libraries-koanf" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[flag, os.LookupEnv and encoding/json](/libraries/cli-config/#configuration-environment-variables-first)** are enough for a loader with one file and a few overrides, with no dependencies.
+
+**[Viper](/libraries/viper/)** is the best-known layered config library and Cobra's usual companion. It has the adoption and the examples, and it's one import. You trade that for lowercased keys, a bigger build and some setup (`BindEnv`) for keys that only come from the environment.
+
+**[caarlos0/env](/libraries/caarlos0-env/)** reads environment variables into a struct, with defaults and required fields, and nothing else. It's the lightest choice for twelve-factor services.
+
+**[Cobra](/libraries/cobra/)**, **[Kong](/libraries/kong/)** and **[urfave/cli](/libraries/urfave-cli/)** parse command lines rather than layer config. Cobra adds subcommands, help and shell completion. Kong describes the whole command line as a struct. urfave/cli declares commands and flags as values, with less machinery than Cobra. [The comparison page](/libraries/cli-config/) runs them next to koanf.
+
+## If an AI writes your koanf code
+
+Your assistant will write a loader that compiles and prints something sensible. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Load koanf sources in precedence order: defaults, files, environment, flags last. The order of k.Load calls is the precedence.
+- Pass &basicflag.Opt{KeyMap: k} to basicflag.Provider. Without it, flag defaults overwrite values from files and the environment.
+- Give env.Provider a TransformFunc that strips the prefix and lowercases the key. koanf keys are case-sensitive and the prefix stays in the key otherwise.
+- Each koanf provider and parser is its own Go module. Add each one with go get, and use the env provider's /v2 path.
+```
+
+## The health check, in full
+
+This is the shared check from [the comparison page](/libraries/cli-config/), with koanf in the sixth row. It was recorded on 28 November, so the pushed date for koanf (19 November) is older than the 12 December I read from GitHub on 18 December. The table is one run and changes between runs.
+
+<Session guide="libraries-cli-config" run="health" />
+
+## Related on this site
+
+- [Command line and configuration](/libraries/cli-config/), for flag, Cobra, Kong, urfave/cli, Viper and koanf run on the same tasks
+- [JSON](/learn/encoding-json/), for what a parser like koanf's is doing underneath
+- [Files and I/O](/learn/os-io/), for reading the file a provider opens
+- [Structs and embedding](/learn/structs-embedding/), for the struct your config ends up in
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and koanf v2.4.1 on Linux (arm64). The main example and its runs are from the comparison page's recorded runs. The two bites are complete programs with real outputs. The health table was recorded on 28 November. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,167 @@
+---
+title: "Push live updates to the browser in Go with gorilla/websocket"
+description: "What gorilla/websocket does in Go, a quick example that pushes live updates, four places it bites with real runs, and when coder/websocket or melody fits."
+sidebar:
+  label: "gorilla/websocket"
+lib:
+  name: "gorilla/websocket"
+  job: "push-updates-to-the-browser"
+  facts:
+    what: 'Gorilla WebSocket is "a Go implementation of the WebSocket protocol".'
+    source: "From its README. Version v1.5.3 has no dependencies, and its go.mod asks for Go 1.12."
+    repo: "https://github.com/gorilla/websocket"
+    version: "v1.5.3"
+    released: "14 Jun 2024"
+    licence: "BSD-2-Clause"
+    advisories: "0"
+    pushed: "19 Mar 2025"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You've got a page on `localhost:3000` and a Go server on `localhost:8080`. The page opens a WebSocket and gets a 403. The shortest fix you find is one line that makes it go away. It also lets every other website open a connection to your server, whenever somebody is logged in to it.
+
+</div>
+
+[gorilla/websocket](https://github.com/gorilla/websocket) is how a Go server keeps a connection to a browser open, so it can send something the moment there's something to send. The library does the handshake, the framing and the close, and gives you a `Conn` to read from and write to.
+
+## Why it makes sense
+
+Ask which way the data flows first. If the server only ever talks and the browser only listens, you may not need WebSockets. [Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/EventSource) are plain HTTP, the browser has `EventSource` built in, and on the Go side you write to the response and call [`http.Flusher`](https://pkg.go.dev/net/http#Flusher). (MDN warns about a limit of six connections per browser and domain on HTTP/1.1.)
+
+You want a WebSocket when the browser talks back too: a chat, a shared cursor, a game. Go's standard library has none, and [`golang.org/x/net/websocket`](https://pkg.go.dev/golang.org/x/net/websocket) says in its doc comment that it "currently lacks some features" found in gorilla/websocket and coder/websocket.
+
+It's easy to leave: your handler is a normal `http.HandlerFunc`, and `Upgrade` is one call near the top of it.
+
+## Is anyone still looking after it?
+
+It's quiet, not dead. We used v1.5.3, released on 14 June 2024, still the newest release. The last push to the repository was on 19 March 2025, and it isn't archived. It's BSD-2-Clause licensed and has no known security advisories, as of 18 December 2026 ([full check at the bottom](#the-health-check-in-full)).
+
+On 18 December, [`main` was 23 commits ahead of v1.5.3](https://github.com/gorilla/websocket/compare/v1.5.3...main), mostly from summer 2024, plus HTTPS proxy support in March 2025. GitHub reported 96 open issues and pull requests. The README says "the package API is stable". I can't tell you what the maintainers plan next.
+
+## A quick example
+
+A server pushes three coffee prices to whoever connects, then says goodbye. The "browser" is a Go client in the same program:
+
+<Files guide="libraries-gorilla-websocket" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-gorilla-websocket" run="run" />
+
+`101 Switching Protocols` is the handshake working: the HTTP connection turned into a WebSocket. After that the server writes whenever it likes. The close message at the end, with a code and a reason, is returned by the client's `ReadJSON` as an error. The last line is that same address asked for with an ordinary `GET`, which gets a 400, so `prices` is a regular handler that happens to know how to upgrade.
+
+## What's unusual about it
+
+**It doesn't push for you.** There's no `Broadcast`, no rooms, no list of who's connected. You get one `Conn` per visitor. To send a price to everybody, you keep the connections in a map and loop over it. The [chat example](https://github.com/gorilla/websocket/tree/main/examples/chat) in the repository is that map, written out.
+
+**It only notices the outside world when you read.** The [docs](https://github.com/gorilla/websocket/blob/v1.5.3/doc.go#L103-L105) say the handlers for close, ping and pong "are called from the NextReader, ReadMessage and message reader Read methods". A connection nobody is reading from never hears any of them, and a push-only server doesn't read.
+
+**No `context.Context` on the connection.** `Dialer` has a `DialContext`, but reads and writes use deadlines (`SetReadDeadline`). To cancel a read, close the connection from another goroutine.
+
+**One reader and one writer.** That's in the [package docs](https://github.com/gorilla/websocket/blob/v1.5.3/doc.go#L122-L134), and where the second bite below comes from.
+
+## Where it bites
+
+<details>
+<summary>"CheckOrigin: return true" lets every website in</summary>
+
+Browsers will open a WebSocket to any host, and they tell the server which page asked, in an `Origin` header. Your server has to say no. The default `Upgrader` [says no to a different host](https://github.com/gorilla/websocket/blob/v1.5.3/server.go#L88-L99) and yes when there's no `Origin` header at all. Three servers: the default, the one-line fix, and an allow-list. Each gets visitors from different places.
+
+<Session guide="libraries-gorilla-websocket" run="origin" />
+
+With the default, `evil.example` gets `bad handshake`, a 403 underneath. With `return true`, the same page walks straight in. The `CheckOrigin` doc comment says to "carefully validate the request origin to prevent cross-site request forgery".
+
+The fix for your `localhost:3000` problem is the third server: say which origins you mean.
+
+<Files guide="libraries-gorilla-websocket" dir="ws" files={['origin/main.go']} />
+
+</details>
+
+<details>
+<summary>Two goroutines writing to one connection panic</summary>
+
+One goroutine pushes prices and another sends a heartbeat, both calling `WriteMessage` on the same `Conn`. Four goroutines doing it 2000 times each, then the same with a mutex around each write:
+
+<Session guide="libraries-gorilla-websocket" run="writes" />
+
+The library [checks for this](https://github.com/gorilla/websocket/blob/v1.5.3/conn.go#L744-L752) and panics when it catches two writes overlapping. The source calls it "best-effort": it was caught here, and on another run it might not be, so a run with no panic doesn't mean the code is fine.
+
+We recovered the panic in each goroutine to print it. Without that, it ends the whole program. The usual fix is the mutex, or a single goroutine that does all the writing and takes messages from a channel.
+
+<Files guide="libraries-gorilla-websocket" dir="ws" files={['writes/main.go']} />
+
+</details>
+
+<details>
+<summary>The default is no limit on message size</summary>
+
+Anyone who connects can send you a message, and the library reads the whole thing into memory before `ReadMessage` returns. A client sends 10 MiB, first to a default connection and then to one that called `SetReadLimit`:
+
+<Session guide="libraries-gorilla-websocket" run="limit" />
+
+The default server read all 10,485,760 bytes, then returned and closed the connection, which the client saw as `1006 (abnormal closure)`. After `SetReadLimit(4096)`, the server stopped with `read limit exceeded` and the client got `1009 (message too big)`. The [check in the source](https://github.com/gorilla/websocket/blob/v1.5.3/conn.go#L924-L926) only runs `if c.readLimit > 0`, so you have to set a limit.
+
+A push-only server has this problem too: it's easy to forget it will still accept a huge message.
+
+<Files guide="libraries-gorilla-websocket" dir="ws" files={['limit/main.go']} />
+
+</details>
+
+<details>
+<summary>A server that only pushes doesn't hear the goodbye</summary>
+
+This is the one I'd check in my own code. Both servers push an update every 20 milliseconds. A client reads two and then leaves politely, with a close message. The first server never reads. The second has one goroutine that does nothing but read.
+
+<Session guide="libraries-gorilla-websocket" run="gone" />
+
+The first server never found out the client had left: one more update went to nobody, and only the next write failed, with a broken pipe. The second one was told at once: `close 1000 (normal): bye`. This is the "only when reading" rule from earlier. A client that vanishes without saying goodbye, like a dropped network, would also need read deadlines and pings, which we did not run.
+
+The fix is cheap: a goroutine that reads and discards. When it returns an error, stop pushing.
+
+<Files guide="libraries-gorilla-websocket" dir="ws" files={['gone/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[coder/websocket](/libraries/coder-websocket/)** is the other WebSocket library people compare this one with. Its README lists "First class context.Context support", "Concurrent writes", zero dependencies and a `CloseRead` helper "for write only connections", which are the things in the bites above. Coder took over maintaining it from its author, as the README explains. Latest release: v1.8.16, 4 December 2026. If you already have gorilla code that works, you may not need to move.
+
+**[melody](/libraries/melody/)** is a layer on top of gorilla/websocket. Its README lists broadcasting to all or selected sessions, "message buffers making concurrent writing safe" and ping/pong heartbeats that time out broken sessions. For a chat or a shared room, it writes the map and the write goroutine you'd otherwise write yourself. Latest release: v1.4.0, 28 October 2025.
+
+**[Centrifuge](/libraries/centrifuge/)** is much bigger. It gives you channels, presence and history, can fall back to HTTP streaming and EventSource when a WebSocket can't connect, and scales to several servers through Redis. Its README says it "has no v1 release, API may change". It's for when "send a message to everyone watching this order" is your whole product.
+
+**[Datastar SDK](/libraries/datastar-sdk/)** takes the other road from this page: server-sent events, no WebSocket. You write `datastar.NewSSE(w, r)` and send HTML fragments or state to the page. It fits when the server decides what the page shows next.
+
+## If an AI writes your gorilla/websocket code
+
+Tell your assistant about these four:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never set Upgrader.CheckOrigin to return true. Compare the Origin header against an allow-list of origins.
+- Only one goroutine may call write methods on a *websocket.Conn. Use a mutex, or one writer goroutine fed by a channel. Close and WriteControl are the exceptions.
+- Call conn.SetReadLimit on every connection, even one that only pushes.
+- Every connection needs a goroutine that reads, even if it discards everything, so close and ping frames are processed and a client that leaves is noticed.
+```
+
+## The health check, in full
+
+gorilla/websocket and the four libraries named above, in one run:
+
+<Session guide="libraries-gorilla-websocket" run="health" />
+
+GitHub's rate limit was used up, so the last two columns say `unknown`. Asked directly on 18 December 2026: none of the five is archived, and the last pushes were gorilla/websocket 19 March 2025, melody 28 October 2025, datastar-go 2 June 2026, Centrifuge 14 December 2026 and coder/websocket 18 December 2026.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the handlers and servers that `Upgrade` sits inside
+- [sync](/learn/sync/), for the mutex that keeps two goroutines off one connection
+- [context](/learn/context/), for what gorilla/websocket's connections don't have
+- [chi](/libraries/chi/), for the router that decides which handler gets the upgrade request
+- [chi](/libraries/chi/), for middleware that checks a login before the upgrade happens
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and gorilla/websocket v1.5.3 on Linux (arm64). Every output is from a real run. The server is `httptest` and the browser is a Go client, so we never ran a real browser or a real network. The origin, mutex and goodbye runs are one run each, and the health table changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

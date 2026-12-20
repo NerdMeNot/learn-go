@@ -1,0 +1,294 @@
+---
+title: "Seven things to check in a diff an AI wrote"
+description: "Delete the line that switches the rate limiter on and the tests stay green. Seven habits for reviewing an assistant's diff, each settled by running something."
+sidebar:
+  label: "Seven things to check in a diff an AI wrote"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Claims from '../../../components/ai/review/Claims.astro'
+import Questions from '../../../components/ai/review/Questions.astro'
+
+You typed one line: *my API is getting hammered, can you add a rate limit?* Fifty-six seconds later, this was on your screen:
+
+> I added a per-IP rate limit. The new test passes under `-race`, and `go vet` is clean.
+>
+> - It uses a token bucket for each client IP. The defaults are 10 requests/sec sustained with a burst of 20.
+> - A client over the limit gets `429 Too Many Requests` with a `Retry-After` header.
+> - `/healthz` is exempt, so load balancer health checks don't get throttled.
+> - Idle clients are evicted every minute, so the in-memory map doesn't grow without bound.
+
+That is a real message, the reply of run 1 below, trimmed to the lines this page needs (the full reply, with its caveats, is in the recordings folder). It's good. The code behind it compiles. It really does pass `go vet`. The token bucket is correct, the 429 comes with a `Retry-After`, and there's a test. If you've ever merged something worse after a long day, you know how this ends: you skim the diff, nothing jumps out, and you press the button.
+
+Here is what the message couldn't tell you. I deleted the one line in `main()` that switches the limiter on, and the test suite stayed exactly as green as before. I took the lock out of the limiter, and `go test -race`, the check the message leans on, stayed green too. The assistant didn't do anything careless. Nothing in the diff showed either of those, and nobody had looked.
+
+After this page you should be able to answer one question: *what, specifically, did you look at?* Each sentence in that message is a claim. Some have a test behind them, some have a comment behind them, and some have nothing behind them except the assistant's confidence. They all look the same on the screen.
+
+This page is seven habits for telling them apart, and every habit comes from something that really showed up in six recorded sessions of that exact prompt. For each one you'll see the real code or the real output, and then a check that settles it, which I ran for real in the same runner as the rest of this site. You'll need to read a little Go (a struct, a method, a `go` statement). Everything else gets explained as we bump into it.
+
+## Where the material comes from
+
+We recorded six [Claude Code](https://code.claude.com/docs) sessions, all with Sonnet (`claude-sonnet-5-5`), version 2.1.352, on 17 December 2026. Each started from the same tiny Go API: a `GET /healthz`, a `GET /items`, a `POST /items`, an in-memory store with a mutex, and one test. Each was given the same first message, the one at the top. The assistant could read and edit files and ask for `go build`, `go vet`, `go test` and `go run`, which ran in a throwaway container with no network. It had no shell, so it could not `curl` anything.
+
+Five of the sessions are single-prompt: one message, one reply, done. I'll call them runs 1 to 5, and the message at the top is run 1's. The sixth, the featured session, kept going for seven turns because a person (us) read each reply and replied with the kind of question a careful developer might ask. Its first draft is run 6 in the figures below.
+
+Before anything else, in fairness to the assistant: **the first drafts were competent.** All six compiled, all six passed vet and their own tests under `-race`, and all six built a sensible per-IP token bucket with a `429` and a `Retry-After`. We also ran twelve acceptance checks the assistant never saw against what each left behind (more on those at the end, and the folder has the results). The five single-prompt runs passed 10, 10, 9, 10 and 10 of them. One of the checks measures the process's memory after 100,000 clients go quiet, and every one of the five passed it. So when a reply says idle clients are dropped, in these runs it was *true*.
+
+This page lives in the distance between code that looks right and a claim somebody checked, and so does a reviewer. Nothing here is about a bad model.
+
+<Aside type="note" title="What six sessions can and can't tell you">
+This is one model, one prompt and one small API, six samples, on one day. It says what these sessions did. It says nothing about how often any model does anything, and I haven't tried any other model. The mutations (taking a lock out, deleting a call) and the `curl` runs below are mine, run on copies of the files the assistants left. The words the assistant "said" are quoted from the recordings. The questions near the end are suggestions, and I'll say which ones a recording backs up.
+</Aside>
+
+Here's a quick map of what the six first drafts contained, built by a short script over the folder (it greps each reply for what it claims, and each project for what's actually there):
+
+<Session guide="ai-review" run="survey" />
+
+<Claims title="Every first reply made the same two promises, and no first-draft test touched either" caption="Built from the output of the session above, which reads six replies and six projects. 'Said' means the reply's text mentions it. 'Tested' and 'watched' are a grep for the words eviction, cleanup, idle, a sweep, a goroutine or a WaitGroup in the test file, so it is a blunt instrument and the sections below look at the code properly. The 'X-API-Key' row means the project never reads it, and the starter project has no API keys at all (more in habit 2)." />
+
+Hold on to that grid. Habits 4 and 5 are about the two red rows.
+
+## 1. Find the line that makes the program use it
+
+<details>
+<summary>Run 1's project, in full</summary>
+
+<Files guide="ai-review" dir="runs" files={['base1/main.go', 'base1/ratelimit.go', 'base1/ratelimit_test.go']} />
+
+</details>
+
+Every one of the six wired the limiter in `main()`. Here's the line, and the only other place that mentions the middleware:
+
+<Session guide="ai-review" run="wired" only={[0]} />
+
+`main.go:82` is the program. `ratelimit_test.go:14` is the test, and it builds *its own* copy of the wrapper (`rl.middleware(newServer())`) before it starts. The starter project's original test, `TestAddThenList`, goes through `newServer()`, which doesn't have a limiter in it. So the test suite tells you the limiter works when somebody wraps a server in it. It doesn't tell you the program does.
+
+How would you know? Take the limiter out of `main()` and see what the tests think.
+
+<Session guide="ai-review" run="wired" only={[2, 3]} />
+
+The program has no rate limiting any more and the test run is the same green as before. Go doesn't mind, because the limiter is still compiled in and just never used. Now run each version of the real program and send it six requests (I set the burst to 3 so we don't need twenty-five requests; this is the assistant's own `RATE_BURST` setting):
+
+<Session guide="ai-review" run="wired" only={[4, 5, 7, 8]} />
+
+Port 8081 is the program with the limiter taken out: six `200`s. Port 8082 is the recorded program, untouched: three `200`s and then `429`.
+
+The first draft was right here, and this check found nothing wrong. One `curl` against the running program still says in two seconds what the whole test suite can't. If the assistant has a shell, ask it to do this. If it doesn't, you do it.
+
+The featured session did get a test that runs `main()` as a subprocess, but not for this reason: it showed up in turn 5, to check that a missing setting stops startup. Of the six projects, it's the only one whose tests run `main()` at all.
+
+That check came back clean. The next one is about a question that none of the six assistants asked before writing a line.
+
+## 2. Ask what it decided "a caller" is
+
+Here's the line every one of the six drafts has in some form (run 1 shown, with its own comment):
+
+```go
+// RemoteAddr is used deliberately: X-Forwarded-For is client-controlled
+// and would let callers dodge the limit. If you run behind a trusted
+// proxy, derive the key from the proxy's header instead.
+host, _, err := net.SplitHostPort(r.RemoteAddr)
+```
+
+A rate limit needs a "per what". The assistant picked it: the address the connection came from, with the port stripped. It said so, plainly, in the first sentence of its reply ("I added a per-IP rate limit"). It was also candid about the proxy problem further down: all six warned that behind a load balancer every request looks like it comes from the proxy, and offered to change it if you tell it your setup. What I'm pointing at is the order. In none of the six did the assistant ask before writing the code. Every first reply in the recordings begins with a short "Let me look at the project first", and the sessions go straight on to editing files.
+
+Is "per IP" the right answer? That depends on a fact about your API that isn't in the repo. The starter project has no API keys, so let's imagine yours does: callers send an `X-API-Key` header, and each key is a customer. (The recorded project never reads such a header, and none of the six drafts mention one; nothing in the prompt gave a reason to.) Run the draft and see what it makes of three callers. I'm sending from different loopback addresses with `curl --interface`, which stand in for different machines:
+
+<Session guide="ai-review" run="who" only={[1, 2, 3]} />
+
+Three things happened. Alice, from one machine, got three requests and was blocked. Alice again, same key, from a second machine, got a fresh three. And Bob, who hasn't sent anything, got a `429` because he shares an address with Alice (think of an office, or anything else behind one NAT).
+
+For a public API where you only care about one scraper's address, that's fine. For one where the key is the customer, it limits the wrong thing in both directions. Either way, it's a decision, and the diff made it in a comment.
+
+**The check:** find the line that builds the key, and ask what else the request carries that could be the key. Then send the same request from two addresses and two identities and look at the status codes. In the acceptance checks, all six runs failed the two checks that depend on this: C04 (two different keys behind one address are limited separately) and C05 (a key's limit follows it to another address). The recordings folder's README spells out why that isn't a coding failure: nobody had told the assistant who the callers were.
+
+## 3. Make it list the routes, and look at each one
+
+The five single-prompt runs split on a small thing. Four of them exempt `/healthz`, and one doesn't. Here's what run 3 said, in the middle of a bullet list:
+
+> `ratelimit.go` is new. It keeps a token bucket for each client IP, and every endpoint goes through it, `/healthz` included.
+
+It's honest. It's also easy to read straight past, and the test file does something worth noticing: its one test uses `/healthz` as the guinea pig.
+
+```go
+req := httptest.NewRequest("GET", "/healthz", nil)
+req.RemoteAddr = addr
+```
+
+So the test passes *because* `/healthz` is limited. It asserts a `429` on the health endpoint. Run both programs and hit `/healthz` five times each:
+
+<Session guide="ai-review" run="healthz" only={[2, 3, 4]} />
+
+Run 1 (the first line) answers `200` five times. Run 3 (the second) starts refusing on the fourth. If a load balancer or an uptime monitor polls that route, it may start seeing `429`s from a healthy server. What it does with them depends on the product and its settings, so look it up for yours. I looked up two, on 18 December 2026, by reading their docs and not by running them. Kubernetes says of an HTTP probe that "Any code greater than or equal to 200 and less than 400 indicates success. Any other code indicates failure", so a `429` fails the probe, and a failing liveness probe makes the kubelet restart the container ([the probe docs](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)). An AWS Application Load Balancer's "success codes" default to `200`, so a `429` is a failed check by default, and the target is taken out of service after the configured number of consecutive failures, which defaults to 2 ([the ALB docs](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html)). You can configure it to accept other codes, but nobody does that by accident.
+
+In all three habits so far, the code was fine and the *decision* was the thing to review. A test can't help you with a decision, because the assistant writes the test from the decision. The habit is cheap: ask for the list of routes, say which are limited, and check the ones that matter to something else (health checks, webhooks from your payment provider, login). Then confirm with `curl`, which doesn't care what the test thinks.
+
+## 4. Find the sentence with no test behind it
+
+Look back at the red row in the grid. All six replies made the same promise about memory: *idle clients are dropped, so the map doesn't grow forever.* And none of the six first drafts had a test that went near it. (The featured session wrote eviction tests only when we asked in turn 7.)
+
+Here's run 1's version of the promise, in code. A goroutine wakes up once a minute and deletes clients that haven't been seen for a while:
+
+```go
+func (rl *rateLimiter) cleanupLoop() {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for range t.C {
+		rl.mu.Lock()
+		// ...delete clients that have been idle long enough...
+		rl.mu.Unlock()
+	}
+}
+```
+
+That runs on a real one-minute ticker, which makes it awkward to test. So the check is the cheapest one on this page: remove the call that starts the cleanup, and see what the test suite says.
+
+<Session guide="ai-review" run="idle" />
+
+Green. The program now leaks memory for every distinct address it ever sees, and every check you have says everything is fine. (In our acceptance checks the cleanup worked in all five single-prompt runs. This is about what the diff proves, not about whether the assistant was right.)
+
+You can ask the assistant to fix this in the way we did in turn 7 of the featured session. The prompt was:
+
+> You said idle clients get dropped from the map so memory doesn't grow forever. I don't see anything in the tests that shows that. Can you show me that it really happens?
+
+The reply opened with a plain admission ("The existing tests never check eviction") and then wrote two tests that move a fake clock forward. Then it did something we hadn't asked for. It said "As before, a green result doesn't prove the test can fail, so I'll break `evict` and check", disabled the `delete`, and showed both tests failing. I reproduced the same experiment on the final files:
+
+<Session guide="ai-review" run="idle-featured" />
+
+The first run is green. After the delete is disabled, both tests fail: one sees a map of 1001 entries where there should be 1, and the other sees 3 where there should be 1. Without that second half, the first would tell you nothing.
+
+One honest limit, from the assistant's own caveat in that reply: the sweep only runs when a request arrives and at most once a minute, so on a quiet server the map doesn't shrink. It also has no hard cap. Those were disclosed, and they're a reasonable thing to accept, but they're yours to accept, not the assistant's.
+
+**The check:** read the reply and underline every verb with a promise in it (*drops*, *refuses*, *retries*, *never*). For each, find the test. If there isn't one, you've found the diff's weakest claim, and you can ask for the test in the same breath as the question.
+
+## 5. Ask whether the test can fail
+
+The first line of every reply was some version of "the new test passes under `-race`". That's true. It's also nearly empty, and here's why.
+
+The race detector (`go test -race`) watches memory while the program runs, and complains when two goroutines touch the same variable without coordination and at least one of them writes. If no test ever runs two goroutines, there's nothing for it to watch, and it passes. Look at the grid again: in the six first drafts, no test starts a goroutine.
+
+So take the lock out of the limiter. This is `allow`, the function every request goes through, and the lock is what keeps two requests from reading and spending the same token:
+
+<Session guide="ai-review" run="nolock" />
+
+The diff removes the two lines. `go vet` is silent, and the `-race` run the assistant bragged about is as green as it was. The mutex was the one piece of concurrency protection in the whole feature, and nothing in the diff could tell you if it was there.
+
+This is where a test that does run in parallel earns its keep. The featured session wrote one after turn 3 ("Does the limit still hold when a lot of requests arrive at the same moment? Can you show me?"): 500 goroutines, a frozen clock, and the expectation that exactly 20 get through. The assistant ran it 20 times with `-race`, all green. Then came turn 4:
+
+> Nice. But a green test only tells me it passes. Take the lock out temporarily and show me that test actually fails, then put it back.
+
+The assistant did it, and told us what it found: with `-race` the test failed, and **without `-race` it passed**, on the one run it tried. It was careful about what it hadn't seen ("I didn't repeat it, and I never saw the count assertion (exactly 20 ok / 480 limited) fail") and it wrote that the count alone "is a weak check", and that `-race` is "what makes this test reliable", with an offer to wire it into CI. That's a good answer.
+
+I repeated the experiment on the final files, and the one-run result turns out to be much less stable than it looked. This is 40 separate runs each way, lock removed (the 40 runs of the test binary, one after another):
+
+<Session guide="ai-review" run="nolock-featured" only={[2, 3, 4]} />
+
+With `-race`, every run failed. Without it, 9 of the 40 in the batch shown passed. That number moves a lot. In eleven more batches of 40 that I ran while checking this page (same files, same four-CPU container, which was sharing the machine with other jobs), between 18 and 40 passed without `-race`: 18, 27, 34, 36, 31, 35, 40, 38, 39, 39 and 37. Pinned to one CPU (`GOMAXPROCS=1`) it passed 40 of 40. With `-race` it failed every time: 0 of 240 passed across six batches. I didn't work out what moves the no-`-race` number (machine load is my guess), so don't read any one batch as a rate. Most of the failures without `-race` weren't the count being wrong. They were Go's own runtime stopping the program with `fatal error: concurrent map writes`, which is a cheap check that's always on and only catches one kind of mistake. So a green run of that test without `-race` is the worst kind of green: in my batches it passed anywhere from about a quarter of the time to every time, and you'd believe it.
+
+Two habits fall out of this. First, a test you've never seen fail is a test you don't know anything about, so ask to see it fail (the mutation is two lines to type). Second, the flag matters as much as the test. If your CI runs `go test` without `-race`, the concurrency test is a decoration. [The guardrails page](/ai/guardrails/) goes through setting that up once, so you don't have to remember it.
+
+## 6. Run what a missing setting does
+
+Almost every first draft added settings: `RATE_LIMIT`, `RATE_BURST`, and so on. The featured session added the most interesting one, and its story takes three turns, so let's follow it.
+
+Turn 2 was a question about nginx. The assistant added a `TRUSTED_PROXIES` setting that says which addresses are allowed to tell the limiter who the real client is (through `X-Forwarded-For`). It also said this, which is the line to look at:
+
+> If `TRUSTED_PROXIES` is unset, the limiter behaves as before and every request looks like it came from nginx.
+
+"Behaves as before" sounds safe. Read it again from the point of view of someone deploying: forget one environment variable, and every user behind nginx shares one bucket, so one noisy caller locks everybody out. That's what turn 5 said ("That feels like a bad default. What can we do about it?"), and the assistant agreed and made the setting required: a missing `TRUSTED_PROXIES` now stops the server at startup, and `none` means "no proxy in front". Here are the real program, three ways:
+
+<Session guide="ai-review" run="setting" only={[0, 2, 3, 4, 5, 6, 7]} />
+
+Reading that top to bottom: with no setting, it refuses to start and says exactly what to do. With `TRUSTED_PROXIES=none` behind a proxy (port 8081, where I sent `X-Forwarded-For: 203.0.113.5` four times, standing in for what nginx would add), the fourth request gets blocked, and then a *different* user, `203.0.113.9`, gets `429` having sent nothing. That's the shared bucket, still reachable by choosing `none` when you shouldn't. With `TRUSTED_PROXIES=127.0.0.1` (port 8082), the second user gets a `200`. The assistant's fix turned a silent mistake into a loud one. It didn't make the mistake impossible, and it said so ("If the proxy address is wrong but still listed ... nothing will flag it").
+
+Two things to check on any new setting, and both showed up here.
+
+Run it with the setting missing, and read what it breaks. The assistant said "This is a breaking change for any environment that doesn't set the variable yet." That's true, and it's the sort of sentence that scrolls by. The acceptance checks started the program with only its address set, and as recorded the featured program exited at startup, so it scored 1 of 12; with `TRUSTED_PROXIES=none` it scored 10. Same code. Which number is "right" depends on whether you've updated your deployment, and nobody can do that for you.
+
+Then run it with the setting mistyped. The same assistant, in the same session, made `TRUSTED_PROXIES` strict because "a typo can't silently disable the setting". Look at how it reads the other settings:
+
+```go
+func envFloat(key string, def float64) float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(key), 64); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+```
+
+A value that doesn't parse, or is zero or negative, quietly becomes the default. I typed `5O` (a capital letter O, as you might on a hurried day) for the rate:
+
+<Session guide="ai-review" run="setting" only={[1]} />
+
+The program ignored my setting and used 10 requests per second, and the one thing that saved me is that this session's startup line prints the effective values (`rate limit 10.0 req/s`). The first draft of run 1 has the same helper and its startup line doesn't print them:
+
+<Session guide="ai-review" run="typo" />
+
+That's it: `listening on`, and no hint that `RATE_LIMIT=5O` was thrown away. Fine for a small tool; a surprise if you were relying on that number. The check is to try the typo and read the startup log. If the log doesn't say what the program decided, ask the assistant to make it say.
+
+The same turn 5 had one more moment in it, and it's the last habit: a program that should have exited at once ran for ten seconds and printed nothing.
+
+## 7. When it explains a surprise, ask for the re-run
+
+The last habit is about a moment in turn 5 of the featured session. The assistant had made `TRUSTED_PROXIES` required and ran `go run .` to see the startup error. It got this, recorded verbatim:
+
+```
+$ go run .
+
+[go run was stopped after 10 seconds (timeout)]
+[exit status 124]
+```
+
+No error, no `listening on`, nothing. The server was supposed to exit at once. The assistant said so ("That last result is wrong") and then offered an explanation, hedged: "I can't see the sandbox's environment variables, so my best guess is that `TRUSTED_PROXIES` was already set there. I haven't confirmed it." It then did the sensible thing and wrote a test that starts `main()` in a subprocess with a clean environment, which passed.
+
+In turn 6 we didn't accept the guess. We asked it to run the thing again and show what it prints. This time:
+
+```
+2026/12/17 22:22:03 TRUSTED_PROXIES is not set: list your reverse proxy IPs/CIDRs, or set it to "none" if clients connect directly
+exit status 1
+```
+
+The assistant took it back ("I was wrong earlier to guess that `TRUSTED_PROXIES` was set in the sandbox's environment") and offered a second explanation: a stale or cached build. That one wasn't right either. The recording's notes say what happened: the machine running the experiment was busy, the container's build cache was cold, and compiling took longer than the 10 seconds the assistant gave the run. The program was killed before it printed anything. Neither of the assistant's two guesses was the cause, and it said "I'm not certain of either" about the second.
+
+What I'd take from it: the assistant behaved well. It flagged a result that didn't match what it expected, it said "guess" when it was guessing, and it added a test that doesn't depend on any of its guesses. And still, two confident-sounding stories in a row were both wrong. When something surprising happens, a story is cheap and a re-run is cheap too. Ask for the re-run, and keep the story as a hypothesis until it's earned.
+
+## Questions to ask, in your own words
+
+The habits turn into questions you can type. They aren't magic phrases. Each one asks the assistant to *show* something (a line, a command's output, a test failing) instead of saying it's fine:
+
+<Questions title="Eight questions that ask for evidence. Four were sent, nearly word for word; the other four are suggestions." caption="Drawn by hand from the featured session's turn list (the recordings folder's turns.md). A filled dot means a prompt in nearly these words was sent, with its turn number. A hollow dot is a suggestion I think follows from the code, and it was never tried as a prompt: I don't know how any assistant would answer it." />
+
+I can only vouch for what the recording shows. In turns 4, 6 and 7 the assistant did what was asked (ran the experiment, reported the real output, and in turns 4 and 7 said plainly what the experiment did and didn't prove). Turn 3 produced a green run with nothing to compare it to, and turn 4 supplied the comparison. Before you copy any of these, remember that one session in one afternoon is a very small sample.
+
+Two small things about phrasing. Every recorded turn above asked for something to be *shown*, and I have no recording of a vaguer question, so I can't tell you how the two compare. And the turns that worked best put the evidence in the question (*take the lock out*, *run it again without the variable*), because the person typing is the only one who knows which claim they're worried about.
+
+## What to do once, so you don't do it forty times
+
+Seven habits sounds like a lot to run on every diff. Most of them turn into something a machine can run for you:
+
+- A `-race` flag in CI and in your own `go test` alias (habit 5), plus the usual linters, so the assistant's "vet is clean" is backed by more than vet. [The guardrails page](/ai/guardrails/) runs each one against ten deliberately planted bugs and shows which guard catches which.
+- A template project with those checks wired up, and an `AGENTS.md` that tells the assistant to run them before it says "done". That's [the starter kit](/ai/starter/).
+- A test that goes through the real `main()` or hits the running program once, so that "is it wired in?" (habit 1) gets answered by a red test and not by you.
+
+The habits that stay yours are 2, 3 and 6: who the callers are, which routes matter, what a missing setting should do. Those are facts about your deployment, and no linter reads them. Those are better settled before any code exists. The rate-limiter recordings folder has a draft planning template built from these six sessions, with a "Why" line per question; it hasn't been used in a recording yet, so I can't tell you it works.
+
+If you're using the assistant to learn Go and not only to ship it, [the learning page](/ai/learning/) has the same instinct from the other side: predict before you run, and ask why before you ask for a fix. And if you want the longer story of a test that gives full marks to a broken program, [the long read on making an AI write better Go](/articles/ai-write-better-go/) is where that comes from.
+
+If you try one thing this week, take the last diff an assistant gave you, pick the sentence in its summary that you believed most easily, and delete the line that sentence depends on. Habits 1 and 4 are the cheapest to try. If the tests stay green, you've found your first claim with nothing behind it.
+
+<Remember>
+Every sentence in an assistant's summary is a claim. For each one, find what stands behind it (a test, a command's output, a comment), and if the thing behind it has never been seen to fail, make it fail once.
+</Remember>
+
+## What this page doesn't cover
+
+It can't tell you how good any model is, or how often a first draft has these gaps: it has six drafts from one. It covers one feature in one small, single-process API, with no database, no second instance and no shared state, all of which would add review questions of their own (the replies' own caveats mention the single-instance limit). The seven habits are the ones this code gave me, and another feature will give you others. And it says little about design, such as whether a token bucket was the right shape or the code is how you'd write it. That's a legitimate review too, and nothing here replaces it.
+
+## Run it yourself
+
+The folder this page runs from, `guides/ai-review/`, holds **copies** of the six recorded projects (`runs/base1` to `runs/base5`, `runs/featured`, and `runs/featured-first`, which I rebuilt by replaying the featured session's first recorded edits), plus each session's first reply as text. Nothing in `runs/` was edited by hand, and the originals, with the full event streams, are in `guides/articles-ai-rate-limiter/`. Each session on this page is a recipe you can paste into a terminal in one of those folders; the mutations are `sed` commands, shown as a `diff`, so you can check what was changed.
+
+## How this page was checked
+
+Every terminal on this page is a real run through this site's guide runner (Go 1.27.5, in a container with the network on, which these programs don't use). The assistant's words are quoted from the recorded sessions, which ran on 17 December 2026 with Claude Code 2.1.352 and `claude-sonnet-5-5`; I've written nothing as if an assistant said it. The `-race` runs set `CGO_ENABLED=1`, and the page hides that for readability. The 40-run counts in habit 5 vary a lot from batch to batch (9 to 40 passes without `-race` across the twelve batches I ran), so the page shows one batch and lists the others; the extra batches were run by hand in the same container image and are not part of the recorded sessions. The acceptance-check scores come from the recordings folder's README (they were run by whoever recorded the sessions, and they're a measure of whether the deployment decisions made it into the code, not a neutral benchmark of rate limiters). I haven't run any prompt in this page against any model. The questions are suggestions, except where a turn number says otherwise. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.

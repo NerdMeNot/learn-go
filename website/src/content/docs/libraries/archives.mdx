@@ -1,0 +1,169 @@
+---
+title: "Read and write zip and tar archives in Go with archives"
+description: "How mholt/archives puts zip, tar and gzip behind one API, a quick example, three places it bites with real runs (names, Identify, order), and alternatives."
+sidebar:
+  label: "archives"
+lib:
+  name: "archives"
+  job: "manage-files-and-folders"
+  facts:
+    what: 'archives is "a cross-platform, multi-format Go library for working with archives and compression formats with a unified API and as virtual file systems compatible with io/fs".'
+    source: "From its README. It needs 18 other modules, all listed as indirect in go.mod, and it is pure Go (no cgo)."
+    repo: "https://github.com/mholt/archives"
+    version: "v0.1.5"
+    released: "9 Oct 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "5 Aug 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Write a function that lists the files in a folder. Now give it a zip file, a `.tar.gz`, and a single `notes.txt.gz`, without changing a line. It prints the right thing every time and never finds out what it was holding. That's the party trick of archives. The less fun part is that an archive is bytes somebody else chose, and a few conveniences trust them more than you'd like.
+
+</div>
+
+[archives](https://github.com/mholt/archives) describes itself as "a cross-platform, multi-format Go library for working with archives and compression formats with a unified API and as virtual file systems compatible with [`io/fs`](https://pkg.go.dev/io/fs)". You create, read and extract zip and tar files, and tar compressed with gzip, zstd, xz and more, through one set of types. Rar and 7z can be read but not written.
+
+## Why it makes sense
+
+Go's standard library has [`archive/zip`](https://pkg.go.dev/archive/zip), [`archive/tar`](https://pkg.go.dev/archive/tar) and [`compress/gzip`](https://pkg.go.dev/compress/gzip). Each has its own API: a zip needs `zip.NewReader`, a tarball needs `tar.NewReader` inside a `gzip.NewReader`, and nothing tells you which one you were given. If your program only ever handles one format, use the standard library and stop here. It also has no rar and no 7z.
+
+archives is for the program that gets files from people. An upload could be `.zip`, `.tar.gz`, `.tar.zst` or `.7z`, and the library can [identify the format by looking at the bytes](https://pkg.go.dev/github.com/mholt/archives#Identify), then hand you something you can extract or walk like a folder.
+
+The price is the dependency list: `go.mod` ended up with 18 other modules next to archives. The README says it is pure Go. And it's still below 1.0.
+
+## Is anyone still looking after it?
+
+Sort of. We used v0.1.5, released on 9 October 2025, the newest release and about 14 months old when we checked. Someone pushed on 5 August 2026. MIT, not archived, no known security advisories, all as of 18 December 2026 ([full check at the bottom](#the-health-check-in-full)).
+
+The gap is real: `main` is [8 commits ahead](https://github.com/mholt/archives/compare/v0.1.5...main) of the v0.1.5 tag. They include a hard-link fix, a new `FilesFromFS` function, a change to extension detection and a fix to `ArchiveFS.Sub`. We ran the released version, so none of that is in the runs below.
+
+## A quick example
+
+We build a small folder, pack it into a zip and a `.tar.gz`, and make a gzipped copy of one file. One `list` function, which takes an `fs.FS`, walks the folder, the zip and the tarball, and we read the `.gz` the same way. Will it need to know which is which?
+
+<Files guide="libraries-archives" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-archives" run="run" />
+
+No. `archives.FileSystem` looks at what the name points to and returns a folder (`DirFS`), an archive (`ArchiveFS`) or a single file (`FileFS`). The zip and the tarball list the same three files as the folder, and the lone `.gz` reads back decompressed. All of it is read-only.
+
+## What's unusual about it
+
+**Archives can sit in the middle of a walk.** [`DeepFS`](https://pkg.go.dev/github.com/mholt/archives#DeepFS) is rooted at a real folder, and any name along the way that ends in an archive extension is treated as a folder. Its doc comment says "Archives within archives are not supported".
+
+<Files guide="libraries-archives" dir="ws" files={['deep/main.go']} />
+
+<Session guide="libraries-archives" run="deep" />
+
+The last line shows `photos.zip/dog.txt` read with `fs.ReadFile`.
+
+**You can append to a tar or a zip.** `Insert` adds files to an existing `.tar` or `.zip` without rewriting it. A compressed tar can't: the [source says](https://github.com/mholt/archives/blob/v0.1.5/formats.go#L176-L183) files "cannot be inserted/appended because of complexities with modifying existing compression state".
+
+<Session guide="libraries-archives" run="insert" />
+
+**Zip and 7z need a seekable input.** A tar can be read from any plain stream. For zip, [`Zip.Extract`](https://github.com/mholt/archives/blob/v0.1.5/zip.go#L192-L201) returns an error unless it's given something that's both an `io.ReaderAt` and an `io.Seeker`, such as an `*os.File` or a `bytes.Reader`. An HTTP response body won't do, so save it to a file first.
+
+**A tar as a filesystem is slow.** A tar has no index, so "Open calls require another scan to find the file", per the README. If you don't need folder semantics, call `Tar.Extract()` directly.
+
+**Rar and 7z are read-only.** The 7z source says ["Archive is not implemented for 7z because I do not know of a pure-Go 7z writer"](https://github.com/mholt/archives/blob/v0.1.5/7z.go#L54).
+
+## Where it bites
+
+<details>
+<summary>An archive can name a file outside your folder</summary>
+
+The README's extract example says "do something with the file here", which for most of us is `filepath.Join(dest, f.NameInArchive)` and a write. Here's a tarball with `docs/good.txt` and a file called `../escaped.txt`, extracted the obvious way and then through Go's [`os.Root`](https://pkg.go.dev/os#Root), which won't let a path leave its folder. Where does `escaped.txt` end up in the first one?
+
+<Session guide="libraries-archives" run="slip" />
+
+One level above `dest`. `Extract` doesn't write anything to disk, you do, so you have to say no. The library does warn you, in the [doc comment on `NameInArchive`](https://github.com/mholt/archives/blob/v0.1.5/archives.go#L31-L33): the name "may not have been sanitized; it should not be trusted at face value".
+
+Go's own `archive/tar` refuses names like this only if `GODEBUG` contains `tarinsecurepath=0` (per its [documentation](https://pkg.go.dev/archive/tar)). We ran with the default.
+
+The `os.Root` version printed `path escapes from parent`, kept the good file, and wrote nothing outside `dest`. Its documentation says symbolic links may not point outside the root either.
+
+<Files guide="libraries-archives" dir="ws" files={['slip/main.go']} />
+
+</details>
+
+<details>
+<summary>Identify can be talked into the wrong answer by the file name</summary>
+
+`Identify` takes a file name and a stream and tells you the format. Here's a real `.tar.gz` in memory, identified 100 times under three names: the right one, none, and `photos.zip`, which is a lie. Do all 100 come back as `.tar.gz` for the lie?
+
+<Session guide="libraries-archives" run="identify" />
+
+Not all of them, and the split changes from run to run: our first run gave 91 to 9, and the one shown above a near coin flip. `Identify` finds the compression first (the bytes say gzip, so that part is fine), then [loops over a map of archive formats](https://github.com/mholt/archives/blob/v0.1.5/formats.go#L73-L90) and takes the first one that matches. A format matches if the name matches [or the bytes do](https://github.com/mholt/archives/blob/v0.1.5/formats.go#L309): the tar matches by its bytes, the zip by the name, both count, and Go's map order picks.
+
+If you believe the wrong answer, extraction fails with the seekable-input error, which says nothing about a wrong file name.
+
+When you have the bytes, passing an empty name makes the bytes the only thing that can match, and the second block shows 100 out of 100. Keep the name for when you have no bytes. After v0.1.5, `main` got a [change to extension detection](https://github.com/mholt/archives/pull/52), which we didn't run.
+
+<Files guide="libraries-archives" dir="ws" files={['identify/main.go']} />
+
+</details>
+
+<details>
+<summary>The same files give a different archive each time</summary>
+
+You archive `a.txt`, `b.txt` and `c.txt` 100 times, timestamps stripped, and take the checksum each time. How many different checksums? Then the same with one `FilesFromDisk` call per file.
+
+<Session guide="libraries-archives" run="order" />
+
+[`FilesFromDisk`](https://github.com/mholt/archives/blob/v0.1.5/archives.go#L75) takes a `map[string]string`, loops over it, and puts the entries in the archive in the order it saw them. A Go map has no order, so the contents are the same but the bytes aren't. Three of the six possible orders came up in this run.
+
+This only matters if you compare archives by checksum, for a cache key or a reproducible release. Extracting gives the same files either way. The fix is the second block: one call per file, in an order you choose, then `append`.
+
+<Files guide="libraries-archives" dir="ws" files={['order/main.go']} />
+
+</details>
+
+## What else is out there
+
+These do different file jobs, for when archives wasn't what you needed.
+
+**[The standard library](https://pkg.go.dev/archive/zip)** does one format at a time: `archive/zip`, `archive/tar`, `compress/gzip` and friends. If you only ever see zips, [`zip.Reader`](https://pkg.go.dev/archive/zip#Reader.Open) can be used as an `fs.FS` directly.
+
+**[afero](/libraries/afero/)** is a filesystem interface, so tests can run in memory. Its README lists zip and tar archives as read-only filesystems.
+
+**[fsnotify](/libraries/fsnotify/)** tells you when a file or folder changes.
+
+**[doublestar](/libraries/doublestar/)** adds `**` to globs, so `**/*.go` finds Go files at any depth.
+
+**[renameio](/libraries/renameio/)** replaces a file atomically, so a reader sees the old file or the new one, never half of one.
+
+**[compress](/libraries/compress/)** is the compression itself: zstd, S2 and faster replacements for gzip and zip. archives uses it internally (v1.18.0 in our `go.mod`). If all you need is to compress a stream, it's the smaller import.
+
+## If an AI writes your archives code
+
+An assistant will write the extract loop straight from the README. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never join f.NameInArchive onto a folder with filepath.Join and write there. Extract hands you unsanitized names. Write through os.OpenRoot(dest), or refuse names that are not fs.ValidPath.
+- When you have the bytes, call archives.Identify with an empty filename. A wrong extension can win over the real format, and which one wins changes from run to run.
+- Zip and 7z Extract need an io.ReaderAt and io.Seeker (a file or a bytes.Reader), not a plain stream. Save an upload to a file first.
+- Don't pass FilesFromDisk a map with several entries when the archive's checksum matters. Call it once per file and append the results in an order you choose.
+- Don't Insert into a compressed tar. Only plain .tar and .zip can be appended to.
+```
+
+## The health check, in full
+
+archives, with the five libraries named above for comparison:
+
+<Session guide="libraries-archives" run="health" />
+
+## Related on this site
+
+- [Files and I/O](/learn/os-io/), for `os.ReadFile`, `os.WriteFile` and permissions without any library
+- [afero](/libraries/afero/), for fake filesystems in tests, one of which can be a zip file
+- [renameio](/libraries/renameio/), for the safe way to write a file you've just extracted
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and archives v0.1.5 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The identify and order runs depend on Go's random map order, so their counts change between runs, and so does the health table. Rar, 7z and a zip read through the standard library were not run here; they're described from the source and the docs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

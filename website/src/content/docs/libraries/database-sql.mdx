@@ -1,0 +1,120 @@
+---
+title: "Query a SQL database in Go with database/sql"
+description: "How Go's database/sql package works: open a pool, run queries and transactions, and avoid leaked rows and NULL scan errors, with real runs."
+sidebar:
+  label: "database/sql"
+lib:
+  name: "database/sql"
+  job: "databases"
+  facts:
+    what: 'Package sql "provides a generic interface around SQL (or SQL-like) databases."'
+    source: "From the package documentation. It ships with Go."
+    repo: "https://github.com/golang/go"
+    version: "Go 1.27.5"
+    released: "8 Dec 2026"
+    licence: "BSD-3-Clause"
+    advisories: "1, fixed before 1.27.4"
+    pushed: "18 Dec 2026"
+    checked: "19 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your program forgets everything when it stops. Orders, users, the list of books: gone. A database is a program that keeps that for you, and SQL is the language you ask it questions in. `database/sql` is how Go code does the asking.
+
+</div>
+
+[`database/sql`](https://pkg.go.dev/database/sql) comes with Go. It gives you the same handful of methods for any SQL database: run a command, read one row, read many rows, group changes so they all happen or none do.
+
+It doesn't know how to talk to any particular database, though. That part is a *driver*, a separate package for SQLite, PostgreSQL, MySQL and so on. The docs are blunt about it: "No database drivers are included in the Go standard library." So you always add one. This page uses [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), because SQLite runs inside your program and there's no server to set up.
+
+## What it's for
+
+Reach for it when you're happy writing SQL yourself. You write the query, you say which Go variables the columns go into, and nothing hides what runs against your data. For most programs that's enough.
+
+The cost is typing. Every column needs its own argument to `Scan`, the method that copies a row into your variables, in the right order. If that starts to hurt, there are tools that sit on top of this package and write that part for you.
+
+## A quick example
+
+A tiny book store: make a table, add three books in one go, fetch one by its id, ask for one that doesn't exist, and list the recent ones.
+
+<Files guide="libraries-databases" dir="std" files={['main.go']} />
+<Session guide="libraries-databases" run="std" only={[0]} />
+
+Four things to notice.
+
+The odd-looking import with `_` in front is the driver. It's there only to register itself under the name `"sqlite"`, which `sql.Open` then asks for.
+
+The three inserts are in a *transaction*, which is a batch the database applies completely or not at all. `defer tx.Rollback()` right after it starts means any early return undoes it, and after a successful `Commit` it does nothing.
+
+Book 42 doesn't exist, and that arrives as an ordinary error value, [`sql.ErrNoRows`](https://pkg.go.dev/database/sql#ErrNoRows). Check for it with `errors.Is` and turn it into your "not found".
+
+The `rating` column is allowed to be empty (SQL calls that `NULL`), so the Go field is a `sql.NullFloat64`. Book 2 has no rating and printed `{0 false}`: a zero, plus "no, there's nothing here".
+
+## What's unusual about it
+
+**`sql.Open` doesn't connect.** You'd think it would! The docs say it "may just validate its arguments without creating a connection to the database". A wrong password or a server that's down shows up later, so call [`PingContext`](https://pkg.go.dev/database/sql#DB.PingContext) at startup, as the example does.
+
+**A `*sql.DB` is a pool.** It isn't one connection. It's a set of them that get borrowed and returned as you query. It's safe to share between goroutines, so open it once and pass it around.
+
+**Your SQL goes to the driver as written.** The `?` placeholders in the example are SQLite's style. PostgreSQL wants `$1`, `$2`, and the package won't translate for you. Do use placeholders, whichever style, and let the driver carry the values.
+
+## Where it bites
+
+<details>
+<summary>Rows you don't close keep their connection</summary>
+
+`QueryContext` gives you `rows`, and `rows` holds a connection until you're done. This function takes the first row and returns without closing. The pool is limited to one connection so you can see it straight away:
+
+<Files guide="libraries-databases" dir="snippet-std-rows" files={['main.go']} run="std-rows" />
+
+The second call waited a full second for a connection that never came back, then gave up. With the default pool, which has no limit, each leak opens one more connection until the database says no.
+
+The third call is why this hides so well. When the first context ended, `database/sql` cleaned up the forgotten rows. In a web server, where each request has its own context, you may only see the problem under load. Write `defer rows.Close()` right after the error check, every time.
+
+</details>
+
+<details>
+<summary>A transaction and db are two different connections</summary>
+
+While a transaction is open it has a connection to itself. A query on `db` (instead of `tx`) takes another one. With SQLite's `:memory:` database, which lives inside one connection, that second one is completely empty:
+
+<Files guide="libraries-databases" dir="snippet-std-memory" files={['main.go']} run="std-memory" />
+
+The table was created a few lines up, and the answer is `no such table`. The same mistake on any database means your query runs outside the transaction, so inside one, call methods on `tx`. For SQLite tests, use a file in a temporary folder.
+
+</details>
+
+<details>
+<summary>NULL won't go into a string</summary>
+
+Two rows, same code. The second one has an empty `subtitle`:
+
+<Files guide="libraries-databases" dir="snippet-std-null" files={['main.go']} run="std-null" />
+
+It works right up until real data has a `NULL` in it. For any column without `NOT NULL` in its definition, scan into `sql.Null[T]` (Go 1.22 and later), `sql.NullString` and friends, or a pointer.
+
+</details>
+
+## If an AI writes your database/sql code
+
+```text title="AGENTS.md or CLAUDE.md"
+- After db.QueryContext and its error check, write defer rows.Close(), and check rows.Err() after the loop.
+- Inside a transaction, run every query on tx, never on db.
+- Scan nullable columns into sql.Null[T], sql.NullString or a pointer.
+- Call db.PingContext after sql.Open, and open the *sql.DB once for the whole program.
+- Pass values as query placeholders, using the driver's placeholder style.
+```
+
+## Related on this site
+
+- [Context and cancellation](/learn/context/), for the `ctx` in every call here
+- [database/sql on pkg.go.dev](https://pkg.go.dev/database/sql), the full package docs
+- [Go databases and SQL](/libraries/databases/), for drivers and the tools that go on top
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026. The programs and their output were recorded with Go 1.27.5 and modernc.org/sqlite v1.63.0 on Linux (arm64), and are shared with the databases comparison. The one advisory on file for this package, <a href="https://pkg.go.dev/vuln/GO-2025-3849">GO-2025-3849</a>, was fixed in Go 1.24.6 and 1.23.12. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

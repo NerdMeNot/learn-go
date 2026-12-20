@@ -1,0 +1,140 @@
+---
+title: "Wire your app together and run its lifecycle in Go with fx"
+description: "What Uber's fx adds to plain constructors in Go: start and stop hooks and a start-up log, two real gotchas with runs, and how Wire, dig and samber/do differ."
+sidebar:
+  label: "fx"
+lib:
+  name: "fx"
+  job: "dependency-injection"
+  facts:
+    what: 'fx is "a dependency injection system for Go", and the README calls it "the backbone of nearly all Go services at Uber".'
+    source: "From its README. It compiles in dig, zap and two small modules (multierr and x/sys)."
+    repo: "https://github.com/uber-go/fx"
+    version: "v1.24.0"
+    released: "13 May 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "27 Dec 2025"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Take a working Go program and delete one line from `main`: the line that builds the user store. It still compiles. `go vet` is happy. You run it, and it dies at start-up with a long message that walks down your whole dependency chain, one constructor at a time, and ends with `missing type: main.Users`. That's the deal with fx. It does a lot of your wiring, and it moves the "did I forget something?" check from the compiler to the moment you launch.
+
+</div>
+
+[fx](https://github.com/uber-go/fx) is Uber's dependency injection library. You hand it a pile of constructors (functions like `NewStore(log) *Store`), and it works out the order, calls each one once, and passes the results along. It also runs your application: constructors can register "on start" and "on stop" hooks, and fx runs them in the right order.
+
+## Why it makes sense
+
+You might not need it. Most Go programs call their constructors in order in `main`, and the compiler checks the whole thing. Go's own [Wire blog post](https://go.dev/blog/wire) describes exactly that style. If your `main` is forty lines of plain calls, leave it alone, and look at [the comparison page](/libraries/dependency-injection/) before adding anything.
+
+fx earns its place in a different spot. Say you have twenty components, several teams, and a few things that must start in order and stop in reverse (a database pool, then a cache, then the HTTP server). fx's `OnStart` and `OnStop` hooks do that ordering for you. The README also pitches it as a way for teams to build shareable components. That's the Uber use case, and I can't tell you from here whether it's yours.
+
+The constructors stay ordinary. In the program below, only one function knows fx exists.
+
+## Is anyone still looking after it?
+
+It's quiet. We used v1.24.0, released on 13 May 2025. The most recent push to the repository was 27 December 2025, so as of 18 December 2026 that's about a year of silence. It's MIT licensed, not archived, and deps.dev lists no advisories for v1.24.0. The README promises it follows SemVer and that "no breaking changes will be made to exported APIs before v2.0.0". Quiet isn't dead, but plan on it. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+We'll wire a small greeting service: a config, a logger, a user store, a greeter and an HTTP mux. The parts are plain constructors, shared with the other pages in this section. Here's the part that's specific to fx:
+
+<Files guide="libraries-dependency-injection" dir="fx" files={['main.go']} />
+
+`fx.Provide` lists constructors. `fx.Annotate(NewStore, fx.As(new(Users)))` says "when something asks for a `Users`, use what `NewStore` returns", because fx matches types exactly and won't guess that `*Store` fits the interface. `fx.Populate(&srv)` asks for the server, so fx builds it and everything it needs. And `NewServer` is the one constructor written for fx: instead of starting the server itself, it registers `srv.Start` and `srv.Close` as hooks. The shared constructors are here if you want them:
+
+<Files guide="libraries-dependency-injection" dir="shared" files={['app.go', 'demo.go']} />
+
+This program starts, sends two requests and stops. A real service would call `app.Run()`, which [starts, waits for a signal, then shuts down](https://github.com/uber-go/fx/blob/v1.24.0/app.go#L577-L596). Here's the run:
+
+<Session guide="libraries-dependency-injection" run="fx" only={[0]} />
+
+The `[Fx]` lines are fx explaining itself. Every `PROVIDE` is a constructor registered, `RUN` is one being called, and the `HOOK` lines are the lifecycle: `OnStart` ran after everything was built, and `OnStop` ran last. The two `GET` lines are the demo client.
+
+## What's unusual about it
+
+**It narrates.** That log is where you read the order things were built in, because you never wrote it down yourself. Pass `fx.NopLogger` to silence it, or `fx.WithLogger` to route it somewhere else.
+
+**Constructors are lazy and cached.** The [`fx.Provide` doc](https://github.com/uber-go/fx/blob/v1.24.0/provide.go#L49-L62) says constructors "are called only if one or more of their returned types are needed". That lets you provide a big module and use a slice of it. It also causes the second bite below.
+
+**Starting and stopping have a clock.** `app.Start` and `app.Stop` each get a [`DefaultTimeout` of 15 seconds](https://github.com/uber-go/fx/blob/v1.24.0/app.go#L42-L45), changeable with `fx.StartTimeout` and `fx.StopTimeout`. A start hook that hangs won't hang forever.
+
+**It costs a little.** fx is built on [dig](/libraries/dig/) and logs through zap, and both get compiled in. The fx program is 11,230,168 bytes, against 9,867,325 for the same app wired by hand, and it builds six modules where the hand-wired one builds one. For a service that's rounding error. For a small command-line tool it may not be.
+
+## Where it bites
+
+Two things, both from runs. Both compile.
+
+<details>
+<summary>A missing dependency fails at start-up, not at build time</summary>
+
+This is the same program with `NewStore` left out of `fx.Provide`:
+
+<Files guide="libraries-dependency-injection" dir="snippet-fx-missing" files={['main.go']} />
+
+<Session guide="libraries-dependency-injection" run="fx-missing" />
+
+`go build` said `built`, and then the program exited with status 1. The message is a good one: it names the constructor and file and line at each step, from `NewServer` down to `NewGreeter`, and ends with `missing type: main.Users (did you mean to Provide it?)`. But you only get it by starting the program. With hand wiring the compiler would have refused to build.
+
+Two guards exist. A test that builds the app with the same options and checks `app.Err()` works. fx also has [`fx.ValidateApp`](https://pkg.go.dev/go.uber.org/fx#ValidateApp), which per its doc checks "that supplied graph would run and is not missing any dependencies" without calling your constructors. I didn't run that one here, so it's the doc's word, not ours.
+
+</details>
+
+<details>
+<summary>A constructor nothing asks for never runs</summary>
+
+`NewMetrics` registers metrics when it's called: a side effect the program relies on. We build two apps. The first only provides it. The second also invokes a function that takes a `*Metrics`:
+
+<Files guide="libraries-dependency-injection" dir="snippet-fx-lazy" files={['main.go']} />
+
+<Session guide="libraries-dependency-injection" run="fx-lazy" />
+
+In the first app, `metrics registered` never printed, and `err` was `<nil>`. fx saw nothing that needed a `*Metrics`, so it never called the constructor. No warning, no error. If you rely on a side effect, hang it on an `fx.Invoke`. Wire handles this the other way round and refuses an unused provider, and by hand the question never comes up: a constructor you call runs.
+
+</details>
+
+I looked for a third one and didn't find one worth reproducing. The doc's warning that constructors should [avoid spawning goroutines](https://github.com/uber-go/fx/blob/v1.24.0/provide.go#L61-L62) is advice, and we didn't run a program that breaks it.
+
+## What else is out there
+
+**By hand** is still the first thing to try. The compiler checks all of it, and [the comparison page](/libraries/dependency-injection/) shows the same app wired that way.
+
+**[Wire](/libraries/wire/)** generates the hand-written `main` for you, so nothing runs at start-up. Its repository is archived, which the comparison page covers.
+
+**[dig](/libraries/dig/)** is the container underneath fx, if you want it without the framework or the lifecycle.
+
+**[samber/do](/libraries/samber-do/)** is a small container built on generics, where providers pull their dependencies from an injector by type.
+
+## If an AI writes your fx code
+
+An assistant will happily write fx. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- With fx, add a test that builds the app with the same options and checks app.Err(). A missing dependency compiles and only fails when fx.New runs.
+- Use fx.As (via fx.Annotate) for every interface a constructor must satisfy. fx matches types exactly and will not find *Store for a Users interface.
+- fx.Provide never runs a constructor nothing needs. If a constructor has a side effect the program relies on, make something fx.Invoke it.
+- Start servers and workers in fx.Lifecycle hooks, not in constructors.
+```
+
+## The health check, in full
+
+fx, with dig and samber/do:
+
+<Session guide="libraries-dependency-injection" run="health" />
+
+## Related on this site
+
+- [Dependency injection: by hand, Wire, fx, dig and samber/do](/libraries/dependency-injection/), for the same app wired five ways
+- [Constructors and options](/learn/constructors-options/), for writing the constructors fx calls
+- [Interfaces](/learn/interfaces/), for why `Users` is an interface in the first place
+- [Test doubles](/learn/test-doubles/), for what an interface lets you swap in
+
+<Aside type="note" title="How this page was checked">
+The programs ran on 19 December 2026 with Go 1.27.5 and fx v1.24.0 on Linux (arm64); the runs are the ones from the dependency injection page. Version, dates, licence and advisories were read again on 18 December 2026. The health table is one run from 28 November and changes between runs. Quotations are from the README and source at v1.24.0. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,178 @@
+---
+title: "Convert values between types in Go with cast"
+description: "What cast does for values of unknown type in Go, a quick example with JSON, four places it bites with real runs, and when mapstructure or strconv fits."
+sidebar:
+  label: "cast"
+lib:
+  name: "cast"
+  job: "convert-copy-and-merge-values"
+  facts:
+    what: 'cast is "Easy and safe casting from one type to another in Go".'
+    source: "From its README. Its go.mod lists only a test library and what that pulls in."
+    repo: "https://github.com/spf13/cast"
+    version: "v1.10.0"
+    released: "8 Sep 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "9 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your config file says `timeout: 30`. You read it, pass it through `cast.ToDuration`, and hand the result to your HTTP client. What did you just ask for? Thirty seconds, probably. cast gives you thirty *nanoseconds*, and it doesn't say a word about it.
+
+</div>
+
+[cast](https://github.com/spf13/cast) turns a value of any type into the type you wanted: a string into an int, a float into a string, `"true"` into `true`. It's for the moment you're holding an `any` and need something real, which happens a lot with JSON and YAML.
+
+## Why it makes sense
+
+Decode JSON into a `map[string]any` and look at what you get. Numbers are [`float64`](https://pkg.go.dev/encoding/json#Unmarshal), even the ones that were obviously whole. The port someone typed as `"8080"` is a string. To use either one you write a type switch with a case for every type it might be, and then you write it again for the next field. cast has written that switch for you.
+
+Its README says [where it came from](https://github.com/spf13/cast/blob/v1.10.0/README.md): "Cast was developed for use in Hugo, a website engine which uses YAML, TOML or JSON for meta data." Viper, the config library, uses it too: [Viper v1.21.0's go.mod](https://proxy.golang.org/github.com/spf13/viper/@v/v1.21.0.mod) requires cast v1.10.0.
+
+When wouldn't you need it? If you know the shape, don't go through `any` at all. Decode into a struct with [`encoding/json`](/learn/encoding-json/) and let it complain about the wrong type. If you only need text to number, [`strconv.Atoi`](https://pkg.go.dev/strconv#Atoi), `ParseBool` and `time.ParseDuration` do the job and they're strict, which turns out to matter.
+
+## Is anyone still looking after it?
+
+Sort of. The newest release is v1.10.0 from 8 September 2025, which is about fifteen months old. It isn't archived, it's MIT, and deps.dev lists no known advisories for it. On 18 December, `gh api` said the last push was 9 September 2026.
+
+That push is a development-environment update. I compared v1.10.0 with `main` that day: of 37 commits since the release, the only changes to `.go` files are a lint fix in `indirect.go` and edits to a test file. The issue tracker has 44 open issues, not counting pull requests. So the code is quiet, and I can't tell from outside whether that means finished or waiting for a release. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's a config as JSON. Guess first: what does `cast.ToInt` make of the string `"8080"`, and what does `cast.ToString` make of the number 4? Then what do you get from `ToInt(2.9)`, and from `ToInt("eight")`?
+
+<Files guide="libraries-cast" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-cast" run="run" />
+
+The string became 8080. The 4, which `encoding/json` made a `float64`, became `"4"` and not `"4.000000"`. `ToInt(2.9)` gave 2: it cuts the decimals off, it doesn't round.
+
+The generic `cast.To[int]` works like `ToInt`, a `Port` type with `string` underneath is fine, and a JSON string works where a map is wanted. And `"eight"` gave back `0`, with the error from `strconv` inside a longer message. Keep that zero in mind.
+
+## What's unusual about it
+
+**Every function comes in two.** `ToInt` always returns an int. The README says that "If input is provided that will not convert to that type, the 0 or nil value for that type will be returned". `ToIntE` returns the same thing plus an error. Easy to pick the wrong one.
+
+**Most of the rules are strconv's rules.** The README says cast doesn't "make any attempts to guess what you meant". For strings it hands the work to `strconv`, [with base 0](https://github.com/spf13/cast/blob/v1.10.0/number.go#L407-L414), and base 0 has opinions about what a number looks like. That's the second bite below.
+
+**It looks through pointers and named types.** Give it a `*int`, or a `type Port string`, and it finds the value underneath, using [`resolveAlias`](https://github.com/spf13/cast/blob/v1.10.0/alias.go#L46-L69).
+
+**There are generic versions.** `To[T]`, `ToE[T]` and `ToNumber[T]` arrived in [v1.9.0](https://github.com/spf13/cast/releases/tag/v1.9.0), next to the older names. That release also made an empty string convert to `0.0` for floats, where before it was an error, "to maintain consistency with the rest of the library". That sentence is the first bite.
+
+## Where it bites
+
+<details>
+<summary>A failed cast looks exactly like a zero, and an empty one isn't a failure</summary>
+
+Here's a map of replica counts: one fine, one misspelled, one blank, one `nil` and one missing key. Below that, the same exercise with booleans.
+
+<Session guide="libraries-cast" run="zero" />
+
+`ToInt` can't tell you `"three"` failed. It's `0`, the same as a value that really was zero, so if you scale a deployment to `ToInt(raw)` replicas, a typo scales it to nothing.
+
+`ToIntE` catches `"three"`. But `""`, `nil` and the missing key all come back as `0` with a `nil` error. In the source, [an empty string is a zero before the parser even runs](https://github.com/spf13/cast/blob/v1.10.0/number.go#L147-L150). Booleans do the opposite: an empty string is an error. And `"yes"` and `"on"` are errors, because for strings `ToBool` is [just `strconv.ParseBool`](https://github.com/spf13/cast/blob/v1.10.0/basic.go#L51-L52), which only knows `true`, `T`, `1` and friends.
+
+So check yourself that the key is there and not blank before you ask cast about it, and use the `E` form for the rest.
+
+<Files guide="libraries-cast" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>"010" is 8</summary>
+
+The README promises no guessing. So what do `"010"`, `"0x1F"`, `"1_000"`, `"08"` and `"8.9"` give you? Here's `strconv.Atoi` and cast on each, plus a few numbers that don't fit the type you asked for.
+
+<Session guide="libraries-cast" run="numbers" />
+
+`Atoi` reads `"010"` as ten. cast reads it as eight, because [`parseInt` calls `strconv.ParseInt` with base 0](https://github.com/spf13/cast/blob/v1.10.0/number.go#L407-L414), where a leading zero means octal, `0x` means hex and underscores are allowed. That's [how `ParseInt` documents base 0](https://pkg.go.dev/strconv#ParseInt). `"08"` is an error for the same reason `08` isn't a valid octal literal. If your IDs, zip codes or phone numbers are digits in a string, a leading zero changes what they mean, and no error tells you.
+
+`"8.9"` became 8 and not an error, because cast [trims the decimal part](https://github.com/spf13/cast/blob/v1.10.0/number.go#L527-L549) before parsing.
+
+The bottom half is narrowing. `ToInt8(300)` is 44, `ToUint8(256)` is 0, and `ToInt32("3000000000")` goes negative. Each of them [converts with `T(s)`](https://github.com/spf13/cast/blob/v1.10.0/number.go#L96-L99) (or `T(v)`, for a string) after the value has been read, with no range check and no error. The one check cast does make is the sign: `ToUintE(-1)` is an error.
+
+Keep identifiers as strings, and if a number must fit a range, read it as `int64` and compare first.
+
+<Files guide="libraries-cast" dir="ws" files={['numbers/main.go']} />
+
+</details>
+
+<details>
+<summary>A bare 30 is 30 nanoseconds</summary>
+
+This is the one from the top. A few durations as they might appear in a config file, and the standard library's answer for `"30"`:
+
+<Session guide="libraries-cast" run="timeout" />
+
+`time.ParseDuration("30")` refuses, with "missing unit in duration". cast [checks whether the string has a unit in it](https://github.com/spf13/cast/blob/v1.10.0/time.go#L86-L89) and, if it doesn't, adds `ns` and parses that. A bare number, `30` or `"30"`, becomes 30 nanoseconds. A float is cut to a whole number of nanoseconds on the way, so `2.5` is `2ns` and `"1.5"` is `1ns`.
+
+Pick what a bare number means in your config and say it in code: multiply by `time.Second` yourself, or insist on a unit and use `time.ParseDuration`, which will tell you when it's missing.
+
+<Files guide="libraries-cast" dir="ws" files={['timeout/main.go']} />
+
+</details>
+
+<details>
+<summary>"a,b,c" is one string</summary>
+
+You've got an env var, `TAGS=a,b,c`, and you want a `[]string`:
+
+<Session guide="libraries-cast" run="slice" />
+
+A string goes through [`strings.Fields`](https://github.com/spf13/cast/blob/v1.10.0/slice.go#L94-L95), which splits on whitespace and nothing else. `"a b c"` is three strings and `"a,b,c"` is one. There's no error either way. The last two lines show the odd one out: `ToIntSliceE` rejects a string altogether, comma or not.
+
+Split on commas yourself with `strings.Split`, then cast each piece.
+
+<Files guide="libraries-cast" dir="ws" files={['slice/main.go']} />
+
+</details>
+
+## What else is out there
+
+cast converts *one value* at a time. These four are about whole structures, so they overlap with it less than you'd think. I haven't run them for this page: what follows is from their READMEs and docs.
+
+**[mapstructure](/libraries/mapstructure/)** decodes "generic map values to structures and vice versa, while providing helpful error handling". Reach for it when you have a `map[string]any` and want a typed struct at the end, in one call, with error handling built in. Its `WeakDecode` accepts input whose types don't match, like the number-to-string and string-to-number cases in its docs. The module is `github.com/go-viper/mapstructure/v2`, a maintained fork of `mitchellh/mapstructure` according to its README, at v2.5.0 from 12 January 2026.
+
+**[mergo](/libraries/mergo/)** merges structs and maps by "setting default values in zero-value fields", which suits layering defaults under a config. Its README says it's "stable and frozen" and that no new features are accepted. The module is `dario.cat/mergo`, v1.0.2 from 7 May 2025.
+
+**[copier](/libraries/copier/)** copies fields between structs by matching names, including from a struct into a slice and from slice to slice. The newest tagged release is v0.4.0 from August 2023, though `gh api` showed a push in March 2026.
+
+**[goverter](/libraries/goverter/)** writes the struct-to-struct conversion code for you at build time. You describe the converter as an interface, and its README says it uses no reflection at runtime and gives errors while generating if the target has unmapped fields. Look at it if you convert between structs a lot and want mistakes to show up at build time. The newest release is v1.11.1, from 10 October 2026.
+
+## If an AI writes your cast code
+
+An assistant will write `cast.ToInt(m["port"])` all day long. It compiles, and it's fine until the data is a little off. Paste in these:
+
+```text title="AGENTS.md or CLAUDE.md"
+- For values from a file, an environment variable or a request, use cast's ToXxxE functions and check the error. ToInt returns 0 for "abc", the same as for "0".
+- cast treats "" and nil (and a missing map key) as 0 with a nil error for numbers. Check that the key exists and the string isn't blank before converting.
+- Never use cast.ToInt on IDs, zip codes or phone numbers held as strings. "010" becomes 8 and "0x1F" becomes 31. Keep them as strings.
+- cast.ToInt8, ToInt16, ToInt32 and the unsigned versions wrap silently when the value doesn't fit. Convert to int64 and range-check first.
+- cast.ToDuration treats a bare number as nanoseconds. Require a unit and use time.ParseDuration, or multiply by time.Second yourself.
+- cast.ToStringSlice splits strings on whitespace, not commas. Use strings.Split(s, ",") for comma lists.
+```
+
+## The health check, in full
+
+cast, with the four libraries named above. GitHub's anonymous rate limit ran out during this run, so the last two columns say `unknown`. The archived and last-push facts on this page are from `gh api` on 18 December 2026.
+
+<Session guide="libraries-cast" run="health" />
+
+## Related on this site
+
+- [fmt, strings and strconv](/learn/fmt-strings-strconv/), for `Atoi`, `ParseBool` and the errors cast hides
+- [encoding/json](/learn/encoding-json/), for decoding straight into a struct and skipping `any`
+- [Type switches](/learn/type-switches/), for the `switch v := x.(type)` that cast saves you from writing
+- [time](/learn/time/), for `time.ParseDuration` and what a `Duration` is
+- [CLI and config](/libraries/cli-config/), for Viper, which uses cast
+- [Validation](/libraries/validation/), for checking values after you've converted them
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and cast v1.10.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. The other libraries were not run: what's said about them comes from their READMEs and pkg.go.dev, and the dates come from the health check and `gh api`. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

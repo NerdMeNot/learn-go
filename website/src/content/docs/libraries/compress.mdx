@@ -1,0 +1,177 @@
+---
+title: "Compress files and streams in Go with klauspost/compress"
+description: "What klauspost/compress adds to Go's gzip: zstd, S2 and a level 10, a quick example with real sizes, four places it bites with real runs, and alternatives."
+sidebar:
+  label: "compress"
+lib:
+  name: "compress"
+  job: "manage-files-and-folders"
+  facts:
+    what: 'compress is a package that "provides various compression algorithms": zstandard, S2, and faster replacements for gzip, zip and zlib.'
+    source: "From its README. It has no dependencies at all: its go.mod has no require lines."
+    repo: "https://github.com/klauspost/compress"
+    version: "v1.21.0"
+    released: "13 Dec 2026"
+    licence: "BSD-3-Clause, Apache-2.0, MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You write 44,000 bytes into a zstd encoder. Every call returns a nil error, and the output has zero bytes. You read it back anyway, and the decoder hands you an empty result with no error either. A compressed file with nothing in it, and every check said it was fine.
+
+</div>
+
+[compress](https://github.com/klauspost/compress) is a module of compression packages for Go. The README opens with the list: [zstandard](https://github.com/klauspost/compress/tree/v1.21.0/zstd#zstd), [S2](https://github.com/klauspost/compress/tree/v1.21.0/s2#s2-compression) (a faster cousin of Snappy), and optimised versions of `gzip`, `zip`, `zlib` and `flate` that you can use by changing an import path. We'll run that, then find out how the zero bytes happened.
+
+## Why it makes sense
+
+Here's what the standard library gives you in its `compress` folder:
+
+<Session guide="libraries-compress" run="stdlib" />
+
+That's flate, gzip and zlib for writing and reading, lzw, and bzip2 for reading only. If you compress a file now and then, `compress/gzip` does the job and you can stop reading.
+
+compress adds zstd, which the standard library doesn't have, and S2, for when speed matters more than size. Its gzip is a drop-in: the README has a table of old imports and new ones, `compress/gzip` to `github.com/klauspost/compress/gzip`, and says "Typical speed is about 2x of the standard library packages". That one is the README's claim, not ours. The module has no dependencies, so compress itself is all you add.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.21.0, released 13 December 2026, and the last push was 17 December. It isn't archived, deps.dev lists no advisories for this version, and the licence files cover BSD-3-Clause, Apache-2.0 and MIT. That's as of 18 December ([full check at the bottom](#the-health-check-in-full)).
+
+Before you pin a version: the `go.mod` [retracts](https://go.dev/ref/mod#go-mod-file-retract) v1.18.1 ([issue 1114](https://github.com/klauspost/compress/issues/1114)) and three v1.14 releases, and the README marks 1.18.1 as RETRACTED. `@latest` won't pick a retracted version, but a `go.mod` that names one keeps using it.
+
+## A quick example
+
+One program compresses the same 5,000 log lines six ways. Is the faster gzip also the smaller gzip? And how much does that extra level 10 save?
+
+<Files guide="libraries-compress" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Every gzip result is read back with the standard library's reader.
+
+<Session guide="libraries-compress" run="run" />
+
+On this input the klauspost gzip at the default level is a hair bigger than the standard one: 45,264 bytes against 44,842. At level 9 they're within two bytes of each other. So the case for the drop-in is speed, which we didn't measure.
+
+Level 10 is the surprise. The standard library stops at 9 and refuses 10 with `invalid compression level`. compress accepts it and the output is 38,765 bytes, about 7% smaller than its own level 9. The [README says](https://github.com/klauspost/compress/blob/v1.21.0/README.md?plain=1#L705-L707) typically about 4%, "but compressing takes about 10 times as long". This is one input, and we didn't time it.
+
+zstd came out near gzip's default here and S2 came out bigger. [Its README entry](https://github.com/klauspost/compress/blob/v1.21.0/README.md?plain=1#L6) calls it "a high performance replacement for Snappy" and says it is "superseded by MinLZ", which also decompresses S2 data.
+
+## What's unusual about it
+
+**It has switches for the fast parts.** Every run on this page had `CGO_ENABLED=0`. The README lists a `noasm` build tag that switches off the assembly and a `nounsafe` tag that switches off its use of `unsafe`.
+
+**zstd has two shapes.** For one-shot work you use `EncodeAll` and `DecodeAll` on byte slices. For streams you use `NewWriter` and `NewReader` as an `io.Writer` and an `io.Reader`.
+
+**There's more in the module.** The [README](https://github.com/klauspost/compress/blob/v1.21.0/README.md) also lists `gzhttp`, wrappers for HTTP clients and servers that handle gzip and zstd. We didn't run it.
+
+## Where it bites
+
+Three of these four are about zstd, and the fourth is about S2.
+
+<details>
+<summary>A zstd encoder you didn't close is an empty file</summary>
+
+The zero bytes from the top. The same 44,000 bytes go into three encoders. One gets nothing after the writes, one gets a `Flush`, and one gets a `Close`.
+
+<Session guide="libraries-compress" run="unclosed" />
+
+Nothing came out of the first one, and reading nothing back gives you nothing, with no error. A `Write` that returned `nil` only means the encoder took the bytes. The [doc on `Write`](https://github.com/klauspost/compress/blob/v1.21.0/zstd/encoder.go#L203-L207) says "Input data will be buffered".
+
+`Flush` is the half measure. The data made it out, 63 bytes of it, and the reader got all 44,000 bytes back before it complained `unexpected EOF`, because the frame never got its ending. Only `Close` writes that, so check its error too: the [doc](https://github.com/klauspost/compress/blob/v1.21.0/zstd/encoder.go#L582-L584) says it flushes the final output.
+
+<Files guide="libraries-compress" dir="ws" files={['unclosed/main.go']} />
+
+</details>
+
+<details>
+<summary>A small upload can decode to 256 MiB</summary>
+
+You accept zstd uploads and decode them. Here's one that's 28,676 bytes. How big does it get when decoded with the defaults?
+
+<Session guide="libraries-compress" run="bomb" />
+
+256 MiB, in one allocation, with no error. The [default maximum is 64 GiB](https://github.com/klauspost/compress/blob/v1.21.0/zstd/decoder_options.go#L43), and the [doc on `WithDecoderMaxMemory`](https://github.com/klauspost/compress/blob/v1.21.0/zstd/decoder_options.go#L87-L91) says it can "control memory usage of potentially hostile content".
+
+A limit of 1 MiB does turn it away, with the message "window size exceeded". The doc says the option is the maximum decoded size for in-memory operations *or* the maximum window size for streaming ones. The second upload was the same 256 MiB of zeros compressed as a stream. With a limit of 64 MiB it decoded all 256 MiB without complaint. So for a stream, don't count on the limit as a cap on output. What capped it was an `io.LimitReader` around the decoder.
+
+<Files guide="libraries-compress" dir="ws" files={['bomb/main.go']} />
+
+</details>
+
+<details>
+<summary>A zstd decoder you walk away from keeps three goroutines</summary>
+
+The [doc on `Decoder`](https://github.com/klauspost/compress/blob/v1.21.0/zstd/decoder.go#L28) says "To release the resources, you must call the Close() function on a decoder." Twenty decoders, each reading ten bytes of a big frame and then dropped, and then twenty that were closed:
+
+<Session guide="libraries-compress" run="leak" />
+
+Twenty abandoned decoders left sixty goroutines, three each. The closed ones left none. In earlier runs, not shown here, the same loop left no goroutines when we read the stream to the end, or never read it at all. So it's the half-read case, which is what an early `return` on an error looks like.
+
+<Files guide="libraries-compress" dir="ws" files={['leak/main.go']} />
+
+</details>
+
+<details>
+<summary>S2 isn't Snappy unless you ask</summary>
+
+S2 reads Snappy, so people assume it also writes it. Here a program writes with S2 and the other end reads with [golang/snappy](https://github.com/golang/snappy), once with defaults and once with `WriterSnappyCompat()`:
+
+<Session guide="libraries-compress" run="snappy" />
+
+By default the other program sees `snappy: corrupt input`. The [doc on the option](https://github.com/klauspost/compress/blob/v1.21.0/s2/writer.go#L1030-L1032) says "WriterSnappyCompat will write snappy compatible output. The output can be decompressed using either snappy or s2." Use it whenever somebody else's Snappy code will read your file.
+
+<Files guide="libraries-compress" dir="ws" files={['snappy/main.go']} />
+
+</details>
+
+## What else is out there
+
+Only some of these are alternatives to compress. Several do a different file job.
+
+**[The standard library](https://pkg.go.dev/compress)** has gzip, zlib, flate, lzw and a bzip2 reader, and `archive/zip` and `archive/tar` for containers. It's the right answer when you compress occasionally and don't need zstd.
+
+**[afero](/libraries/afero/)** is a filesystem interface, so your tests can run in memory ([our page](/libraries/afero/)).
+
+**[fsnotify](/libraries/fsnotify/)** tells you when a file or folder changes. It's what you'd reach for to recompress a file when it's saved.
+
+**[doublestar](/libraries/doublestar/)** gives you globs that understand `**`, so `**/*.log` finds every log in the tree before you compress them.
+
+**[renameio](/libraries/renameio/)** replaces a file atomically, so a reader never sees half of it. Write the compressed output to a temp file and let it do the swap.
+
+**[archives](/libraries/archives/)** handles zip, tar, 7z and rar (the last two read-only) with the compression formats around them, behind one API. Its README lists a "Super-fast Snappy implementation (via S2)", which is the S2 package from this module. If you have archives to open and don't know their format, it's the one to try first.
+
+If you want a format compress doesn't write, its README has an "Other packages" list, including [pierrec/lz4](https://github.com/pierrec/lz4) for LZ4 and [dsnet/compress](https://github.com/dsnet/compress) for a bzip2 writer and brotli decompression.
+
+## If an AI writes your compress code
+
+An assistant will write `zstd.NewWriter` code that compiles and round-trips on a small test. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Always Close a zstd.Encoder, and check the error Close returns. Without it a Write that returned nil can leave an empty output that decodes with no error.
+- Always Close a zstd.Decoder, including on early returns. A decoder dropped after a partial read leaves goroutines behind.
+- For untrusted zstd input, create the decoder with zstd.WithDecoderMaxMemory and wrap a streaming decoder in io.LimitReader. The default maximum is 64 GiB and it is not an output cap on streams.
+- Use s2.WriterSnappyCompat() when anything other than s2 will read the output. Default s2 streams are not Snappy.
+- Don't promise that klauspost gzip output is smaller than compress/gzip. Compare on your data.
+```
+
+## The health check, in full
+
+compress, with the five libraries named above for comparison. GitHub's rate limit left the last two columns empty, so here they are from the GitHub API on 18 December: compress was last pushed on 17 December 2026 and isn't archived. The others weren't archived either, and were last pushed on 14 December (afero), 11 May (fsnotify), 22 November (doublestar), 10 January (renameio) and 5 August (archives).
+
+<Session guide="libraries-compress" run="health" />
+
+## Related on this site
+
+- [Files and I/O](/learn/os-io/), for `io.Reader`, `io.Writer` and why a writer has to be closed
+- [Deadlocks and goroutine leaks](/learn/deadlocks-leaks/), for the shape of the decoder leak above
+- [Errors](/learn/errors/), for checking the error from `Close`
+- [archives](/libraries/archives/), for zip and tar around the compression
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and compress v1.21.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. We did not time anything, so the speed claims are the README's. The `gzhttp` and `snappy` replacement packages were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

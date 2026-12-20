@@ -1,0 +1,235 @@
+{
+ "id": "libraries-oapi-codegen",
+ "files": {
+  "ws": {
+   "api/api.yaml": "openapi: \"3.0.3\"\ninfo:\n  title: Tasks\n  version: \"1.0\"\npaths:\n  /tasks:\n    get:\n      operationId: listTasks\n      summary: List tasks\n      parameters:\n        - name: limit\n          in: query\n          schema:\n            type: integer\n            minimum: 1\n            maximum: 100\n      responses:\n        \"200\":\n          description: The tasks, oldest first\n          content:\n            application/json:\n              schema:\n                type: array\n                items:\n                  $ref: \"#/components/schemas/Task\"\n    post:\n      operationId: createTask\n      summary: Add a task\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              $ref: \"#/components/schemas/NewTask\"\n      responses:\n        \"201\":\n          description: The task as stored\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Task\"\n  /tasks/{id}:\n    get:\n      operationId: getTask\n      summary: Fetch one task\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: integer\n            format: int64\n      responses:\n        \"200\":\n          description: The task\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Task\"\n        \"404\":\n          description: No such task\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Error\"\ncomponents:\n  schemas:\n    Task:\n      type: object\n      required: [id, title, done]\n      properties:\n        id:\n          type: integer\n          format: int64\n        title:\n          type: string\n        done:\n          type: boolean\n        note:\n          type: string\n    NewTask:\n      type: object\n      required: [title]\n      properties:\n        title:\n          type: string\n          minLength: 1\n        note:\n          type: string\n    Error:\n      type: object\n      required: [message]\n      properties:\n        message:\n          type: string\n",
+   "api/cfg.yaml": "package: api\noutput: api.gen.go\ngenerate:\n  models: true\n  std-http-server: true\n  strict-server: true\n  client: true\n  embedded-spec: true\n",
+   "api/generate.go": "package api\n\n//go:generate go tool oapi-codegen -config cfg.yaml api.yaml\n",
+   "app/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"sync\"\n\n\t\"example.com/tasks/api\"\n)\n\n// Server is the only code we write. The compiler checks it against the spec.\ntype Server struct {\n\tmu    sync.Mutex\n\ttasks []api.Task\n}\n\nvar _ api.StrictServerInterface = (*Server)(nil)\n\nfunc (s *Server) ListTasks(ctx context.Context, req api.ListTasksRequestObject) (api.ListTasksResponseObject, error) {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\treturn api.ListTasks200JSONResponse(s.tasks), nil\n}\n\nfunc (s *Server) CreateTask(ctx context.Context, req api.CreateTaskRequestObject) (api.CreateTaskResponseObject, error) {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tt := api.Task{Id: int64(len(s.tasks) + 1), Title: req.Body.Title, Note: req.Body.Note}\n\ts.tasks = append(s.tasks, t)\n\treturn api.CreateTask201JSONResponse(t), nil\n}\n\nfunc (s *Server) GetTask(ctx context.Context, req api.GetTaskRequestObject) (api.GetTaskResponseObject, error) {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tfor _, t := range s.tasks {\n\t\tif t.Id == req.Id {\n\t\t\treturn api.GetTask200JSONResponse(t), nil\n\t\t}\n\t}\n\treturn api.GetTask404JSONResponse{Message: fmt.Sprintf(\"no task %d\", req.Id)}, nil\n}\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /openapi.json\", func(w http.ResponseWriter, r *http.Request) {\n\t\tspec, err := api.GetSpecJSON()\n\t\tif err != nil {\n\t\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\n\t\t\treturn\n\t\t}\n\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n\t\tw.Write(spec)\n\t})\n\tts := httptest.NewServer(api.HandlerFromMux(api.NewStrictHandler(&Server{}, nil), mux))\n\tdefer ts.Close()\n\n\tc, err := api.NewClientWithResponses(ts.URL)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tctx := context.Background()\n\n\tnote := \"before 9am\"\n\tcreated, err := c.CreateTaskWithResponse(ctx, api.NewTask{Title: \"Write the spec\", Note: &note})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tt := created.JSON201\n\tfmt.Printf(\"%d created #%d %q note=%q done=%v\\n\", created.StatusCode(), t.Id, t.Title, *t.Note, t.Done)\n\n\tif _, err := c.CreateTaskWithResponse(ctx, api.NewTask{Title: \"Run it\"}); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tgot, err := c.GetTaskWithResponse(ctx, 2)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Printf(\"%d fetched #%d %q note=%v\\n\", got.StatusCode(), got.JSON200.Id, got.JSON200.Title, got.JSON200.Note)\n\n\tmissing, err := c.GetTaskWithResponse(ctx, 99)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Printf(\"%d %s\\n\", missing.StatusCode(), missing.JSON404.Message)\n\n\tlist, err := c.ListTasksWithResponse(ctx, nil)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Printf(\"%d listed %d tasks\\n\", list.StatusCode(), len(*list.JSON200))\n\n\tresp, err := http.Get(ts.URL + \"/openapi.json\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer resp.Body.Close()\n\tvar doc struct {\n\t\tInfo struct{ Title, Version string }\n\t}\n\tif err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Printf(\"%d %s: %s %s\\n\", resp.StatusCode, resp.Header.Get(\"Content-Type\"), doc.Info.Title, doc.Info.Version)\n}\n",
+   "bite1/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\n\tmiddleware \"github.com/oapi-codegen/nethttp-middleware\"\n\n\t\"example.com/tasks/api\"\n)\n\n// server fills in only the two handlers this program calls.\ntype server struct{ api.StrictServerInterface }\n\nfunc (server) ListTasks(ctx context.Context, req api.ListTasksRequestObject) (api.ListTasksResponseObject, error) {\n\tfmt.Printf(\"    handler ran with limit=%d\\n\", *req.Params.Limit)\n\treturn api.ListTasks200JSONResponse{}, nil\n}\n\nfunc (server) CreateTask(ctx context.Context, req api.CreateTaskRequestObject) (api.CreateTaskResponseObject, error) {\n\tfmt.Printf(\"    handler ran with title=%q\\n\", req.Body.Title)\n\treturn api.CreateTask201JSONResponse{Id: 1, Title: req.Body.Title}, nil\n}\n\nfunc try(h http.Handler, method, target, body string) {\n\treq := httptest.NewRequest(method, target, strings.NewReader(body))\n\treq.Header.Set(\"Content-Type\", \"application/json\")\n\trec := httptest.NewRecorder()\n\th.ServeHTTP(rec, req)\n\tfmt.Printf(\"  %s %s %s\\n    -> %d %s\\n\", method, target, body, rec.Code, strings.TrimSpace(rec.Body.String()))\n}\n\nfunc main() {\n\tplain := api.Handler(api.NewStrictHandler(server{}, nil))\n\n\tspec, err := api.GetSpec()\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tchecked := middleware.OapiRequestValidator(spec)(plain)\n\n\tfor _, h := range []struct {\n\t\tname string\n\t\th    http.Handler\n\t}{{\"generated handler alone\", plain}, {\"with the validator in front\", checked}} {\n\t\tfmt.Println(h.name)\n\t\ttry(h.h, \"GET\", \"/tasks?limit=1000\", \"\")\n\t\ttry(h.h, \"POST\", \"/tasks\", `{\"title\":\"\"}`)\n\t\ttry(h.h, \"POST\", \"/tasks\", `{}`)\n\t}\n}\n",
+   "bite2/main.go": "package main\n\nimport (\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"log\"\n\n\t\"example.com/tasks/bite2/nullable\"\n\t\"example.com/tasks/bite2/plain\"\n)\n\nfunc main() {\n\tfor _, body := range []string{`{}`, `{\"nickname\":null}`, `{\"nickname\":\"ada\"}`} {\n\t\tvar p plain.Profile\n\t\tif err := json.Unmarshal([]byte(body), &p); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tvar n nullable.Profile\n\t\tif err := json.Unmarshal([]byte(body), &n); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Printf(\"%-20s plain: nil=%-5v   nullable: specified=%-5v null=%v\\n\",\n\t\t\tbody, p.Nickname == nil, n.Nickname.IsSpecified(), n.Nickname.IsNull())\n\t}\n}\n",
+   "bite2/nullable/cfg.yaml": "package: nullable\noutput: api.gen.go\ngenerate:\n  models: true\noutput-options:\n  nullable-type: true\n",
+   "bite2/nullable/generate.go": "package nullable\n\n//go:generate go tool oapi-codegen -config cfg.yaml ../patch.yaml\n",
+   "bite2/patch.yaml": "openapi: \"3.0.3\"\ninfo:\n  title: Profile\n  version: \"1.0\"\npaths:\n  /profile:\n    patch:\n      operationId: updateProfile\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              $ref: \"#/components/schemas/Profile\"\n      responses:\n        \"204\":\n          description: Updated\ncomponents:\n  schemas:\n    Profile:\n      type: object\n      properties:\n        nickname:\n          type: string\n          nullable: true\n",
+   "bite2/plain/cfg.yaml": "package: plain\noutput: api.gen.go\ngenerate:\n  models: true\n",
+   "bite2/plain/generate.go": "package plain\n\n//go:generate go tool oapi-codegen -config cfg.yaml ../patch.yaml\n",
+   "bite3/api.yaml": "openapi: \"3.0.3\"\ninfo:\n  title: Ping\n  version: \"1.0\"\npaths:\n  /ping:\n    get:\n      operationId: ping\n      responses:\n        \"200\":\n          description: Pong\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Pong\"\ncomponents:\n  schemas:\n    Pong:\n      type: object\n      required: [ok]\n      properties:\n        ok:\n          type: boolean\n    Audit:\n      type: object\n      required: [who]\n      properties:\n        who:\n          type: string\n",
+   "bite3/kept/cfg.yaml": "package: kept\noutput: api.gen.go\ngenerate:\n  models: true\noutput-options:\n  skip-prune: true\n",
+   "bite3/kept/generate.go": "package kept\n\n//go:generate go tool oapi-codegen -config cfg.yaml ../api.yaml\n",
+   "bite3/pruned/cfg.yaml": "package: pruned\noutput: api.gen.go\ngenerate:\n  models: true\n",
+   "bite3/pruned/generate.go": "package pruned\n\n//go:generate go tool oapi-codegen -config cfg.yaml ../api.yaml\n",
+   "bite3/usekept/main.go": "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/tasks/bite3/kept\"\n)\n\nfunc main() {\n\tfmt.Println(kept.Audit{Who: \"ada\"})\n}\n",
+   "bite3/usepruned/main.go": "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/tasks/bite3/pruned\"\n)\n\nfunc main() {\n\tfmt.Println(pruned.Audit{Who: \"ada\"})\n}\n",
+   "bite4/cfg.yaml": "package: spec\ngenerate:\n  client: true\n",
+   "bite4/openapi.yaml": "openapi: \"3.0.3\"\ninfo:\n  title: Tasks\n  version: \"1.0\"\npaths:\n  /tasks:\n    get:\n      operationId: listTasks\n      responses:\n        \"200\":\n          description: The tasks\n          content:\n            application/json:\n              schema:\n                type: array\n                items:\n                  type: string\n",
+   "bite4/swagger.yaml": "swagger: \"2.0\"\ninfo:\n  title: Tasks\n  version: \"1.0\"\npaths:\n  /tasks:\n    get:\n      operationId: listTasks\n      produces: [application/json]\n      responses:\n        \"200\":\n          description: The tasks\n          schema:\n            type: array\n            items:\n              type: string\n",
+   "change/api.yaml": "openapi: \"3.0.3\"\ninfo:\n  title: Tasks\n  version: \"1.0\"\npaths:\n  /tasks:\n    get:\n      operationId: listTasks\n      summary: List tasks\n      parameters:\n        - name: limit\n          in: query\n          schema:\n            type: integer\n            minimum: 1\n            maximum: 100\n      responses:\n        \"200\":\n          description: The tasks, oldest first\n          content:\n            application/json:\n              schema:\n                type: array\n                items:\n                  $ref: \"#/components/schemas/Task\"\n    post:\n      operationId: createTask\n      summary: Add a task\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              $ref: \"#/components/schemas/NewTask\"\n      responses:\n        \"201\":\n          description: The task as stored\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Task\"\n  /tasks/{id}:\n    get:\n      operationId: getTask\n      summary: Fetch one task\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: integer\n            format: int64\n      responses:\n        \"200\":\n          description: The task\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Task\"\n        \"404\":\n          description: No such task\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Error\"\n    delete:\n      operationId: deleteTask\n      summary: Remove a task\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: integer\n            format: int64\n      responses:\n        \"204\":\n          description: Gone\ncomponents:\n  schemas:\n    Task:\n      type: object\n      required: [id, title, done]\n      properties:\n        id:\n          type: integer\n          format: int64\n        title:\n          type: string\n        done:\n          type: boolean\n        note:\n          type: string\n    NewTask:\n      type: object\n      required: [title]\n      properties:\n        title:\n          type: string\n          minLength: 1\n        note:\n          type: string\n    Error:\n      type: object\n      required: [message]\n      properties:\n        message:\n          type: string\n",
+   "go.mod": "module example.com/tasks\n\ngo 1.27\n\nrequire (\n\tgithub.com/getkin/kin-openapi v0.153.0\n\tgithub.com/oapi-codegen/nethttp-middleware v1.3.1\n\tgithub.com/oapi-codegen/nullable v1.2.0\n\tgithub.com/oapi-codegen/runtime v1.10.0\n)\n\nrequire (\n\tgithub.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect\n\tgithub.com/go-openapi/jsonpointer v1.0.2 // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/gorilla/mux v1.8.1 // indirect\n\tgithub.com/oapi-codegen/oapi-codegen/v2 v2.9.0 // indirect\n\tgithub.com/oasdiff/yaml v0.1.3 // indirect\n\tgithub.com/oasdiff/yaml3 v0.0.16 // indirect\n\tgithub.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect\n\tgithub.com/theory/jsonpath v0.12.3 // indirect\n\tgo.yaml.in/yaml/v4 v4.0.0 // indirect\n\tgolang.org/x/mod v0.43.0 // indirect\n\tgolang.org/x/sync v0.25.0 // indirect\n\tgolang.org/x/text v0.44.0 // indirect\n\tgolang.org/x/tools v0.53.0 // indirect\n)\n\ntool github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen\n",
+   "go.sum": "github.com/RaveNoX/go-jsoncommentstrip v1.0.0/go.mod h1:78ihd09MekBnJnxpICcwzCMzGrKSKYe4AqU6PDYYpjk=\ngithub.com/apapsch/go-jsonmerge/v2 v2.0.0 h1:axGnT1gRIfimI7gJifB699GoE/oq+F2MU7Dml6nw9rQ=\ngithub.com/apapsch/go-jsonmerge/v2 v2.0.0/go.mod h1:lvDnEdqiQrp0O42VQGgmlKpxL1AP2+08jFMw88y4klk=\ngithub.com/bmatcuk/doublestar v1.1.1/go.mod h1:UD6OnuiIn0yFxxA2le/rnRU1G4RaI4UvFv1sNto9p6w=\ngithub.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/dlclark/regexp2 v1.11.4 h1:rPYF9/LECdNymJufQKmri9gV604RvvABwgOA8un7yAo=\ngithub.com/dlclark/regexp2 v1.11.4/go.mod h1:DHkYz0B9wPfa6wondMfaivmHpzrQ3v9q8cnmRbL6yW8=\ngithub.com/getkin/kin-openapi v0.153.0 h1:Qo4qWW+Pj8o90LUTE6MDyG5TJAtWnfvrcWOBcWg7eBw=\ngithub.com/getkin/kin-openapi v0.153.0/go.mod h1:mEZ6Ip3gyqPDokUsJsttZhv3r46/NeH3tGwrFUMcoSE=\ngithub.com/go-openapi/jsonpointer v1.0.2 h1:NbW7xT2b+l7x+JefiPGDsZWsrLk1ogrz4AHK1TTzMt8=\ngithub.com/go-openapi/jsonpointer v1.0.2/go.mod h1:N0rI4MbNKD7xAFTiHtB+5Nhrg2j/wwYg7m7Fmb4/jk8=\ngithub.com/go-openapi/testify/v2 v2.8.0 h1:19QDx5b57p8KjO2E4sgs/woL4Akp+FGLRlVm2xn0Rho=\ngithub.com/go-openapi/testify/v2 v2.8.0/go.mod h1:4gUN8jC+RqOE2qjW/vDmfyTvl5BCht4qL7oca0odrak=\ngithub.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=\ngithub.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=\ngithub.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\ngithub.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=\ngithub.com/gorilla/mux v1.8.1 h1:TuBL49tXwgrFYWhqrNgrUNEY92u81SPhu7sTdzQEiWY=\ngithub.com/gorilla/mux v1.8.1/go.mod h1:AKf9I4AEqPTmMytcMc0KkNouC66V3BtZ4qD5fmWSiMQ=\ngithub.com/juju/gnuflag v0.0.0-20171113085948-2ce1bb71843d/go.mod h1:2PavIy+JPciBPrBUjwbNvtwB6RQlve+hkpll6QSNmOE=\ngithub.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=\ngithub.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=\ngithub.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=\ngithub.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=\ngithub.com/oapi-codegen/nethttp-middleware v1.3.1 h1:EtgqCb0ebw6O8Gex65OWisNa2VdOclUrtUyOTvdteps=\ngithub.com/oapi-codegen/nethttp-middleware v1.3.1/go.mod h1:j/ahaBItEQnKZCLc8vG3FqiVL17/J6QSd1AnLU4fNIY=\ngithub.com/oapi-codegen/nullable v1.2.0 h1:VflFkDW980KhBPiFF7nWSyjg+r4Obqj8lXipV0UkP5w=\ngithub.com/oapi-codegen/nullable v1.2.0/go.mod h1:KUZ3vUzkmEKY90ksAmit2+5juDIhIZhfDl+0PwOQlFY=\ngithub.com/oapi-codegen/oapi-codegen/v2 v2.9.0 h1:9cXf1Fk7fm2YkAiRIO+bZKPElKqC7SmvjGWnUU1PmME=\ngithub.com/oapi-codegen/oapi-codegen/v2 v2.9.0/go.mod h1:4XMa+RSkmpvYkEhfENw7uH+6DgzTIflx+YeTnRh68h4=\ngithub.com/oapi-codegen/runtime v1.10.0 h1:eEnOPCx217y3h1iTOvjHrTuDASQ3pf3yI7JsExO1fug=\ngithub.com/oapi-codegen/runtime v1.10.0/go.mod h1:jDd+iW9sT//NMDhIne8laRtI2Zq+z1QmUNidsql+M64=\ngithub.com/oasdiff/yaml v0.1.3 h1:TdwO8e1G1F+bN++LzHj6IWExcuqMjQ1xK8KRYWTffWE=\ngithub.com/oasdiff/yaml v0.1.3/go.mod h1:vxzaFi+b+l+FWC/2NZMm+yD4DzyzwPCwaeLj1x1XfMg=\ngithub.com/oasdiff/yaml3 v0.0.16 h1:NlDF/1oIOhmOvrEb9eH6Sbuubp3gZNS4A+MKST5/p0Q=\ngithub.com/oasdiff/yaml3 v0.0.16/go.mod h1:csto2xfDjYccdUn/yw/bPjj/cYTdp6HtFA0J4TWG+gg=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=\ngithub.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=\ngithub.com/santhosh-tekuri/jsonschema/v6 v6.0.3 h1:1EYB5IzjZawrrnELUi78f9fPu57HuXjmddZPjrls/28=\ngithub.com/santhosh-tekuri/jsonschema/v6 v6.0.3/go.mod h1:JXeL+ps8p7/KNMjDQk3TCwPpBy0wYklyWTfbkIzdIFU=\ngithub.com/spkg/bom v0.0.0-20160624110644-59b7046e48ad/go.mod h1:qLr4V1qq6nMqFKkMo8ZTx3f+BZEkzsRUY10Xsm2mwU0=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=\ngithub.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=\ngithub.com/theory/jsonpath v0.12.3 h1:hRYcJGqnIetJJKJNS5yLLW0LDtY1kzo8S0zHAOTxUQs=\ngithub.com/theory/jsonpath v0.12.3/go.mod h1:fYTXa8TVFAnyGzDL5JyaFlfaHzKMm+2XfwK3rbEzTC4=\ngo.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=\ngo.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=\ngo.yaml.in/yaml/v4 v4.0.0 h1:/LG1pNO84Z4l603j/xMn69CcS5OYhMQ/f7l2LoQUGuw=\ngo.yaml.in/yaml/v4 v4.0.0/go.mod h1:aZqd9kCMsGL7AuUv/m/PvWLdg5sjJsZ4oHDEnfPPfY0=\ngolang.org/x/mod v0.43.0 h1:MFuq5J6s35W9D3IjkwyWc9vHh0nENOrt5K8Iof4ofmg=\ngolang.org/x/mod v0.43.0/go.mod h1:4ec1JnuyBz5+FIVhg86UsA39YG8BpnrZdJYSNHmGzHY=\ngolang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=\ngolang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=\ngolang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=\ngolang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=\ngolang.org/x/tools v0.53.0 h1:T3bIVp3zjHG9/aEiFk6BXxFh5/Vcbk7JA5hRq1cG8IU=\ngolang.org/x/tools v0.53.0/go.mod h1:vg+Vrb7y5mTTtxZLTdbTK8G745wcaLcsCtgCWgQONCI=\ngopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c h1:Hei/4ADfdWqJk1ZMxUNpqntNwaWcugrBjAiHlqqRiVk=\ngopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c/go.mod h1:JHkPIbrfpd72SG/EVd6muEfDQjcINNoR0C8j2r3qZ4Q=\n"
+  }
+ },
+ "sessions": {
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go generate ./...",
+    "cmd": "go generate ./...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go get github.com/oapi-codegen/runtime@v1.10.0",
+    "cmd": "go get github.com/oapi-codegen/runtime@v1.10.0",
+    "out": "go: added github.com/apapsch/go-jsonmerge/v2 v2.0.0\ngo: added github.com/google/uuid v1.6.0\ngo: added github.com/oapi-codegen/runtime v1.10.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/tasks\n\ngo 1.27\n\nrequire (\n\tgithub.com/getkin/kin-openapi v0.153.0\n\tgithub.com/oapi-codegen/nethttp-middleware v1.3.1\n\tgithub.com/oapi-codegen/nullable v1.2.0\n\tgithub.com/oapi-codegen/runtime v1.10.0\n)\n\nrequire (\n\tgithub.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect\n\tgithub.com/go-openapi/jsonpointer v1.0.2 // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/gorilla/mux v1.8.1 // indirect\n\tgithub.com/oapi-codegen/oapi-codegen/v2 v2.9.0 // indirect\n\tgithub.com/oasdiff/yaml v0.1.3 // indirect\n\tgithub.com/oasdiff/yaml3 v0.0.16 // indirect\n\tgithub.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect\n\tgithub.com/theory/jsonpath v0.12.3 // indirect\n\tgo.yaml.in/yaml/v4 v4.0.0 // indirect\n\tgolang.org/x/mod v0.43.0 // indirect\n\tgolang.org/x/sync v0.25.0 // indirect\n\tgolang.org/x/text v0.44.0 // indirect\n\tgolang.org/x/tools v0.53.0 // indirect\n)\n\ntool github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ go generate ./...",
+    "cmd": "go generate ./...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ gofmt -l . && go vet $(go list ./... | grep -v usepruned)",
+    "cmd": "gofmt -l . && go vet $(go list ./... | grep -v usepruned)",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "run": [
+   {
+    "show": "$ go generate ./api",
+    "cmd": "go generate ./api",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go doc ./api Task",
+    "cmd": "go doc ./api Task",
+    "out": "package api // import \"example.com/tasks/api\"\n\ntype Task struct {\n\tDone  bool    `json:\"done\"`\n\tId    int64   `json:\"id\"`\n\tNote  *string `json:\"note,omitempty\"`\n\tTitle string  `json:\"title\"`\n}\n    Task defines model for Task.\n\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go doc ./api StrictServerInterface",
+    "cmd": "go doc ./api StrictServerInterface",
+    "out": "package api // import \"example.com/tasks/api\"\n\ntype StrictServerInterface interface {\n\t// ListTasks List tasks\n\t// (GET /tasks)\n\tListTasks(ctx context.Context, request ListTasksRequestObject) (ListTasksResponseObject, error)\n\t// CreateTask Add a task\n\t// (POST /tasks)\n\tCreateTask(ctx context.Context, request CreateTaskRequestObject) (CreateTaskResponseObject, error)\n\t// GetTask Fetch one task\n\t// (GET /tasks/{id})\n\tGetTask(ctx context.Context, request GetTaskRequestObject) (GetTaskResponseObject, error)\n}\n    StrictServerInterface represents all server handlers.\n\n",
+    "exit": 0
+   },
+   {
+    "show": "$ wc -l api/api.gen.go",
+    "cmd": "wc -l api/api.gen.go",
+    "out": "1228 api/api.gen.go\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "201 created #1 \"Write the spec\" note=\"before 9am\" done=false\n200 fetched #2 \"Run it\" note=<nil>\n404 no task 99\n200 listed 2 tasks\n200 application/json: Tasks 1.0\n",
+    "exit": 0
+   }
+  ],
+  "change": [
+   {
+    "show": "$ go generate ./api",
+    "cmd": "go generate ./api",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o /dev/null ./app",
+    "cmd": "go build -o /dev/null ./app",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ diff api/api.yaml change/api.yaml",
+    "cmd": "diff api/api.yaml change/api.yaml",
+    "out": "65a66,78\n>     delete:\n>       operationId: deleteTask\n>       summary: Remove a task\n>       parameters:\n>         - name: id\n>           in: path\n>           required: true\n>           schema:\n>             type: integer\n>             format: int64\n>       responses:\n>         \"204\":\n>           description: Gone\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ cp change/api.yaml api/api.yaml",
+    "cmd": "cp change/api.yaml api/api.yaml",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go generate ./api",
+    "cmd": "go generate ./api",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o /dev/null ./app",
+    "cmd": "go build -o /dev/null ./app",
+    "out": "# example.com/tasks/app\napp/main.go:21:35: cannot use (*Server)(nil) (value of type *Server) as api.StrictServerInterface value in variable declaration: *Server does not implement api.StrictServerInterface (missing method DeleteTask)\napp/main.go:59:67: cannot use &Server{} (value of type *Server) as api.StrictServerInterface value in argument to api.NewStrictHandler: *Server does not implement api.StrictServerInterface (missing method DeleteTask)\n",
+    "exit": 1,
+    "error": true
+   }
+  ],
+  "bite1": [
+   {
+    "show": "$ go generate ./api",
+    "cmd": "go generate ./api",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./bite1",
+    "cmd": "go run ./bite1",
+    "out": "generated handler alone\n    handler ran with limit=1000\n  GET /tasks?limit=1000 \n    -> 200 []\n    handler ran with title=\"\"\n  POST /tasks {\"title\":\"\"}\n    -> 201 {\"done\":false,\"id\":1,\"title\":\"\"}\n    handler ran with title=\"\"\n  POST /tasks {}\n    -> 201 {\"done\":false,\"id\":1,\"title\":\"\"}\nwith the validator in front\n  GET /tasks?limit=1000 \n    -> 400 parameter \"limit\" in query has an error: number must be at most 100\n  POST /tasks {\"title\":\"\"}\n    -> 400 request body has an error: doesn't match schema #/components/schemas/NewTask: Error at \"/title\": minimum string length is 1\n  POST /tasks {}\n    -> 400 request body has an error: doesn't match schema #/components/schemas/NewTask: Error at \"/title\": property \"title\" is missing\n",
+    "exit": 0
+   }
+  ],
+  "bite2": [
+   {
+    "show": "$ go generate ./bite2/...",
+    "cmd": "go generate ./bite2/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go doc ./bite2/plain Profile",
+    "cmd": "go doc ./bite2/plain Profile",
+    "out": "package plain // import \"example.com/tasks/bite2/plain\"\n\ntype Profile struct {\n\tNickname *string `json:\"nickname\"`\n}\n    Profile defines model for Profile.\n\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go doc ./bite2/nullable Profile",
+    "cmd": "go doc ./bite2/nullable Profile",
+    "out": "package nullable // import \"example.com/tasks/bite2/nullable\"\n\ntype Profile struct {\n\tNickname nullable.Nullable[string] `json:\"nickname,omitempty\"`\n}\n    Profile defines model for Profile.\n\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./bite2",
+    "cmd": "go run ./bite2",
+    "out": "{}                   plain: nil=true    nullable: specified=false null=false\n{\"nickname\":null}    plain: nil=true    nullable: specified=true  null=true\n{\"nickname\":\"ada\"}   plain: nil=false   nullable: specified=true  null=false\n",
+    "exit": 0
+   }
+  ],
+  "bite3": [
+   {
+    "show": "$ go generate ./bite3/...",
+    "cmd": "go generate ./bite3/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./bite3/usepruned",
+    "cmd": "go run ./bite3/usepruned",
+    "out": "# example.com/tasks/bite3/usepruned\nbite3/usepruned/main.go:10:21: undefined: pruned.Audit\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ go run ./bite3/usekept",
+    "cmd": "go run ./bite3/usekept",
+    "out": "{ada}\n",
+    "exit": 0
+   }
+  ],
+  "bite4": [
+   {
+    "show": "$ go tool oapi-codegen -config bite4/cfg.yaml bite4/openapi.yaml | sed -n '/^type ListTasksResponse struct/,/^}/p'",
+    "cmd": "go tool oapi-codegen -config bite4/cfg.yaml bite4/openapi.yaml | sed -n '/^type ListTasksResponse struct/,/^}/p'",
+    "out": "type ListTasksResponse struct {\n\tBody         []byte\n\tHTTPResponse *http.Response\n\t// JSON200 the response for an HTTP 200 `application/json` response\n\tJSON200 *[]string\n}\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go tool oapi-codegen -config bite4/cfg.yaml bite4/swagger.yaml | sed -n '/^type ListTasksResponse struct/,/^}/p'",
+    "cmd": "go tool oapi-codegen -config bite4/cfg.yaml bite4/swagger.yaml | sed -n '/^type ListTasksResponse struct/,/^}/p'",
+    "out": "type ListTasksResponse struct {\n\tBody         []byte\n\tHTTPResponse *http.Response\n}\n",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/oapi-codegen/oapi-codegen/v2@v2.9.0 github.com/danielgtaylor/huma/v2 github.com/ogen-go/ogen github.com/swaggo/swag github.com/99designs/gqlgen",
+    "cmd": "go run . -strict github.com/oapi-codegen/oapi-codegen/v2@v2.9.0 github.com/danielgtaylor/huma/v2 github.com/ogen-go/ogen github.com/swaggo/swag github.com/99designs/gqlgen",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                                   USED    NEWEST    RELEASED    LICENCE     ADVISORIES  SCORECARD  REPOSITORY                            ARCHIVED  LAST PUSH\ngithub.com/oapi-codegen/oapi-codegen/v2  v2.9.0  v2.9.0    2026-11-21  Apache-2.0  0           none       github.com/oapi-codegen/oapi-codegen  unknown   unknown\ngithub.com/danielgtaylor/huma/v2         -       v2.41.0   2026-11-17  MIT         0           4.9        github.com/danielgtaylor/huma         unknown   unknown\ngithub.com/ogen-go/ogen                  -       v1.27.0   2026-12-02  Apache-2.0  0           7.9        github.com/ogen-go/ogen               unknown   unknown\ngithub.com/swaggo/swag                   -       v1.16.6   2025-07-28  MIT         0           4.2        github.com/swaggo/swag                unknown   unknown\ngithub.com/99designs/gqlgen              -       v0.17.98  2026-10-22  MIT         0           6.6        github.com/99designs/gqlgen           unknown   unknown\n\n- github.com/swaggo/swag: a newer major version exists: github.com/swaggo/swag/v2 v2.0.0-rc6 (2026-09-13)\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

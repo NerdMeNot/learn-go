@@ -1,0 +1,89 @@
+# The imgproxy library page (/libraries/imgproxy/). imgproxy is a server you run, not something you
+# import: its newest module on the Go proxy is the old v3 line, and the v4 line cannot be fetched
+# (see `modpath`). So the page builds the real v4.0.27 source with Debian's libvips (needs cgo and
+# the network, no Docker, no account) and runs that server. ws/ is one module with a package per
+# thing the page shows; every program talks to the server over HTTP:
+#   mkimg/     writes the two pictures: a 400x200 one and a 10000x10000 plain one
+#   app/       the quick example: one picture, four requests
+#   enlarge/   asking for a bigger picture than the source
+#   bomb/      a 100-megapixel picture that is a tiny file
+#   loopback/  a source image served from 127.0.0.1
+#   sign/      the first path segment with signing off, and on
+# One session, `live`, because the build is slow and every step uses the same binary.
+name: imgproxy
+sessions:
+  # Not shown: write go.sum (run the extract twice).
+  pin:
+    dir: ws
+    pin: true
+    steps:
+      - cmd: go mod tidy
+      - cmd: cat go.mod
+  # Not shown: gofmt and vet must print nothing.
+  fmt:
+    dir: ws
+    steps:
+      - cmd: gofmt -l . && go vet ./...
+  # Why you cannot `go get` imgproxy v4.
+  modpath:
+    dir: empty
+    steps:
+      - cmd: go mod init example.com/try
+      - cmd: GOPROXY=https://proxy.golang.org go get github.com/imgproxy/imgproxy/v4@v4.0.27 2>&1 | cut -c1-150 | head -n 2
+        expect: any
+      - cmd: curl -s https://proxy.golang.org/github.com/imgproxy/imgproxy/v4/@latest | cut -c1-110 | head -n 1
+        varies: true
+      - cmd: GOPROXY=https://proxy.golang.org go list -m -versions github.com/imgproxy/imgproxy/v3 | tr ' ' '\n' | tail -n 2
+  live:
+    dir: ws
+    steps:
+      # 0: libvips and the pinned source. Slow, so only the version it ends with is shown.
+      - cmd: |-
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends libvips-dev >/dev/null 2>&1 &&
+          mkdir src && curl -fsSL --retry 5 --retry-all-errors https://github.com/imgproxy/imgproxy/archive/refs/tags/v4.0.27.tar.gz | tar xz -C src --strip-components=1 &&
+          (cd src && CGO_ENABLED=1 go build -ldflags "-s -w" -o ../imgproxy ./cli) &&
+          pkg-config --modversion vips
+        show: |-
+          $ git clone --branch v4.0.27 https://github.com/imgproxy/imgproxy && cd imgproxy
+          $ CGO_ENABLED=1 go build -o imgproxy ./cli
+        timeout: 2400
+      - cmd: ./imgproxy version
+      - cmd: go run ./mkimg && wc -c images/*.png
+      # 3: start the server, local files only, defaults for everything else.
+      - cmd: |-
+          (IMGPROXY_LOCAL_FILESYSTEM_ROOT=$PWD/images ./imgproxy > server.log 2>&1 & echo $! > server.pid)
+          for i in $(seq 1 30); do curl -fs localhost:8080/health >/dev/null && break; sleep 1; done
+          grep -o 'msg="Starting server[^"]*"' server.log
+        show: "$ IMGPROXY_LOCAL_FILESYSTEM_ROOT=$PWD/images ./imgproxy"
+      - cmd: go run ./app
+      - cmd: go run ./enlarge
+      - cmd: go run ./bomb
+      - cmd: grep -o 'error="[^"]*"' server.log
+      - cmd: go run ./loopback
+      - cmd: grep -o 'error="[^"]*"' server.log | tail -n 1
+      - cmd: go run ./sign
+      # 10: restart with loopback allowed.
+      - cmd: |-
+          kill $(cat server.pid); sleep 2
+          (IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES=true IMGPROXY_LOCAL_FILESYSTEM_ROOT=$PWD/images ./imgproxy > server2.log 2>&1 & echo $! > server.pid)
+          for i in $(seq 1 30); do curl -fs localhost:8080/health >/dev/null && break; sleep 1; done
+        show: "$ IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES=true IMGPROXY_LOCAL_FILESYSTEM_ROOT=$PWD/images ./imgproxy"
+      - cmd: go run ./loopback
+      # 12: restart with a key and a salt.
+      - cmd: |-
+          kill $(cat server.pid); sleep 2
+          (IMGPROXY_KEY=736563726574 IMGPROXY_SALT=68656C6C6F IMGPROXY_LOCAL_FILESYSTEM_ROOT=$PWD/images ./imgproxy > server3.log 2>&1 & echo $! > server.pid)
+          for i in $(seq 1 30); do curl -fs localhost:8080/health >/dev/null && break; sleep 1; done
+        show: "$ IMGPROXY_KEY=736563726574 IMGPROXY_SALT=68656C6C6F IMGPROXY_LOCAL_FILESYSTEM_ROOT=$PWD/images ./imgproxy"
+      - cmd: go run ./sign
+  health:
+    dir: empty
+    overlay:
+      go.mod: ../libraries-health/health/go.mod
+      main.go: ../libraries-health/health/main.go
+    steps:
+      - cmd: go run . -strict github.com/imgproxy/imgproxy/v4 golang.org/x/image github.com/kovidgoyal/imaging github.com/anthonynsimon/bild github.com/davidbyttow/govips/v2
+        show: "$ go run ./health -strict github.com/imgproxy/imgproxy/v4 golang.org/x/image github.com/kovidgoyal/imaging github.com/anthonynsimon/bild github.com/davidbyttow/govips/v2"
+        varies: true
+        expect: any
+        timeout: 200

@@ -1,0 +1,168 @@
+---
+title: "Generate Go from your SQL with sqlc"
+description: "What sqlc does for Go and Postgres, a column rename caught before deploy, three places it bites with runs against a real server, and the alternatives."
+sidebar:
+  label: "sqlc"
+lib:
+  name: "sqlc"
+  job: "databases"
+  facts:
+    what: 'sqlc "generates type-safe code from SQL".'
+    source: "From its README. It's a command you run. Your program doesn't import it."
+    repo: "https://github.com/sqlc-dev/sqlc"
+    version: "v1.31.1"
+    released: "22 Apr 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "15 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+We renamed a column in our database from `name` to `full_name`, and forgot to update a query. Go had no idea. The program compiled perfectly and then fell over the first time it ran: `column "name" does not exist`. We made the same mistake with sqlc and it stopped us before we'd built anything, and told us which line to fix: `query.sql:2:31: column "name" does not exist`.
+
+</div>
+
+[sqlc](https://github.com/sqlc-dev/sqlc) writes Go code for you. You give it your tables and your queries in ordinary SQL, run `sqlc generate`, and get back one Go function per query. If your query returns an email and a name, you get a struct with an `Email` and a `Name`. On Postgres that code can call [pgx](/libraries/pgx/) directly, which is how this page uses it.
+
+## Why it makes sense
+
+Think about what a query is to Go when you use [`database/sql`](https://pkg.go.dev/database/sql), or pgx. It's a string. Go has no idea what's in it. You could write `SELECT banana FROM nowhere` and it would compile beautifully. Whether that column exists, and whether you're scanning it into the right number of variables, is something you find out when that line runs. Possibly at 2am.
+
+sqlc moves most of that to your laptop, on a normal afternoon. It reads your tables, checks your queries against them and writes all the boring code that copies rows into structs. And you still write real SQL, which I really like about it.
+
+If you have four queries and a test that runs all four, skip it. And if your queries are assembled while the program runs (a search page where people pick their own filters), it'll fight you.
+
+## Is anyone still looking after it?
+
+Yes. v1.31.1 is from 22 April 2026 and it's still the newest, so that's what we used. There was a push to the repository on 15 December. MIT, not archived, no known security advisories. [Details at the bottom](#the-health-check-in-full), checked 17 December.
+
+## A quick example
+
+We need a table of customers, three queries and a little config file. Look at the comment above each query, because that's the entire thing you have to learn: what to call the function, and whether it gives back `:one` row or `:many`.
+
+<Files guide="libraries-sqlc" dir="ws" files={['app/schema.sql', 'app/query.sql', 'app/sqlc.yaml', 'app/main.go']} />
+
+Make the table in a real Postgres, run `sqlc generate`, run the program:
+
+<Session guide="libraries-sqlc" run="run" only={[4, 5, 6]} />
+
+There's no `rows.Scan` anywhere in `main.go`. We called a function and got customers back. And look at Grace: `City` is allowed to be empty in the database, so sqlc gave it a type with a `Valid` field on it, and we were made to think about what to print.
+
+Okay, now let's break it. We'll rename that column in the database, and then run a second program that has the same query written by hand, as a string, with pgx:
+
+<Session guide="libraries-sqlc" run="run" only={[7, 8, 9]} />
+
+It compiled! It compiled and it was completely broken. Now let's make the same change in the schema that sqlc reads:
+
+<Session guide="libraries-sqlc" run="run" only={[10, 11, 12, 13]} />
+
+First sqlc refuses, and points at the query. We fix the query, and then the Go compiler takes over and hands us a list of every line in our program that still says `Name`. That's a to-do list! I will take that over a 2am phone call any day.
+
+## What's unusual about it
+
+**sqlc isn't in your program.** It writes some Go files and leaves. The code it wrote only imports pgx and the standard library, you commit it like anything else, and if you break up with sqlc one day you get to keep the files.
+
+**It quietly fixes your `SELECT *`.** We wrote `SELECT *` in `CustomerByEmail`. The code it generated says `SELECT id, email, name, city`, so if somebody adds a column next year, your already-running program doesn't suddenly get an extra one. You can go and look:
+
+<details>
+<summary>query.sql.go, as sqlc wrote it</summary>
+
+<Files guide="libraries-sqlc" dir="ws" files={['app/db/query.sql.go']} />
+
+</details>
+
+**You don't need a separate schema file.** If you already have migrations, point `schema:` at the folder (goose, golang-migrate, dbmate, tern, sql-migrate or Atlas) and sqlc [works out what your tables look like](https://github.com/sqlc-dev/sqlc/blob/v1.31.1/docs/howto/ddl.md#handling-sql-migrations).
+
+## Where it bites
+
+It's very good, and it isn't magic. sqlc generated code for all three of these without complaining once.
+
+<details>
+<summary>It doesn't check every column you name</summary>
+
+It's the rename from the top of the page again, with one small change. This time `active` became `enabled`, and the only place the query mentions it is `WHERE active = true`:
+
+<Files guide="libraries-sqlc" dir="ws" files={['missed/schema.sql', 'missed/query.sql']} />
+
+<Session guide="libraries-sqlc" run="run" only={[16, 17, 18, 19]} />
+
+"No complaints", and then it fell over. It turns out sqlc, on its own, only looks closely at the columns it needs in order to write the Go: what a query returns, what an `INSERT` fills in, what a `$1` is compared to. It doesn't need to know what `active` is to write a function containing `active = true`. So it didn't check. (Our [database workflow page](/tooling/database-workflow/#gotcha-sqlc-accepted-a-query-that-uses-the-dropped-column) walked into the same thing on SQLite.)
+
+You can see the fix in the last step: give sqlc a `database` to connect to, and it'll just ask Postgres. In CI, that means a throwaway Postgres with your migrations run on it.
+
+<Files guide="libraries-sqlc" dir="ws" files={['missed/sqlc.database.yaml', 'missed/main.go']} />
+
+</details>
+
+<details>
+<summary>`:one` means the first one</summary>
+
+You look up someone's API key. Everyone has one key, so you write `:one`. Then they rotate their key, and the old row is still sitting in the table:
+
+<Session guide="libraries-sqlc" run="run" only={[14]} />
+
+It gave you the revoked key, with no error at all. `:one` sounds like "there had better be exactly one", but what it means is ["give me the first one and ignore the rest"](https://github.com/jackc/pgx/blob/v5.13.0/rows.go#L88-L90). And without an `ORDER BY`, Postgres can put whichever row it likes first.
+
+If there must only be one, put a unique constraint on it so the database enforces that. If there can be several, say which one you want with an `ORDER BY` and a `LIMIT 1`.
+
+<Files guide="libraries-sqlc" dir="ws" files={['one/query.sql', 'one/main.go']} />
+
+</details>
+
+<details>
+<summary>A cast can promise a value that isn't there</summary>
+
+You want to show each customer their biggest ever order. It's a `max`, and you cast it to `integer` so you get a nice simple Go type back:
+
+<Session guide="libraries-sqlc" run="run" only={[15]} />
+
+Works for Ada. But Grace has never ordered anything, and the biggest of no orders is NULL, and sqlc gave us a plain `int32`, which has no way to say "nothing". The awful thing is that your tests will pass, because of course your test customers have orders. It's your newest real customer who gets the error.
+
+So decide what "no orders" should mean and put it in the query. If zero is fine: `coalesce(max(total_cents), 0)::integer`.
+
+<Files guide="libraries-sqlc" dir="ws" files={['maxnull/query.sql', 'maxnull/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[pgx on its own](/libraries/pgx/)** is a perfectly good place to stay. `pgx.CollectRows` does most of the scanning for you and there's nothing to generate. If you don't have many queries, start here.
+
+**[sqlx](/libraries/sqlx/)** is a smaller step. You stay on `database/sql` and it scans rows into the structs you already have. Good if you've got the code and the SQL already and you're just tired of `Scan`. It hasn't had a release since April 2024.
+
+**[squirrel](/libraries/squirrel/)** is for that search page sqlc hates, where the query changes depending on what someone ticked. You build the SQL up in Go. Its README calls it complete, so don't expect anything new.
+
+## If an AI writes your sqlc code
+
+One fun risk here: an AI assistant is perfectly capable of writing your query *and then writing what it imagines sqlc would have generated*, without ever running sqlc. It'll look completely convincing. This covers that, plus the three above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never write or edit files in the sqlc output directory. Change query.sql or the schema, then run sqlc generate. CI runs sqlc diff.
+- After renaming or dropping a column, grep query.sql for the old name. sqlc generate does not catch every use unless a database is configured.
+- Only use :one when a unique constraint guarantees one row, or the query has ORDER BY and LIMIT 1.
+- An aggregate like max() or min() returns NULL over no rows. Use coalesce, or make sure the generated Go type is nullable.
+```
+
+`sqlc diff` in that first line [compares what's on disk with what sqlc would generate](https://github.com/sqlc-dev/sqlc/blob/v1.31.1/docs/howto/ci-cd.md) and fails if they differ.
+
+## The health check, in full
+
+sqlc, with sqlx and squirrel from above for comparison:
+
+<Session guide="libraries-sqlc" run="health" />
+
+## Related on this site
+
+- [Talk to Postgres with pgx](/libraries/pgx/), for the driver underneath the generated code
+- [A database workflow](/tooling/database-workflow/), for sqlc with migrations, tests and a schema change
+- [go generate](/tooling/generate/), for running generators like this one from your Go files
+- [Databases and SQL](/libraries/databases/), for the other ways to get from SQL to Go
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, the sqlc v1.31.1 release binary and pgx v5.13.0, against the PostgreSQL 17 package from Debian 13 (arm64), installed and started inside the same runner that builds the Go code. Every output is from a real run. The generated `db` packages are what `sqlc generate` wrote there. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

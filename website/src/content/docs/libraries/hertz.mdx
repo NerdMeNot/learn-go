@@ -1,0 +1,150 @@
+---
+title: "Build an HTTP API in Go with Hertz"
+description: "What Hertz, CloudWeGo's Go HTTP framework, is like next to net/http: a quick example, three places it bites with real runs, and Gin, Echo, chi and Fiber."
+sidebar:
+  label: "Hertz"
+lib:
+  name: "Hertz"
+  job: "serve-an-http-api"
+  facts:
+    what: 'Hertz calls itself "a high-usability, high-performance and high-extensibility Golang HTTP framework that helps developers build microservices".'
+    source: "From its README. It was forked from fasthttp, so its handlers aren't net/http handlers."
+    repo: "https://github.com/cloudwego/hertz"
+    version: "v0.10.6"
+    released: "6 Aug 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "1 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Alice deletes her account. You write that to the audit log from a goroutine, so she isn't kept waiting. The log says Bob did it. Bob only asked for the home page! Hertz reuses the object your handler was given, and if you hang on to it, you're soon holding somebody else's request.
+
+</div>
+
+[Hertz](https://github.com/cloudwego/hertz) is an HTTP framework from CloudWeGo, ByteDance's open source family. It does routing, middleware, reading requests into structs and writing JSON. Its [README](https://github.com/cloudwego/hertz/blob/v0.10.6/README.md) says it started as a fork of [fasthttp](https://github.com/valyala/fasthttp), took ideas from Gin and Echo, and is widely used inside ByteDance.
+
+## Why it makes sense
+
+If your service has a handful of routes, you don't need this. Since Go 1.22 the standard library's [`ServeMux`](https://pkg.go.dev/net/http#ServeMux) matches methods and path parameters, and everything written for `net/http` plugs straight into it.
+
+Hertz is for people who want a whole framework built for busy microservices. It runs on its own network library, [Netpoll](/libraries/netpoll/), and the README says that "in some special scenarios" it beats Go's `net` on throughput and latency. We didn't time anything, so measure your own service.
+
+The price is that you leave `net/http` behind. A Hertz handler has its own signature, so middleware you already have won't fit as it is. There's an [adaptor](https://github.com/cloudwego/hertz/blob/v0.10.6/pkg/common/adaptor/handler.go#L35-L36) that turns an `http.Handler` into a Hertz handler, which helps when you're moving over.
+
+Around the core there's [hertz-contrib](https://github.com/hertz-contrib), a set of extensions the README describes as built and maintained by the community: JWT, CORS, sessions, Prometheus metrics, WebSockets and HTTP/2 among them. HTTP/1.1 is built in, HTTP/2 is one of those extras. If you depend on one, check that it's as looked after as the framework.
+
+So it suits a team that already uses CloudWeGo's tools, or one that likes Gin-style handlers and wants a different engine underneath. If you want the widest choice of tutorials and third-party middleware, look at the neighbours below first.
+
+## Is anyone still looking after it?
+
+Yes, at a calm pace. We used v0.10.6, released on 6 August 2026, and the last push to the repository was 1 December. It's Apache-2.0, not archived, with no known security advisories. It's also still version 0, and a minor release can change behaviour: [v0.10.5](https://github.com/cloudwego/hertz/releases/tag/v0.10.5) listed a breaking change. That's as of 19 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A small notes API: anyone can read a note, and stats need a token.
+
+<Files guide="libraries-hertz" dir="ws" files={['app/main.go', 'go.mod']} />
+
+`h.Group` puts `requireToken` on every route under `/admin`. When the check fails it calls `AbortWithStatusJSON`, which stops the handlers after it. When it passes, it can simply return.
+
+<Session guide="libraries-hertz" run="run" />
+
+Look at the first line of that output. Hertz v0.10.6 asks for [sonic](/libraries/sonic/) v1.15.0, a fast JSON library that doesn't support Go 1.27, so it warns you and falls back to `encoding/json`. Your app works, without sonic's speed. Asking for a newer sonic clears it:
+
+<Session guide="libraries-hertz" run="sonic" />
+
+## What's unusual about it
+
+**It brings its own networking.** On Linux and macOS, on amd64 and arm64, Hertz [uses Netpoll](https://github.com/cloudwego/hertz/blob/v0.10.6/pkg/route/netpoll.go#L16-L31) instead of `net` (the log line above says so). Set `HERTZ_NO_NETPOLL=true` to go back. Netpoll has no TLS, so [`WithTLS` switches to the standard transport](https://github.com/cloudwego/hertz/blob/v0.10.6/pkg/app/server/option.go#L277-L286) unless you picked one yourself.
+
+**Every handler gets two contexts.** `ctx` is an ordinary `context.Context`. `c` is the `*app.RequestContext`, with the request, the response and all the helpers.
+
+**It can write the boring part for you.** The repository includes [`hz`](https://github.com/cloudwego/hertz/tree/v0.10.6/cmd/hz), a generator that builds project code from Thrift or protobuf definitions. We didn't run it.
+
+## Where it bites
+
+All three compile without complaint.
+
+<details>
+<summary>The request context is reused after your handler returns</summary>
+
+This is Alice and Bob. Both requests arrive on the same connection, the way a browser or a proxy would send them. The goroutine from Alice's request gets around to logging while Bob's is being handled:
+
+<Session guide="libraries-hertz" run="reuse" />
+
+`c` now describes Bob's request. [`c.Copy()`](https://github.com/cloudwego/hertz/blob/v0.10.6/pkg/app/context.go#L792-L797), called before the handler returns, gives you a snapshot that stays put. Or copy out just the strings you need and pass those to the goroutine.
+
+Hertz also has a [check for this](https://github.com/cloudwego/hertz/blob/v0.10.6/pkg/protocol/http1/server.go#L321-L331): if it finds that someone read the URL between two requests, it logs "Race detected" and drops the connection. It didn't catch ours, because we read while Bob's handler was running.
+
+<Files guide="libraries-hertz" dir="ws" files={['reuse/main.go']} />
+
+</details>
+
+<details>
+<summary>A client hanging up doesn't cancel the context</summary>
+
+In `net/http`, when the client goes away, `r.Context()` is cancelled and your database query can stop. Here the client asks for a one second report and gives up after 100 milliseconds:
+
+<Session guide="libraries-hertz" run="gone" />
+
+Out of the box, Hertz finishes the report for nobody. [`server.WithSenseClientDisconnection(true)`](https://github.com/cloudwego/hertz/blob/v0.10.6/pkg/app/server/option.go#L460-L474) turns cancelling on. Its comment says it only applies to Netpoll, and the v0.10.5 notes say it doesn't work on Windows.
+
+<Files guide="libraries-hertz" dir="ws" files={['gone/main.go']} />
+
+</details>
+
+<details>
+<summary>Gin's required tag does nothing here</summary>
+
+Hertz looks a lot like Gin, so it's natural to write [Gin's `binding:"required"`](https://gin-gonic.com/en/docs/binding/binding-and-validation/). We sent an empty object to three structs:
+
+<Session guide="libraries-hertz" run="tags" />
+
+No error from the first one, so an empty email walks into your database. Hertz reads its own [`vd` tag](https://github.com/cloudwego/hertz/blob/v0.10.6/pkg/app/server/binding/default.go#L89) for rules, or `,required` inside the `json` tag. Test that a bad request gets rejected, and you'll catch this on day one.
+
+<Files guide="libraries-hertz" dir="ws" files={['tags/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[chi](/libraries/chi/)** is a router that keeps you on `net/http`, with groups for your middleware.
+
+**[Echo](/libraries/echo/)** is a framework where handlers return an error and request binding is built in.
+
+**[Gin](/libraries/gin/)** is the framework whose style Hertz borrowed, with a large middleware collection of its own.
+
+**[Fiber](/libraries/fiber/)** is built on fasthttp and feels like Express. It reuses request memory too.
+
+## If an AI writes your Hertz code
+
+Assistants tend to carry habits over from `net/http` and Gin. These cover what we hit:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In Hertz, never use *app.RequestContext after the handler returns. Give goroutines c.Copy() or copied values.
+- The handler ctx is not cancelled on client disconnect unless the server has WithSenseClientDisconnection(true).
+- Hertz validates with `vd:"..."` or `json:"name,required"`. Gin's `binding:"required"` does nothing.
+- On Go 1.27, require github.com/bytedance/sonic v1.16.0 or newer.
+```
+
+## The health check, in full
+
+Hertz, with the four above for comparison:
+
+<Session guide="libraries-hertz" run="health" />
+
+## Related on this site
+
+- [Netpoll](/libraries/netpoll/), the network library underneath
+- [Context and cancellation](/learn/context/), for what `ctx` is for
+- [net/http](/learn/net-http/), for handlers, servers and clients from the start
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Hertz v0.10.6 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. TLS, HTTP/2 and the `hz` generator were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

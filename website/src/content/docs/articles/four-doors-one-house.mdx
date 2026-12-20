@@ -1,0 +1,910 @@
+---
+title: "Four doors, one house: a hexagonal app in Go"
+description: "Ports and adapters in Go, starting from a real bug: one refund rule, driven over HTTP, a CLI, gRPC and Kafka, and what each new way in actually costs."
+sidebar:
+  label: "Four doors, one house"
+read:
+  order: 6
+  shelf: "Build the real thing"
+  dek: "Your app won't let anybody refund $400 on a $40 order. Then you add a CLI, and it will. Let's write the version that doesn't care how you got in."
+  cover: "$ curl -s localhost:8080/orders/1/refund -d amount=400\ncan't refund $400: the customer only paid $40\n$ bin/cli refund 1 400\nrefunded $400"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+import AtOnce from '../../../components/read/four-doors-one-house/AtOnce.astro'
+import Hexagon from '../../../components/read/four-doors-one-house/Hexagon.astro'
+import House from '../../../components/read/four-doors-one-house/House.astro'
+import Inward from '../../../components/read/four-doors-one-house/Inward.astro'
+import Refusal from '../../../components/read/four-doors-one-house/Refusal.astro'
+import Sort from '../../../components/read/four-doors-one-house/Sort.astro'
+import TwoCopies from '../../../components/read/four-doors-one-house/TwoCopies.astro'
+
+A customer paid you $40. They'd like it back. You go to type 40, and your finger bounces on the zero.
+
+<Session guide="articles-four-doors-one-house" run="first" only={[3]} />
+
+Phew. You wrote that check months ago and you'd forgotten all about it. Past you is a genius.
+
+A week later somebody on the support team makes the same typo, on the same order. They don't use the website for refunds. They use the little command-line tool you wrote for them.
+
+<Session guide="articles-four-doors-one-house" run="first" only={[4]} />
+
+Oh no.
+
+It's the same app. Same database, same order, same extra zero. One of those just sent a stranger $360 of your money, and it was extremely polite about it.
+
+By the end of this post that $400 is going to come at us four different ways: over HTTP, from a terminal, over gRPC and off a Kafka topic. It'll get the same answer every time, from the same line of code. The way we get there has a name, and people draw diagrams of it, but I think it's much easier to want it first and learn what it's called afterwards.
+
+If you know what a struct is, what a method is, and you've typed `if err != nil` against your will, you know enough.
+
+## The whole shop
+
+Our business is about as small as a business can be. There are orders, and there are refunds:
+
+```sql
+CREATE TABLE orders (
+  id   INTEGER PRIMARY KEY,
+  paid INTEGER NOT NULL -- in dollars
+);
+
+-- A row in here is money leaving.
+CREATE TABLE refunds (
+  order_id INTEGER NOT NULL REFERENCES orders,
+  amount   INTEGER NOT NULL
+);
+
+-- One order, for $40.
+INSERT INTO orders (id, paid) VALUES (1, 40);
+```
+
+That comment on the second table is the only thing you really need. Inserting a row into `refunds` is how money leaves the building. So there's one rule we care about, and you already know what it is: **nobody gets back more than they paid.**
+
+The first version was a web app, because the first version is always a web app. One endpoint. Here's the middle of the handler:
+
+```go
+var paid int
+err := db.QueryRow(`SELECT paid FROM orders WHERE id = ?`, id).Scan(&paid)
+// ...
+
+// Nobody, ever, gets back more than they paid.
+if amount > paid {
+	msg := fmt.Sprintf("can't refund $%d: the customer only paid $%d", amount, paid)
+	http.Error(w, msg, http.StatusUnprocessableEntity)
+	return
+}
+
+_, err = db.Exec(`INSERT INTO refunds (order_id, amount) VALUES (?, ?)`, id, amount)
+```
+
+Look up what they paid. If they're asking for more, say no. Otherwise, insert the row. I wouldn't change a thing in review. It even has a test, and the test is for exactly our typo:
+
+<Session guide="articles-four-doors-one-house" run="first" only={[0]} />
+
+`TestCantRefundMoreThanTheyPaid`, passing. We can all go home.
+
+## Then support wants a CLI
+
+They do forty refunds a day and they're sick of clicking. Could they have a command they can type?
+
+Of course they could. It's a lovely afternoon job. You look at the handler to remember how a refund gets saved, and you write this:
+
+```go
+func main() {
+	id, amount := parseArgs() // shop refund <order> <amount>
+
+	db, err := sql.Open("sqlite", "shop.db")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	_, err = db.Exec(`INSERT INTO refunds (order_id, amount) VALUES (?, ?)`, id, amount)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("refunded $%d\n", amount)
+}
+```
+
+Read it and try to find the bad line. I don't think there is one. It parses the arguments, opens the database, saves a refund, handles its errors and tells you what it did. The bug is a line that isn't there, and missing lines are very hard to spot in a diff.
+
+So that's the second run from the top of the post. And if you ask the database how it's feeling:
+
+<Session guide="articles-four-doors-one-house" run="first" only={[5]} />
+
+Order 1, $400, gone.
+
+The picture I find useful for this is a house. The money is at the back. HTTP is a door in the front wall, and when we wrote our rule we stood it in that doorway. Then we cut a second door.
+
+<House
+  scene="doorway"
+  title="A rule in a doorway only guards that doorway"
+  caption="A drawing of the two runs from the top of the post, slowed down."
+/>
+
+Notice what *didn't* happen. No test failed. The test for this rule is still green, and it'll stay green forever, because it walks in through the HTTP door and the HTTP door is fine.
+
+## Fine, we'll copy it
+
+You know the fix. It takes four minutes. Paste the check into the CLI:
+
+```go
+	var paid int
+	err = db.QueryRow(`SELECT paid FROM orders WHERE id = ?`, id).Scan(&paid)
+	// ...
+
+	// Nobody, ever, gets back more than they paid.
+	if amount > paid {
+		log.Fatalf("can't refund $%d: the customer only paid $%d", amount, paid)
+	}
+```
+
+<Session guide="articles-four-doors-one-house" run="copied" only={[1]} />
+
+Done. Apology to finance, small retrospective, biscuits. Life goes on.
+
+And then a month later there's a new ticket. A customer got refunded twice. One person on support gave them their $40 on Monday, a different person saw the same email on Wednesday and gave them their $40 again. Both through the website, where the rule definitely exists:
+
+<Session guide="articles-four-doors-one-house" run="copied" only={[3, 4, 5]} />
+
+Two rows. $80 back on a $40 order. Before you read on, go and look at that `if` again and see if you can see it.
+
+It's this: `amount > paid`. We compare what they're asking for *now* with what they paid *originally*. Forty isn't more than forty. It wasn't more than forty on Monday and it won't be more than forty next Christmas. They could do this all year.
+
+The rule we meant was "nobody gets back more than is *left*". So you fix it. The query also adds up the refunds so far, and the `if` changes:
+
+```go
+// Nobody, ever, gets back more than they paid. Not even in two goes.
+if left := paid - refunded; amount > left {
+```
+
+You add a test called `TestCantRefundItTwice`, because you've been hurt before.
+
+<Session guide="articles-four-doors-one-house" run="drift" only={[0]} />
+
+And you try it for real, on a fresh order. Forty dollars, then forty again:
+
+<Session guide="articles-four-doors-one-house" run="drift" only={[3, 4]} />
+
+Beautiful. "There's only $0 left on this order." Ticket closed.
+
+Right. That order has been fully refunded and the app knows it. One more command, and have a guess before you open it: support tries the same $40 from the terminal. What happens?
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="articles-four-doors-one-house" run="drift" only={[5, 6]} />
+
+</details>
+
+Of course it does. There are two copies of the rule in this codebase, and the ticket said "website", so we fixed one. You can ask grep to show you the whole tragedy:
+
+<Session guide="articles-four-doors-one-house" run="drift" only={[7]} />
+
+Same comment, both times. "Nobody, ever." Underneath, one says `amount > left` and the other still says `amount > paid`. We have two rules, they disagree, and which one you get depends on how you walked in.
+
+Here's the shape of it as boxes and arrows. This is the picture to keep in your head for the rest of the post:
+
+<TwoCopies
+  title="Two doors, two copies of the rule, one database"
+  caption="The two lines are the ones grep found above. Nothing stands between either door and shop.db."
+/>
+
+This is why I think copying is worse than it looks. On the day you paste it, it's perfect. It goes wrong on the day the rule changes, months later, when you aren't thinking about the CLI at all. And there's already talk of the warehouse wanting to issue refunds from *their* system, which would make three.
+
+## So where does it go?
+
+Let's look at that handler again, and ask one question of every line in it: **would this still be true if the internet had never been invented?**
+
+Imagine the shop is run with a fountain pen and a big ledger. Is there such a thing as a status code 422? No. Is there a SQL query? No. Is it still true that you can't give somebody back more money than they gave you? Obviously!
+
+If you go down the handler coloring in the answers, it comes out like this:
+
+<Sort
+  title="Very little of a refund handler is about refunds"
+  caption="The fixed handler from above, abridged and rearranged slightly to fit."
+/>
+
+There are three different programs tangled up in there. One knows how to talk to a browser. One knows how to talk to SQLite. And a tiny one, a handful of lines, knows how refunds work.
+
+The CLI needed the tiny one. It couldn't have it without taking the browser one too, so it went without.
+
+So let's let it have the tiny one.
+
+## Moving the rule inside
+
+New package, called `refunds`. It gets the rule and nothing else. I'll call this package **the core**, because it's the part of the app that knows how refunds work and everything else is there to reach it. (You'll also hear it called the domain, or the business logic. Same thing.) Here's all of the interesting part:
+
+```go
+// Refund gives amount dollars back on an order, if that's allowed.
+func (s *Service) Refund(ctx context.Context, id, amount int) error {
+	if amount <= 0 {
+		return ErrNotPositive
+	}
+	order, err := s.orders.Find(ctx, id)
+	if err != nil {
+		return err
+	}
+	// Nobody, ever, gets back more than they paid. Not even in two goes.
+	if left := order.Paid - order.Refunded; amount > left {
+		return TooMuch{Asked: amount, Left: left}
+	}
+	return s.orders.AddRefund(ctx, id, amount)
+}
+```
+
+You can read that out loud to somebody in finance. Find the order. Work out what's left. If they want more than that, it's too much. Otherwise add the refund.
+
+Notice how it says no. It returns a `TooMuch`, which is a small struct with the two numbers in it. It doesn't return a 422, because it doesn't know what a 422 is. It doesn't print anything, because it doesn't know whether there's a screen. It says *what happened*, and leaves how to break the news to whoever called it.
+
+But look at the two lines that touch `s.orders`. To check the rule we have to find out what's been refunded so far, and if the answer is yes we have to save something. And we just swore this package wouldn't know about SQL.
+
+So it does what you'd do if you needed something and didn't care who provided it. It writes down what it needs:
+
+```go
+// Orders is what this package needs from whoever stores the orders.
+type Orders interface {
+	Find(ctx context.Context, id int) (Order, error)
+	AddRefund(ctx context.Context, id, amount int) error
+}
+```
+
+That's an interface, and if interfaces still feel a bit abstract, think of a plug socket in the wall. The socket says what shape of thing fits. It has no idea whether that's a kettle. Any type with those two methods, with those signatures, [fits](https://go.dev/doc/faq#implements_interface). Architecture people call a socket like this a **port**, and I'll use the word from now on. Notice who owns it: the core wrote it, in the core's own words. It says "find the order" and "add a refund". It doesn't say `SELECT`.
+
+The thing we plug in lives in another package, `store`, and it's the SQL from the old handler, moved. It's an **adapter**: it takes the port's words and translates them into one particular technology's words.
+
+```go
+func (o *Orders) Find(ctx context.Context, id int) (refunds.Order, error) {
+	var order refunds.Order
+	err := o.db.QueryRowContext(ctx, `
+		SELECT paid, (SELECT coalesce(sum(amount), 0) FROM refunds WHERE order_id = orders.id)
+		FROM orders WHERE id = ?`, id).Scan(&order.Paid, &order.Refunded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return order, refunds.ErrNoOrder // say it in the core's words
+	}
+	return order, err
+}
+```
+
+(`AddRefund` is the `INSERT`, three lines.)
+
+And now the two doors. This is the whole of the CLI's opinion about refunds:
+
+```go
+err = refunds.New(orders).Refund(context.Background(), id, amount)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("refunded $%d\n", amount)
+```
+
+And this is the whole of the website's:
+
+```go
+err := svc.Refund(r.Context(), id, amount)
+
+var tooMuch refunds.TooMuch
+switch {
+case err == nil:
+	fmt.Fprintf(w, "refunded $%d\n", amount)
+case errors.As(err, &tooMuch):
+	http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+case errors.Is(err, refunds.ErrNoOrder):
+	http.Error(w, err.Error(), http.StatusNotFound)
+case errors.Is(err, refunds.ErrNotPositive):
+	http.Error(w, err.Error(), http.StatusBadRequest)
+default:
+	log.Print(err)
+	http.Error(w, "something broke on our side", http.StatusInternalServerError)
+}
+```
+
+That switch is a translator, which makes the two doors adapters as well. "Too much" in refund language is "422" in HTTP language. There isn't a single decision about money in it, and there's no `if amount >` anywhere. You could hand this file to somebody who has never been told what the refund policy is.
+
+Here's the new layout:
+
+<Tree guide="articles-four-doors-one-house" dir="core" name="shop" hide={['go.sum']} notes={{ 'refunds/refunds.go': 'the rule', 'store/orders.go': 'the SQL', 'cmd/http/main.go': 'door one', 'cmd/cli/main.go': 'door two' }} />
+
+## Did it work?
+
+Before we try it, one command I find deeply satisfying. You can ask Go what a package imports, so let's ask what our rules depend on:
+
+<Session guide="articles-four-doors-one-house" run="core" only={[0]} />
+
+`context`, `errors`, `fmt`. That's everything. No `net/http`, no `database/sql`. The part of the app that decides where money goes has no idea that there's a web or a database, and that isn't a promise in a wiki page. If somebody imports `net/http` into it next year, it'll show up right here.
+
+Which has a lovely consequence for testing. To test the rule, the thing we plug into the socket can be a map:
+
+```go
+// memory is somewhere to keep orders that is just a map.
+type memory map[int]refunds.Order
+```
+
+Give it a `Find` and an `AddRefund`, and every awkward refund you can think of becomes one line in a table:
+
+```go
+{"all of it", 0, 40, nil},
+{"some of it", 0, 15, nil},
+{"the rest of it", 15, 25, nil},
+{"an extra zero", 0, 400, refunds.TooMuch{Asked: 400, Left: 40}},
+{"one dollar too many", 0, 41, refunds.TooMuch{Asked: 41, Left: 40}},
+{"all of it, twice", 40, 40, refunds.TooMuch{Asked: 40, Left: 0}},
+{"nothing", 0, 0, refunds.ErrNotPositive},
+{"less than nothing", 0, -40, refunds.ErrNotPositive},
+```
+
+<Session guide="articles-four-doors-one-house" run="core" only={[1]} />
+
+No server started, no database created, and the whole thing took about a millisecond. When finance invents a new rule, you add a row here first.
+
+The map can't tell us whether our SQL is right, though. It has never seen our SQL. So `store` gets a couple of tests of its own, against a real SQLite file in a temp folder:
+
+<Session guide="articles-four-doors-one-house" run="core" only={[2]} />
+
+Rules against a map, SQL against a database. Each question goes to the thing that knows the answer.
+
+And then the real app, both doors. Our typo through each, then a legitimate $40 on the website, then that same $40 again from the terminal:
+
+<Session guide="articles-four-doors-one-house" run="core" only={[5, 6, 7, 8]} />
+
+Read the last one. The website gave the money back, and the CLI, a completely separate program, refused to give it back again. In the same words, because they're the same words.
+
+<House
+  scene="inside"
+  title="The same $400, with the rule moved inside"
+  caption="A drawing of the first two commands in the run above, slowed down."
+/>
+
+<Remember>Put the rule where every way in has to walk past it. A handler is a way in.</Remember>
+
+## The house has more than one back door
+
+I owe you a correction. At the start I said a row in `refunds` is money leaving, and that was a white lie to keep the first version short. In a real shop somebody has to ask a payments company to send the money, and somebody has to tell the customer it's on its way.
+
+That's two more things the core needs from the outside world. It does what it did for the database, and writes down what it needs:
+
+```go
+// Payments is what this package needs from whoever moves the money.
+type Payments interface {
+	Pay(ctx context.Context, id, amount int) error
+}
+
+// Notifier is what this package needs from whoever tells the customer.
+type Notifier interface {
+	Notify(ctx context.Context, id int, message string) error
+}
+```
+
+Three sockets on the back wall now: `Orders`, `Payments` and `Notifier`. And there's a difference between these and the `Refund` method the doors use that's worth stopping on, because it's half of the vocabulary. With a door, somebody outside calls us and the core does as it's asked. With these three, the core calls out and they do as they're asked. Architecture people call the first kind the **driving** side (they drive us) and the second the **driven** side (we drive them).
+
+`Refund` grows three lines to use the new sockets:
+
+```go
+if err := s.payments.Pay(ctx, id, amount); err != nil {
+	return err
+}
+if err := s.orders.AddRefund(ctx, id, amount); err != nil {
+	return err
+}
+// The money has gone, so a failure to say so mustn't undo it.
+_ = s.notifier.Notify(ctx, id, fmt.Sprintf("we've refunded $%d", amount))
+```
+
+Pay first, and if the provider says no, nothing is recorded. Telling the customer is best effort: once the money has gone, a broken mail server shouldn't un-send it.
+
+Now we need things to plug in, and I don't have a payments company, so `payments.Stub` is a stand-in. It doesn't move any money. It appends a line to `payouts.log`, so we can see what *would* have been paid. `notify.File` does the same for the customer's message. They prove that our code calls the sockets correctly, and nothing at all about what a real provider does.
+
+`Orders` gets a second adapter too. Remember the map we tested the rules against? It's grown up into a package, `memory`, and it's a real adapter for the same socket. Which raises a fair question: how do we know the map behaves like SQLite? Because the map is the one thing in this house that can quietly disagree with the database. The way to find out is to make them sit the same exam. There's a package called `orderstest` that holds the behaviour every home for orders must have, and each adapter runs it:
+
+```go
+func TestOrders(t *testing.T) {
+	orderstest.Run(t, func(t *testing.T) refunds.Orders {
+		return NewOrders(map[int]refunds.Order{1: {Paid: 40}})
+	})
+}
+```
+
+The SQLite adapter's test is the same call, with a real database file in a temp folder in place of the map. Here are both:
+
+<Session guide="articles-four-doors-one-house" run="adapters" only={[1]} />
+
+Same subtests, run against both. If the map ever learns a trick the database doesn't, one of them fails.
+
+That's the rule I'd offer for which things to fake, and it agrees with the [post about interfaces](/articles/stop-making-interfaces/): fake what you don't control, and test the real adapter against the real thing. We don't control a payments provider, so the core's tests give it a fake that hangs up on demand:
+
+<Session guide="articles-four-doors-one-house" run="adapters" only={[0]} />
+
+The provider hung up, so nothing was recorded and nobody was told. We tested a failure we could never cause on request.
+
+The last piece is where these get plugged in. There's a tiny package, `app`, and it's the only place in the house that knows we use SQLite, which payments stand-in, and which notifier:
+
+```go
+svc := refunds.New(orders, payments.New("payouts.log"), notify.New("notifications.log"))
+```
+
+Every door now starts with `svc, closeApp, err := app.Open()`, and none of them has heard of SQLite. Let's refund the $40 through the website, look at what the back wall did, and then make the typo:
+
+<Session guide="articles-four-doors-one-house" run="adapters" only={[4, 5, 6, 7]} />
+
+One payout, one message, and after the typo, still one of each. The refusal never got as far as the payments company.
+
+## What we've been building has a name
+
+I promised you this had a name, and by now you've built every part of it, so I can explain it using things you've seen.
+
+Look at the side of your laptop. There's a USB-C port. The laptop has no idea what you'll plug into it. A charger, a monitor, a keyboard, a hard drive: all it knows is the shape of the socket and the rules for talking through it. Different things need different dongles to fit that socket, and a dongle's job is translation. Nobody redesigns the laptop when a new monitor comes out.
+
+That's the whole idea. Our `refunds` package is the laptop, `Orders` is a socket, and `store` is a dongle. There's one place where the picture bends, and it's the interesting one. USB-C is a standard that somebody else owns. In our house the core writes its own sockets, in its own words. That's why `Orders` says "look at the order, ask me, then save", and not "run this SELECT".
+
+So here are the words, each one attached to something you've already seen:
+
+**The core** is the part that knows how refunds work. Ours is `package refunds`. (Other names: the domain, the business logic, the application.) It exists because of the $400 bug: a rule that lives in one door only protects that door.
+
+**A port** is a socket: an interface that the core owns, in the core's own words. `Orders`, `Payments`, `Notifier`, and the `Refund` method that the doors call. It exists so we could test the rules against a map, and so the SQLite code could be replaced by something else without the rules noticing.
+
+**An adapter** translates between one particular outside thing and a port. `store` translates `AddRefund` into SQL. The HTTP door translates a form into `Refund(ctx, id, amount)` and a `TooMuch` into a 422. It exists because the world speaks lots of languages, and the core speaks one.
+
+**Driving and driven.** An adapter either calls the core (a door: HTTP, CLI, gRPC, Kafka, and the tests too) or is called by it (`store`, `payments`, `notify`). If you see "primary" and "secondary" adapters, that's the same split with other names.
+
+**The dependency rule** holds it all up: code inside never mentions code outside. `refunds` imports no door and no database library. Everything else imports `refunds`, never the other way round. We'll make a test for that in a moment, because a rule nobody checks is a wish.
+
+And here's the picture. Put the core in the middle, the callers on the left and the things it calls on the right:
+
+<Hexagon
+  stage="early"
+  title="What we've built so far, the way people draw it"
+  caption="The names are from our code. The two dashed doors don't exist yet."
+/>
+
+Why a hexagon? Because it was a drawing, and nothing else. Alistair Cockburn, who [wrote the pattern up](https://alistair.cockburn.us/hexagonal-architecture/), says it plainly:
+
+> The hexagon is not a hexagon because the number six is important, but rather to allow the people doing the drawing to have room to insert ports and adapters as they need, not being constrained by a one-dimensional layered drawing.
+
+On his own page the pattern's main name is actually **ports and adapters**, with "hexagonal architecture" as the alternative. That's the better name, since it says what's in the picture. You'll also meet two close relatives. Robert Martin's [Clean Architecture](https://blog.cleancoder.com/uncle-bob/2012/08/13/the-clean-architecture.html) draws concentric circles and states the dependency rule as "source code dependencies can only point inwards", and Jeffrey Palermo's [Onion Architecture](https://jeffreypalermo.com/2008/07/the-onion-architecture-part-1/) says it shares the hexagon's premise, to externalise infrastructure and write adapter code so that it doesn't get tightly coupled to the rest. Different drawings, same central idea.
+
+Three things it isn't, because people get these wrong:
+
+**It's not a folder layout.** You could put everything we wrote in one directory and it would be the same architecture, as long as the imports pointed the right way. The pattern is in which code knows about which, and folders are just how we make that visible.
+
+**It's not layers.** In a classic layered app the arrows run from the screen, down through the rules, down to the database, so the rules depend on the database. Here the database adapter depends on the rules: `store` imports `refunds`, and `refunds` has never heard of `store`. Cockburn's complaint about layers is that there's nothing to stop business logic leaking into the top one. We'll give ourselves something to stop it.
+
+**It's not a framework.** There's no library. We used interfaces, and `import` statements.
+
+What it does promise comes in two halves. The rules are separate from the outside world. And the outside world is separate from itself: the website knows nothing about Kafka, and neither of them knows about SQLite. He puts the intent this way:
+
+> Allow an application to equally be driven by users, programs, automated test or batch scripts, and to be developed and tested in isolation from its eventual run-time devices and databases.
+
+Driven by users (HTTP), programs (gRPC), batch scripts (the CLI) and automated tests (our `go test`), and tested apart from the devices and databases. We did all of that before we'd found a name for it.
+
+A diagram with two dashed boxes on it is also a claim: it says the next door will be cheap. Let's find out.
+
+## Door three: the warehouse
+
+That rumour was true. When a returned parcel arrives at the warehouse, somebody scans it, and they want the scan to trigger the refund. Their systems speak gRPC.
+
+If you've never used it: gRPC is a way for one program to call a function in another program. You describe the function in a `.proto` file, a tool generates the Go code for both ends, and you fill in the body. For us the body is this:
+
+```go
+func (s server) Refund(ctx context.Context, req *shopv1.RefundRequest) (*shopv1.RefundResponse, error) {
+	err := s.svc.Refund(ctx, int(req.Order), int(req.Amount))
+
+	var tooMuch refunds.TooMuch
+	switch {
+	case err == nil:
+		return &shopv1.RefundResponse{}, nil
+	case errors.As(err, &tooMuch):
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, refunds.ErrNoOrder):
+		return nil, status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, refunds.ErrNotPositive):
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	default:
+		log.Print(err)
+		return nil, status.Error(codes.Internal, "something broke on our side")
+	}
+}
+```
+
+You've read this function before. It's the HTTP handler with a different dictionary. Where that said 422, this says [`FailedPrecondition`](https://grpc.io/docs/guides/status-codes/). Where that said 404, this says `NotFound`.
+
+So what did the door cost? I don't want to *tell* you it was cheap. I committed the app as it stood, with its HTTP and CLI doors, added gRPC, and asked git:
+
+<Session guide="articles-four-doors-one-house" run="grpc" only={[1]} />
+
+Read the file names. `cmd/grpc/main.go` is the door, 56 lines, most of it what you just read plus a `main`. The `.proto` is 16 lines. The two files in `gen/` were written by a machine, and `tools/warehouse` is a pretend warehouse so we have somebody to knock. (There's also a new dependency in `go.mod`, for gRPC itself.)
+
+Now read the file names that *aren't* there. `refunds/`. `store/`. `payments/`. `app/`. `cmd/http/`. `cmd/cli/`. Nothing we already had was opened, which means nothing we already had can have been broken.
+
+Start it and try the typo. Then a real refund. Then, for fun, try to get the same money again from the terminal:
+
+<Session guide="articles-four-doors-one-house" run="grpc" only={[3, 4, 5, 6]} />
+
+We never taught gRPC the refund policy. It has never heard of Monday and Wednesday, or the double refund, or the extra zero. It was born knowing.
+
+## Door four: nobody's home
+
+One more. The payments team would like to request refunds by putting a message on a Kafka topic.
+
+Kafka, for our purposes, is a list in the middle. One program adds messages to the end of it. Another program reads them off, in its own time, and tells Kafka how far it's got, which is called **committing**. If the reader crashes before it commits, it'll be given the same message again when it comes back (that's Kafka's [at-least-once](https://kafka.apache.org/documentation/) behaviour).
+
+This door is more interesting than the last one, because there's nobody standing in it. With HTTP, somebody is waiting for a response. With the CLI, somebody is staring at a terminal. A Kafka message was sent a while ago by a program that has moved on with its life. So what does "no" even mean? Who do we say it to?
+
+That turns out to be a question for the door:
+
+```go
+err := svc.Refund(ctx, req.Order, req.Amount)
+
+var tooMuch refunds.TooMuch
+switch {
+case err == nil:
+	fmt.Printf("order %d: refunded $%d\n", req.Order, req.Amount)
+case errors.As(err, &tooMuch), errors.Is(err, refunds.ErrNoOrder), errors.Is(err, refunds.ErrNotPositive):
+	// It's a no, and it'll still be a no in five minutes. Move on.
+	fmt.Printf("order %d: %v. skipping\n", req.Order, err)
+default:
+	return err // the database is down, or something. This one's worth retrying.
+}
+return nil
+```
+
+Returning `nil` means "I'm finished with this message, commit it". Returning an error means "don't". So a refused refund is *finished*, because asking again won't change the answer, and a broken database is *not finished*, because in five minutes it might work.
+
+I like this example a lot, because it shows where the line really goes. Whether $400 is allowed: that's the core's business. Whether a refusal should be retried: that only makes sense if you know you're reading from a queue, so it lives in the Kafka door. The core didn't need a single new concept.
+
+What did it cost?
+
+<Session guide="articles-four-doors-one-house" run="kafka" only={[1]} />
+
+One file. (Plus the client library in `go.mod`, and a couple of little helper programs I've kept out of the diff.)
+
+To run it we need a Kafka, and I'm not going to start a real one inside a blog post. `bin/fakekafka` is [kfake](https://pkg.go.dev/github.com/twmb/franz-go/pkg/kfake), a stand-in from the authors of the Go client we're using. It speaks the Kafka protocol and keeps everything in memory, so the door is doing real Kafka things, though it tells you nothing about running Kafka. We'll put two messages on the topic, the typo and then the real refund, and then start the door:
+
+<Session guide="articles-four-doors-one-house" run="kafka" only={[3, 4, 5, 6]} />
+
+The last two lines. The $400 was refused and skipped, the $40 went through. Four ways in, one place that says no.
+
+## And then two people knock at once
+
+I could end the post here and it would be a nice post. But having four doors open has made something possible that was hard to do when there was one.
+
+A customer is sitting on our website, looking at the "refund my order" button. Their parcel is, at this moment, arriving back at the warehouse. They press the button at the same instant somebody scans the box. Two requests for the same $40, through two different doors, in the same millisecond.
+
+We have a rule for this. We've just spent a whole post on the rule. It's in the right place, it has eight tests and they pass.
+
+So I wrote a little program that makes a thousand orders for $40. For each one it asks for the money back twice, at the same moment: once over HTTP and once over gRPC. A thousand orders, each owed $40, so the right answer is that the payments provider is told to send out $40,000. We'll count from `payouts.log`, which is the record of what it was told.
+
+How much do you think we pay out?
+
+<details>
+<summary>Got a number? Open this to run it</summary>
+
+<Session guide="articles-four-doors-one-house" run="atonce" only={[3]} />
+
+</details>
+
+*Seventy-nine thousand, six hundred and forty dollars.* We paid 991 of the thousand orders twice, and only nine once. (It's a race, so the numbers are different every run. This is one run. And it's aimed to hit: real customers don't usually line up this neatly, which is how a bug like this can sit in production for a year.)
+
+The rule didn't fail, exactly. Read `Refund` again, and this time read it as if somebody else might run between any two lines:
+
+```go
+order, err := s.orders.Find(ctx, id) // look
+// ...                               // <-- anything can happen here
+if left := order.Paid - order.Refunded; amount > left {
+	return TooMuch{Asked: amount, Left: left} // ask the rule
+}
+if err := s.payments.Pay(ctx, id, amount); err != nil { // pay
+	return err
+}
+return s.orders.AddRefund(ctx, id, amount) // record
+```
+
+Here's the same code, happening twice at once:
+
+<AtOnce
+  scene="two-steps"
+  title="Both of them checked first"
+  caption="A drawing of one of the orders that was paid twice, slowed down by a factor of thousands."
+/>
+
+Each request did everything right, based on what it saw. What it saw just stopped being true before it was finished.
+
+And this bug isn't new, by the way. Scroll back up to the very first handler: `SELECT`, `if`, `INSERT`. It has been there since day one, happily passing its tests.
+
+## The fix is in the shape of the plug
+
+Where do we fix this?
+
+Your first thought might be a mutex in the service. But our four doors are four separate programs. A lock inside the HTTP server means nothing to the gRPC server. The only thing all four of them share is the database, so the database has to do the waiting.
+
+Databases are good at this. It's called a transaction. But our core isn't allowed to know about databases! Are we stuck?
+
+Look at what the port is promising at the moment. `Find`, and separately, `AddRefund`. We designed a socket that *requires* looking and saving to be two steps. No adapter, however clever, could make that safe, because we go back up into the core in between.
+
+So we change what we ask for:
+
+```go
+type Orders interface {
+	// AddRefundIf records a refund on an order, but only if decide returns nil.
+	// Nobody else may touch the order between asking decide and recording it.
+	AddRefundIf(ctx context.Context, id, amount int, decide func(Order) error) error
+}
+```
+
+One method now, and the last parameter is a function. The core says: here's a refund I'd like to make, and here's how to decide whether it's okay. You go and find the order, ask me about it, and save it if I say yes, **all as one step**.
+
+The rule stays exactly where it was. It's just wrapped up so it can be handed over, and the payment moves inside with it, so that a provider saying no means nothing gets recorded:
+
+```go
+err := s.orders.AddRefundIf(ctx, id, amount, func(order Order) error {
+	// Nobody, ever, gets back more than they paid. Not even at the same time.
+	if left := order.Paid - order.Refunded; amount > left {
+		return TooMuch{Asked: amount, Left: left}
+	}
+	// Paying happens in here too, so if the provider says no, nothing is recorded.
+	return s.payments.Pay(ctx, id, amount)
+})
+```
+
+Each adapter now keeps the promise in whatever way suits its technology. The map one takes a mutex and holds it until it's done:
+
+```go
+o.mu.Lock() // held until we're done, so nobody gets in between
+defer o.mu.Unlock()
+order, ok := o.orders[id]
+if !ok {
+	return refunds.ErrNoOrder
+}
+if err := decide(order); err != nil {
+	return err
+}
+order.Refunded += amount
+o.orders[id] = order
+return nil
+```
+
+And the SQLite one does the part that needs to know it's talking to SQLite:
+
+```go
+tx, err := o.db.BeginTx(ctx, nil) // from here, it's just us
+if err != nil {
+	return err
+}
+defer tx.Rollback()
+
+// ...the same SELECT as before, but on tx
+
+if err := decide(order); err != nil {
+	return err // the core said no. the rollback above tidies up
+}
+
+// ...the same INSERT as before, but on tx
+
+return tx.Commit()
+```
+
+For SQLite there's one more detail. By default a transaction doesn't claim anything until it first writes, which would be too late for us, so the connection string says [`_txlock=immediate`](https://pkg.go.dev/modernc.org/sqlite#Driver.Open): claim the write lock [as soon as you begin](https://sqlite.org/lang_transaction.html). In Postgres you'd reach for [`SELECT ... FOR UPDATE`](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS). That's exactly the kind of fact I want to be trapped inside an adapter.
+
+<AtOnce
+  scene="one-step"
+  title="The same two requests, with one step instead of two"
+  caption="A drawing of what the new code does with that same order, slowed down."
+/>
+
+Two adapters, two different mechanisms, one promise. Now, we've just fixed a concurrency bug that affected every way into the app. Before we run it, look at which files changed:
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[1]} />
+
+The core, the two adapters for `Orders`, and the tests every `Orders` adapter shares. **There isn't a single file from `cmd/` in that list.** We didn't open the website, the CLI, the gRPC server or the Kafka consumer, and all four of them are fixed. `payments/` and `notify/` aren't there either, since neither of them was ever the problem.
+
+One of the changes is the test we were missing. It's in the shared exam, so it runs against both adapters: twenty goroutines go for the same $40 at once, and exactly one had better get it.
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[2]} />
+
+`only one gets the last $40`, passing for the map and for a real SQLite file. And the thousand orders, again:
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[6]} />
+
+To the dollar.
+
+<Remember>If a rule depends on what's in the database, checking it and saving the result have to be one step. Give your port a method that can do both.</Remember>
+
+## The finished house
+
+That's the last of the code. Here's the whole thing, drawn the way I'd draw it for a new person joining the team:
+
+<Hexagon
+  stage="final"
+  title="Four doors on the driving side, plugs all round the driven side"
+  caption="Every name is a package or a type from the code. Orders has two adapters, and the map is the one our tests use."
+/>
+
+And here's where each box lives on disk:
+
+<Tree guide="articles-four-doors-one-house" dir="deps" name="shop" hide={['go.sum', 'go.mod', 'gen', 'proto']} notes={{ 'refunds': 'the core', 'refunds/refunds.go': 'the rules, and the three driven ports', 'store': 'adapter: SQLite', 'memory': 'adapter: a map, for tests', 'payments': 'adapter: a payments provider stand-in', 'notify': 'adapter: writes to a file', 'orderstest': 'the exam every Orders adapter sits', 'app': 'plugs the adapters in', 'cmd/http': 'driving adapter', 'cmd/cli': 'driving adapter', 'cmd/grpc': 'driving adapter', 'cmd/kafka': 'driving adapter', 'tools': 'a pretend warehouse, a fake Kafka, test helpers' }} />
+
+<Aside type="note" title="The words, in one place">
+
+**Core:** the part that knows how refunds work. Also called the domain, the business logic or the application. Here, `package refunds`.
+
+**Port:** an interface the core owns, in the core's own words. The one the doors call is `Refund(ctx, id, amount)`. The ones the core calls are `Orders`, `Payments` and `Notifier`.
+
+**Adapter:** translates between one particular outside thing and a port. HTTP, the CLI, gRPC and Kafka on one side; SQLite, a map, a payments stand-in and a file on the other.
+
+**Driving side** (also primary, or the left of the diagram): the adapters that call the core. **Driven side** (also secondary, or the right): the adapters the core calls.
+
+**Dependency rule:** imports only point inwards. The core imports no adapter and no technology.
+
+**Hexagon:** the shape of the drawing. Also called ports and adapters. Six sides mean nothing.
+</Aside>
+
+## Every arrow points inward
+
+That dependency rule is the part people nod at and then break. It's easy to break, because it's one innocent import away: somebody wants a status code, `net/http` is right there, and now your rules know about the web. The compiler will never complain. So let's ask Go for every import between our own packages, in the finished module:
+
+<Session guide="articles-four-doors-one-house" run="deps" only={[0]} />
+
+The next picture is drawn from those lines, and nothing else:
+
+<Inward
+  title="Every import in the house points at the core"
+  caption="Drawn from the lines above. memory and orderstest are only used by tests, and the pretend warehouse and other tools aren't part of the app, so none of them is drawn."
+/>
+
+Read it from the bottom. `refunds` imports nothing of ours at all. `store` imports `refunds`, which is the dependency rule doing its job: the database adapter depends on the rules, and the rules have never heard of the database. The doors import `app`, to get a wired-up service, and `refunds`, for the error types they translate.
+
+And look at `payments` and `notify`: they import nothing of ours either. They don't even import the port they plug into. In Go an adapter doesn't have to name the interface it satisfies, any more than your kettle has to name the socket. It just has to fit, and the compiler checks that when `app` plugs them in.
+
+Now, a picture on a page doesn't stop anybody. A test does. This one asks Go for everything the core depends on, including indirectly, and fails if any of it is a way in or a place to keep things:
+
+```go
+out, err := exec.Command("go", "list", "-deps", "-f", "{{.ImportPath}}", ".").Output()
+// ...
+banned := []string{
+	"net/http", "database/sql", "google.golang.org/grpc",
+	"github.com/twmb/franz-go", "modernc.org/sqlite", "shop/store", "shop/cmd",
+}
+```
+
+<Session guide="articles-four-doors-one-house" run="deps" only={[1]} />
+
+It passes. For what it's worth, here's the entire list of what the core depends on, apart from our own packages, as `go list` sees it. It's the standard library's plumbing and nothing else:
+
+<Session guide="articles-four-doors-one-house" run="deps" only={[2]} />
+
+Now be somebody on a deadline. You want the HTTP status for a refusal, and `net/http` has the constant. Two lines in the core:
+
+```go
+// Status is what an HTTP door would like to say. Handy, right?
+func (e TooMuch) Status() int { return http.StatusUnprocessableEntity }
+```
+
+Everything compiles, the app works, every test about refunds passes. And:
+
+<Session guide="articles-four-doors-one-house" run="deps-leak" />
+
+That is the thing Cockburn says a plain layer doesn't have: [a mechanism to detect when the promise is broken](https://alistair.cockburn.us/hexagonal-architecture/). The test is thirty-odd lines.
+
+## Go on, make the typo
+
+Same app. Order 1 is still sitting there, paid $40, never refunded. You know what we have to do.
+
+From the terminal, where it all went wrong:
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[7]} />
+
+Over HTTP:
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[8]} />
+
+Over gRPC, from the warehouse:
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[9]} />
+
+And off a Kafka topic, with nobody watching at all:
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[11, 12]} />
+
+Four programs, three protocols and a command line, and one sentence between them. That sentence is written down once, in `refunds.go`. Let's ask the payments stand-in how much it was told to pay out on order 1:
+
+<Session guide="articles-four-doors-one-house" run="fixed" only={[13]} />
+
+Not a line. Nobody, ever. The comment is finally true.
+
+## One refusal, four languages
+
+Those four answers read alike, but each door had to put the same refusal into its own language, and I've been waving my hands about how. Here's the whole journey of that refused $400, down through the layers and back up, with the translation at the end:
+
+<Refusal
+  title="One refusal goes down into the core and comes back out in four languages"
+  caption="A drawing of the code above. The status code, exit status, gRPC code and Kafka commit are shown in the runs below."
+/>
+
+The animation claims four things we haven't seen: the HTTP status, the CLI's exit status, gRPC's code, and that Kafka's offset moves on. Here they are, from a fresh run. First HTTP, which has been hiding a status code behind `curl -s` all along, and then the CLI:
+
+<Session guide="articles-four-doors-one-house" run="refusal" only={[2, 3]} />
+
+Then gRPC:
+
+<Session guide="articles-four-doors-one-house" run="refusal" only={[5]} />
+
+Kafka is the odd one, so here's the test I'd want. The door reads the $400 and skips it. Then we stop the door, put a perfectly fine $40 on the topic, and start the door again. If the skipped message hadn't been committed, it would come back first:
+
+<Session guide="articles-four-doors-one-house" run="refusal" only={[8, 9, 10, 11]} />
+
+The restarted door sees only the new message. The $400 was committed and didn't come back. (That's the door's code running against kfake, so it shows we commit. It isn't a claim about how a real cluster behaves.)
+
+## When this is too much
+
+I use this and I like it, so you should discount the last few thousand words accordingly. It isn't free, and I don't think every Go program should look like this.
+
+Here's the two-door shop from the top of the post:
+
+<Session guide="articles-four-doors-one-house" run="size-first" />
+
+And here it is with the rule moved inside, before we added any more doors:
+
+<Session guide="articles-four-doors-one-house" run="size-core" />
+
+Twice the code, twice the files, for the same two ways in, and that was before payments, notifications, a second adapter for orders and the wiring package. (Some of the extra is work the first version should have been doing and wasn't, but not all of it.) You also pay every time you read it: a new person opening `cmd/http` to find out how refunds work has to go somewhere else for the answer.
+
+For us that was a bargain. Here's when it wouldn't be.
+
+**If there's one door and you don't expect another.** An internal page with a form on it is a handler and some SQL. Write the handler and the SQL.
+
+**If there aren't any rules.** If your endpoints take some JSON and put it in a table, the hexagon in the middle will be a room full of functions that call another function with the same name. That's a lot of architecture to protect nothing.
+
+**If it's a script.** It's allowed to be a script.
+
+The question I'd ask is the one that bit us: *is there a rule here that I'd be horrified to find one entry point skipping?* "Nobody gets back more than they paid" is a yes. "The list is sorted by date" is a no.
+
+And there's a halfway house, which is often the right house. The single most valuable move in this post was the boring one: one function that owns the rule, which every door calls. You can do that today, with a `*store.Orders` passed in as a plain struct and no interface at all, and you've already fixed the CLI bug and the drift bug. Go lets you [add the interface later](/learn/interfaces-in-practice/) without touching the code that satisfies it, on the day you want the rules tested without a database or the SQL kept out of them.
+
+## If you keep three things
+
+**Put the rule where every way in has to walk past it, and then fence it.** A rule in a door only guards that door. In the core it guards all of them, and a test that fails when the core imports an adapter keeps it there.
+
+**The core says what happened, and each adapter says it in its own language.** `TooMuch` became a 422, a `FailedPrecondition`, a line in a terminal and a skipped message. Four good answers, and the core didn't pick any of them.
+
+**Design a port around what has to be true.** `Find` then `AddRefund` looked completely natural and paid out money we didn't owe. When two steps must not be separated, make them one method, and let each adapter keep that promise in its own way.
+
+Our shop still has holes. Nobody has checked *who* is asking for these refunds. We pay while holding the database lock, which is fine for a stand-in and wrong for a real provider that takes seconds, where you'd record a pending refund first. And the Kafka door can see the same message twice, if it dies after saving the refund and before committing. Our full $40 would be refused the second time, but a $10 partial refund would happily go out again. You'd fix that by giving each request an ID and refusing to honor one twice, and I'll let you guess which package that goes in.
+
+If you want to go deeper on the pieces, we have lessons on [interfaces](/learn/interfaces/), [package design](/learn/package-design/), [errors](/learn/errors/) and [test doubles](/learn/test-doubles/), and a page on [working with a database in Go](/tooling/database-workflow/).
+
+In six months somebody is going to lean over and say, "hey, could we do refunds from Slack?"
+
+And you're going to say "sure", in a completely normal voice, and they will never know how good that felt.
+
+## Run it yourself
+
+<details>
+<summary>The whole shop, all four doors</summary>
+
+The core, the adapters for the driven side, and the tests:
+
+<Files guide="articles-four-doors-one-house" dir="deps" files={['refunds/refunds.go', 'refunds/refunds_test.go', 'refunds/imports_test.go', 'memory/orders.go', 'orderstest/orderstest.go', 'store/orders.go', 'payments/payments.go', 'notify/notify.go', 'app/app.go', 'schema.sql']} />
+
+The four doors. The generated gRPC code in `gen/` comes from `proto/shop.proto`:
+
+<Files guide="articles-four-doors-one-house" dir="deps" files={['cmd/http/main.go', 'cmd/cli/main.go', 'cmd/grpc/main.go', 'cmd/kafka/main.go', 'proto/shop.proto']} />
+
+The pretend warehouse, the stand-in Kafka, the thing that puts a message on the topic, and the program that asks for everything twice:
+
+<Files guide="articles-four-doors-one-house" dir="deps" files={['tools/warehouse/main.go', 'tools/fakekafka/main.go', 'tools/send/main.go', 'tools/atonce/main.go']} />
+
+The check that fails when the core imports `net/http`, and the version of `refunds.go` that does:
+
+<Files guide="articles-four-doors-one-house" dir="snippet-leak" files={['refunds/refunds.go']} />
+
+And the version that paid out twice, if you want to lose some pretend money:
+
+<Files guide="articles-four-doors-one-house" dir="kafka" files={['refunds/refunds.go', 'store/orders.go', 'memory/orders.go']} />
+
+<Session guide="articles-four-doors-one-house" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code on 19 December 2026, with Go 1.27.5 on Linux (64-bit ARM). Each stage of the app is its own copy of the code, and the `git diff --stat` outputs compare a commit without the change to the same folder with it. The run with a thousand orders varies from run to run. Kafka is kfake, a test double. The payments provider is a stand-in that writes a file, as is the notifier, and the warehouse is a small program of ours that makes a real gRPC call. The import graph is drawn from the `go list` output shown with it. The animations and diagrams are drawings of what the code does, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

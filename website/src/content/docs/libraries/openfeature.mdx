@@ -1,0 +1,138 @@
+---
+title: "Switch features on and off with OpenFeature in Go"
+description: "What OpenFeature adds to feature flags in Go, a runnable example with targeting, two places it bites with real runs, and when a config file is enough."
+sidebar:
+  label: "OpenFeature"
+lib:
+  name: "OpenFeature"
+  job: "keep-a-service-up"
+  facts:
+    what: 'OpenFeature is "an open specification that provides a vendor-agnostic, community-driven API for feature flagging". This is its Go SDK.'
+    source: "From its README. The SDK is the API; the flags come from a provider you plug in."
+    repo: "https://github.com/open-feature/go-sdk"
+    version: "v1.20.1"
+    released: "5 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your new checkout page is live, and it's broken for people paying with a gift card. You'd love to turn it off right now. Instead you open a pull request, wait for CI, and deploy the old code again while support tickets pile up. A feature flag is the fix for that evening: an `if` in your code whose answer comes from somewhere you can change without deploying.
+
+</div>
+
+[OpenFeature](https://github.com/open-feature/go-sdk) is the part of that story that stays the same whichever flag service you use. You ask `client.Boolean(ctx, "new-checkout", false, who)` and get an answer. Where the answer comes from is a *provider*, which you plug in once at startup. If you change flag vendors, you change that one line.
+
+## Why it makes sense
+
+You might not need this. If you have two flags and they only change when you deploy, read an environment variable or a config file at startup and move on. That's the standard library's answer, and it's a good one.
+
+OpenFeature earns its place when the answer has to change while the program is running, or has to differ per person: on for staff, on for 5% of users, off in one region. A flag service does that part. OpenFeature keeps your code from learning that service's SDK, so your `if` statements don't mention a vendor.
+
+The cost is one more layer, and one more thing to know: the SDK on its own has no flag service in it. It ships a small in-memory provider, which its own README says is mainly for testing. For production you add a provider from [the ecosystem list](https://openfeature.dev/ecosystem) or the community [go-sdk-contrib](https://github.com/open-feature/go-sdk-contrib) repository. I haven't run any of those here, because they need a server or an account.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.20.1, released on 5 December 2026, and the repository was pushed to on 18 December. It's Apache-2.0, not archived, and has no known security advisories. It needs Go 1.26 or newer, because its `go.mod` says so. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+A shop wants its new checkout for staff first, then for everyone. The provider here is the in-memory one, so the whole thing runs with no server:
+
+<Files guide="libraries-openfeature" dir="ws" files={['app/main.go']} />
+
+Start at `main`. The flag `new-checkout` has a function attached that looks at the email address. Everything after `SetProviderAndWait` is what your real code would look like: make a client, build a context describing who's asking, and ask. Then `UpdateFlags` changes the flag's settings while the program is running.
+
+<Session guide="libraries-openfeature" run="run" />
+
+Sam gets the new checkout because of a targeting match. Pat gets the default. After the update, both do. The question your handlers ask never changed.
+
+## What's unusual about it
+
+**Context comes in four layers, and the closer one wins.** You can set evaluation context for the whole process, for one client, for one request (it travels inside the `context.Context`) and for one call. Here's the same flag read at each level:
+
+<Session guide="libraries-openfeature" run="layers" />
+
+The client's `region` beat the request's, which surprised me. The [merge order](https://github.com/open-feature/go-sdk/blob/v1.20.1/openfeature/client.go#L675) is call, then client, then request, then process. If you set `region` on a client and also per request, the request's value never arrives.
+
+**Every type has two ways to ask.** `Boolean`, `String`, `Float`, `Int` and `Object` hand back a value and nothing else. Each has a `...Value` form that also returns an error and a `...ValueDetails` form that adds the reason. Note that `Int` is an `int64`, and `Float` a `float64`.
+
+**The in-memory provider wants a pointer to a function.** Its `ContextEvaluator` is a [`*func(...)`](https://github.com/open-feature/go-sdk/blob/v1.20.1/openfeature/memprovider/in_memory_provider.go#L316). You can't take the address of a function you declared, so you copy it into a variable first (`fn := staffOnly`), which is what the example does. The compiler tells you plainly, but it's an odd shape to meet.
+
+## Where it bites
+
+Two things. Both compile and pass `go vet`.
+
+<details>
+<summary>When anything goes wrong, you get the default you wrote in code</summary>
+
+The short calls never return an error. The [doc comment](https://github.com/open-feature/go-sdk/blob/v1.20.1/openfeature/client.go#L544) says any error means the default value comes back. So a typo in a flag name, a flag of the wrong type and a flag someone switched off all look like a normal answer. Here's each one, asked the short way and the way that says why:
+
+<Session guide="libraries-openfeature" run="bite1" />
+
+The typo and the wrong type do come back as errors if you ask for the details. The switched-off flag doesn't: the error is `nil` and only the reason says `DISABLED`. That last one is the sharp edge. The in-memory provider [returns your fallback](https://github.com/open-feature/go-sdk/blob/v1.20.1/openfeature/memprovider/in_memory_provider.go#L331) when a flag is disabled, so a fallback of `true` means the flag switched "off" still gives `true`. Pick fallbacks as the safe behaviour, not the new one. Other providers may treat a disabled flag differently, and I didn't run any, so check yours.
+
+<Files guide="libraries-openfeature" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>SetProvider returns before the provider is ready</summary>
+
+`SetProvider` starts the provider's setup in the background and returns at once. Ask for a flag in that gap and you get your default, with an error you may never read. This program uses a stand-in provider that takes 300 milliseconds to start, so there's no real server, and asks three times:
+
+<Session guide="libraries-openfeature" run="bite2" />
+
+Right after `SetProvider` the state is `NOT_READY`, so the call fails with `PROVIDER_NOT_READY` and the new checkout stays off. The SDK [checks the state](https://github.com/open-feature/go-sdk/blob/v1.20.1/openfeature/client.go#L695) before it even asks the provider. `SetProviderAndWait` blocks until it's ready, so use that in `main` unless you've decided you can start serving before flags work. A real provider's setup might fail or hang, which I didn't try, since I had none to run.
+
+<Files guide="libraries-openfeature" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+## What else is out there
+
+Feature flags are one corner of keeping a service healthy. These aren't alternatives to OpenFeature, they're the other things people reach for around it.
+
+**[httprate](/libraries/httprate/)** is rate limiting as `net/http` middleware. It comes from the go-chi organisation, the same one as the chi router.
+
+**[automaxprocs](/libraries/automaxprocs/)** sets `GOMAXPROCS` to match a container's CPU limit. Go 1.25 and later [do much of this themselves](https://go.dev/doc/go1.25), so check whether you still need it.
+
+**[Sentry SDK](/libraries/sentry-sdk/)** sends panics and errors to Sentry. It needs a Sentry project to be useful, so it isn't something to try in an afternoon without one.
+
+**[gofakeit](/libraries/gofakeit/)** makes realistic fake data for tests, seeds and load tests.
+
+## If an AI writes your OpenFeature code
+
+Assistants will write the calls fine, and the failures above are quiet ones. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Register the provider with SetProviderAndWait (or SetProviderWithContextAndWait with a timeout) before serving traffic. SetProvider returns before the provider is ready.
+- The default value in client.Boolean and friends is what users get on any error, so make it the safe behaviour, not the new feature.
+- Where a missing or mistyped flag would matter, use the ...ValueDetails calls and log the reason and error code.
+- Evaluation context set on a client overrides the same key in a request's transaction context. Don't set one key at both levels.
+```
+
+## The health check, in full
+
+OpenFeature's Go SDK, with the four libraries named above:
+
+<Session guide="libraries-openfeature" run="health" />
+
+The runner hit GitHub's request limit, so the two GitHub columns say `unknown` there. I got the push date and archived status above straight from GitHub's API on the same day.
+
+## Related on this site
+
+- [Context and cancellation](/learn/context/), for the `context.Context` that carries a request's flag context
+- [Interfaces](/learn/interfaces/), for what a provider is
+- [Testing](/learn/testing/), for the in-memory provider's main job
+- [Configuration with koanf](/libraries/koanf/), for the plain-config alternative
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and OpenFeature go-sdk v1.20.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The provider is the SDK's in-memory one, plus a stand-in with a delayed start; no real flag service was run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

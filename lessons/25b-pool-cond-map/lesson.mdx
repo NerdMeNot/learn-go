@@ -1,0 +1,250 @@
+Picture a web server on a busy day. Thousands of requests come in, and you notice three chores. Each request builds a bit of text in a fresh scratch pad and throws the pad away. Some goroutines have nothing to do until work shows up. And many of them want to look things up in the same map.
+
+You can handle all three with what you already know: just make a new pad, use a channel, put a mutex on the map. That is usually the right answer. The `sync` package also has a special tool for each chore, `sync.Pool`, `sync.Cond` and `sync.Map`, and this lesson is about what each one does and when it's worth it.
+
+## sync.Pool: a rack of spare buffers
+
+A **buffer**, here a `bytes.Buffer`, is a scratch pad in memory that you write text into. Making a new one asks Go for new memory, which is called an **allocation**. Later the **garbage collector**, the part of Go that reclaims memory you've stopped using, has to clean it up.
+
+A `sync.Pool` lets you hand the pad back instead. Think of the shoe rack at a bowling alley. `Get` takes a pair from the rack, or calls your `New` function to make one if the rack is empty. `Put` returns it for the next person.
+
+Here are two versions of the same function. `testing.AllocsPerRun` counts how many allocations each call makes:
+
+<Snippet file="allocs.go" />
+
+With a new buffer, three allocations per call. With the pool, one: the finished string, which `buf.String()` copies out so the buffer can go back.
+
+The `.(*bytes.Buffer)` is needed because a pool holds `any`, so you have to say what you got out. And notice `buf.Reset()`. The pool hands the buffer back exactly as the last user left it, so wipe it first.
+
+## Hand it back, then let go
+
+`String()` made a copy. `buf.Bytes()` doesn't: it gives you a window onto the buffer's own memory. So say a function returns that, and the deferred `Put` puts the buffer back on the rack. We greet Ana, then Bo. What prints?
+
+<Snippet file="greeting-view.go" guess />
+
+Ana's greeting has turned into `hello, boa`. The second call got the same buffer back from the pool and wrote over it. `first` was still looking through its window, so it saw "hello, bo" followed by the last letter of "hello, ana".
+
+The rule is that after `Put`, nothing of yours may point into that object. Copy what you want to keep before it goes back:
+
+<Snippet file="greeting-copy.go" />
+
+<Coming only="csharp">
+You may know this trap from `ArrayPool<T>.Shared`: after `Return`, the next `Rent` can hand out the same array ([documentation](https://learn.microsoft.com/en-us/dotnet/api/system.buffers.arraypool-1)).
+</Coming>
+
+## Only pool what you can lose
+
+A pool may throw its contents away whenever the garbage collector runs. The [documentation](https://pkg.go.dev/sync#Pool) says items "may be removed automatically at any time without notification". So it's for spares you could make again, never for something you must keep, such as a connection or a user's session.
+
+Also watch the size. A buffer grows to fit what you write into it. One enormous request leaves an enormous buffer on the rack, and the pool will hand it to every tiny request after that. So before you `Put`, look at `buf.Cap()`, the room it has grown to, and let the giants go. The `fmt` package does this and drops any buffer over 64 KiB ([issue 23199](https://go.dev/issue/23199)).
+
+And only bother when a measurement shows that allocations matter. A plain new buffer is simpler.
+
+## sync.Cond: sleeping until something changes
+
+Now the second chore. A printer goroutine has nothing to do until a job lands in the queue. A **queue** is a line: first in, first out. The job list is shared, so it sits behind a mutex.
+
+The printer could lock, look, unlock and look again, round and round, burning a processor on nothing. What it wants is to sleep until somebody says "something changed". That's a **condition variable**, and Go's is `sync.Cond`. You make one with `sync.NewCond(&mu)`, giving it the lock that guards your data.
+
+<Snippet file="cond-wait.go" />
+
+It has three methods:
+
+- `Wait()` hands the lock back and goes to sleep. When woken, it takes the lock again and returns.
+- `Signal()` wakes one sleeper.
+- `Broadcast()` wakes all of them.
+
+Think of the lock as a key and the `Cond` as a waiting room. `Wait` hands in the key and sits down. `Signal` taps one person on the shoulder, and that person has to queue for the key again before looking at anything. That's why you must hold the lock when you call `Wait`: you can't hand in a key you don't have.
+
+## Wait in a loop, never in an if
+
+Did you notice the `for` around `Wait`? It looks like an `if` would do. Let's try one, with two consumers waiting and only one job arriving. `Broadcast` wakes them both. (The `waiting` count is only there so both are asleep before the job arrives.) What happens?
+
+<Snippet file="cond-if.panic.go" guess />
+
+One consumer took the job. The other woke up, assumed there was one for it, and reached into an empty list.
+
+<Flow
+  title="Being woken means something changed, not that it's your turn"
+  lanes={['consumer 1', 'consumer 2', 'main']}
+  boxes={[{ name: 'q.items' }, { name: 'q.mu (the key)' }]}
+  tokens={[{ id: 'job', label: 'job 1' }]}
+  beats={[
+    { say: 'Both consumers took the lock, saw an empty queue, and called `Wait`, which handed the lock back. They sit in the waiting room.',
+      lanes: [['wait', 'q.nonEmpty.Wait()', 'waiting'], ['wait', 'q.nonEmpty.Wait()', 'waiting'], ['run', 'q.mu.Lock()']],
+      boxes: ['[]', 'free'] },
+    { say: '`main` takes the lock, adds one job, and calls `Broadcast`. Both consumers are woken, but neither can go on until it has the lock back.',
+      lanes: [['wait', 'q.nonEmpty.Wait()', 'woken: needs key'], ['wait', 'q.nonEmpty.Wait()', 'woken: needs key'], ['run', 'q.nonEmpty.Broadcast()']],
+      tokens: { job: 'box:0' }, boxes: ['[job 1]', 'held by main'] },
+    { say: '`main` unlocks. consumer 1 gets the lock first, its `Wait` returns, and it takes the job.',
+      lanes: [['run', 'item := q.items[0]'], ['wait', 'q.nonEmpty.Wait()', 'woken: needs key'], ['run', 'q.mu.Unlock()']],
+      tokens: { job: 'lane:0' }, boxes: ['[]', 'held by consumer 1'] },
+    { say: 'consumer 1 unlocks. consumer 2 gets the lock, and with an `if` it does not look again. It reaches for `q.items[0]` in an empty slice and panics.',
+      lanes: [['done', 'got job 1'], ['stuck', 'item := q.items[0]', 'panic'], ['wait', '<-done']],
+      boxes: [{ v: '[]', tone: 'bad' }, 'held by consumer 2'] },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order: either consumer may get the lock first. The real run is `cond-if.panic.go`, just above."
+/>
+
+Between being woken and getting the key back, somebody else can get there first. So when you wake, look again. With a `for`, the second consumer finds nothing, goes back to sleep, and takes the next job:
+
+<Snippet file="cond-for.go" />
+
+The [documentation](https://pkg.go.dev/sync#Cond.Wait) says it plainly: "the caller should Wait in a loop."
+
+<Coming only="c cpp">
+Go's `Wait` has no spurious wake-ups: it "cannot return unless awoken by Cond.Broadcast or Cond.Signal". You still need the loop, for the reason above.
+</Coming>
+
+## Signal or Broadcast
+
+Here three goroutines wait for the next round, and we wake them both ways:
+
+<Snippet file="signal-broadcast.go" />
+
+Use `Signal` when one item arrived and any waiter can take it. Use `Broadcast` when everyone needs to know, such as "we're shutting down".
+
+There's one trap. A queue with a size limit has two kinds of sleeper: producers waiting for room and consumers waiting for jobs. If they share one `Cond`, your `Signal` may tap a producer when you meant a consumer. The producer finds no room and goes back to sleep, and the consumer is never woken. Give each kind its own `Cond` on the same mutex, one called `notFull` and one called `notEmpty`, and signal the other side after each change.
+
+## Often a channel is simpler
+
+That size-limited queue with its two `Cond`s? A buffered channel already is one:
+
+<Snippet file="queue-channel.go" />
+
+A channel also does something `Cond` can't: with `select`, you can give up after a while. `Wait` has no timeout. The `sync.Cond` documentation says so itself: "For many simple use cases, users will be better off using channels than a Cond". Reach for a `Cond` when you're waiting on a fact about data you already guard with a mutex, such as "until the cache holds fewer than N entries", where a channel would mean keeping a second copy of that fact.
+
+## sync.Map: two cases, measured
+
+Now the third chore, a map that many goroutines use. A plain `map` with a mutex beside it is the normal choice, and [Sync](/learn/sync/#syncmap-or-a-map-with-a-mutex) introduced the alternative: `sync.Map`, which needs no lock from you but stores everything as `any`.
+
+Its own [documentation](https://pkg.go.dev/sync#Map) says "Most code should use a plain Go map instead", and names two cases it's built for:
+
+1. Each key is written once and read many times, like a cache that only grows.
+2. Each goroutine works on its own keys, and nobody else's.
+
+Let's race the two. The program below times both cases, plus a third that's neither: everyone writing the same few keys. It compares against a map with a `sync.RWMutex`, a lock that lets many readers in at once. `ns/op` is the time per operation, so lower is better.
+
+<Snippet file="syncmap.bench" />
+
+On this run `sync.Map` won the first case, reading keys that don't change. It lost both writing cases, and the last column shows one reason: its writes allocate memory, and the plain map's didn't.
+
+The times move from run to run and from machine to machine, so measure your own before choosing. And older blog posts may mislead you: `sync.Map` was rebuilt inside in [Go 1.24](https://go.dev/doc/go1.24#sync).
+
+<Coming only="java kotlin csharp">
+`sync.Map` isn't your `ConcurrentHashMap` or `ConcurrentDictionary`. In Go the everyday choice is a plain `map` with a `sync.Mutex`, and `sync.Map` is the specialist.
+</Coming>
+
+## Build each value once
+
+`m.LoadOrStore(key, value)` returns what's stored under `key`, or stores `value` if nothing is. It sounds like "make it only if it's missing". But Go works out arguments before the call, so an expensive `value` gets built every time:
+
+<Snippet file="loadorstore-cost.go" />
+
+So `Load` first, and build only on a miss. With many goroutines, two can miss at once and both build. To build once for certain, store a `sync.OnceValue` function (from [Sync](/learn/sync/#synconce-oncefunc-and-oncevalue)) instead of the value. The function is cheap to make, and its work runs once per key:
+
+<Snippet file="per-key-once.go" />
+
+## Which one, if any?
+
+| You have | Use |
+|---|---|
+| Lots of short-lived buffers, and a benchmark that says it matters | `sync.Pool` |
+| Things you must keep, such as connections | your own list or a channel of spares, not a pool |
+| Goroutines waiting for work, or for room | a buffered channel |
+| Goroutines waiting on a fact about mutex-guarded data | `sync.Cond`, waiting in a `for` loop |
+| A cache that only grows, or goroutines on separate keys | `sync.Map` |
+| Any other shared map | a `map` with a mutex |
+
+That covers the everyday use of all three. The rest of the page is detail, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## How a pool empties itself
+
+A pooled object survives one garbage collection and is dropped at the next. Go keeps a second-chance store for this, called the victim cache ([Go 1.13 release notes](https://go.dev/doc/go1.13#syncpkgsync)). `runtime.GC()` forces a collection, so we can watch:
+
+<Snippet file="pool-gc.go" />
+
+The program sets `GOMAXPROCS(1)`, meaning one processor runs Go code, because a pool keeps a separate stash for each. With several, the count can differ from run to run.
+
+## Two ways to set up a pool wrong
+
+Store pointers in a pool. A slice like `[]byte` isn't one, so putting it into an `any` allocates, which is what you were trying to avoid. A tool called staticcheck catches it:
+
+<Snippet file="pool-slice.vet.go" />
+
+And give the pool a `New` function. Without one, an empty pool returns `nil`:
+
+<Snippet file="no-new.panic.go" />
+
+## Put back while somebody is reading
+
+Add a second goroutine to the window-onto-the-buffer mistake and it becomes a **data race**, two goroutines touching the same memory, one writing, with nothing to order them. Here a buffer is handed to a goroutine to write out later, and put back immediately:
+
+<Snippet file="early-put.race.go" />
+
+The report pairs `bytes.(*Buffer).Reset`, the next request wiping the buffer, with `bytes.(*Buffer).String`, the earlier goroutine still reading it. The fix is that whoever calls `Put` must be the last user, so here the writing goroutine should do it.
+
+## Does pooling make it faster?
+
+Here are the two functions from the start as benchmarks, run on all cores at once. `B/op` is bytes allocated per call:
+
+<Snippet file="render.bench_test.go" />
+
+Fewer bytes and fewer allocations per call. How much time that saves depends on the machine and the run.
+
+## Two things about waiting
+
+Calling `Wait` without the lock stops the program, since the first thing `Wait` does is unlock:
+
+<Snippet file="cond-no-lock.panic.go" />
+
+And when all you need is a one-time "go" for any number of goroutines, closing a channel does it:
+
+<Snippet file="broadcast-close.go" />
+
+## Keeping the types on a sync.Map
+
+If all that `any` bothers you, wrap the map in a small generic type and the type assertions live in one place:
+
+<Snippet file="typed-map.go" />
+
+`All` is built on `Range`, and a key stored or deleted during the loop may or may not show up.
+
+## What each one promises
+
+Each type says what one goroutine is sure to see of another's work, in the terms from [the memory model](/learn/memory-model-atomics/). If you `Get` an object, you see what its previous user wrote before `Put`. If `Signal` or `Broadcast` wakes you, you see what was written before that call. If you `Load` a value from a `sync.Map`, you see what was written into it before the `Store`. And none of the three may be copied after first use.
+
+For related tools outside the standard library, such as `errgroup` and `singleflight`, see [x/sync](/concurrency/x-sync/).
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+One exercise for each tool. Each is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test` and `go test -race`.
+
+<Exercise name="bufpool" title="A pooled Join that keeps no huge buffers">
+Write your own `strings.Join`, building the result in a buffer from a `sync.Pool`: that's `getBuffer`, `putBuffer` and `Join`. A buffer must come back empty, a result must not share memory with a pooled buffer, and a buffer that has grown past 64 KiB must not go back into the pool. The last test checks with `testing.AllocsPerRun` that `Join` allocates only its result.
+</Exercise>
+
+<Exercise name="queue" title="A bounded queue with sync.Cond">
+Fill in `Put` and `Get` on a queue with a size limit and two condition variables. `Put` waits while the queue is full and `Get` waits while it's empty, each in a `for` loop, and each signals the other side. The tests check the order, the waiting, and that four producers and four consumers can move 1,000 items without getting stuck.
+</Exercise>
+
+<Exercise name="memo" title="Compute each key once">
+Write `Get` on a `Memo` that calls `compute` at most once per key, even if a crowd of goroutines asks at the same moment, and remembers errors as well as values. It's the last program above, using `sync.OnceValues`, which is `OnceValue` for a function with two results.
+</Exercise>
+
+## What you can do now
+
+- Reuse buffers with a pool without letting anything point into them afterwards.
+- Make goroutines sleep until your data changes, and say why the `Wait` sits in a loop.
+- Choose between `sync.Map` and a map with a mutex.
+
+Next, [the scheduler](/learn/scheduler/): how Go fits all these goroutines onto a few processors.
+
+## Read more
+
+- [The `sync` package](https://pkg.go.dev/sync): [`Pool`](https://pkg.go.dev/sync#Pool), [`Cond`](https://pkg.go.dev/sync#Cond) and [`Map`](https://pkg.go.dev/sync#Map).
+- [staticcheck SA6002](https://staticcheck.dev/docs/checks/#SA6002), on storing values that aren't pointers in a pool.

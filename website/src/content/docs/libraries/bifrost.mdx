@@ -1,0 +1,170 @@
+---
+title: "Put a gateway in front of your models with Bifrost"
+description: "Bifrost in front of two fake model providers: what callers get when the primary dies, including halfway through a stream, and three places it bites."
+sidebar:
+  label: "Bifrost"
+lib:
+  name: "Bifrost"
+  job: "put-a-gateway-in-front-of-your-models"
+  facts:
+    what: 'Bifrost is "a high-performance AI gateway that unifies access to 23+ providers (OpenAI, Anthropic, AWS Bedrock, Google Vertex, and more) through a single OpenAI-compatible API".'
+    source: "From its README. It's written in Go, and you can run it as a server or import it as a package. This page runs the server."
+    repo: "https://github.com/maximhq/bifrost"
+    version: "v2.9.1"
+    released: "11 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your app talks to an AI model, so the day that provider goes down, your app goes down. Bifrost sits in the middle and asks a different provider instead. We tried it. We killed the first provider, and the next question got answered by the second one like nothing had happened. Then we killed it five words into an answer. The user got "The capital of Australia is" and an error. There was a perfectly good backup sitting right there, and it never got called.
+
+</div>
+
+[Bifrost](https://github.com/maximhq/bifrost) is a little server you put between your code and the AI companies you pay. Your code sends it the same request it would send OpenAI, with a model name like `primary/small` to say who should answer. Bifrost passes it on, and if that doesn't work, it can try somebody else.
+
+## Why it makes sense
+
+If you have one app talking to one provider, you don't need this. A timeout and an `if err != nil` that tries a second client will take you a long way.
+
+It starts making sense when you have five services, three providers, five slightly different versions of the retry code and your API keys copied into all of them. A gateway puts that in one place. The price is one more thing to run, and every single request goes through it.
+
+## Is anyone still looking after it?
+
+Extremely. Someone pushed to it on the day we checked (17 December), and we used v2.9.1, which was six days old. Apache-2.0, not archived, no known security advisories. It moves fast, so pin the version you tested. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+You don't need an API key for this, or a credit card. We wrote a tiny Go program that pretends to be an AI provider and knows exactly one fact, and we're running two of them: `primary` and `backup`. This is all the config Bifrost needs:
+
+<Files guide="libraries-bifrost" dir="ws" files={['demo/config.json']} />
+
+It says: here are two providers, here's where they live, they talk like OpenAI and they don't need a key. The last two lines switch off Bifrost's database to keep things small. That also switches off any kind of login, so this config stays on your laptop, okay?
+
+We downloaded their prebuilt Linux binary (the [README](https://github.com/maximhq/bifrost/blob/transports/v2.9.1/README.md#quick-start) uses `npx` or Docker), started our two fakes on ports 9101 and 9102 and ran `bifrost-http -app-dir .`. Now the fun part. We'll ask a question, then murder the primary and ask again. Then we'll ask one more time, but "forget" to mention there's a backup.
+
+<Session guide="libraries-bifrost" run="run" only={[4, 5, 6, 7]} />
+
+Look at the second one. The primary was dead, and we got an answer anyway, from the backup, and our code didn't do anything. Then look at the third. 502, with a perfectly healthy backup sitting in the config, because the request didn't list it under `fallbacks`. You have to ask.
+
+Now let's be mean. You know how ChatGPT types its answer out word by word? That's a stream. We'll bring the primary back, but tell it to die five words in:
+
+<Session guide="libraries-bifrost" run="stream" only={[2, 4]} />
+
+Makes sense when you think about it. Bifrost had already sent the user five words. It can't reach into their browser and take them back, so all it can do is pass the error on. But watch what happens if the primary dies a moment *earlier*, before it's said anything:
+
+<Session guide="libraries-bifrost" run="stream" only={[5, 6]} />
+
+That time the caller never saw the failure. So the rule is: before the first word, Bifrost can save you. After the first word, you're on your own, and your code needs to notice that error and do something about it.
+
+<details>
+<summary>The pretend provider and the client, both complete</summary>
+
+<Files guide="libraries-bifrost" dir="ws" files={['demo/fake/main.go', 'demo/ask/main.go', 'demo/go.mod']} />
+
+</details>
+
+## What's unusual about it
+
+**Each request picks its own backup.** `fallbacks` is just a field in the request. So your chatbot can say "if that fails, use the cheap model", and the thing that reads invoices can say "if that fails, fail". The flip side is the 502 you just saw: [if you don't list anything, nothing is tried](https://github.com/maximhq/bifrost/blob/core/v1.20.0/core/bifrost.go#L5884-L5909).
+
+**It tells you who answered.** Every response has `extra_fields.routing_info` on it, with the provider that replied and `is_fallback: true` if that wasn't your first choice. Log it, or one day someone will ask which model wrote a very strange email to a customer and you won't know.
+
+**It phones home.** Before it'll serve a single request, Bifrost goes off and [downloads a price list from getbifrost.ai](https://github.com/maximhq/bifrost/blob/framework/v1.17.0/framework/modelcatalog/datasheet/store.go#L20). Which brings us to...
+
+## Where it bites
+
+You won't see any of these in a demo. You'll see them on a bad day.
+
+<details>
+<summary>It won't start if it can't reach getbifrost.ai</summary>
+
+This box is holding all your API keys, so you do the sensible thing and lock it down: it's allowed to talk to your AI providers and nothing else. (We fake that here with one line in `/etc/hosts`.) Then you start it:
+
+<Session guide="libraries-bifrost" run="offline" only={[1, 2]} />
+
+It won't boot. It wanted its price list, it couldn't get it, and it gave up. Which means if getbifrost.ai is having a bad day when your gateway happens to restart, *you* are having a bad day.
+
+Luckily you can tell it where to get the list. Here we point it at our fake, which serves an empty one:
+
+<Files guide="libraries-bifrost" dir="ws" files={['demo/offline/config.json']} />
+
+getbifrost.ai is still blocked, and now it starts and answers:
+
+<Session guide="libraries-bifrost" run="offline" only={[5]} />
+
+For real, you'd host your own copy of the list.
+
+</details>
+
+<details>
+<summary>A provider that hangs is worse than one that's down</summary>
+
+When a provider is dead, you find out instantly. So what if it isn't dead? What if it picks up the phone and then just... says nothing? (Crawler readers, you know this guy.) We've got a backup configured, and a user who'll wait 20 seconds:
+
+<Session guide="libraries-bifrost" run="hang" only={[2, 4]} />
+
+The user left. The backup was never tried, because Bifrost's default timeout is [300 seconds](https://github.com/maximhq/bifrost/blob/core/v1.20.0/core/schemas/provider.go#L18). For five whole minutes, as far as it's concerned, everything is going fine.
+
+Set `default_request_timeout_in_seconds` to however long you would personally sit and stare at a spinner. Here's a second Bifrost on port 8081, and the only thing we changed is a 5:
+
+<Files guide="libraries-bifrost" dir="ws" files={['demo/timeout/config.json']} />
+
+<Session guide="libraries-bifrost" run="hang" only={[6]} />
+
+</details>
+
+<details>
+<summary>An expired key looks like everything working</summary>
+
+Someone changes an API key and forgets to update this service, so the primary starts saying 401, go away. Or a bad deploy means it says 400 to everything. We'll try each one without a fallback, then with:
+
+<Session guide="libraries-bifrost" run="errors" only={[2, 4, 5, 6, 7, 8, 9]} />
+
+It fell back both times, and on the day, that's great. But think about what it means. Your primary could be completely broken for a month. Every request is quietly going to the backup, the bill for the backup is going up, and your error rate is a beautiful flat zero.
+
+So put an alert on how often you see `is_fallback: true`. On a normal day it should be nearly never.
+
+</details>
+
+## What else is out there
+
+**A second client in your own code** is plenty for one app and two providers. You decide what's worth retrying and there's nothing new to deploy. We cover the timeouts and retries in [HTTP clients and resilience](/libraries/http-clients/).
+
+**[LiteLLM](https://github.com/BerriAI/litellm)** is the one you've probably already heard of. It's Python, as a library or as a proxy. Pick it if the people who'll have to debug it at midnight write Python.
+
+**[Envoy AI Gateway](https://github.com/envoyproxy/ai-gateway)** is written in Go too, and builds on Envoy Gateway. (Its README has started calling it Agent Router.) Pick it if you're already deep in Kubernetes and want AI traffic managed like the rest of your traffic.
+
+## If an AI writes your Bifrost code
+
+Your AI assistant will have this working in about two minutes. It's the failure cases it won't think about unless you bring them up, so bring them up:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Calls through Bifrost only fail over if the request body has a "fallbacks" array. Add it where failover is wanted.
+- When streaming from Bifrost, check every SSE event for an "error" field and treat a stream without [DONE] as failed, even though the status was 200.
+- Every provider in config.json needs an explicit default_request_timeout_in_seconds. The default is 300.
+- Log extra_fields.routing_info from responses, including is_fallback.
+```
+
+## The health check, in full
+
+Bifrost, with Envoy AI Gateway for comparison:
+
+<Session guide="libraries-bifrost" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the kind of server the fake provider is
+- [Context and cancellation](/learn/context/), for giving a model call a deadline of your own
+- [encoding/json](/learn/encoding-json/), for decoding the responses
+- [HTTP clients and resilience](/libraries/http-clients/), for retries and timeouts without a gateway
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Bifrost v2.9.1 (the project's prebuilt `bifrost-http` for Linux arm64, checked against a sha256) and Go 1.27.5. Every output is from a real run against the fake providers shown, on localhost, with no API keys. We didn't call OpenAI, Anthropic or any other real provider, and didn't try the web UI, the Go package or anything that needs Bifrost's database. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,248 @@
+---
+title: "Go HTTP clients: timeouts, retries, backoff and circuit breakers compared"
+description: "Go's net/http client with timeouts and a hand-written retry, then go-retryablehttp, resty, failsafe-go, backoff and gobreaker against servers that fail."
+sidebar:
+  label: "HTTP clients and resilience"
+library:
+  order: 10
+  group: "Talk to other systems"
+  need: "Call someone else's API"
+  libs:
+    - { name: "failsafe-go", at: "the-pick-when-you-need-more-failsafe-go", about: "Retries, circuit breakers, timeouts and fallbacks that compose." }
+    - { name: "go-retryablehttp", at: "go-retryablehttp", about: "An HTTP client that retries for you. From HashiCorp." }
+    - { name: "resty", at: "resty-v2", about: "A friendlier client API, with retries and JSON handling." }
+    - { name: "backoff", at: "cenkaltibackoff-v7-retries-for-any-function", about: "Exponential backoff for any function, HTTP or not." }
+    - { name: "gobreaker", at: "sonygobreaker-v2-a-circuit-breaker-for-any-function", about: "Just a circuit breaker: stop calling something that's down." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Calling another service over HTTP is easy in Go. Calling it safely when it's slow, overloaded or gone takes more: timeouts, retries that wait and give up, and something that stops hammering a service that's down. You'll do that job with the standard library first, then with the five libraries people reach for: two retrying clients and three resilience toolkits.
+
+Every program talks to the same test server, which fails on purpose: 503s with and without `Retry-After`, a 429, a handler that takes 2 seconds, a connection closed without an answer, and a 404.
+
+Every library is at its newest stable release on 28 November 2026 (the versions are in the note at the end), run with Go 1.27.5.
+
+<Remember>Never use `http.DefaultClient` for a call to another service: it has no timeout. Give every client a `Timeout`, retry only idempotent requests, and honour `Retry-After`. That is about 50 lines of `net/http`. Reach for failsafe-go or go-retryablehttp when you need circuit breakers or want a tested retry policy.</Remember>
+
+## The server that fails on purpose
+
+Each program below gets the same `upstream.go`. It's an `httptest.Server` whose paths fail in known ways. It prints one line per request it receives, so you can see how many attempts a client really made. `hide` replaces the server's random port, so the output is the same on every run:
+
+<Files guide="libraries-http-clients" dir="shared" files={['upstream.go']} />
+
+The client and the server run in one program. [`httptest.NewServer`](https://pkg.go.dev/net/http/httptest#NewServer) starts a real server on a local port, so the client's timeouts, connections and retries are the real ones.
+
+## The standard library first: net/http
+
+[`net/http`](https://pkg.go.dev/net/http)'s client has everything a careful caller needs except a retry policy. This program sets timeouts three ways, then sends ten requests through a retry loop written by hand:
+
+<Files guide="libraries-http-clients" dir="std" files={['main.go']} />
+<Session guide="libraries-http-clients" run="std" only={[0]} />
+
+The first four answers are the three timeouts and a dropped connection:
+
+- **`Client.Timeout`** limits the whole exchange: connecting, redirects and reading the body. The doc: "The timeout includes connection time, any redirects, and reading the response body" ([http.Client](https://pkg.go.dev/net/http#Client)). The error says which one fired: `Client.Timeout exceeded while awaiting headers`.
+- **A context deadline** (`http.NewRequestWithContext`) limits one request. This is the one to use when the caller already has a context, such as an incoming request's, so that one deadline covers all the work done for it. The [context lesson](/learn/context/) covers deadlines.
+- **`Transport.ResponseHeaderTimeout`** limits only the wait for the response headers. A slow body can still take as long as it likes, which suits a download.
+- **A connection closed with no answer** is the error `EOF`.
+
+The retry loop, `do`, is the part people usually reach for a library to get. It retries connection errors and 429, 502, 503 and 504, up to four attempts in all. It waits with exponential backoff and "full jitter" (a random wait between zero and the backoff, so many clients don't retry at the same moment), or as long as `Retry-After` says. It stops at once when the caller's context is done. Requests 5 to 10 in the output show each rule: two 503s and then success, a one-second `Retry-After` obeyed, a 404 returned as it came, and a run of 503s given up on after four attempts.
+
+Two rules in `do` matter more than the backoff:
+
+- **A POST isn't retried unless it's safe to send twice.** Request 8 got its 503 back after one attempt. A POST that timed out may have worked on the server, and sending it again can charge a card twice. `do` retries a POST only when it carries an `Idempotency-Key` header, the convention many payment APIs use to make a repeated request harmless (request 9). GET, HEAD, PUT and DELETE are idempotent by definition ([RFC 9110, section 9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)).
+- **A body is sent again through `GetBody`.** A request's body is an `io.Reader`, and the first attempt reads it to the end. [`http.NewRequest`](https://pkg.go.dev/net/http#NewRequest) sets `GetBody` for a `*bytes.Buffer`, `*bytes.Reader` or `*strings.Reader`, and `do` calls it to get a fresh copy. Request 9 shows the server got all 5 bytes on the second attempt.
+
+### Gotcha: http.Get has no timeout
+
+`http.Get`, `http.Post` and every package-level helper use `http.DefaultClient`, and its `Timeout` is zero, which the doc defines as "A Timeout of zero means no timeout." This server answers after 2 seconds:
+
+<Files guide="libraries-http-clients" dir="snippet-std-notimeout" files={['main.go']} run="std-notimeout" />
+
+The program waited the full 2 seconds. A server that accepts the connection and never answers would keep the call, and the goroutine making it, waiting as long as the process runs. In a service, those goroutines pile up until something else breaks. Build a `&http.Client{Timeout: ...}` once, share it, and pass a context with a deadline for each call.
+
+### Gotcha: a body that cannot be rewound is sent empty, and nothing fails
+
+A retry loop that sends the same `*http.Request` twice works with a `*strings.Reader` body. With any other reader it quietly sends nothing:
+
+<Files guide="libraries-http-clients" dir="snippet-std-body" files={['main.go']} run="std-body" />
+
+With `strings.NewReader` the Transport rewound the body itself through `GetBody`, and the server got `hello` both times. With the same string behind `io.MultiReader`, `NewRequest` couldn't set `GetBody` or `ContentLength`. The second attempt sent 0 bytes and the server answered **200 OK**. The retry "worked" with an empty body, and nothing reported an error. A body read from a file, a pipe or a `json.Encoder` behaves like the second case. Before retrying a request with a body, check `req.GetBody != nil`, as `do` does, or build the body from a `[]byte` each time.
+
+### Gotcha: the Transport keeps only two idle connections per host
+
+The default Transport reuses connections, but `DefaultMaxIdleConnsPerHost` is 2 ([http.Transport](https://pkg.go.dev/net/http#Transport)). A client that sends many requests at once to one host opens new connections for most of them, every time:
+
+<Files guide="libraries-http-clients" dir="snippet-std-pool" files={['main.go']} run="std-pool" />
+
+Two rounds of 10 requests at once opened 18 connections with the default and 10 with `MaxIdleConnsPerHost = 10`. After the first round, the default Transport kept 2 and closed 8. Against a real service each new connection is a TCP handshake and usually a TLS one, which adds latency to every request in the burst. Raise `MaxIdleConnsPerHost` for a client that talks to one service with many requests in flight. (These counts depend on how the requests overlap, so the line can differ between runs.)
+
+The last two lines are **new in Go 1.27**. The [release notes](https://go.dev/doc/go1.27#nethttppkgnethttp): "HTTP/1 Response.Body now automatically drains any unread content upon being closed, up to a conservative limit, to allow better connection reuse." The limit in `net/http`'s `transport.go` is 256 KiB, read for at most 50 ms (`maxPostCloseReadBytes` and `maxPostCloseReadTime`). Ten 64 KiB bodies closed unread reused one or two connections. Ten 1 MiB bodies opened ten. Older advice to `io.Copy(io.Discard, resp.Body)` before `Close` still matters for large bodies and for Go 1.26 and earlier. The [net/http lesson](/learn/net-http/) covers closing bodies.
+
+### When net/http is enough
+
+For most services, the standard library is enough: one shared `http.Client` with a `Timeout`, a context per call, and a retry function like `do` above. It's 50 lines you can read, and it does exactly what the service needs, with no dependencies. You do write the retry policy yourself, a circuit breaker if you need one, and the tests for both (the [test doubles lesson](/learn/test-doubles/) shows `httptest` and `RoundTripper` fakes for that).
+
+## The pick when you need more: failsafe-go
+
+The libraries come in two kinds. go-retryablehttp and resty are HTTP clients with retries built in. failsafe-go, backoff and gobreaker are resilience tools that wrap any function, HTTP or not. failsafe-go is the one that does both. Its README calls it "a library for building resilient, fault tolerant Go applications. It works by wrapping functions with one or more resilience policies, which can be combined and composed as needed", and lists retry, fallback, circuit breaker, bulkhead, rate limiter, timeout and hedge among them ([failsafe-go README, v0.9.8](https://github.com/failsafe-go/failsafe-go/blob/v0.9.8/README.md)). Its `failsafehttp` package turns any set of policies into an `http.RoundTripper`, so the result is still a plain `*http.Client`:
+
+<Files guide="libraries-http-clients" dir="failsafe" files={['main.go']} />
+<Session guide="libraries-http-clients" run="failsafe" only={[0]} />
+
+`failsafehttp.NewRetryPolicyBuilder()` starts from HTTP-aware defaults. Its doc comment says it retries "non-terminal HTTP errors and responses", and the code retries connection errors, 429 and every 5xx except 501, and waits for a `Retry-After` given in seconds ([failsafehttp/policy.go, v0.9.8](https://github.com/failsafe-go/failsafe-go/blob/v0.9.8/failsafehttp/policy.go)). The run shows all of it: two 503s and then success, the one-second `Retry-After` obeyed, the POST body sent again in full, and the 404 returned. The same client also gets a timeout policy (request 7) and a circuit breaker (request 8). After three 503s in a row the breaker opened, and the fourth call failed with `circuit breaker open` without reaching the server. After its 200 ms delay it let one call through as a trial, which succeeded and closed it.
+
+That's why it's the pick: one model for retry, timeout and breaker, which composes with `net/http` instead of replacing it, and defaults that get HTTP right. Two things count against it. It's **v0**, so its API may change in any release ("makes no stability or backward compatibility guarantees", in the [Go docs' words](https://go.dev/doc/modules/version-numbers)). And it's a big toolkit for a job that may need one policy.
+
+### Gotcha: "retries exceeded" puts the whole response in the error
+
+When the retries ran out (request 5), the error was `retries exceeded. last result: &{503 Service Unavailable 503 HTTP/1.1 1 1 ...`, followed by the whole `*http.Response` printed as a struct: its headers, including `Date`, and pointer addresses. The program cuts the message short so its output stays the same between runs. In a log it's long, changes every time, and breaks grouping by message, so your error dashboard shows each failure as a new kind. The response itself isn't returned, so the caller can't read its body. `ReturnLastFailure()` (request 6) makes the policy return the last 503 as an ordinary response instead. With it, check `resp.StatusCode` yourself, as you would without retries.
+
+## go-retryablehttp
+
+HashiCorp's [go-retryablehttp](/libraries/go-retryablehttp/) "provides a familiar HTTP client interface with automatic retries and exponential backoff. It is a thin wrapper over the standard `net/http` client library and exposes nearly the same public API." It retries "if an error is returned by the client (connection errors, etc.), or if a 500-range response code is received (except 501)", and bodies can be given in ways "that allow "rewinding" the request body if the initial request fails" ([README, v0.7.8](https://github.com/hashicorp/go-retryablehttp/blob/v0.7.8/README.md)). `StandardClient()` returns a `*http.Client`, so code that expects one keeps working:
+
+<Files guide="libraries-http-clients" dir="retryablehttp" files={['main.go']} />
+<Session guide="libraries-http-clients" run="retryablehttp" only={[0]} />
+
+It did what the README says: 503s and the 429 retried (the 429 after the one second its `Retry-After` asked for), the POST body sent again, the 404 returned. It's the smallest change to an existing `net/http` program, and if all you need is a retrying client, it's a sound choice. It's v0 like failsafe-go. Its licence is **MPL-2.0**, as is that of go-cleanhttp, which it compiles in. MPL-2.0 is a weak copyleft licence: changes to its files must be shared under the same licence, so check that with whoever approves licences where you work.
+
+### Gotcha: the default logger writes every request to stderr
+
+`retryablehttp.NewClient()` and the package-level `retryablehttp.Get` log with the standard `log` package, at a `[DEBUG]` label, for every request and every retry:
+
+<Session guide="libraries-http-clients" run="retryablehttp-logger" />
+
+In production that's a stream of lines you didn't ask for. The main program sets `client.Logger = nil`. A `*slog.Logger` also fits its `LeveledLogger` interface, so the lines can go through the program's own logging. The log also shows the default wait: `retrying in 1s (4 left)`. `RetryWaitMin` is 1 second and `RetryMax` is 4 unless you change them.
+
+### Gotcha: giving up drops the last response
+
+When the retries ran out (request 6), `Do` returned `giving up after 4 attempt(s)` and no response. The caller lost the 503 and its body, which often says why it failed. Set `ErrorHandler` to `retryablehttp.PassthroughErrorHandler` (request 7) to get the last response back instead.
+
+### Gotcha: net/http retried behind the library's back
+
+Look at request 5, the closed connection. The library made 4 attempts, but the server saw **5** requests: two before `retry 1`. The first attempt went out on a connection kept from an earlier request, and when that connection failed, `net/http`'s Transport sent the request again on a new one by itself. Its doc: "Transport only retries a request upon encountering a network error if the connection has already been used successfully and if the request is idempotent and either has no body or has its Request.GetBody defined" ([http.Transport](https://pkg.go.dev/net/http#Transport)). resty, below, shows the same 5 requests. So if the server's logs show more attempts than your retry limit allows, this is why.
+
+## resty v2
+
+[resty](/libraries/resty/) is a "Simple HTTP and REST client library for Go (inspired by Ruby rest-client)". It wraps `net/http` in a chainable API with JSON in and out, path parameters, middleware and retries ([README, v2.17.2](https://github.com/go-resty/resty/blob/v2.17.2/README.md)). Resty v3 is on the way at a new module path, `resty.dev/v3`, but its newest release is a release candidate, v3.0.0-rc.4 of 6 September 2026, so this page uses v2:
+
+<Files guide="libraries-http-clients" dir="resty" files={['main.go']} />
+<Session guide="libraries-http-clients" run="resty" only={[0]} />
+
+Resty is the one to choose if you want a client that reads like a REST call and does the JSON for you. As a retrying client, its defaults need the most changes of the libraries here.
+
+### Gotcha: a 503 is not an error, and is not retried
+
+Request 1 set `SetRetryCount(3)` and got the 503 back after one attempt, with `err == nil`. Both are documented. A response with a status code isn't an error in resty (`resp.IsError()` reports `code >= 400`), and "By default, resty will retry requests that return a non-nil error during execution". A retry condition changes that, and "it will override the default retry behavior, which retries on errors encountered during the request", so the condition here keeps `err != nil` in it (README, "Retries"). Every call needs an `IsError()` check, or a non-2xx answer passes for success.
+
+### Gotcha: Retry-After is ignored, and then capped
+
+Request 4 got a 429 with `Retry-After: 1` and retried within milliseconds (`waited at least 1s: false`). A server that's rate-limiting you gets hit again at once. Resty v2 reads the header only through a function you give `SetRetryAfter`. Request 5 gave it one, and it still didn't wait: resty's `sleepDuration` cuts the value down to `RetryMaxWaitTime` (100 ms here) ([retry.go, v2.17.2](https://github.com/go-resty/resty/blob/v2.17.2/retry.go)). Only with the maximum raised to 2 seconds did it wait the second the server asked for. Request 7 shows one more oddity: the retry hook ran four times for three retries, the last time after the last attempt.
+
+### Gotcha: the default logger, and an old golang.org/x/net
+
+Retried errors are logged as `WARN RESTY` lines on stderr unless `SetLogger` is given a logger of your own (the main program passes one that drops everything):
+
+<Session guide="libraries-http-clients" run="resty-logger" />
+
+Resty v2.17.2 also requires `golang.org/x/net` v0.43.0, a version with known advisories (the [health check](#health-as-of-the-run) lists them). `govulncheck` finds that the program doesn't call any of them, because resty compiles only `x/net/publicsuffix`:
+
+<Session guide="libraries-http-clients" run="resty" only={[6]} />
+
+Dependency scanners that read `go.mod` rather than call graphs will still flag it. Upgrading `x/net` in your own module clears it:
+
+<Session guide="libraries-http-clients" run="resty-xnet" />
+
+## cenkalti/backoff v7: retries for any function
+
+[backoff](/libraries/backoff/) "is a Go port of the exponential backoff algorithm from Google's HTTP Client Library for Java" ([README, v7.0.3](https://github.com/cenkalti/backoff/blob/v7.0.3/README.md)). It knows nothing about HTTP. `Retry` calls an operation until it succeeds, returns a `Permanent` error, or a limit is reached, and the operation decides which failures are worth another try:
+
+<Files guide="libraries-http-clients" dir="backoff" files={['main.go']} />
+<Session guide="libraries-http-clients" run="backoff" only={[0]} />
+
+That makes it the right tool when the thing to retry isn't one HTTP request: a call followed by decoding, a database query, a message publish. It compiles to one module with no dependencies. The first line shows the defaults: `Retry` gives up after **15 minutes** and waits up to a minute between tries. So an operation that fails for good and forgets to say `Permanent` (a 404, a bad request) is retried for a quarter of an hour, unless `WithMaxTries` or a context deadline stops it.
+
+### Gotcha: three major versions in 2026
+
+v5 was the current version at the start of 2026. Then the [changelog](https://github.com/cenkalti/backoff/blob/v7.0.3/CHANGELOG.md) records v6.0.0 on 16 June ("`Retry` now returns a `*RetryError` on any failure instead of the bare context or operation error"; "The `PermanentError` type" removed) and v7.0.0 on 30 June ("`RetryAfter` now takes a `time.Duration` and a required cause error"). In v7 the errors read `backoff: permanent error (last error: ...)` and `backoff: retries exhausted (last error: ...)`, and `errors.Is(err, backoff.ErrExhausted)` tells why it stopped. Code from blog posts is usually v4, whose `Retry` took the operation and a `BackOff`, and it doesn't compile against v7:
+
+<Files guide="libraries-http-clients" dir="snippet-backoff-v4" files={['main.go']} run="backoff-v4" />
+
+Each major version has its own import path (`/v4`, `/v5`, `/v7`), so an old version keeps working where it is. Moving up means rewriting each call, and code that compared errors with `==` must change to `errors.Is` from v6.
+
+## sony/gobreaker v2: a circuit breaker for any function
+
+[gobreaker](/libraries/gobreaker/) "implements the Circuit Breaker pattern in Go". v2 is generic: "The type parameter `T` specifies the return type of requests" ([README, v2.4.0](https://github.com/sony/gobreaker/blob/v2.4.0/README.md)). A circuit breaker counts failures. Once there are enough, it "opens" and fails calls at once, without making them, for a while. That gives an overloaded service room to recover and spares the caller a timeout per call:
+
+<Files guide="libraries-http-clients" dir="gobreaker" files={['main.go']} />
+<Session guide="libraries-http-clients" run="gobreaker" only={[0]} />
+
+After three 503s the breaker opened, and the fourth call returned `circuit breaker is open` without the server seeing it. After `Timeout` it went half-open, let one call through and closed again when that succeeded. The README's defaults are worth knowing: the default `ReadyToTrip` "returns true when the number of consecutive failures is more than 5", and a `Timeout` of 0 means 60 seconds in the open state. gobreaker is small (one module, no dependencies) and does one thing, and it pairs with `do` above or with backoff when a service needs both.
+
+### Gotcha: the caller's mistakes open the breaker
+
+gobreaker counts errors, and what counts as an error is up to the function it wraps. `get` returns an error for every status of 400 and up, and three 404s (request 3) opened the breaker, as if the server were down. A client sending bad requests would cut itself off from a healthy service. The default `IsSuccessful` "returns false for all non-nil errors" (README). The second breaker counts 4xx errors as successes, and after the same three 404s it stayed `closed`. Decide which answers mean "the service is unwell" (5xx, timeouts, refused connections) and count only those. failsafe-go's breaker has the same question, answered by its `HandleIf`.
+
+## Dependencies side by side
+
+Each session above ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts), run in that library's module. The takeaway: on weight alone, none of these libraries is a reason to say no. Here's the standard library:
+
+<Session guide="libraries-http-clients" run="std" only={[1, 2, 3, 4]} />
+
+For failsafe-go, the pick:
+
+<Session guide="libraries-http-clients" run="failsafe" only={[1, 2, 3, 4, 5]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| net/http | 8,775,106 | 2 | 1 | 1 |
+| go-retryablehttp v0.7.8 | 9,152,042 | 11 | 8 | 3 |
+| resty v2.17.2 | 10,734,914 | 12 | 8 | 3 |
+| failsafe-go v0.9.8 | 9,708,423 | 27 | 22 | 4 |
+| backoff v7.0.3 | 8,792,980 | 4 | 2 | 2 |
+| gobreaker v2.4.0 | 8,967,311 | 8 | 6 | 2 |
+
+<Session guide="libraries-http-clients" run="retryablehttp" only={[1, 2, 3, 4, 5]} title="go-retryablehttp" />
+<Session guide="libraries-http-clients" run="resty" only={[1, 2, 3, 4, 5]} title="resty" />
+<Session guide="libraries-http-clients" run="backoff" only={[1, 2, 3, 4]} title="backoff" />
+<Session guide="libraries-http-clients" run="gobreaker" only={[1, 2, 3, 4]} title="gobreaker" />
+
+All six programs are within 2 MB of each other, because `net/http` is most of each one. None compiles more than three modules besides itself. failsafe-go's two extra modules are `bits-and-blooms/bitset` and `influxdata/tdigest`, imported by its adaptive limiter and its internal statistics code. The other 18 modules in its build list are requirements that `go` reads to choose versions but doesn't compile into this program. backoff and gobreaker add only themselves. Resty's third module is `golang.org/x/net`, the one with the advisories above. On dependency weight alone, none of these is a reason to say no. The reasons are in the gotchas.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for the modules this page uses, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-http-clients" run="health" />
+
+No advisories on the versions used, and nothing archived. Note that go-retryablehttp and failsafe-go are v0. go-retryablehttp hasn't released since June 2025, and go-cleanhttp, which it compiles in, hasn't released since February 2021. resty has a v3 release candidate, as the table's note says.
+
+`golang.org/x/net` at the version resty v2.17.2 requires, checked without `-strict` because the page names it to warn:
+
+<Session guide="libraries-http-clients" run="health-xnet" />
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| Calls to another service, with timeouts and a few retries | `net/http`: one shared `http.Client` with a `Timeout`, a context per call, and a retry function like `do` |
+| Retry, timeout and circuit breaker as one policy set on a `*http.Client` | failsafe-go (v0), with `ReturnLastFailure` |
+| A drop-in retrying `*http.Client` for existing `net/http` code | go-retryablehttp (v0, MPL-2.0), with `Logger` and `ErrorHandler` set |
+| A REST client with JSON helpers | resty v2, with a retry condition, `SetRetryAfter`, a raised `RetryMaxWaitTime` and an `IsError()` check |
+| Retries around something that is not one HTTP request | cenkalti/backoff v7, with `WithMaxTries` and `Permanent` |
+| A circuit breaker on its own | sony/gobreaker v2, counting only the failures that mean the service is unwell |
+
+The community is split between writing the retry loop and taking a library. A retry loop is short, but it's easy to get subtly wrong: retrying a POST, an empty body on the second attempt, a missing jitter, ignoring `Retry-After`. Every library here got the body right. On `Retry-After`, failsafe-go, go-retryablehttp and backoff (through `RetryAfter`) obeyed it, and resty only after two changes. This page leans to `net/http` for most services, because the rules fit on a screen and the run above checks them. failsafe-go is the lean when a breaker or more policies are needed, and go-retryablehttp when a retrying `*http.Client` is all you want. Both are v0, so pin them and read the release notes before you upgrade.
+
+## Read more
+
+- [The net/http lesson](/learn/net-http/): the client, closing bodies and timeouts. [Context](/learn/context/): deadlines and cancellation. [Test doubles](/learn/test-doubles/) and [testing HTTP](/learn/http-golden-files/): faking a server or a `RoundTripper` in tests.
+- [http.Client](https://pkg.go.dev/net/http#Client), [http.Transport](https://pkg.go.dev/net/http#Transport), the [Go 1.27 net/http notes](https://go.dev/doc/go1.27#nethttppkgnethttp), [go-retryablehttp](https://pkg.go.dev/github.com/hashicorp/go-retryablehttp), [resty v2](https://pkg.go.dev/github.com/go-resty/resty/v2), [failsafe-go](https://failsafe-go.dev) and its [package docs](https://pkg.go.dev/github.com/failsafe-go/failsafe-go), [backoff v7](https://pkg.go.dev/github.com/cenkalti/backoff/v7), [gobreaker v2](https://pkg.go.dev/github.com/sony/gobreaker/v2).
+- [How this section picks libraries](/libraries/how-we-pick/) and the [command line and configuration page](/libraries/cli-config/).
+
+<Aside type="note" title="How this page was checked">
+On 28 November 2026 the newest releases of go-retryablehttp (v0.7.8), resty (v2.17.2; resty.dev/v3 had only reached v3.0.0-rc.4), failsafe-go (v0.9.8), cenkalti/backoff (v7.0.3) and gobreaker (v2.4.0) were the newest on proxy.golang.org, and every program on this page ran against them, and a local `httptest` server, in the site's runner image with Go 1.27.5. The versions are pinned in each folder's `go.mod` and `go.sum`, written by `go get` and `go mod tidy` in the same image. Every output is from those runs. The connection counts, the default loggers' lines, the `govulncheck` reports and the health tables change between runs and are one run each. Quotations are from each project's README, changelog and source at the pinned tag, from the package docs at those versions and from the Go 1.27 release notes. The health tables are re-run weekly. A newer release may change a detail here, and a detail found out of date is a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

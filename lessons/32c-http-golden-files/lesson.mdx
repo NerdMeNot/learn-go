@@ -1,0 +1,212 @@
+You've met `go test`, tables and `t.Errorf`. They're perfect for a function that takes a value and hands one back. But say you've built a small weather service. Its answers go out over the network. How does a test get hold of them?
+
+We'll start there, and then take the other awkward customers: a program that calls somebody else's service, a long printed report, and a command you run in a terminal. Everything we use comes with Go. (If `go test` is new to you, read [Testing](/learn/testing/) first. Outputs come from Go 1.27.5 on Linux (64-bit ARM), in a module made with `go mod init example`.)
+
+## Testing a handler with `httptest.NewRecorder`
+
+In [net/http](/learn/net-http/) you wrote **handlers**: functions that answer a web request. A handler gets two things. `r` is the request that came in, and `w` is where you write the reply.
+
+So a test doesn't need a server or a network. It needs to make up a request, and it needs something to stand in for `w` that remembers what was written. The package [`net/http/httptest`](https://pkg.go.dev/net/http/httptest) has both:
+
+- `httptest.NewRequest` builds a request.
+- `httptest.NewRecorder` makes a **recorder**: a fake `w` that keeps the status code, the headers and the body so you can look at them afterwards.
+
+<Snippet file="today.v_test.go" />
+
+Make both, call the handler like any other function, then ask the recorder what happened. `rec.Result()` gives you the reply as a response, the same kind of thing a program calling your service would receive. `rec.Body` is what was written.
+
+The `200` is the **status code**, the number that says how the request went. 200 means OK. We never set it: writing a body without choosing a code sends 200.
+
+## Set the header before you write
+
+A **header** is a labelled note that travels with a reply. `Content-Type` is the one that says what kind of thing the body is.
+
+Now somebody tidies the handler, and the two lines end up in the other order: body first, header second. There are two tests for it. One asks `rec.Header()` and one asks `rec.Result()`. What do you think each will say?
+
+<Snippet file="late.v.fail_test.go" guess />
+
+One passes and one fails, on the same handler. The failing one is telling the truth.
+
+The first time you write to `w`, the status code and the headers are sent on their way, and the body follows. Changing a header after that does nothing to what was sent ([`http.ResponseWriter`](https://pkg.go.dev/net/http#ResponseWriter)). Since the handler hadn't said what kind of body it had, Go looked at the text and guessed `text/plain`.
+
+So why did the first test pass? `rec.Header()` hands you the handler's own list of headers, which the handler can still edit after sending. It's like reading your own copy of a letter you've already posted and scribbled on. `rec.Result()` has the headers as they were at the first write.
+
+**In tests, read `rec.Result()`.** In handlers, set headers first, then write.
+
+<Coming only="typescript">
+Node throws `ERR_HTTP_HEADERS_SENT` when you set a header too late. Go doesn't complain. The header just never arrives, so a test is how you find out.
+</Coming>
+
+## Compare the values, not the text
+
+Our service builds its reply with `json.NewEncoder(w).Encode`, which turns a struct into JSON. Here are two ways to check the answer. Both look reasonable:
+
+<Snippet file="jsonbody.v.fail_test.go" />
+
+The right city, the right temperature, and a red test over one invisible character. `Encode` puts a newline after each value it writes ([`Encoder.Encode`](https://pkg.go.dev/encoding/json#Encoder.Encode)), and `TestText` didn't expect it.
+
+Comparing text will also fail you when the fields change order or the spacing changes, which means nothing in JSON. So do what `TestDecoded` does: **decode** the body (turn the JSON back into a struct) and compare the values. That's what a program calling you will do anyway. `==` works on two structs when all their fields can be compared with `==`.
+
+## A real server for a client: `httptest.NewServer`
+
+Now flip it round. This time your code is the one asking. `Get` calls a weather service and reads the answer. The code that makes a request is called the **client**, and the thing that answers is the **server**.
+
+You don't want your tests calling the real service. It can be slow, it can be down, and you can't ask it to fail on demand. So you write a pretend one: `httptest.NewServer(handler)` starts a real web server on your own machine, running whatever handler you give it. `srv.URL` is its address, `srv.Client()` is a client set up to talk to it, and `srv.Close()` stops it.
+
+<Snippet file="client.v_test.go" />
+
+The first test logs what arrived, so you can check what your client really sent. `São Paulo` travelled as `S%C3%A3o+Paulo`, because spaces and accents have to be encoded in a web address. The second test gives your client a bad day: a `503`, the code for "I can't answer right now". You'd have a hard time getting the real service to do that when you want it to.
+
+The `http.HandlerFunc(...)` around each pretend service turns a plain function into the kind of handler `NewServer` asks for. Leave it off and you get this:
+
+<Snippet file="newserver.fail.go" />
+
+## `httptest.NewTestServer` (new in Go 1.27)
+
+Go 1.27 added a second way to start the pretend service, and the package documentation now says [most tests should use it](https://pkg.go.dev/net/http/httptest#Server). You hand [`httptest.NewTestServer`](https://pkg.go.dev/net/http/httptest#NewTestServer) your `t` along with the handler. It closes itself when the test ends, so there's no `Close` to remember, and it fails the test if the handler panics. It also never opens a real network connection: requests travel inside your program.
+
+`Get` is the same function as before, so read the test:
+
+<Snippet file="testserver.v_test.go" />
+
+The second request went to `http://api.weather.example`, a made-up address, and it still arrived. With this server's client, any host name leads to your handler. Use `NewServer` when something outside your Go program has to connect, such as a browser, because only that one listens on a real port.
+
+## Golden files
+
+Your service also prints a forecast table. A function like that is tiresome to test, because the expected answer is a block of text with careful spacing, and you don't want to type it into a string by hand.
+
+So you keep it in a file. It's called a **golden file**: the output you've looked at and agreed is right. The test builds the table, reads the file and checks they match. By custom it lives in a folder named `testdata`, which the Go tool leaves alone when building ([`go help test`](https://pkg.go.dev/cmd/go#hdr-Test_packages)).
+
+Say you've renamed two columns from `MIN` and `MAX` to `LOW` and `HIGH`. The golden file still has the old names:
+
+<Snippet file="golden.fail" />
+
+That's a helpful failure. It names the file and shows both versions, so you can see exactly what moved.
+
+The change was on purpose, so the golden file is the thing that's out of date. You don't edit it by hand. The test defines its own switch, `-update`, with the [`flag`](https://pkg.go.dev/flag) package, and when it's on, the test writes the new output over the file. `go test` passes switches it doesn't recognise on to your test, so this works:
+
+<Snippet file="golden-update.v" />
+
+The golden file now has the new headings, and you commit it with your code, so whoever reviews the change sees the table itself change.
+
+One habit matters more than the rest: **look at the failure before you run `-update`**. The switch accepts whatever your code prints. If it prints a bug, the bug becomes the expected answer. And keep the output the same from run to run (no current time, no random order), or the file never matches twice.
+
+## Testing a command-line program: `run`
+
+The last customer is a command you type in a terminal. It reads the words after its name (the **arguments**), prints things, and ends with a number called the **exit code**, where 0 means success.
+
+That all happens around `main`, and a test can't call `main` with arguments of its own. So move the work into a function you can call. Call it `run`: arguments go in, an exit code comes out, and it prints to whatever you pass it. `main` shrinks to one line.
+
+The command here, `days`, counts the lines in a weather log:
+
+<Snippet file="cli.v" />
+
+In the real program, `stdout` and `stderr` are the screen (normal output and error messages). In a test they're two `bytes.Buffer`s, which collect text so you can read it back.
+
+Two details make this work:
+
+- [`flag.NewFlagSet`](https://pkg.go.dev/flag#NewFlagSet) gives `run` its own set of flags. `fs.String` returns a pointer, which is why the code reads `*city`.
+- `flag.ContinueOnError` makes a bad flag come back as an error instead of ending the program, and `SetOutput(stderr)` sends the `flag` package's message into your buffer. You can see it there under `-x`.
+
+The test also needed a real file, and it never cleaned up. `t.TempDir()` gave it a new empty folder that Go deletes, with everything in it, when the test ends ([`T.TempDir`](https://pkg.go.dev/testing#T.TempDir)).
+
+That's enough to test most of what you'll build. You can stop here and go to the [exercises](#your-turn). The rest is there for when you need it.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Testing through the router
+
+A **router** (in Go, `http.ServeMux`) looks at each request's method and path and picks the handler. A **method** here is the verb of the request, such as `GET` or `DELETE`. A route can be wrong as easily as a handler can, so send your test requests through the router and check both. This one serves `GET /users/{id}`:
+
+<Snippet file="routes.v_test.go" />
+
+Look at the `DELETE`. Nobody wrote code for that. The router answered `405 Method Not Allowed` by itself and listed what it does allow, `GET, HEAD` (a `GET` route also matches `HEAD`). A mistyped route would show up in this test too.
+
+## Testing middleware
+
+**Middleware** is a function that takes a handler and returns a new one wrapped around it, to do a job such as checking a password first. To test a doorman, you need to know whether anyone got in. So give it a pretend next handler whose only job is to remember that it ran:
+
+<Snippet file="middleware.v_test.go" />
+
+Every case checks two things: what the client got, and whether the request got through. A `401` (not authorised) that also ran the protected handler would look fine if you only checked the reply.
+
+## A server that never answers
+
+An error is the friendly kind of failure. The nasty one is a server that takes your request and says nothing, and a plain `http.Client` will wait for it forever. You protect yourself with a **deadline**, a time limit carried by a [context](/learn/context/), and you can test that it works. The pretend handler waits on `r.Context()`, which ends when the client gives up:
+
+<Snippet file="timeout.v_test.go" />
+
+`errors.Is(err, context.DeadlineExceeded)` sees through the wrapping around the error, so the test checks the reason and not the wording.
+
+## What the recorder does not do
+
+The recorder writes down what your handler did. It isn't a server, so the things a server does after your handler never happen. Here's one handler, recorded and then served:
+
+<Snippet file="sent.v_test.go" />
+
+Both guessed the `Content-Type` from the body ([`http.DetectContentType`](https://pkg.go.dev/net/http#DetectContentType)). Only the server added `Content-Length` and `Date`, which it works out while sending. The recorder's `ContentLength` of `-1` means "unknown". If those details matter to you, test against a server.
+
+## Comparing structured values
+
+`==` is great until somebody adds a list or a map to the struct. Then it won't compile:
+
+<Snippet file="structeq.fail.go" />
+
+For lists and maps there are `slices.Equal` and `maps.Equal`, and [`reflect.DeepEqual`](https://pkg.go.dev/reflect#DeepEqual) compares almost anything (it treats a nil slice and an empty one as different, as [Testing](/learn/testing/) showed). The catch with `DeepEqual` is that it says two values differ and not where. Look for the difference in the first failure here. Then see the second, which turns both values into indented JSON and compares them line by line:
+
+<Snippet file="structdiff.fail" />
+
+There it is: `"Qty": 0`. The parser was handed `1x`, ignored the error, and called it zero. The JSON trick skips unexported fields (the lowercase ones). If you compare big values often, the usual library is [go-cmp](https://pkg.go.dev/github.com/google/go-cmp/cmp) from Google. It isn't part of the standard library.
+
+## Reading files without a disk
+
+If your code only reads files, have it accept an [`fs.FS`](https://pkg.go.dev/io/fs#FS) instead of file names. That's an interface meaning "anything I can open files from". The real program passes `os.DirFS(dir)`, a folder on disk. The test can pass a [`fstest.MapFS`](https://pkg.go.dev/testing/fstest#MapFS), which is a whole set of files made from a map:
+
+<Snippet file="fsys.v" />
+
+`Titles` read a map in one test and a real folder in the other, and couldn't tell the difference. (If code insists on reading from the current folder, `t.Chdir(dir)`, new in Go 1.24, moves there for one test and moves back afterwards, per the [release notes](https://go.dev/doc/go1.24#testingpkgtesting).)
+
+## Examples: documentation that runs
+
+Code samples in documentation go stale without anybody noticing. In Go a sample can be a test. A function whose name starts with `Example`, in a test file, is run by `go test`, which compares what it prints with the `// Output:` comment. The same function appears on the package's documentation page on pkg.go.dev ([Testable examples](https://go.dev/blog/examples)).
+
+The name decides where it appears: `Example` for the package, `ExampleF` for a function `F`, `ExampleT` for a type, `ExampleT_M` for a method, and a lowercase ending such as `ExampleT_M_restock` for a second one ([`testing`: examples](https://pkg.go.dev/testing#hdr-Examples)).
+
+<Snippet file="examples.v" />
+
+There are five in the file and four ran. `ExampleStock_Low_none` has no output comment, so it's built but never run. `ExampleStock_Print` prints a map, whose order changes between runs, so it says `// Unordered output:` and the lines can come in any order. [Testing](/learn/testing/#examples-are-tests-too) shows what a failing example prints.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Three to write, each with its tests ready. Put the code file and the test file in a folder, run `go mod init example` once, and run `go test`.
+
+<Exercise name="health" title="A health-check handler">
+Write `Health(w, r)`. A `GET` gets status 200, `Content-Type: application/json` and the body `{"status":"ok"}`. Any other method gets a 405 with an `Allow: GET` header. `r.Method` tells you the method, and `http.Error` sends an error reply. Mind the order of your lines: the tests read `rec.Result()`, so a header set after writing won't be there.
+</Exercise>
+
+<Exercise name="greet-cli" title="A CLI tested through run">
+Write `run(args, stdout, stderr)` for a `greet` command. `greet -name Ada` prints `hello, Ada` and returns 0, `-shout` prints it in capitals, and a missing `-name` or an unknown flag writes an error to stderr and returns 2. Set up the flags the way `days` does. `fs.Bool` works like `fs.String`, for a flag that's on or off. The tests check stdout, stderr and the exit code separately.
+</Exercise>
+
+<Exercise name="latest" title="A client against a fake server">
+Write `Latest(ctx, client, base)`, which asks for `base + "/latest"` and returns the `version` from the JSON reply. To pass the context along, build the request with `http.NewRequestWithContext` and send it with `client.Do`, as in [net/http](/learn/net-http/). The tests use `NewTestServer` with a made-up host, and they aren't kind: a 500, a 404, a reply that isn't JSON and one with no version in it. Each must be an error.
+</Exercise>
+
+## What you can do now
+
+- Test a handler with a recorder, and read the reply the way a client would get it.
+- Stand up a pretend server and test the code that calls it, bad days included.
+- Keep long expected output in a golden file, and test a command through `run`.
+
+Next: [benchmarks and profiles](/learn/benchmarks-profiles/), for when the question is how fast.
+
+## Read more
+
+- [`net/http/httptest`](https://pkg.go.dev/net/http/httptest): the recorder and both kinds of test server.
+- [Testable examples in Go](https://go.dev/blog/examples), the Go blog.
+- [`testing/fstest`](https://pkg.go.dev/testing/fstest), [`io/fs`](https://pkg.go.dev/io/fs) and [`flag.FlagSet`](https://pkg.go.dev/flag#FlagSet).
+- [go-cmp](https://pkg.go.dev/github.com/google/go-cmp/cmp), for showing how two values differ (outside the standard library).
+- [How I write HTTP services in Go after 13 years](https://grafana.com/blog/2024/02/09/how-i-write-http-services-in-go-after-13-years/), Mat Ryer, on `run` and testing handlers.
+- Release notes: [Go 1.24](https://go.dev/doc/go1.24#testingpkgtesting) (`t.Chdir`) and [Go 1.27](https://go.dev/doc/go1.27) (`httptest.NewTestServer`).

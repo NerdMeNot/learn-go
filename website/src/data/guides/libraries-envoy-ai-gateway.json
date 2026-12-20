@@ -1,0 +1,300 @@
+{
+ "id": "libraries-envoy-ai-gateway",
+ "files": {
+  "ws": {
+   "ask/main.go": "// ask sends one question to the gateway, like any OpenAI client would, and prints what came back.\npackage main\n\nimport (\n\t\"bufio\"\n\t\"bytes\"\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"strings\"\n\t\"time\"\n)\n\ntype reply struct {\n\tModel   string\n\tChoices []struct {\n\t\tMessage struct{ Content string }\n\t\tDelta   struct{ Content string }\n\t}\n\tError *struct{ Message string }\n}\n\nfunc main() {\n\tstream := flag.Bool(\"stream\", false, \"ask for a streamed answer\")\n\tpatience := flag.Duration(\"patience\", 90*time.Second, \"how long to wait before giving up\")\n\tflag.Parse()\n\n\treq := map[string]any{\n\t\t\"model\":    flag.Arg(0),\n\t\t\"stream\":   *stream,\n\t\t\"messages\": []any{map[string]string{\"role\": \"user\", \"content\": \"What's the capital of Australia?\"}},\n\t}\n\tbody, _ := json.Marshal(req)\n\n\tstart := time.Now()\n\tclient := &http.Client{Timeout: *patience}\n\tres, err := client.Post(\"http://localhost:1975/v1/chat/completions\", \"application/json\", bytes.NewReader(body))\n\tif err != nil {\n\t\tfmt.Printf(\"no answer after %s. gave up.\\n\", time.Since(start).Round(time.Second))\n\t\treturn\n\t}\n\tdefer res.Body.Close()\n\n\tif strings.HasPrefix(res.Header.Get(\"Content-Type\"), \"text/event-stream\") {\n\t\tfmt.Printf(\"HTTP %d\\n\", res.StatusCode)\n\t\tprintStream(res.Body)\n\t\treturn\n\t}\n\n\traw, _ := io.ReadAll(res.Body)\n\tvar r reply\n\tif err := json.Unmarshal(raw, &r); err != nil {\n\t\tfmt.Printf(\"HTTP %d, and the body isn't JSON: %q\\n\", res.StatusCode, strings.TrimSpace(string(raw)))\n\t\treturn\n\t}\n\tfmt.Printf(\"HTTP %d after %s\", res.StatusCode, time.Since(start).Round(time.Second))\n\tswitch {\n\tcase r.Error != nil:\n\t\tfmt.Printf(\"\\n  error: %s\\n\", r.Error.Message)\n\tcase len(r.Choices) > 0:\n\t\tfmt.Printf(\", model %s\\n  %s\\n\", r.Model, r.Choices[0].Message.Content)\n\t}\n}\n\nfunc printStream(body io.Reader) {\n\tvar text strings.Builder\n\tdone := false\n\tlines := bufio.NewScanner(body)\n\tfor lines.Scan() {\n\t\tdata, ok := strings.CutPrefix(lines.Text(), \"data: \")\n\t\tif !ok {\n\t\t\tcontinue\n\t\t}\n\t\tif data == \"[DONE]\" {\n\t\t\tdone = true\n\t\t\tbreak\n\t\t}\n\t\tvar r reply\n\t\tif json.Unmarshal([]byte(data), &r) == nil && len(r.Choices) > 0 {\n\t\t\ttext.WriteString(r.Choices[0].Delta.Content)\n\t\t}\n\t}\n\tfmt.Printf(\"  %s\\n\", strings.TrimSpace(text.String()))\n\tif !done {\n\t\tfmt.Println(\"  (the stream ended without [DONE])\")\n\t}\n}\n",
+   "failover/config.yaml": "apiVersion: gateway.networking.k8s.io/v1\nkind: GatewayClass\nmetadata:\n  name: demo\nspec:\n  controllerName: gateway.envoyproxy.io/gatewayclass-controller\n---\napiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  gatewayClassName: demo\n  listeners:\n    - name: http\n      protocol: HTTP\n      port: 1975\n  infrastructure:\n    parametersRef:\n      group: gateway.envoyproxy.io\n      kind: EnvoyProxy\n      name: demo\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: EnvoyProxy\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  logging:\n    level:\n      default: error\n  telemetry:\n    accessLog:\n      settings:\n        - sinks:\n            - type: File\n              file:\n                path: /dev/stdout\n          format:\n            type: JSON\n            json:\n              model: \"%REQ(X-AI-EG-MODEL)%\"\n              status: \"%RESPONSE_CODE%\"\n              answered_by: \"%UPSTREAM_HOST%\"\n              input_tokens: \"%DYNAMIC_METADATA(io.envoy.ai_gateway:llm_input_token)%\"\n              output_tokens: \"%DYNAMIC_METADATA(io.envoy.ai_gateway:llm_output_token)%\"\n---\napiVersion: aigateway.envoyproxy.io/v1beta1\nkind: AIGatewayRoute\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  parentRefs:\n    - name: demo\n      kind: Gateway\n      group: gateway.networking.k8s.io\n  rules:\n    - matches:\n        - headers:\n            - type: Exact\n              name: x-ai-eg-model\n              value: small\n      backendRefs:\n        - name: primary\n          priority: 0\n        - name: backup\n          priority: 1\n  llmRequestCosts:\n    - metadataKey: llm_input_token\n      type: InputToken\n    - metadataKey: llm_output_token\n      type: OutputToken\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: BackendTrafficPolicy\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  targetRefs:\n    - group: gateway.networking.k8s.io\n      kind: HTTPRoute\n      name: demo\n  retry:\n    numRetries: 3\n    numAttemptsPerPriority: 1\n    retryOn:\n      triggers:\n        - connect-failure\n        - retriable-status-codes\n      httpStatusCodes:\n        - 500\n        - 502\n        - 503\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: Backend\nmetadata:\n  name: primary\n  namespace: default\nspec:\n  endpoints:\n    - fqdn:\n        hostname: localhost\n        port: 9101\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: Backend\nmetadata:\n  name: backup\n  namespace: default\nspec:\n  endpoints:\n    - fqdn:\n        hostname: localhost\n        port: 9102\n---\napiVersion: aigateway.envoyproxy.io/v1beta1\nkind: AIServiceBackend\nmetadata:\n  name: primary\n  namespace: default\nspec:\n  schema:\n    name: OpenAI\n  backendRef:\n    name: primary\n    kind: Backend\n    group: gateway.envoyproxy.io\n---\napiVersion: aigateway.envoyproxy.io/v1beta1\nkind: AIServiceBackend\nmetadata:\n  name: backup\n  namespace: default\nspec:\n  schema:\n    name: OpenAI\n  backendRef:\n    name: backup\n    kind: Backend\n    group: gateway.envoyproxy.io\n",
+   "failover/fix.yaml": "apiVersion: gateway.networking.k8s.io/v1\nkind: GatewayClass\nmetadata:\n  name: demo\nspec:\n  controllerName: gateway.envoyproxy.io/gatewayclass-controller\n---\napiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  gatewayClassName: demo\n  listeners:\n    - name: http\n      protocol: HTTP\n      port: 1975\n  infrastructure:\n    parametersRef:\n      group: gateway.envoyproxy.io\n      kind: EnvoyProxy\n      name: demo\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: EnvoyProxy\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  logging:\n    level:\n      default: error\n  telemetry:\n    accessLog:\n      settings:\n        - sinks:\n            - type: File\n              file:\n                path: /dev/stdout\n          format:\n            type: JSON\n            json:\n              model: \"%REQ(X-AI-EG-MODEL)%\"\n              status: \"%RESPONSE_CODE%\"\n              answered_by: \"%UPSTREAM_HOST%\"\n              input_tokens: \"%DYNAMIC_METADATA(io.envoy.ai_gateway:llm_input_token)%\"\n              output_tokens: \"%DYNAMIC_METADATA(io.envoy.ai_gateway:llm_output_token)%\"\n---\napiVersion: aigateway.envoyproxy.io/v1beta1\nkind: AIGatewayRoute\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  parentRefs:\n    - name: demo\n      kind: Gateway\n      group: gateway.networking.k8s.io\n  rules:\n    - streamIdleTimeout: 3s\n      matches:\n        - headers:\n            - type: Exact\n              name: x-ai-eg-model\n              value: small\n      backendRefs:\n        - name: primary\n          priority: 0\n        - name: backup\n          priority: 1\n  llmRequestCosts:\n    - metadataKey: llm_input_token\n      type: InputToken\n    - metadataKey: llm_output_token\n      type: OutputToken\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: BackendTrafficPolicy\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  targetRefs:\n    - group: gateway.networking.k8s.io\n      kind: HTTPRoute\n      name: demo\n  retry:\n    numRetries: 3\n    numAttemptsPerPriority: 1\n    retryOn:\n      triggers:\n        - connect-failure\n        - 5xx\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: Backend\nmetadata:\n  name: primary\n  namespace: default\nspec:\n  endpoints:\n    - fqdn:\n        hostname: localhost\n        port: 9101\n---\napiVersion: gateway.envoyproxy.io/v1alpha1\nkind: Backend\nmetadata:\n  name: backup\n  namespace: default\nspec:\n  endpoints:\n    - fqdn:\n        hostname: localhost\n        port: 9102\n---\napiVersion: aigateway.envoyproxy.io/v1beta1\nkind: AIServiceBackend\nmetadata:\n  name: primary\n  namespace: default\nspec:\n  schema:\n    name: OpenAI\n  backendRef:\n    name: primary\n    kind: Backend\n    group: gateway.envoyproxy.io\n---\napiVersion: aigateway.envoyproxy.io/v1beta1\nkind: AIServiceBackend\nmetadata:\n  name: backup\n  namespace: default\nspec:\n  schema:\n    name: OpenAI\n  backendRef:\n    name: backup\n    kind: Backend\n    group: gateway.envoyproxy.io\n",
+   "fake/main.go": "// A pretend model provider. It speaks enough of the OpenAI chat API to sit behind a gateway,\n// always gives the same answer, and can be told to misbehave. GET /last shows the last request\n// body it received, so you can see what the gateway really sent.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n)\n\nvar answers = map[string]string{\n\t\"primary\": \"The capital of Australia is Canberra.\",\n\t\"backup\":  \"Canberra is the capital of Australia.\",\n}\n\nfunc main() {\n\tname := flag.String(\"name\", \"primary\", \"primary or backup\")\n\tport := flag.String(\"port\", \"9101\", \"port to listen on\")\n\thang := flag.Bool(\"hang\", false, \"accept requests and never answer them\")\n\tdieAfter := flag.Int(\"die-after\", -1, \"crash after streaming this many words\")\n\tnoUsage := flag.Bool(\"no-usage\", false, \"leave the token counts out of every answer\")\n\tflag.Parse()\n\n\tvar mu sync.Mutex\n\tvar last []byte\n\n\thttp.HandleFunc(\"/last\", func(w http.ResponseWriter, r *http.Request) {\n\t\tmu.Lock()\n\t\tdefer mu.Unlock()\n\t\tw.Write(last)\n\t})\n\n\thttp.HandleFunc(\"/v1/chat/completions\", func(w http.ResponseWriter, r *http.Request) {\n\t\tbody, _ := io.ReadAll(r.Body)\n\t\tmu.Lock()\n\t\tlast = body\n\t\tmu.Unlock()\n\n\t\tvar req struct {\n\t\t\tModel  string\n\t\t\tStream bool\n\t\t}\n\t\tjson.Unmarshal(body, &req)\n\n\t\tswitch {\n\t\tcase *hang:\n\t\t\t<-r.Context().Done()\n\t\tcase req.Stream:\n\t\t\tstream(w, req.Model, answers[*name], *dieAfter, !*noUsage)\n\t\tdefault:\n\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n\t\t\tjson.NewEncoder(w).Encode(chunk(\"chat.completion\", \"message\", req.Model, answers[*name], \"stop\", !*noUsage))\n\t\t}\n\t})\n\n\tlog.Printf(\"%s listening on :%s\", *name, *port)\n\tlog.Fatal(http.ListenAndServe(\"127.0.0.1:\"+*port, nil))\n}\n\nfunc chunk(object, field, model, text string, finish any, usage bool) map[string]any {\n\tc := map[string]any{\n\t\t\"id\": \"fake\", \"object\": object, \"model\": model,\n\t\t\"choices\": []any{map[string]any{\n\t\t\t\"index\": 0, \"finish_reason\": finish,\n\t\t\tfield: map[string]any{\"role\": \"assistant\", \"content\": text},\n\t\t}},\n\t}\n\tif usage {\n\t\tc[\"usage\"] = map[string]any{\"prompt_tokens\": 11, \"completion_tokens\": 7, \"total_tokens\": 18}\n\t}\n\treturn c\n}\n\nfunc stream(w http.ResponseWriter, model, answer string, dieAfter int, usage bool) {\n\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n\tflush := http.NewResponseController(w).Flush\n\tflush() // the headers: 200, here comes a stream\n\n\tfor i, word := range strings.Fields(answer) {\n\t\tif i == dieAfter {\n\t\t\ttime.Sleep(300 * time.Millisecond)\n\t\t\tos.Exit(1)\n\t\t}\n\t\tevent, _ := json.Marshal(chunk(\"chat.completion.chunk\", \"delta\", model, word+\" \", nil, false))\n\t\tfmt.Fprintf(w, \"data: %s\\n\\n\", event)\n\t\tflush()\n\t\ttime.Sleep(200 * time.Millisecond)\n\t}\n\tlast, _ := json.Marshal(chunk(\"chat.completion.chunk\", \"delta\", model, \"\", \"stop\", usage))\n\tfmt.Fprintf(w, \"data: %s\\n\\ndata: [DONE]\\n\\n\", last)\n}\n",
+   "go.mod": "module gwdemo\n\ngo 1.27\n"
+  }
+ },
+ "sessions": {
+  "demo": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl --http1.1 --retry 5 --retry-all-errors -fsSL -o /usr/local/bin/aigw https://github.com/theagentrouter/agent-router/releases/download/v1.3.0/aigw-linux-arm64 &&\necho '767c1f0fffc0e4b9d02e7f3e42fc09352f0b9f5ab39627746f38564e9dcbb002  /usr/local/bin/aigw' | sha256sum -c - &&\nchmod +x /usr/local/bin/aigw &&\naigw download-envoy >/dev/null 2>&1 &&\naigw version",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl --http1.1 --retry 5 --retry-all-errors -fsSL -o /usr/local/bin/aigw https://github.com/theagentrouter/agent-router/releases/download/v1.3.0/aigw-linux-arm64 &&\necho '767c1f0fffc0e4b9d02e7f3e42fc09352f0b9f5ab39627746f38564e9dcbb002  /usr/local/bin/aigw' | sha256sum -c - &&\nchmod +x /usr/local/bin/aigw &&\naigw download-envoy >/dev/null 2>&1 &&\naigw version",
+    "out": "/usr/local/bin/aigw: OK\nEnvoy AI Gateway CLI: v1.3.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101",
+    "cmd": "go run ./fake -name primary -port 9101",
+    "out": "2026/12/18 08:52:32 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ OPENAI_API_KEY=unused OPENAI_BASE_URL=http://localhost:9101/v1 aigw run",
+    "cmd": "OPENAI_API_KEY=unused OPENAI_BASE_URL=http://localhost:9101/v1 aigw run",
+    "out": "time=2026-12-18T08:52:32.903Z level=WARN msg=\"Files/Batch API id encryption seed is set to the well-known default value; this allows anyone who knows this public default to decrypt and forge file and batch ids. Set the Helm value controller.fileIDEncryption.seed (or --fileIDEncryptionSeed when running without the controller) to a secret, randomly-generated value before exposing this gateway to untrusted or multi-tenant clients.\"\nAI Gateway External Processor is ready\nEnvoy AI Gateway listening on http://localhost:1975 (admin http://localhost:39441) after 1s\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask gpt-4o-mini",
+    "cmd": "go run ./ask gpt-4o-mini",
+    "out": "HTTP 200 after 0s, model gpt-4o-mini\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask -stream gpt-4o-mini",
+    "cmd": "go run ./ask -stream gpt-4o-mini",
+    "out": "HTTP 200\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:9101/last; echo",
+    "cmd": "curl -s localhost:9101/last; echo",
+    "out": "{\"messages\":[{\"content\":\"What's the capital of Australia?\",\"role\":\"user\"}],\"model\":\"gpt-4o-mini\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask some-model-nobody-has",
+    "cmd": "go run ./ask some-model-nobody-has",
+    "out": "HTTP 200 after 0s, model some-model-nobody-has\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ # stop everything",
+    "cmd": "pkill -x aigw; pkill -x envoy; pkill -9 -f 'fake -name [p]rimary'; sleep 2; rm -rf ~/.local/state/aigw /tmp/envoy-runs",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/18 08:52:37 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101",
+    "cmd": "go run ./fake -name primary -port 9101",
+    "out": "2026/12/18 08:52:37 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ aigw run config.yaml",
+    "cmd": "aigw run config.yaml",
+    "out": "time=2026-12-18T08:52:38.076Z level=WARN msg=\"Files/Batch API id encryption seed is set to the well-known default value; this allows anyone who knows this public default to decrypt and forge file and batch ids. Set the Helm value controller.fileIDEncryption.seed (or --fileIDEncryptionSeed when running without the controller) to a secret, randomly-generated value before exposing this gateway to untrusted or multi-tenant clients.\"\nAI Gateway External Processor is ready\nEnvoy AI Gateway listening on http://localhost:1975 (admin http://localhost:43661) after 1.1s\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask small",
+    "cmd": "go run ./ask small",
+    "out": "HTTP 200 after 0s, model small\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkill -9 -f 'fake -name primary'",
+    "cmd": "pkill -9 -f 'fake -name [p]rimary'; sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask small",
+    "cmd": "go run ./ask small",
+    "out": "HTTP 200 after 0s, model small\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask medium",
+    "cmd": "go run ./ask medium",
+    "out": "HTTP 404, and the body isn't JSON: \"No matching route found. It is likely because the model specified in your request is not configured in the Gateway.\"\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat ~/.local/state/aigw/envoy-runs/*/stdout.log",
+    "cmd": "sleep 11; cat ~/.local/state/aigw/envoy-runs/*/stdout.log",
+    "out": "{\"answered_by\":\"127.0.0.1:9101\",\"input_tokens\":11,\"model\":\"small\",\"output_tokens\":7,\"status\":200}\n{\"answered_by\":\"127.0.0.1:9102\",\"input_tokens\":11,\"model\":\"small\",\"output_tokens\":7,\"status\":200}\n{\"answered_by\":null,\"input_tokens\":null,\"model\":\"medium\",\"output_tokens\":null,\"status\":404}\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -hang",
+    "cmd": "go run ./fake -name primary -port 9101 -hang",
+    "out": "2026/12/18 08:52:51 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask small",
+    "cmd": "go run ./ask small",
+    "out": "HTTP 504 after 1m0s\n  error: upstream request timeout\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkill aigw",
+    "cmd": "pkill -x aigw; pkill -x envoy; sleep 2",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ diff -u --label config.yaml --label fix.yaml config.yaml fix.yaml",
+    "cmd": "diff -u --label config.yaml --label fix.yaml config.yaml fix.yaml",
+    "out": "--- config.yaml\n+++ fix.yaml\n@@ -58,7 +58,8 @@\n       kind: Gateway\n       group: gateway.networking.k8s.io\n   rules:\n-    - matches:\n+    - streamIdleTimeout: 3s\n+      matches:\n         - headers:\n             - type: Exact\n               name: x-ai-eg-model\n@@ -90,11 +91,7 @@\n     retryOn:\n       triggers:\n         - connect-failure\n-        - retriable-status-codes\n-      httpStatusCodes:\n-        - 500\n-        - 502\n-        - 503\n+        - 5xx\n ---\n apiVersion: gateway.envoyproxy.io/v1alpha1\n kind: Backend\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ aigw run fix.yaml",
+    "cmd": "aigw run fix.yaml",
+    "out": "time=2026-12-18T08:53:53.682Z level=WARN msg=\"Files/Batch API id encryption seed is set to the well-known default value; this allows anyone who knows this public default to decrypt and forge file and batch ids. Set the Helm value controller.fileIDEncryption.seed (or --fileIDEncryptionSeed when running without the controller) to a secret, randomly-generated value before exposing this gateway to untrusted or multi-tenant clients.\"\nAI Gateway External Processor is ready\nEnvoy AI Gateway listening on http://localhost:1975 (admin http://localhost:34847) after 1.1s\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask small",
+    "cmd": "go run ./ask small",
+    "out": "HTTP 200 after 3s, model small\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ # stop everything",
+    "cmd": "pkill -x aigw; pkill -x envoy; pkill -9 -f 'fake -name [p]rimary'; sleep 2; rm -rf ~/.local/state/aigw /tmp/envoy-runs",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -die-after 3",
+    "cmd": "go run ./fake -name primary -port 9101 -die-after 3",
+    "out": "2026/12/18 08:53:59 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ aigw run config.yaml",
+    "cmd": "aigw run config.yaml",
+    "out": "time=2026-12-18T08:54:00.115Z level=WARN msg=\"Files/Batch API id encryption seed is set to the well-known default value; this allows anyone who knows this public default to decrypt and forge file and batch ids. Set the Helm value controller.fileIDEncryption.seed (or --fileIDEncryptionSeed when running without the controller) to a secret, randomly-generated value before exposing this gateway to untrusted or multi-tenant clients.\"\nAI Gateway External Processor is ready\nEnvoy AI Gateway listening on http://localhost:1975 (admin http://localhost:46233) after 1s\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -stream small",
+    "cmd": "go run ./ask -stream small",
+    "out": "HTTP 200\n  The capital of\n  (the stream ended without [DONE])\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -no-usage",
+    "cmd": "go run ./fake -name primary -port 9101 -no-usage",
+    "out": "2026/12/18 08:54:03 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask small",
+    "cmd": "go run ./ask small",
+    "out": "HTTP 200 after 0s, model small\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat ~/.local/state/aigw/envoy-runs/*/stdout.log",
+    "cmd": "sleep 11; cat ~/.local/state/aigw/envoy-runs/*/stdout.log",
+    "out": "{\"answered_by\":\"127.0.0.1:9101\",\"input_tokens\":null,\"model\":\"small\",\"output_tokens\":null,\"status\":200}\n{\"answered_by\":\"127.0.0.1:9101\",\"input_tokens\":0,\"model\":\"small\",\"output_tokens\":0,\"status\":200}\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "offline": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl --http1.1 --retry 5 --retry-all-errors -fsSL -o /usr/local/bin/aigw https://github.com/theagentrouter/agent-router/releases/download/v1.3.0/aigw-linux-arm64 &&\necho '767c1f0fffc0e4b9d02e7f3e42fc09352f0b9f5ab39627746f38564e9dcbb002  /usr/local/bin/aigw' | sha256sum -c - &&\nchmod +x /usr/local/bin/aigw &&\naigw download-envoy >/dev/null 2>&1 &&\naigw version",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl --http1.1 --retry 5 --retry-all-errors -fsSL -o /usr/local/bin/aigw https://github.com/theagentrouter/agent-router/releases/download/v1.3.0/aigw-linux-arm64 &&\necho '767c1f0fffc0e4b9d02e7f3e42fc09352f0b9f5ab39627746f38564e9dcbb002  /usr/local/bin/aigw' | sha256sum -c - &&\nchmod +x /usr/local/bin/aigw &&\naigw download-envoy >/dev/null 2>&1 &&\naigw version",
+    "out": "/usr/local/bin/aigw: OK\nEnvoy AI Gateway CLI: v1.3.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ echo '127.0.0.1 archive.tetratelabs.io' >> /etc/hosts",
+    "cmd": "echo '127.0.0.1 archive.tetratelabs.io' >> /etc/hosts",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ AIGW_DATA_HOME=/tmp/fresh aigw run config.yaml 2>&1 | grep 'exiting on'",
+    "cmd": "AIGW_DATA_HOME=/tmp/fresh aigw run config.yaml 2>&1 | grep 'exiting on'",
+    "out": "exiting on infrastructure runner error: Get \"https://archive.tetratelabs.io/envoy/envoy-versions.json\": dial tcp 127.0.0.1:443: connect: connection refused\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ # network back on",
+    "cmd": "grep -v archive.tetratelabs.io /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ AIGW_DATA_HOME=/tmp/fresh aigw download-envoy",
+    "cmd": "AIGW_DATA_HOME=/tmp/fresh aigw download-envoy",
+    "out": "downloading https://archive.tetratelabs.io/envoy/download/v1.40.2/envoy-v1.40.2-linux-arm64.tar.xz\nstarting: /tmp/fresh/envoy-versions/1.40.2/bin/envoy with logs in /tmp/envoy-runs/0\n\n/tmp/fresh/envoy-versions/1.40.2/bin/envoy  version: b2d89e0ae53916f28770771fbdd49c5c99c5c5a2/1.40.2/Clean/RELEASE/BoringSSL\n\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ # network off again",
+    "cmd": "echo '127.0.0.1 archive.tetratelabs.io' >> /etc/hosts",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/18 08:47:24 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101",
+    "cmd": "go run ./fake -name primary -port 9101",
+    "out": "2026/12/18 08:47:24 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ AIGW_DATA_HOME=/tmp/fresh aigw run config.yaml",
+    "cmd": "AIGW_DATA_HOME=/tmp/fresh aigw run config.yaml",
+    "out": "time=2026-12-18T08:47:25.411Z level=WARN msg=\"Files/Batch API id encryption seed is set to the well-known default value; this allows anyone who knows this public default to decrypt and forge file and batch ids. Set the Helm value controller.fileIDEncryption.seed (or --fileIDEncryptionSeed when running without the controller) to a secret, randomly-generated value before exposing this gateway to untrusted or multi-tenant clients.\"\nAI Gateway External Processor is ready\nEnvoy AI Gateway listening on http://localhost:1975 (admin http://localhost:37505) after 1.3s\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask small",
+    "cmd": "go run ./ask small",
+    "out": "HTTP 200 after 0s, model small\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -v archive.tetratelabs.io /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "cmd": "grep -v archive.tetratelabs.io /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/envoyproxy/ai-gateway@v1.3.0 github.com/alibaba/higress/v2 github.com/songquanpeng/one-api github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2",
+    "cmd": "go run . -strict github.com/envoyproxy/ai-gateway@v1.3.0 github.com/alibaba/higress/v2 github.com/songquanpeng/one-api github.com/QuantumNous/new-api github.com/maximhq/bifrost/transports/v2",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                                    USED    NEWEST   RELEASED    LICENCE     ADVISORIES  SCORECARD  REPOSITORY                        ARCHIVED  LAST PUSH\ngithub.com/envoyproxy/ai-gateway          v1.3.0  v1.3.0   2026-11-18  Apache-2.0  0           none       github.com/envoyproxy/ai-gateway  no        2026-12-17\ngithub.com/alibaba/higress/v2             -       v2.2.8   2026-11-30  unknown     0           none       github.com/alibaba/higress        no        2026-12-10\ngithub.com/songquanpeng/one-api           -       v0.6.10  2024-12-27  MIT         4           none       github.com/songquanpeng/one-api   no        2026-01-09\ngithub.com/QuantumNous/new-api            -       v0.13.2  2026-04-27  AGPL-3.0    12          none       github.com/quantumnous/new-api    no        2026-12-17\ngithub.com/maximhq/bifrost/transports/v2  -       v2.9.1   2026-12-11  Apache-2.0  0           none       github.com/maximhq/bifrost        unknown   unknown\n\n- github.com/songquanpeng/one-api@v0.6.10: advisory GHSA-7v3v-cp44-vc8m (https://deps.dev/advisory/osv/GHSA-7v3v-cp44-vc8m)\n- github.com/songquanpeng/one-api@v0.6.10: advisory GHSA-wvcx-j62q-45qw (https://deps.dev/advisory/osv/GHSA-wvcx-j62q-45qw)\n- github.com/songquanpeng/one-api@v0.6.10: advisory GO-2025-3636 (https://deps.dev/advisory/osv/GO-2025-3636)\n- github.com/songquanpeng/one-api@v0.6.10: advisory GO-2026-6126 (https://deps.dev/advisory/osv/GO-2026-6126)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-6x2c-phff-wx57 (https://deps.dev/advisory/osv/GHSA-6x2c-phff-wx57)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-8r8v-xf7q-rcpr (https://deps.dev/advisory/osv/GHSA-8r8v-xf7q-rcpr)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-j6gc-4893-qwmp (https://deps.dev/advisory/osv/GHSA-j6gc-4893-qwmp)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GHSA-v828-m3pf-vq9q (https://deps.dev/advisory/osv/GHSA-v828-m3pf-vq9q)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2025-4154 (https://deps.dev/advisory/osv/GO-2025-4154)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-4813 (https://deps.dev/advisory/osv/GO-2026-4813)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-5652 (https://deps.dev/advisory/osv/GO-2026-5652)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6240 (https://deps.dev/advisory/osv/GO-2026-6240)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6242 (https://deps.dev/advisory/osv/GO-2026-6242)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6243 (https://deps.dev/advisory/osv/GO-2026-6243)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6244 (https://deps.dev/advisory/osv/GO-2026-6244)\n- github.com/QuantumNous/new-api@v0.13.2: advisory GO-2026-6245 (https://deps.dev/advisory/osv/GO-2026-6245)\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n\nattention: a module above is deprecated, archived or has an advisory\nexit status 1\n",
+    "exit": 1,
+    "error": true,
+    "varies": true
+   }
+  ]
+ }
+}

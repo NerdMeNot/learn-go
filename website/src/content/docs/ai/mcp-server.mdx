@@ -1,0 +1,420 @@
+---
+title: "Write an MCP server, then break it five ways"
+description: "Move gohelp's go doc lookup into an MCP server you write, then break it five ways. The Claude Code setup is read from its docs, not run."
+sidebar:
+  label: "Write an MCP server, then break it five ways"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Escape from '../../../components/ai/mcp-server/Escape.astro'
+import Exchange from '../../../components/ai/mcp-server/Exchange.astro'
+import AiPath from '../../../components/ai/AiPath.astro'
+
+<AiPath id="mcp-server" />
+
+You ask gohelp how to append to a `strings.Builder`. It wants the real signature, not a guess, so it reaches for the only tool it has that can run `go doc`:
+
+<Session guide="gohelp-3-mcp" run="before" only={[1]} />
+
+That `allow? [y/N]` is the problem. The lookup is harmless, and I would bet that after a dozen of them you are typing `y` without reading what you approve. Worse, the tool being approved is `run`, which runs *any* command. We read one `go doc` line, and the tool behind it could have run anything.
+
+This page takes the lookup out of gohelp and puts it in a program of its own, `godoc-mcp`, that can do one thing: show documentation. gohelp starts that program and talks to it. Because the program speaks MCP, the same binary should also plug into Claude Code (that part I could not run, and the page says so where it gets there).
+
+My first draft of that program passed the only test I gave it, a normal lookup. Then a script that played a model that had been talked into odd requests got it to print `const apiKey` from a folder it was never given (the key is made up, the folder is planted in the lab), and to start a `go doc -http` call that never came back. Between that draft and a server I would run, there are five traps. Each one costs more than the one before.
+
+## Where gohelp is, and where it ends up
+
+**Now.** gohelp is the snapshot from [the page before](/articles/coding-agent-is-a-for-loop/): it streams answers (page 1) and has four tools, `list_files`, `read_file`, `edit_file` and `run`. Files are fenced in with `os.Root`, and anything that changes something asks first. It fixed `testdata/blog`.
+
+**At the end.** `gohelp ask -mcp "godoc-mcp -root testdata" "..."` starts your server, offers its tool to the model next to the four it already has, and looks up real `go doc` output without asking anybody, because the tool says it only reads. Claude Code can get the same binary with one `claude mcp add` (from its docs, untested here).
+
+<Aside type="note" title="What ran here, and what didn't">
+There is no model on this page and no key. `fakeclaude`, a small local server that speaks the Messages API, plays the model by following a script, so every sentence gohelp "says" below is text I wrote in a scenario file. What is real: gohelp, `godoc-mcp`, the bytes between them, and the `go doc` output. What I could not run: Claude Code itself, so that section is read from its docs and says so.
+</Aside>
+
+### Why a server, and not a fifth tool inside gohelp?
+
+If gohelp were the only user, a fifth Go tool in its registry would be less code than anything below. A server earns its keep when more than one program should share the tool: gohelp, Claude Code, an editor. MCP, the Model Context Protocol, is the standard plug for that. The price is a second process, a protocol, and a trust boundary, and the traps are in the last one.
+
+## What those four lines say
+
+An MCP server is a program that reads one JSON message per line on stdin and answers on stdout. Here is the whole conversation a client has with ours, written down:
+
+<Session guide="gohelp-3-mcp" run="wire" only={[1]} />
+
+Feed it to `godoc-mcp`, the server this page builds, and read what comes back:
+
+<Session guide="gohelp-3-mcp" run="wire" only={[2]} />
+
+Four lines in, three answers out, and the last is the documentation for `strings.Cut`, read from the Go source on that machine. Every line is a [JSON-RPC 2.0](https://www.jsonrpc.org/specification) message. A message with an `id` is a question, and its answer carries the same `id`. A message without one is a notification, and nobody replies to it.
+
+1. `initialize`: "hello, I speak this version, here is who I am." The server answers with what it can do (`tools`, here).
+2. `notifications/initialized`: "thanks, ready." No answer.
+3. `tools/list`: "what do you have?" The answer is each tool's name, description and input schema. Remember this one.
+4. `tools/call`: "run `go_doc` with these arguments." The answer is a `content` list, here one piece of text.
+
+The [stdio rules](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) are short. Messages are delimited by newlines and must not contain any. The server may log to stderr, and it "MUST NOT write anything to its `stdout` that is not a valid MCP message". Hold that sentence, trap 1 is about it.
+
+Replies are matched to requests by `id`, not by order: our server gives each request its own goroutine, so answers arrive in the order they finish.
+
+### Newer servers skip the handshake
+
+That four-line dance is the `2025-11-25` revision of the spec. The newest one I could find, `2026-07-28`, [says](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning): "There is no negotiation handshake. Every request carries its protocol version". Our server answers both styles, and gohelp's client only speaks the legacy one, which the spec's compatibility table lists as working against a server that does both.
+
+## The other end: what changed in gohelp
+
+gohelp learns two things: start a server and list its tools, and treat those tools as its own. Everything that is new is in four places, and nothing in `internal/claude` or `internal/agent` changed. One warning before you run any of it with a real key: gohelp starts a server with its own environment, which includes `ANTHROPIC_API_KEY`. [Trap 5](#trap-5-a-tool-that-touches-files-and-runs-commands) shows it and gives a one-line fix.
+
+<Session guide="gohelp-3-mcp" run="size" only={[2]} />
+
+`internal/mcp` is the protocol, written by hand: `server.go`, `client.go`, and `adapter.go`, which turns a server's tools into gohelp's `agent.Tool`s. `internal/godoc` is the one tool, `cmd/godoc-mcp` is its `main`, and `cmd/gohelp/mcp.go` is the `-mcp` flag and the `gohelp mcp tools` command. That is 1,327 lines including comments, about a thousand of them the protocol. It only does tools: no resources, prompts, HTTP or authorization.
+
+The change to existing gohelp files is small. This is `common.go`:
+
+<details>
+<summary>The diff of cmd/gohelp/common.go, step 2 to step 3</summary>
+
+<Session guide="gohelp-3-mcp" run="size" only={[1]} />
+
+</details>
+
+The idea is in `adapter.go`. Each server tool becomes a gohelp tool named `mcp__SERVER__TOOL`, and the question that stood in front of every `run` is skipped only for tools that say they are read-only:
+
+```go
+rt := remoteTool{c: c, t: t, name: safeName("mcp__" + c.Info.Name + "__" + t.Name), timeout: callTimeout}
+if t.ReadOnly() {
+	out = append(out, rt)
+} else {
+	out = append(out, confirmedTool{rt})
+}
+```
+
+The model sees `mcp__godoc__go_doc`, and the agent loop from the page before runs it like any other tool. Here is gohelp as a client, asking our server what it has:
+
+<Session guide="gohelp-3-mcp" run="client" only={[1]} />
+
+The same call as one picture:
+
+<Exchange
+  title="One tool call, start to finish"
+  caption="The JSON methods and the text are from the real runs on this page. The model is a script and gohelp's inner workings are drawn (dotted outlines)."
+/>
+
+### Does a hand-written server work with a client I did not write?
+
+I wrote both ends of that conversation, so they could be wrong in the same way. Here is the official Go SDK's client driving `godoc-mcp`, with `tap` in the middle printing each message:
+
+<Session guide="gohelp-3-mcp" run="client" only={[2]} />
+
+The SDK's client opens with `server/discover` (the new style), our server answers it, and the call goes through. That is one client and one revision, not a conformance test. I have not run any other client, and the Claude Code section below is untested for the same reason.
+
+## The first draft
+
+Now the server. This is the first version I wrote, as a replacement for `internal/godoc/godoc.go` (the drafts are built from a copy of gohelp):
+
+```go
+handler := func(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Q string `json:"q"`
+		D string `json:"d"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return "", err
+	}
+	cmd := exec.Command("go", "doc", a.Q)
+	cmd.Dir = filepath.Join(rootPath, a.D)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+```
+
+`go doc` takes a symbol (`q`) and runs in a folder (`d`), which is how you ask about your own module and not only the standard library. Here is gohelp using it, with the draft attached:
+
+<Session guide="gohelp-3-mcp" run="draft" only={[2]} />
+
+It works. Enjoy that, because almost everything in this draft is wrong. One thing is already visible: gohelp asked `allow? [y/N]` again, because the draft did not say it only reads.
+
+<details>
+<summary>The whole draft</summary>
+
+<Files guide="gohelp-3-mcp" dir="lab" files={['variants/draft/godoc.go']} />
+
+</details>
+
+Now the draft gets broken, in the order that things get worse. Trap 1 stops the server with an error on the first call. Traps 2 and 3 show no crash at all: the model is quietly handed less than it needs. Trap 4 leaves processes running after the client gave up. Trap 5 is what the draft will hand over to anyone who asks.
+
+
+## Trap 1: `fmt.Println` is a protocol message
+
+The cheapest trap first, because it shouts. You add the most natural debugging line in Go:
+
+```go
+fmt.Println("looking up", a.Q)
+```
+
+<Session guide="gohelp-3-mcp" run="noisy" only={[1]} />
+
+The `error:` line says `the server wrote something to stdout that is not JSON: "looking up strings.Builder.WriteString"`. Stdout is the protocol's channel, so gohelp's client tried to read the line as JSON, gave up on the connection, and told the model the call failed.
+
+**Stdout is the wire.** Log to stderr (`log` already does). The same goes for any library you import that prints. This is a build of `godoc-mcp` with that `Println` and without the guard that the finished `main` has. Here is the guard, the first thing `main` does:
+
+```go
+protocol := os.Stdout
+os.Stdout = os.Stderr
+log.SetOutput(os.Stderr)
+```
+
+The protocol gets the real stdout, and everything else that writes to `os.Stdout` lands on stderr. Same `Println`, with the guard:
+
+<Session guide="gohelp-3-mcp" run="noisy" only={[2]} />
+
+`looking up strings.Builder.WriteString` is still printed, on its own line, which is stderr, and the lookup works. The guard covers Go code that writes to `os.Stdout`. It does not cover a child process that inherits the real stdout or C code writing to file descriptor 1, and I did not test either. 
+<Remember>If it can print to stdout, it can break the protocol. Log to stderr.</Remember>
+
+## Trap 2: the words the assistant reads
+
+Trap 1 was loud. This one makes no noise at all, and the draft passed its test with it. Remember `tools/list`? Here is what the draft told a client about itself:
+
+<Session guide="gohelp-3-mcp" run="draft" only={[1]} />
+
+A tool called `doc`, described as "docs", with arguments `q` and `d`. What is `q`? Is `d` a directory? Relative to what? When would you use this instead of answering from memory?
+
+That JSON is all a tool gives the model. Anthropic's [tool-use guide](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools) calls detailed descriptions "by far the most important factor in tool performance" (read on 18 December 2026). That is their claim and I have not measured it, so I will not tell you how often a model gets the poor version wrong. The finished server's version is in the `gohelp mcp tools` run above: what the tool does, when to use it, where it works, what it does not do, and an example for each argument.
+
+In Go those words are two constants in `internal/godoc/godoc.go`, `Description` and `Schema`, next to the code that depends on them.
+
+The last line of that output is the annotation, `readOnlyHint: true`, a hint from your server. The [spec](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) says clients "MUST consider tool annotations to be untrusted unless they come from trusted servers". gohelp's choice is: a read-only hint skips the question, anything else asks. That is fine for a server you built yourself, and a reason to read the server list before you add one. The hint tells people and apps what you meant. It does not make a tool read-only. Trap 5 is what does.
+
+## Trap 3: two kinds of error
+
+Say the model asks for a symbol that does not exist. MCP has two answers to "the tool failed", and they go to different readers. First the draft:
+
+<Session guide="gohelp-3-mcp" run="errors" only={[1]} />
+
+`exit status 1`. The handler returned the `error` from `CombinedOutput`, and the reason Go gave sat in `out`, which the draft threw away. Now the finished server:
+
+<Session guide="gohelp-3-mcp" run="errors" only={[2]} />
+
+It is an ordinary successful reply (`result`) with `isError: true` and text that says what went wrong: `doc: no symbol NoSuchThing in package strings`. That is a **tool error**. The call worked, the tool says no, and the words are for whoever is reading, which in real use is the model, and it may try again with something better.
+
+The other kind:
+
+<Session guide="gohelp-3-mcp" run="errors" only={[3]} />
+
+That is a **protocol error**: a JSON-RPC `error` object with a code, `-32602` here. The request itself is broken, there is no such tool. The [spec](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) says tool execution errors "contain actionable feedback that language models can use to self-correct and retry", while protocol errors "indicate issues with the request structure itself that models are less likely to be able to fix."
+
+My rule: if asking differently could fix it, return a tool error and say how. Bad arguments follow the same rule. The server checks them against the schema before the handler runs:
+
+<Session guide="gohelp-3-mcp" run="errors" only={[4]} />
+
+We sent a number where the schema says string. The handler never ran, and the model reads `argument "symbol" must be a string, got an integer`. In the server this is a few lines: `Handler` returns an ordinary `error`, and the `tools/call` branch turns it into `isError: true`.
+## Trap 4: the call that never comes back
+
+This one is a process that outlives the request.
+
+`go doc` for the standard library is instant. `go doc` for a package from a module you have not downloaded yet reaches for the network first. Point it at a "package proxy" that accepts the connection and never says a word (`blackhole`, 24 lines, in the lab):
+
+<Session guide="gohelp-3-mcp" run="hang-draft" only={[2]} />
+
+Nothing, no error, no output. (I put `timeout 5` around it to get my terminal back, and the page hides it.) That is what a hung tool looks like. Now the client's side of it. A client that gives up sends `notifications/cancelled` for the request, which is the protocol's way of saying "never mind". gohelp does this when its timeout runs out. Here I play the client by hand: send the call, wait three seconds, send the cancellation, close stdin. Then ask which processes are still alive:
+
+<Session guide="gohelp-3-mcp" run="hang-draft" only={[3, 4]} />
+
+The server logged the cancellation and did nothing about it. `go doc` is still running, and so is a `go list` that `go doc` started, because the draft's handler never looks at its `ctx`. (The server itself gave up on the handler after its grace period and left.)
+
+The fix from the [context lesson](/learn/context/) is one word: `exec.CommandContext(ctx, ...)`.
+
+<Session guide="gohelp-3-mcp" run="hang-ctx" only={[2, 3]} />
+
+Better and still wrong: `go doc` is gone, but `go list` is still running. It is the trap from [A coding agent is a for loop](/articles/coding-agent-is-a-for-loop/): the context kills the process it started and the children carry on, still holding the pipe that `CombinedOutput` waits to see close. So the handler never returns.
+
+The fix is the one from that page: put the command in its own process group, kill the group, and set `WaitDelay` so you stop waiting on a pipe something kept open. These are the finished handler's lines:
+
+```go
+cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+cmd.WaitDelay = time.Second
+```
+
+<Session guide="gohelp-3-mcp" run="hang-final" only={[2, 3]} />
+
+The server logs the cancellation, nothing is left running, and the server leaves as soon as stdin closes. The finished handler also puts a 20-second limit on every call, for clients that never cancel. Claude Code's docs say that if `MCP_TOOL_TIMEOUT` is unset "the limit is about 28 hours", and that a call with no response or progress fails after 30 minutes on stdio servers (from [its MCP page](https://code.claude.com/docs/en/mcp), read on 18 December 2026, not run here). So your server has to decide how long is too long.
+
+The process-group code is for Unix (Linux and macOS). It does not compile on Windows.
+
+<Remember>Give the command a context, give it a process group, and give the call a deadline of your own.</Remember>
+
+## Trap 5: a tool that touches files and runs commands
+
+This one is about what the tool can reach. The tool takes a folder, `dir`, and a symbol, and puts both into a command. Every argument is something a model typed, and a model can be talked into typing odd things by whatever text it has read. So treat both as hostile.
+
+We told the server to work in `testdata/`. Next to it is `secrets/`, a Go package it was never given, and inside `testdata/` is a symlink called `sneaky` that points at it.
+
+<Escape
+  title="One folder it was given, and two doors out"
+  caption="A drawing of the folders in the lab. The two refusals are the runs below; the blog row I checked by hand."
+/>
+
+<Session guide="gohelp-3-mcp" run="escape" only={[1]} />
+
+Now a script plays a model that has been talked into asking for four things: the folder next to the root, the symlink, a flag, and a flag that starts a web server. First against the draft. (The `y`s come from a pipe, because gohelp asks about every call the draft makes. That question is the only wall here.)
+
+<Session guide="gohelp-3-mcp" run="escape" only={[2]} />
+
+Three of the four got through. `filepath.Join(root, "../secrets")` is just a string, and nothing in the draft ever checked that the result was inside `testdata`. `-u` is the flag for "show unexported symbols", so we got `const apiKey` from a package outside the folder we were given. (The key is made up, planted in the lab.) `go doc -http` serves documentation over HTTP and does not return, so the fourth call hung until the three-second limit. It is in `go help doc`: "Serve HTML docs over HTTP."
+
+The finished server, same four requests, no questions asked:
+
+<Session guide="gohelp-3-mcp" run="escape" only={[3]} />
+
+Four changes did this:
+
+```go
+// 1. Only folders inside the root. os.Root refuses ".." and symlinks that lead out.
+info, err := t.root.Stat(dir)
+
+// 2. A symbol looks like a Go symbol: letters, digits, dots and slashes, no leading dash.
+var symbolRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_./-]*$`)
+
+// 3. "--" ends the flags, so even a surprise is read as a name.
+cmd := exec.CommandContext(ctx, t.opt.GoBin, "doc", "--", symbol)
+
+// 4. No shell: a fixed program with an argument list, never "sh -c" plus a string.
+```
+
+[`os.Root`](https://pkg.go.dev/os#Root) is the Go 1.24 answer to "a folder I must stay in", and it is the same one [A coding agent is a for loop](/articles/coding-agent-is-a-for-loop/) lands on after `filepath.IsLocal` is not enough. It refused the symlink too. The `--` is belt and braces, and I checked it does its job:
+
+<Session guide="gohelp-3-mcp" run="escape" only={[4]} />
+
+This fix has limits. The check and the use are two steps, so a symlink swapped in between could in theory get past it. The check covers the folder you were handed and not whatever `go` opens inside it. I did not test either. The docs the tool prints come from files, and files can contain text written to talk to a model. This page does not demonstrate that, but it is why the spec tells hosts to keep a human able to say no: "there SHOULD always be a human in the loop with the ability to deny tool invocations."
+
+One more, and it is gohelp's, not the server's. A server is a program you run, and gohelp starts it with its own environment. That includes `ANTHROPIC_API_KEY`:
+
+<Session guide="gohelp-3-mcp" run="noisy" only={[4]} />
+
+The first line is the server's `env | grep` seeing the variable (the key here is a made-up string). `godoc-mcp` scrubs the key from the environment of the `go doc` it runs, and there is a test for that (`TestTheKeyDoesNotReachGoDoc`). A server you downloaded would not. Until gohelp learns to pass servers only what they need, start only servers you trust. To keep the key from a server, put `env -u ANTHROPIC_API_KEY` in front of its command: `gohelp ask -mcp "env -u ANTHROPIC_API_KEY godoc-mcp -root testdata" "..."`. I tried it by hand on Linux, and it is not one of the recorded runs: a stand-in server that prints its environment saw no `ANTHROPIC_API_KEY`, and `gohelp ask` through the real `godoc-mcp` still got its answer. It removes only the variables you name, so other secrets in your environment still go through.
+
+<Remember>Every argument is untrusted input. Keep paths inside a root with os.Root, never let an argument become a flag, never use a shell, and bound the time with a context, a process group and a deadline.</Remember>
+
+## Writing it on a library instead
+
+You do not have to write the protocol by hand. I wrote the same `go_doc` tool on three libraries and pointed gohelp's client at each. Everything in this table is something I ran or read in the module's source, at the version named.
+
+| | by hand (this page) | [modelcontextprotocol/go-sdk](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp) | [mark3labs/mcp-go](https://github.com/mark3labs/mcp-go) | [metoro-io/mcp-golang](https://github.com/metoro-io/mcp-golang) |
+| --- | --- | --- | --- | --- |
+| Version | `internal/mcp` in gohelp | v1.9.1 (7 Dec 2026) | v1.10.0 (15 Dec 2026) | v0.16.1 (25 Feb 2026) |
+| Who | You | Published under the `modelcontextprotocol` GitHub organisation | Community | Its README says "unofficial" |
+| Tool schema comes from | A JSON string you write | A Go struct with `jsonschema` tags | A builder: `mcp.WithString("symbol", mcp.Required(), ...)` | A struct with `jsonschema` tags |
+| Answered gohelp's `initialize` with | `2025-11-25` | `2025-11-25` | `2025-11-25` | `2024-11-05` (gohelp asked for `2025-11-25`) |
+| Answered `server/discover` | Yes | Yes | Yes | No: `method not found` |
+| Handler gets a `context.Context` | Yes | Yes | Yes | The README's handler does not; I used a two-argument form that has one |
+| A call with no `symbol` came back as | `invalid arguments: missing required argument "symbol"` | `validating "arguments": validating root: required: missing properties: ["symbol"]` | `required argument "symbol" not found` | The handler ran: `symbol "" does not look like a Go package or symbol` |
+| Annotations on the tool | `readOnlyHint: true` | `readOnlyHint: true`, `idempotentHint: false` | `readOnlyHint: false`, `destructiveHint: true`, and two more | None |
+
+<Session guide="gohelp-3-mcp" run="compare" only={[1, 2, 3, 4]} />
+
+Two things I saw while running them, because they are the kind that cost an afternoon:
+
+- **mark3labs** sends annotations you did not write. Its `tools/list` said `readOnlyHint: false` and `destructiveHint: true` for a tool that only reads, because that is the default. In gohelp's adapter that means "ask first", so a library default would turn into a prompt on every call (I read that from the code and did not run mark3 through `gohelp ask`). There is an option to say otherwise (`mcp.WithReadOnlyHintAnnotation`).
+- **metoro's** server answered `initialize` with an empty name (`server  ,` in the first line above). gohelp builds tool names from the server's name, so I'd expect it to offer `mcp____go_doc`. I did not run that.
+
+I wrote this page's server by hand because it keeps gohelp at the standard library and makes the wire visible. That is my reason and no ranking. For a server you will ship, a library that follows the spec revisions and has the HTTP transports saves a lot of upkeep by hand. The official SDK and mark3labs both did at the versions above: each answered `server/discover` and each has a streamable HTTP server in its source (I only ran their stdio servers). I did not measure maintenance, adoption or speed for any of the four. Every trap above is about the protocol or about Go, so each applies to all of them.
+
+## Test it without a process
+
+A server is `Serve(ctx, in, out)` over two streams, so a test can connect a client to it with two `io.Pipe`s in the same process and send the same bytes the real thing would:
+
+```go
+toServerR, toServerW := io.Pipe()
+toClientR, toClientW := io.Pipe()
+ctx, cancel := context.WithCancel(context.Background())
+done := make(chan error, 1)
+go func() {
+	err := srv.Serve(ctx, toServerR, toClientW)
+	toClientW.Close()
+	done <- err
+}()
+c := NewClient(toClientR, toServerW)
+```
+
+Each trap above has a test that keeps it fixed: a `..` case, a symlink case, a flag case, a hanging fake `go` that must be killed with its helpers, and one that runs the real `godoc-mcp` binary and checks that every line on its stdout is a JSON-RPC message. They pass under the race detector:
+
+<Session guide="gohelp-3-mcp" run="test" only={[1]} />
+
+<details>
+<summary>The tests, and the whole of internal/godoc</summary>
+
+<Files guide="gohelp-3-mcp" dir="lab" files={['gohelp/internal/godoc/godoc.go', 'gohelp/internal/mcp/mcp_test.go', 'gohelp/internal/godoc/godoc_test.go']} />
+
+</details>
+
+## Plug it into Claude Code
+
+**I did not run this part.** I cannot run Claude Code in the sandbox this page was made in, so this is what its [MCP page](https://code.claude.com/docs/en/mcp) says, read on 18 December 2026. Check that page, not me, if it has moved.
+
+Build the binary and register it. For a stdio server the command is:
+
+```sh
+cd gohelp && go build -o godoc-mcp ./cmd/godoc-mcp
+claude mcp add --transport stdio godoc -- "$PWD/godoc-mcp" -root "$PWD/testdata"
+```
+
+The docs show the shape `claude mcp add [options] <name> -- <command> [args...]`: "Everything after `--` is passed to the server untouched." Your shell expands `$PWD`, which pins both the binary and the root to where you were. That is on purpose: the root is the safety fence, so say where it is. The default scope is local, and `--scope project` stores the server in a `.mcp.json` at the project's root, where the entry looks like this:
+
+```json
+{
+  "mcpServers": {
+    "godoc": {
+      "command": "/home/you/code/gohelp/godoc-mcp",
+      "args": ["-root", "/home/you/code/gohelp/testdata"]
+    }
+  }
+}
+```
+
+The tool should reach Claude as `mcp__godoc__go_doc`, the same name gohelp gave it, because the docs describe MCP tools as `mcp__<server>__<tool>`. The same binary, the same flags, and the same words in `tools/list`. What Claude Code does with `readOnlyHint` I did not check. Its docs say it runs calls to tools marked that way in parallel with other read-only calls, and I found nothing there about skipping the permission prompt, which is what gohelp does. Do not assume it does. They also say how to add variables to a stdio server's environment (`--env KEY=value`) but not which of your own it passes along, so find that out before you register a server you did not write.
+
+That page also lists limits you will meet: a startup timeout (`MCP_TIMEOUT`), the tool timeouts above, a warning when a tool's output goes over 10,000 tokens, a default maximum of 25,000 (`MAX_MCP_OUTPUT_TOKENS`), and a successful text result over 50,000 characters saved to a file instead of passed on. `go doc -all` on a big package can be long, and `godoc-mcp` keeps the head and tail of anything over 60,000 bytes, so decide what your tool returns before an app cuts it for you.
+
+## What gohelp can do now
+
+Everything it could do after page 2, plus real `go doc` lookups through a server you wrote, with no question asked. One more run, from the final code: gohelp in the blog repo, with its own file tools and the server's tool in the same answer. `read_file` and `go_doc` both ran without a question, because both only read. The model's lines are my script, and the documentation in the middle is real:
+
+<Session guide="gohelp-3-mcp" run="final" only={[3]} />
+
+Next: [Search your own docs](/ai/rag/), where gohelp learns to answer from documentation that is not in its head.
+
+## What to remember
+
+Five traps, in the order they got worse: a line that stops the server, words the model reads, errors it can learn from, a call that never ends, an argument that opens a door.
+
+**Stdout is the protocol.** Log to stderr, always, and watch for libraries that print.
+
+**The description and the schema are your interface.** They are the only part the model reads before it chooses. Put the care there, and return errors as tool results with words that say how to fix the call.
+
+**Every argument is untrusted input from something that can be talked into anything.** Keep paths inside a root, never let an argument become a flag, never use a shell, and bound the time.
+
+## What this does not cover
+
+HTTP transport and authorization, which is the other half of how real servers are deployed. Resources and prompts, the other things a server can offer besides tools. Structured output and progress reports. A gateway in front of the server: I ran Bifrost, the gateway from [page 1](/ai/first-call/) (v2.9.1, offline), once with `godoc-mcp` registered as a stdio server, and a `tools/call` through it returned real `go doc` output. That is all I tried, with every tool allowed and no auth. And the part I could not run: how a real model behaves with your tools, and how Claude Code behaves with this server. For the first, record it and measure, as [AI writes better Go](/articles/ai-write-better-go/) did for code.
+
+## Run it yourself
+
+The lab is `guides/gohelp-3-mcp/lab/`: `gohelp/` is a copy of the step 3 snapshot, `variants/` holds the drafts, `others/` the three libraries, and `scenarios/` the scripts the stand-in model follows.
+
+<details>
+<summary>The pieces around the server</summary>
+
+<Files guide="gohelp-3-mcp" dir="lab" files={['gohelp/cmd/godoc-mcp/main.go', 'gohelp/internal/mcp/server.go', 'gohelp/internal/mcp/client.go', 'gohelp/internal/mcp/adapter.go', 'gohelp/cmd/gohelp/mcp.go', 'variants/build.sh', 'with-fake.sh', 'labtools/tap/main.go', 'labtools/blackhole/main.go', 'alive.sh']} />
+
+<Session guide="gohelp-3-mcp" run="compare" only={[15, 16, 17, 18, 19, 20, 21]} />
+
+</details>
+
+<Aside type="note" title="How this page was checked">
+Every terminal output above is a real run in the project's runner, with Go 1.27.5 on Linux (64-bit ARM), on 19 December 2026. No model and no assistant app was involved: `fakeclaude` followed scripts, and its token counts and dollars are arithmetic on made-up numbers. The code is the step 3 snapshot of gohelp (its `go test -race` for `internal/mcp`, `internal/godoc` and `cmd` passes in the lab, above), and the drafts are built from a copy of it. Versions: `go-sdk` v1.9.1, `mcp-go` v1.10.0, `mcp-golang` v0.16.1, from the Go module proxy that day. The spec text is from [modelcontextprotocol.io](https://modelcontextprotocol.io/specification/latest) (revisions `2025-11-25` and `2026-07-28`) and the Claude Code material is from [its docs](https://code.claude.com/docs/en/mcp), both read on that date. The Claude Code section was not run. The leak runs and process-group results are Linux; the hang uses a stand-in proxy that never answers, since a real slow network is not repeatable. The animation and the folder drawing are drawings: the messages in the animation are from the runs above, and the model and gohelp's insides are drawn. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

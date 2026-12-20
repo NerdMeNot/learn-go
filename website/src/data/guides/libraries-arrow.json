@@ -1,0 +1,116 @@
+{
+ "id": "libraries-arrow",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"bytes\"\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"strings\"\n\n\t\"github.com/apache/arrow-go/v18/arrow\"\n\t\"github.com/apache/arrow-go/v18/arrow/array\"\n\t\"github.com/apache/arrow-go/v18/arrow/csv\"\n\t\"github.com/apache/arrow-go/v18/arrow/math\"\n\t\"github.com/apache/arrow-go/v18/arrow/memory\"\n\t\"github.com/apache/arrow-go/v18/parquet\"\n\t\"github.com/apache/arrow-go/v18/parquet/compress\"\n\t\"github.com/apache/arrow-go/v18/parquet/pqarrow\"\n)\n\nconst orders = `id,customer,amount,placed\n1001,Ada,19.50,2026-03-04\n1002,Grace,,2026-03-05\n1003,Linus,26.25,2026-03-05\n`\n\nfunc main() {\n\tschema := arrow.NewSchema([]arrow.Field{\n\t\t{Name: \"id\", Type: arrow.PrimitiveTypes.Int64},\n\t\t{Name: \"customer\", Type: arrow.BinaryTypes.String},\n\t\t{Name: \"amount\", Type: arrow.PrimitiveTypes.Float64, Nullable: true},\n\t\t{Name: \"placed\", Type: arrow.FixedWidthTypes.Date32},\n\t}, nil)\n\n\t// Read the CSV. A chunk of -1 means \"the whole file in one record batch\".\n\trdr := csv.NewReader(strings.NewReader(orders), schema,\n\t\tcsv.WithHeader(true), csv.WithChunk(-1), csv.WithNullReader(true))\n\tdefer rdr.Release()\n\tif !rdr.Next() {\n\t\tlog.Fatal(rdr.Err())\n\t}\n\trec := rdr.RecordBatch()\n\tif err := rdr.Err(); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tfmt.Println(rec.NumRows(), \"rows\")\n\tfor i, col := range rec.Columns() {\n\t\tfmt.Printf(\"%-9s %v\\n\", rec.ColumnName(i), col)\n\t}\n\tamounts := rec.Column(2).(*array.Float64)\n\tfmt.Println(\"total:\", math.Float64.Sum(amounts), \"from\", amounts.Len()-amounts.NullN(), \"amounts\")\n\n\t// Write it as Parquet, into memory, then read it back.\n\ttbl := array.NewTableFromRecords(schema, []arrow.RecordBatch{rec})\n\tdefer tbl.Release()\n\n\tvar file bytes.Buffer\n\tprops := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd))\n\tif err := pqarrow.WriteTable(tbl, &file, 1024, props, pqarrow.DefaultWriterProps()); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tback, err := pqarrow.ReadTable(context.Background(), bytes.NewReader(file.Bytes()),\n\t\tparquet.NewReaderProperties(memory.DefaultAllocator), pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer back.Release()\n\n\tfmt.Println(\"\\nread back from Parquet:\", back.NumRows(), \"rows,\", back.NumCols(), \"columns\")\n\tfmt.Println(\"amount column has\", back.Column(2).Data().NullN(), \"null\")\n\tfor _, f := range back.Schema().Fields() {\n\t\tfmt.Printf(\"  %-9s %-8v nullable=%v\\n\", f.Name, f.Type, f.Nullable)\n\t}\n}\n",
+   "columns/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\n\t\"github.com/apache/arrow-go/v18/arrow\"\n\t\"github.com/apache/arrow-go/v18/arrow/array\"\n\t\"github.com/apache/arrow-go/v18/arrow/memory\"\n\t\"github.com/apache/arrow-go/v18/parquet\"\n\t\"github.com/apache/arrow-go/v18/parquet/compress\"\n\t\"github.com/apache/arrow-go/v18/parquet/file\"\n\t\"github.com/apache/arrow-go/v18/parquet/pqarrow\"\n)\n\n// counting wraps a file and adds up the bytes asked of the disk.\ntype counting struct {\n\t*os.File\n\tbytes int64\n}\n\nfunc (c *counting) ReadAt(p []byte, off int64) (int, error) {\n\tn, err := c.File.ReadAt(p, off)\n\tc.bytes += int64(n)\n\treturn n, err\n}\n\nfunc main() {\n\tconst rows = 200_000\n\tmem := memory.DefaultAllocator\n\n\t// Five columns of numbers: id, a, b, c, d.\n\tnames := []string{\"id\", \"a\", \"b\", \"c\", \"d\"}\n\tfields := make([]arrow.Field, len(names))\n\tfor i, n := range names {\n\t\tfields[i] = arrow.Field{Name: n, Type: arrow.PrimitiveTypes.Int64}\n\t}\n\tschema := arrow.NewSchema(fields, nil)\n\tbld := array.NewRecordBuilder(mem, schema)\n\tdefer bld.Release()\n\tfor i := 0; i < rows; i++ {\n\t\tfor c := range names {\n\t\t\t// Mixed-up but repeatable numbers, so no column is trivially compressible.\n\t\t\tbld.Field(c).(*array.Int64Builder).Append(int64(i)*int64(c+7919) ^ int64(i>>3)*104729)\n\t\t}\n\t}\n\trec := bld.NewRecordBatch()\n\tdefer rec.Release()\n\ttbl := array.NewTableFromRecords(schema, []arrow.RecordBatch{rec})\n\tdefer tbl.Release()\n\n\tf, err := os.CreateTemp(\"\", \"columns-*.parquet\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer os.Remove(f.Name())\n\tprops := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd))\n\tif err := pqarrow.WriteTable(tbl, f, 50_000, props, pqarrow.DefaultWriterProps()); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tf.Close()\n\tinfo, _ := os.Stat(f.Name())\n\tfmt.Println(\"file size:\", info.Size(), \"bytes,\", rows, \"rows, 5 columns\")\n\n\treadCols := func(cols []int) {\n\t\traw, err := os.Open(f.Name())\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tdefer raw.Close()\n\t\tc := &counting{File: raw}\n\t\tpf, err := file.NewParquetReader(c)\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tdefer pf.Close()\n\t\tfr, err := pqarrow.NewFileReader(pf, pqarrow.ArrowReadProperties{}, mem)\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tvar groups []int\n\t\tfor g := 0; g < pf.NumRowGroups(); g++ {\n\t\t\tgroups = append(groups, g)\n\t\t}\n\t\tgot, err := fr.ReadRowGroups(context.Background(), cols, groups)\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tdefer got.Release()\n\t\tfmt.Printf(\"read %d column(s), %d rows: %d bytes asked of the disk\\n\", got.NumCols(), got.NumRows(), c.bytes)\n\t}\n\treadCols([]int{2})\n\treadCols([]int{0, 1, 2, 3, 4})\n}\n",
+   "go.mod": "module example.com/arrow\n\ngo 1.27\n\nrequire github.com/apache/arrow-go/v18 v18.9.0\n\nrequire (\n\tgithub.com/andybalholm/brotli v1.2.8 // indirect\n\tgithub.com/apache/thrift v0.25.0 // indirect\n\tgithub.com/cespare/xxhash/v2 v2.3.0 // indirect\n\tgithub.com/goccy/go-json v0.12.0 // indirect\n\tgithub.com/google/flatbuffers v25.12.19+incompatible // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/klauspost/compress v1.20.3 // indirect\n\tgithub.com/klauspost/cpuid/v2 v2.4.2 // indirect\n\tgithub.com/pierrec/lz4/v4 v4.1.33 // indirect\n\tgithub.com/zeebo/xxh3 v1.1.0 // indirect\n\tgolang.org/x/exp v0.0.0-20260112195511-716be5621a96 // indirect\n\tgolang.org/x/net v0.61.0 // indirect\n\tgolang.org/x/sync v0.25.0 // indirect\n\tgolang.org/x/sys v0.49.0 // indirect\n\tgolang.org/x/text v0.43.0 // indirect\n\tgoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect\n\tgoogle.golang.org/grpc v1.85.0 // indirect\n\tgoogle.golang.org/protobuf v1.36.12 // indirect\n)\n",
+   "go.sum": "github.com/andybalholm/brotli v1.2.8 h1:H9F6r7RNwzSRsx/lytpIYkbjNFMt2yNBwsJ2+0gpx78=\ngithub.com/andybalholm/brotli v1.2.8/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=\ngithub.com/apache/arrow-go/v18 v18.9.0 h1:o+CdPvv7G7tXRc3UCq7sAkMOEEzvPFhunnWPMtIDZeQ=\ngithub.com/apache/arrow-go/v18 v18.9.0/go.mod h1:QbEIuSG88lfEwkBfq1OKoZ5/aFXLObsS2awz9F5OKak=\ngithub.com/apache/thrift v0.25.0 h1:6LLlvoPjy8Cc/0b5TYRcTR3RZa2W0at3WQRcOkDwVGs=\ngithub.com/apache/thrift v0.25.0/go.mod h1:4lwyToijD9T70w7GlevFk7FnpY60Wv8I8krMkF6FkAo=\ngithub.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=\ngithub.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=\ngithub.com/goccy/go-json v0.12.0 h1:pD+oWouAiz4yruwXIt/iT+lOMeyhr1aTtxzaMP/RgVI=\ngithub.com/goccy/go-json v0.12.0/go.mod h1:3NdmfEkZlB7YI5UFw/qdFKq8XN1aiWR0YyRPWZNQltY=\ngithub.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=\ngithub.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=\ngithub.com/google/flatbuffers v25.12.19+incompatible h1:haMV2JRRJCe1998HeW/p0X9UaMTK6SDo0ffLn2+DbLs=\ngithub.com/google/flatbuffers v25.12.19+incompatible/go.mod h1:1AeVuKshWv4vARoZatz6mlQ0JxURH0Kv5+zNeJKJCa8=\ngithub.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=\ngithub.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=\ngithub.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\ngithub.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=\ngithub.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=\ngithub.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=\ngithub.com/klauspost/cpuid/v2 v2.4.2 h1:xRw7IZEsAgVCp6trS/DgWbTAqpixhmywgVgBjYGg1bQ=\ngithub.com/klauspost/cpuid/v2 v2.4.2/go.mod h1:19jmZ9mjzoF//ddRSUsv0zfBTJWh3QJh9FNxZTMrGxU=\ngithub.com/pierrec/lz4/v4 v4.1.33 h1:GjG1TJ1V4IzKP8L96muuuDNpTwd7D+l2ccXrjAbe014=\ngithub.com/pierrec/lz4/v4 v4.1.33/go.mod h1:7SE9MC2STkNtL4PIwGhjmyVwvILaGI9/COYQNBhKM/c=\ngithub.com/stretchr/objx v0.5.3 h1:jmXUvGomnU1o3W/V5h2VEradbpJDwGrzugQQvL0POH4=\ngithub.com/stretchr/objx v0.5.3/go.mod h1:rDQraq+vQZU7Fde9LOZLr8Tax6zZvy4kuNKF+QYS+U0=\ngithub.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=\ngithub.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=\ngithub.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=\ngithub.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=\ngithub.com/zeebo/assert v1.3.0 h1:g7C04CbJuIDKNPFHmsk4hwZDO5O+kntRxzaUoNXj+IQ=\ngithub.com/zeebo/assert v1.3.0/go.mod h1:Pq9JiuJQpG8JLJdtkwrJESF0Foym2/D9XMU5ciN/wJ0=\ngithub.com/zeebo/xxh3 v1.1.0 h1:s7DLGDK45Dyfg7++yxI0khrfwq9661w9EN78eP/UZVs=\ngithub.com/zeebo/xxh3 v1.1.0/go.mod h1:IisAie1LELR4xhVinxWS5+zf1lA4p0MW4T+w+W07F5s=\ngo.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=\ngo.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=\ngolang.org/x/exp v0.0.0-20260112195511-716be5621a96 h1:Z/6YuSHTLOHfNFdb8zVZomZr7cqNgTJvA8+Qz75D8gU=\ngolang.org/x/exp v0.0.0-20260112195511-716be5621a96/go.mod h1:nzimsREAkjBCIEFtHiYkrJyT+2uy9YZJB7H1k68CXZU=\ngolang.org/x/net v0.61.0 h1:RR+6j/BTBCrggOLugxa+66R8FvoN6MHlzDlZIbN9YFw=\ngolang.org/x/net v0.61.0/go.mod h1:WgDCOTH8iwtB66T4/GfI94AHo/hhdb7Hah9NDseQfiI=\ngolang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=\ngolang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=\ngolang.org/x/sys v0.49.0 h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=\ngolang.org/x/sys v0.49.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=\ngolang.org/x/text v0.43.0 h1:1QivrlhwAsnMOcqgOdl9my7s9OyZl8O5/UGUTJVXoWc=\ngolang.org/x/text v0.43.0/go.mod h1:hbSIYA/amXcRXTFSZqh8tWHEoqRvvbKPJ2uz/KU+a+s=\ngonum.org/v1/gonum v0.17.0 h1:VbpOemQlsSMrYmn7T2OUvQ4dqxQXU+ouZFQsZOx50z4=\ngonum.org/v1/gonum v0.17.0/go.mod h1:El3tOrEuMpv2UdMrbNlKEh9vd86bmQ6vqIcDwxEOc1E=\ngoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 h1:utmqiUzZAEINbLmRyAt1QjVkMyLQ+lvIwCpLaB1rZfw=\ngoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1/go.mod h1:4Hqkh8ycfw05ld/3BWL7rJOSfebL2Q+DVDeRgYgxUU8=\ngoogle.golang.org/grpc v1.85.0 h1:BPBCfuVRQ1qvBhKDOq9uvQllMvO59rKsYhXpp7Dd8vw=\ngoogle.golang.org/grpc v1.85.0/go.mod h1:0rQrOD58yjal/0EaVbGBANindixsCZNQPDV3VKtaKuQ=\ngoogle.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=\ngoogle.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=\n",
+   "infer/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\n\t\"github.com/apache/arrow-go/v18/arrow\"\n\t\"github.com/apache/arrow-go/v18/arrow/csv\"\n)\n\nconst parcels = `id,zip,weight\n1,02134,5\n2,90210,5.50\n3,10001,7.25\n`\n\nfunc load(opts ...csv.Option) {\n\topts = append([]csv.Option{csv.WithHeader(true)}, opts...)\n\trdr := csv.NewInferringReader(strings.NewReader(parcels), opts...)\n\tdefer rdr.Release()\n\n\tfor rdr.Next() {\n\t\trec := rdr.RecordBatch()\n\t\tif rec.NumRows() == 0 {\n\t\t\tcontinue\n\t\t}\n\t\tfmt.Println(\"  \", rec.Column(0), rec.Column(1), rec.Column(2))\n\t}\n\tif sc := rdr.Schema(); sc != nil {\n\t\tfor _, f := range sc.Fields() {\n\t\t\tfmt.Printf(\"    %s: %v\\n\", f.Name, f.Type)\n\t\t}\n\t}\n\tfmt.Println(\"   Err():\", rdr.Err())\n}\n\nfunc main() {\n\tfmt.Println(\"inferred:\")\n\tload()\n\n\tfmt.Println(\"\\nwith the types spelled out for zip and weight:\")\n\tload(csv.WithColumnTypes(map[string]arrow.DataType{\n\t\t\"zip\":    arrow.BinaryTypes.String,\n\t\t\"weight\": arrow.PrimitiveTypes.Float64,\n\t}))\n}\n",
+   "refs/main.go": "package main\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/apache/arrow-go/v18/arrow/array\"\n\t\"github.com/apache/arrow-go/v18/arrow/memory\"\n)\n\nfunc main() {\n\t// A checked allocator counts every byte handed out and not yet given back.\n\tmem := memory.NewCheckedAllocator(memory.NewGoAllocator())\n\n\tb := array.NewInt64Builder(mem)\n\tb.AppendValues([]int64{10, 20, 30}, nil)\n\tfmt.Println(\"builder holds\", mem.CurrentAlloc(), \"bytes\")\n\n\tarr := b.NewArray()\n\tb.Release()\n\tfmt.Println(\"builder released, array alive:\", mem.CurrentAlloc(), \"bytes\", arr)\n\n\tarr.Release()\n\tfmt.Println(\"array released:\", mem.CurrentAlloc(), \"bytes\")\n\n\t// Now the same thing again, and this time we forget the last Release.\n\tb = array.NewInt64Builder(mem)\n\tb.AppendValues([]int64{10, 20, 30}, nil)\n\tarr = b.NewArray()\n\tb.Release()\n\t_ = arr\n\tfmt.Println(\"forgot arr.Release():\", mem.CurrentAlloc(), \"bytes still counted\")\n}\n",
+   "size/main.go": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"log\"\n\n\t\"github.com/apache/arrow-go/v18/arrow\"\n\t\"github.com/apache/arrow-go/v18/arrow/array\"\n\t\"github.com/apache/arrow-go/v18/arrow/csv\"\n\t\"github.com/apache/arrow-go/v18/arrow/memory\"\n\t\"github.com/apache/arrow-go/v18/parquet\"\n\t\"github.com/apache/arrow-go/v18/parquet/compress\"\n\t\"github.com/apache/arrow-go/v18/parquet/pqarrow\"\n)\n\nfunc main() {\n\tconst rows = 200_000\n\tschema := arrow.NewSchema([]arrow.Field{\n\t\t{Name: \"id\", Type: arrow.PrimitiveTypes.Int64},\n\t\t{Name: \"customer\", Type: arrow.BinaryTypes.String},\n\t\t{Name: \"status\", Type: arrow.BinaryTypes.String},\n\t\t{Name: \"amount\", Type: arrow.PrimitiveTypes.Float64},\n\t\t{Name: \"placed\", Type: arrow.FixedWidthTypes.Date32},\n\t}, nil)\n\n\tcustomers := []string{\"Ada\", \"Grace\", \"Linus\", \"Barbara\", \"Ken\", \"Margaret\", \"Dennis\"}\n\tstatuses := []string{\"paid\", \"paid\", \"paid\", \"shipped\", \"refunded\"}\n\n\tbld := array.NewRecordBuilder(memory.DefaultAllocator, schema)\n\tdefer bld.Release()\n\tfor i := 0; i < rows; i++ {\n\t\tbld.Field(0).(*array.Int64Builder).Append(int64(1000 + i))\n\t\tbld.Field(1).(*array.StringBuilder).Append(customers[i*31%len(customers)])\n\t\tbld.Field(2).(*array.StringBuilder).Append(statuses[i*17%len(statuses)])\n\t\tbld.Field(3).(*array.Float64Builder).Append(float64(500+i*37%9500) / 100)\n\t\tbld.Field(4).(*array.Date32Builder).Append(arrow.Date32(20500 + i/700))\n\t}\n\trec := bld.NewRecordBatch()\n\tdefer rec.Release()\n\ttbl := array.NewTableFromRecords(schema, []arrow.RecordBatch{rec})\n\tdefer tbl.Release()\n\n\tvar asCSV bytes.Buffer\n\tw := csv.NewWriter(&asCSV, schema, csv.WithHeader(true))\n\tif err := w.Write(rec); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := w.Flush(); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Printf(\"%-24s %9d bytes\\n\", \"CSV\", asCSV.Len())\n\n\tfor _, c := range []struct {\n\t\tname  string\n\t\tprops *parquet.WriterProperties\n\t}{\n\t\t{\"Parquet, default\", parquet.NewWriterProperties()},\n\t\t{\"Parquet, no dictionary\", parquet.NewWriterProperties(parquet.WithDictionaryDefault(false))},\n\t\t{\"Parquet, Snappy\", parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Snappy))},\n\t\t{\"Parquet, Zstd\", parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd))},\n\t} {\n\t\tvar buf bytes.Buffer\n\t\tif err := pqarrow.WriteTable(tbl, &buf, 64*1024, c.props, pqarrow.DefaultWriterProps()); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Printf(\"%-24s %9d bytes\\n\", c.name, buf.Len())\n\t}\n}\n",
+   "truncate/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\n\t\"github.com/apache/arrow-go/v18/arrow\"\n\t\"github.com/apache/arrow-go/v18/arrow/csv\"\n)\n\nconst orders = `id,customer,amount\n1001,Ada,19.50\n1002,Grace,\n1003,Linus,26.25\n1004,Barbara,8.00\n1005,Ken,12.75\n`\n\nvar schema = arrow.NewSchema([]arrow.Field{\n\t{Name: \"id\", Type: arrow.PrimitiveTypes.Int64},\n\t{Name: \"customer\", Type: arrow.BinaryTypes.String},\n\t{Name: \"amount\", Type: arrow.PrimitiveTypes.Float64, Nullable: true},\n}, nil)\n\nfunc load(opts ...csv.Option) {\n\topts = append([]csv.Option{csv.WithHeader(true)}, opts...)\n\trdr := csv.NewReader(strings.NewReader(orders), schema, opts...)\n\tdefer rdr.Release()\n\n\tn := 0\n\tfor rdr.Next() {\n\t\trec := rdr.RecordBatch()\n\t\tn += int(rec.NumRows())\n\t\tfmt.Println(\"  \", rec.Column(0), rec.Column(1), rec.Column(2))\n\t}\n\tfmt.Println(\"  rows loaded:\", n)\n\tfmt.Println(\"  rdr.Err():  \", rdr.Err())\n}\n\nfunc main() {\n\tfmt.Println(\"default options, five rows in the file:\")\n\tload()\n\n\tfmt.Println(\"\\nwith WithNullReader(true):\")\n\tload(csv.WithNullReader(true))\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "3 rows\nid        [1001 1002 1003]\ncustomer  [\"Ada\" \"Grace\" \"Linus\"]\namount    [19.5 (null) 26.25]\nplaced    [2026-03-04 2026-03-05 2026-03-05]\ntotal: 45.75 from 2 amounts\n\nread back from Parquet: 3 rows, 4 columns\namount column has 1 null\n  id        int64    nullable=false\n  customer  utf8     nullable=false\n  amount    float64  nullable=true\n  placed    date32   nullable=false\n",
+    "exit": 0
+   }
+  ],
+  "refs": [
+   {
+    "show": "$ go run ./refs",
+    "cmd": "go run ./refs",
+    "out": "builder holds 320 bytes\nbuilder released, array alive: 128 bytes [10 20 30]\narray released: 0 bytes\nforgot arr.Release(): 128 bytes still counted\n",
+    "exit": 0
+   }
+  ],
+  "columns": [
+   {
+    "show": "$ go run ./columns",
+    "cmd": "go run ./columns",
+    "out": "file size: 4947506 bytes, 200000 rows, 5 columns\nread 1 column(s), 200000 rows: 988178 bytes asked of the disk\nread 5 column(s), 200000 rows: 4947502 bytes asked of the disk\n",
+    "exit": 0
+   }
+  ],
+  "truncate": [
+   {
+    "show": "$ go run ./truncate",
+    "cmd": "go run ./truncate",
+    "out": "default options, five rows in the file:\n   [1001] [\"Ada\"] [19.5]\n   [1002] [\"Grace\"] [(null)]\n  rows loaded: 2\n  rdr.Err():   strconv.ParseFloat: parsing \"\": invalid syntax\n\nwith WithNullReader(true):\n   [1001] [\"Ada\"] [19.5]\n   [1002] [\"Grace\"] [(null)]\n   [1003] [\"Linus\"] [26.25]\n   [1004] [\"Barbara\"] [8]\n   [1005] [\"Ken\"] [12.75]\n  rows loaded: 5\n  rdr.Err():   <nil>\n",
+    "exit": 0
+   }
+  ],
+  "infer": [
+   {
+    "show": "$ go run ./infer",
+    "cmd": "go run ./infer",
+    "out": "inferred:\n   [1] [2134] [5]\n   [2] [90210] [(null)]\n    id: int64\n    zip: int64\n    weight: int64\n   Err(): strconv.ParseInt: parsing \"5.50\": invalid syntax\n\nwith the types spelled out for zip and weight:\n   [1] [\"02134\"] [5]\n   [2] [\"90210\"] [5.5]\n   [3] [\"10001\"] [7.25]\n    id: int64\n    zip: utf8\n    weight: float64\n   Err(): <nil>\n",
+    "exit": 0
+   }
+  ],
+  "size": [
+   {
+    "show": "$ go run ./size",
+    "cmd": "go run ./size",
+    "out": "CSV                        7194648 bytes\nParquet, default           3331474 bytes\nParquet, no dictionary     7740089 bytes\nParquet, Snappy            1432478 bytes\nParquet, Zstd               733228 bytes\n",
+    "exit": 0
+   }
+  ],
+  "oldpath": [
+   {
+    "show": "$ go list -m -versions github.com/apache/arrow/go/v17",
+    "cmd": "go list -m -versions github.com/apache/arrow/go/v17",
+    "out": "github.com/apache/arrow/go/v17 v17.0.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go list -m -versions github.com/apache/arrow/go/v18",
+    "cmd": "go list -m -versions github.com/apache/arrow/go/v18",
+    "out": "github.com/apache/arrow/go/v18\n",
+    "exit": 0
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/arrow\n\ngo 1.27\n\nrequire github.com/apache/arrow-go/v18 v18.9.0\n\nrequire (\n\tgithub.com/andybalholm/brotli v1.2.8 // indirect\n\tgithub.com/apache/thrift v0.25.0 // indirect\n\tgithub.com/cespare/xxhash/v2 v2.3.0 // indirect\n\tgithub.com/goccy/go-json v0.12.0 // indirect\n\tgithub.com/google/flatbuffers v25.12.19+incompatible // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/klauspost/compress v1.20.3 // indirect\n\tgithub.com/klauspost/cpuid/v2 v2.4.2 // indirect\n\tgithub.com/pierrec/lz4/v4 v4.1.33 // indirect\n\tgithub.com/zeebo/xxh3 v1.1.0 // indirect\n\tgolang.org/x/exp v0.0.0-20260112195511-716be5621a96 // indirect\n\tgolang.org/x/net v0.61.0 // indirect\n\tgolang.org/x/sync v0.25.0 // indirect\n\tgolang.org/x/sys v0.49.0 // indirect\n\tgolang.org/x/text v0.43.0 // indirect\n\tgoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect\n\tgoogle.golang.org/grpc v1.85.0 // indirect\n\tgoogle.golang.org/protobuf v1.36.12 // indirect\n)\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/apache/arrow-go/v18@v18.9.0 github.com/gocarina/gocsv github.com/jszwec/csvutil github.com/parquet-go/parquet-go",
+    "cmd": "go run . -strict github.com/apache/arrow-go/v18@v18.9.0 github.com/gocarina/gocsv github.com/jszwec/csvutil github.com/parquet-go/parquet-go",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                            USED     NEWEST                              RELEASED    LICENCE                   ADVISORIES  SCORECARD  REPOSITORY                        ARCHIVED  LAST PUSH\ngithub.com/apache/arrow-go/v18    v18.9.0  v18.9.0                             2026-11-13  Apache-2.0, BSD-3-Clause  0           none       github.com/apache/arrow-go        unknown   unknown\ngithub.com/gocarina/gocsv         -        v0.0.0-20261212214654-b282c2f0144e  2026-12-12  MIT                       0           4.3        github.com/gocarina/gocsv         unknown   unknown\ngithub.com/jszwec/csvutil         -        v1.10.2                             2026-11-21  MIT                       0           2.9        github.com/jszwec/csvutil         unknown   unknown\ngithub.com/parquet-go/parquet-go  -        v0.34.0                             2026-12-15  Apache-2.0, MIT           0           5.7        github.com/parquet-go/parquet-go  unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

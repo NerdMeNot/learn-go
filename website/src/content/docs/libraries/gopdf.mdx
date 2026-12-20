@@ -1,0 +1,164 @@
+---
+title: "Create PDFs from scratch in Go with gopdf"
+description: "How to draw a PDF in Go with gopdf, with Unicode text and images, three places it bites with real runs, and the alternatives for reading and merging PDFs."
+sidebar:
+  label: "gopdf"
+lib:
+  name: "gopdf"
+  job: "work-with-pdfs"
+  facts:
+    what: 'gopdf is "a simple library for generating PDF document written in Go".'
+    source: "From its README. It asks for Go 1.13 or later, and it is still at version 0.x."
+    repo: "https://github.com/signintech/gopdf"
+    version: "v0.39.1"
+    released: "12 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You install a PDF library, write "Hello" onto a page, and the program dies with a nil pointer dereference. You didn't do anything exotic. gopdf just doesn't come with a font. Not a good one, not a bad one, none. You bring your own, and until you've picked it, there's nothing to write with.
+
+</div>
+
+[gopdf](https://github.com/signintech/gopdf) makes PDFs the way you'd draw a poster: you say "put this text at 50 points across and 60 down", "draw a line from here to there", "put this picture in that corner". There's no layout engine deciding where things go. You decide, and it writes down what you decided.
+
+## Why it makes sense
+
+If you know exactly what the page should look like (a certificate, a label, a ticket, an invoice with a fixed shape), placing things by coordinates is the simplest model there is. Its [README](https://github.com/signintech/gopdf/blob/v0.39.1/README.md) lists Unicode text (Chinese, Japanese and Korean too, if your font has them), lines, ovals, rectangles and curves, JPG and PNG images, password protection, kerning and text alignment. There's also a [table helper](https://github.com/signintech/gopdf/blob/v0.39.1/README.md#table-create), which we didn't try.
+
+It's a poor fit when the PDF is something you *convert*. If you already have an HTML page that looks right, drawing it again with coordinates is a lot of work, and a tool that turns HTML into PDF will do it for you. And if your PDFs are long tables that flow across pages, a library with rows and columns saves you the arithmetic.
+
+The standard library can't write PDFs, so there's nothing to compare it with. gopdf also only writes: to read a PDF you need something else, and below we used another library for that.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.39.1, released on 12 December 2026, and the last push was the same day. It's MIT licensed, not archived, with no known security advisories, as of 18 December. One thing to know: it's version 0.x, so the authors are free to change the API between releases. ([The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's make a receipt. Some text in three alphabets, a line, and a little gradient drawn in memory and dropped on the page. Then we'll ask a different library to read the text back, to check that what's in the file is what we wrote:
+
+<Files guide="libraries-gopdf" dir="ws" files={['app/main.go', 'go.mod']} />
+
+`goregular.TTF` is the Go project's own font, from `golang.org/x/image`. We use it because it's already a Go package, so there's no font file to carry around; you'll probably load a `.ttf` you're allowed to ship. After `Start` and `AddPage`, everything is `SetXY` to move and `Cell`, `ImageFrom` or `Line` to draw.
+
+<Session guide="libraries-gopdf" run="run" />
+
+The Polish accents, the Greek and the Cyrillic all come back intact. (The leading newline comes from the reading library.) The page is 595 by 842 because gopdf measures in points unless you ask for [another unit](https://github.com/signintech/gopdf/blob/v0.39.1/config.go#L3-L23).
+
+## What's unusual about it
+
+**You bring the font, and then you choose it.** There are two steps. `AddTTFFontData` (or `AddTTFFont` for a file) loads a font under a name. `SetFont` picks that name, with a size. Skipping the second step is the crash in the first sentence of this page, and it's the first of the bites below.
+
+**It embeds only the characters you used.** The README calls this ["Unicode subfont embedding"](https://github.com/signintech/gopdf/blob/v0.39.1/README.md#features): the file carries just the glyphs you drew, which keeps it small.
+
+**Two meanings of "here".** After `SetXY`, `Cell` treats the point as the [upper-left corner of a box](https://github.com/signintech/gopdf/blob/v0.39.1/gopdf.go#L1146-L1148), but `Text` treats it as the [baseline](https://github.com/signintech/gopdf/blob/v0.39.1/gopdf.go#L1107-L1108), the line the letters sit on. Same coordinates, slightly different places.
+
+## Where it bites
+
+<details>
+<summary>Adding a font isn't the same as choosing one</summary>
+
+Let's try the order you'd probably guess: pick a font, find out it doesn't exist, add it, write some text.
+
+<Session guide="libraries-gopdf" run="nofont" />
+
+`SetFont` before the font exists is a perfectly good error: `font family not found`. Adding it works. Then nothing tells you that you still have to *pick* it, and `Cell` crashes. The page has no current font, and [`Cell` asks it to look up the glyphs](https://github.com/signintech/gopdf/blob/v0.39.1/gopdf.go#L1156) without checking that there is one.
+
+The fix is to call `SetFont` after `AddTTFFontData`, every time. A little `newDoc()` function that does `Start`, `AddPage`, `AddTTFFontData` and `SetFont` means you only write it once.
+
+<Files guide="libraries-gopdf" dir="ws" files={['nofont/main.go']} />
+
+</details>
+
+<details>
+<summary>Cell never wraps, and MultiCell quietly throws text away</summary>
+
+Take a sentence longer than the page. What does `Cell` do with it, how do the two ways of cutting it up differ, and what happens in a box that's too short?
+
+<Session guide="libraries-gopdf" run="wrap" />
+
+`Cell` returns no error. The text is 708 points wide and starts 50 points in, so it ends at 758 on a page that stops at 595. It runs off the edge. `Cell` is one line, and its own doc comment says it [has no effect on `Rect.H`](https://github.com/signintech/gopdf/blob/v0.39.1/gopdf.go#L1146-L1148).
+
+For wrapping, `SplitText` breaks wherever the line is full: "packaging de" / "partment". That's [by design](https://github.com/signintech/gopdf/blob/v0.39.1/break_option.go#L18-L26), and `MultiCell` does the same. `SplitTextWithWordWrap` breaks at spaces, which is almost certainly what you wanted.
+
+The last line of output is the quiet one. The text needed four lines, we gave `MultiCell` a box 30 points high, and the cursor moved down 23, two lines. The other two were never drawn, with no error. The loop [stops when the next line wouldn't fit](https://github.com/signintech/gopdf/blob/v0.39.1/gopdf.go#L1186-L1189). On an invoice, that's the end of the address, or the terms.
+
+Measure first: `SplitTextWithWordWrap` gives you the line count and `MeasureCellHeightByText` a line's height. Make the box tall enough, or start a new page.
+
+<Files guide="libraries-gopdf" dir="ws" files={['wrap/main.go']} />
+
+</details>
+
+<details>
+<summary>A character the font doesn't have turns into a space</summary>
+
+The README's own example writes "您好" (Chinese for hello). Let's write "Hello 你好!" with our Go font and read back what's in the file. Then again with a `TtfOption` of our own, which has hooks for exactly this.
+
+<Session guide="libraries-gopdf" run="glyph" />
+
+The font has no 好, and `IsCurrFontContainGlyph` says so. But `Cell` returns `nil` and the file says `Hello   !`: both characters became spaces. That's the [default](https://github.com/signintech/gopdf/blob/v0.39.1/ttf_option.go#L11-L21) with `AddTTFFontData`: a missing glyph is replaced by a space, and nothing is logged.
+
+A `TtfOption` takes control. `OnGlyphNotFound` is called for each character the font lacks, so you can collect them and fail the job, and `OnGlyphNotFoundSubstitute` picks a replacement. Ours put a `?` in the file. (We only tried the two variants shown. The default substitute is set by `AddTTFFontData`, so a `TtfOption` you write yourself starts without it; we didn't run that case.)
+
+With customer names, that means a name loses a letter and the PDF is sent before anyone notices. Check names against your font, or use one that covers your customers' alphabets.
+
+<Files guide="libraries-gopdf" dir="ws" files={['glyph/main.go']} />
+
+</details>
+
+## What else is out there
+
+Making a PDF, editing one, reading one and rendering one are different jobs, and these split them up.
+
+**[maroto](/libraries/maroto/)** builds a PDF from rows and columns, like a page of Bootstrap, and adds pages as the content grows. Its README says it uses gofpdf underneath. It fits reports and invoices that flow, when you'd rather skip the arithmetic.
+
+**[pdfcpu](/libraries/pdfcpu/)** works on PDFs that already exist: its README lists validating, optimizing, splitting, merging, stamps, watermarks and encryption. It's a library and a command-line tool, and it's pure Go.
+
+**[ledongthuc/pdf](/libraries/ledongthuc-pdf/)** reads text out of a PDF, which is how we checked our own file. It's forked from `rsc/pdf` and calls itself "a simple Go library which enables reading PDF files". We only ran it on files gopdf wrote, so try it on yours. It has no tagged releases, so Go versions it by date and commit.
+
+**[go-pdfium](/libraries/go-pdfium/)** wraps PDFium, the PDF engine in Chrome. Its README lists rendering, text extraction, creating and editing documents, running single-threaded, in subprocesses or on WebAssembly. It fits when pages must render exactly right and a bigger dependency is fine.
+
+**[go-fitz](/libraries/go-fitz/)** wraps MuPDF to turn pages into images, text, HTML or SVG, and reads EPUB, DOCX and more. GitHub lists its licence as AGPL-3.0, so read what that means for your product first.
+
+**[Gotenberg](/libraries/gotenberg/)** isn't a library you import. Its README calls it "a Docker-based API for PDF": you run its container, post it a web page or an Office document, and a PDF comes back. It fits when the page already exists as HTML.
+
+**[UniPDF](/libraries/unipdf/)** is a full toolkit for creating, reading and processing PDFs. Its README says it's a commercial product that needs a licence key, with a free metered tier you sign up for. Its module is at `/v5`.
+
+## If an AI writes your gopdf code
+
+Every one of these compiles and runs without an error, so an assistant won't notice. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After AddTTFFontData or AddTTFFont, always call SetFont before Cell or Text. Adding a font does not select it, and drawing without one panics.
+- Cell never wraps. Break text with SplitTextWithWordWrap (SplitText and MultiCell break mid-word) and draw each line yourself.
+- MultiCell silently drops lines that do not fit in the rectangle height. Count the lines and measure the height first, and add a page when it is not enough.
+- A character missing from the font becomes a space with no error. Pass a TtfOption with OnGlyphNotFound and OnGlyphNotFoundSubstitute, and fail or log on missing glyphs.
+```
+
+## The health check, in full
+
+gopdf, with the seven alternatives above for comparison:
+
+<Session guide="libraries-gopdf" run="health" />
+
+GitHub's rate limit left the last two columns "unknown". On 18 December 2026 `gh api` said none of the eight repositories is archived, and the last pushes were: gopdf 12 December, maroto 22 October, pdfcpu 2 November, ledongthuc/pdf 9 December, go-pdfium 16 December, go-fitz 13 November, Gotenberg 18 December, UniPDF 3 December. UniPDF's licence shows "unknown"; its README points to the UniDoc EULA.
+
+## Related on this site
+
+- [Strings, bytes and runes](/learn/strings-bytes-runes/), for why a character and a byte aren't the same thing
+- [Defer, panic and recover](/learn/defer-panic-recover/), for what the nil pointer panic above actually is
+- [Errors](/learn/errors/), for the error value nearly every gopdf call returns
+- [os and io](/learn/os-io/), for writing the finished PDF to a file or an HTTP response
+- [excelize](/libraries/excelize/), for the other half of most "export" buttons
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and gopdf v0.39.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. We read our own PDFs back with ledongthuc/pdf and did not open them in a PDF viewer, so what a page looks like on screen is untested; the font and the image were drawn but not looked at. The table helper, links, password protection and importing pages are from the README and were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,327 @@
+Say you're writing a small web server. One goroutine gets things ready: it loads a message, then flips a flag to say "done". Another goroutine waits for the flag and then reads the message.
+
+In a program with one goroutine there'd be nothing to think about. Line 2 sees what line 1 wrote. With two goroutines, the question "will it see it?" has a surprising answer: only if something in your program makes sure it will. This lesson is about what that something can be.
+
+## A message and a flag
+
+Here's that server's start-up, in the most natural way you could write it. `setup` writes the message and sets `done`. `main` loops until `done` is true, then prints.
+
+The `-race` flag turns on the [race detector](/learn/race-detector/), which watches for a **data race**: two goroutines using the same variable, at least one of them writing, with nothing to say which goes first. What do you think it says about this one?
+
+<Snippet file="done-flag.race.go" guess />
+
+It printed `hello, world`. It worked! And the detector still found two races, one on `done` and one on `message`.
+
+The reason is that your program doesn't run exactly as you typed it. The compiler may keep a variable in a **register**, a tiny fast slot inside the processor, and not go back to memory for it. The processor may hold a write for a moment before other cores can see it. Both are free to reorder things, as long as one goroutine on its own can't tell.
+
+Another goroutine can tell. So `main` might see `done` become `true` and still print an empty message. Or its loop might never notice `done` at all and spin for ever. Printing the right thing on this run proves nothing.
+
+## Happens before
+
+What a goroutine is promised to see is written down in the [Go memory model](https://go.dev/ref/mem). Its central idea has an odd name, and a simple meaning. If a write **happens before** a read, the reading goroutine is guaranteed to see that write (or a later one). If neither happens before the other, you're promised nothing.
+
+Inside one goroutine you get this free, from the order of your lines. Between two goroutines you have to build it. It's a bit like git: you can commit all afternoon, and nobody is promised any of it until you push and they pull. In Go, the push and pull is called **synchronisation**, and a channel is one way to do it:
+
+<Snippet file="handover.racefree.go" />
+
+Now there's a chain from the write to the read, and each link in it is a promise. The write comes before the send, because they're in the same goroutine. The send comes before the receive finishes, because that's how channels work. The receive comes before the print, same goroutine again.
+
+<Flow
+  title="A chain from the write to the read"
+  lanes={['setup', 'main']}
+  chans={[{ name: 'ready' }]}
+  boxes={[{ name: 'message' }]}
+  tokens={[{ id: 'v', label: 'true' }]}
+  beats={[
+    { say: 'The new goroutine writes `message`. `main` has been promised nothing yet.',
+      lanes: [['run', 'message = "hello, world"'], ['wait', '<-ready', 'blocked: receive']],
+      boxes: [{ v: 'written', tone: 'warn' }] },
+    { say: 'Link one: it moves on to the send. Same goroutine, so the write comes first.',
+      lanes: [['run', 'ready <- true'], ['wait', '<-ready', 'blocked: receive']],
+      tokens: { v: 'chan:0' }, boxes: [{ v: 'written', tone: 'warn' }] },
+    { say: 'Link two: the send and the receive meet. This is the step that joins the two goroutines.',
+      lanes: [['done', 'finished'], ['run', '<-ready']],
+      tokens: { v: 'lane:1' }, boxes: [{ v: 'safe to read', tone: 'ok' }] },
+    { say: 'Link three: `main` reads `message` after its receive. The chain is complete, so it is sure to see "hello, world".',
+      lanes: [['done', 'finished'], ['run', 'fmt.Println(message)']],
+      tokens: { v: 'lane:1' }, boxes: [{ v: '"hello, world"', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, not measured. The real run is `handover.racefree.go`, just above."
+/>
+
+The first program had nothing like that. No send, no receive, nothing between `done = true` and the loop reading it. No chain, so no promise.
+
+And a `time.Sleep` wouldn't add one. Sleeping long enough for the other goroutine to "surely" finish orders nothing at all, and the detector [reports it](/learn/race-detector/#reading-a-race-report-line-by-line).
+
+## An atomic flag
+
+You can also keep the flag and make it safe. The `sync/atomic` package gives you types whose reads and writes are **atomic**: each one happens in a single step, so no goroutine ever sees it half done. `atomic.Bool` has `Store` to write and `Load` to read. In Go these also count as synchronisation:
+
+<Snippet file="done-flag.racefree.go" />
+
+Look closely: `message` is still a plain string. We didn't have to make it atomic. It was written before the `Store`, the `Store` comes before the `Load` that sees `true`, and the print comes after that `Load`. It's the same three-link chain.
+
+A flag like this is fine to learn with. In real code, closing a channel usually does the job better, because a goroutine can sleep until it happens where this loop keeps the processor busy.
+
+<Coming only="java kotlin csharp">
+This is why you'd reach for `volatile` (or `@Volatile`). Go has no such keyword. Its [atomics](https://pkg.go.dev/sync/atomic) have "the same semantics as C++'s sequentially consistent atomics and Java's volatile variables."
+</Coming>
+
+## What else makes the order
+
+You've already met the other ways, in earlier lessons:
+
+- `go f()`: what you wrote before it is visible inside `f`.
+- A channel send, or a `close`: visible to the goroutine that receives.
+- `mu.Unlock()`: visible to whoever locks that mutex next.
+- `wg.Done()`: visible after the `wg.Wait()` it releases.
+- `once.Do(f)`: what `f` did is visible to every caller of `Do`.
+
+So if you share data through these, you're already fine, and the memory model promises something lovely: a program with no data races behaves as if its goroutines simply took turns.
+
+## Two safe steps are not one safe step
+
+Now your server has a limit: 100 requests, no more. You keep the count in an `atomic.Int64`, so every access is safe. Each request looks first, then takes a place.
+
+There's one place left and two requests arrive. The `WaitGroup` called `bothLooked` is only there to make the unlucky timing happen on every run. What's the count at the end?
+
+<Snippet file="limit-check.racefree.go" guess />
+
+101 out of 100. Both requests looked, both saw 99, both took a place. The race detector ran and said nothing, and it was right to: there's no data race here. `Load` is atomic and `Add` is atomic. The **pair** isn't, and the world changed in between.
+
+What we need is one step that says "take the place, but only if the count is still what I saw". That step is called `CompareAndSwap(old, new)`: store `new` if the value is still `old`, and report `true` if it did. If it reports `false`, somebody got there first, so go round and look again:
+
+<Snippet file="limit-swap.racefree.go" />
+
+<Flow
+  title="The second swap fails, so the limit holds"
+  lanes={['request 1', 'request 2']}
+  boxes={[{ name: 'used (limit 100)' }]}
+  beats={[
+    { say: 'One place left. Both requests `Load`, and both see 99.',
+      lanes: [['run', 'n := used.Load()', 'sees 99'], ['run', 'n := used.Load()', 'sees 99']],
+      boxes: ['99'] },
+    { say: 'Request 1 does `CompareAndSwap(99, 100)`. The value is still 99, so it succeeds.',
+      lanes: [['done', 'CompareAndSwap(99, 100)', 'let in'], ['run', 'n := used.Load()', 'sees 99']],
+      boxes: [{ v: '100', tone: 'ok' }] },
+    { say: 'Request 2 tries `CompareAndSwap(99, 100)` too. The value is not 99 any more, so it fails and writes nothing.',
+      lanes: [['done', 'returned true', 'let in'], ['wait', 'CompareAndSwap(99, 100)', 'failed: retry']],
+      boxes: [{ v: '100', tone: 'ok' }] },
+    { say: 'It goes round the loop, loads 100, sees no room, and turns the request away.',
+      lanes: [['done', 'returned true', 'let in'], ['done', 'return false', 'turned away']],
+      boxes: [{ v: '100', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order: most of the time the two requests don't overlap like this. The real run is `limit-swap.racefree.go`, just above."
+/>
+
+## Read, decide, write
+
+That loop is worth having in your fingers, because it works whenever the new value depends on the old one. Say the server also remembers its slowest request. `Add` can't do "keep the bigger one", but the same loop can:
+
+<Snippet file="slowest.racefree.go" />
+
+Read the current value, decide what you want, try to swap. If the swap loses, decide again with the newer value. When one method already does the whole job, such as `Add` for a counter, use that and skip the loop.
+
+## A config swapped in one step
+
+Last thing for the server. It has settings that every request reads and that change now and then. You want each request to see the old settings or the new ones, never a mix.
+
+`atomic.Pointer[T]` holds a pointer you can `Load` and `Store`. So to change the settings you don't edit them. You build a complete new `Config` on the side and `Store` its address. This is called **copy-on-write**:
+
+<Snippet file="config-reload.racefree.go" />
+
+Forty thousand reads, four reloads, no mixed config and no lock.
+
+<Flow
+  title="Readers never wait, and never see half a config"
+  lanes={['writer', 'reader 1', 'reader 2']}
+  boxes={[{ name: 'current' }]}
+  tokens={[{ id: 'v2', label: 'v2' }]}
+  beats={[
+    { say: '`current` points at config v1. Both readers `Load` the pointer and read v1, with no lock.',
+      lanes: [['idle', 'reload(2)'], ['run', 'cfg := current.Load()', 'reading v1'], ['run', 'cfg := current.Load()', 'reading v1']],
+      boxes: ['→ v1'] },
+    { say: 'The writer builds v2 off to the side. Nobody else can see it yet.',
+      lanes: [['run', 'limits := map[string]int{...}', 'building v2'], ['run', 'cfg.Limits["api"]', 'reading v1'], ['run', 'cfg.Limits["api"]', 'reading v1']],
+      tokens: { v2: 'lane:0' }, boxes: ['→ v1'] },
+    { say: 'One `Store` swings the pointer to v2. reader 1 already has v1 in hand and carries on reading it.',
+      lanes: [['done', 'current.Store(...)'], ['run', 'cfg.Limits["upload"]', 'still v1'], ['run', 'cfg.Limits["upload"]', 'still v1']],
+      tokens: { v2: 'box:0' }, boxes: [{ v: '→ v2', tone: 'ok' }] },
+    { say: 'reader 2 starts its next request and `Load`s again. It gets all of v2. reader 1 finishes with v1.',
+      lanes: [['done', 'current.Store(...)'], ['done', 'finished with v1'], ['run', 'cfg := current.Load()', 'reading v2']],
+      tokens: { v2: 'box:0' }, boxes: [{ v: '→ v2', tone: 'ok' }] },
+    { say: 'Once nothing points at v1 any more, the garbage collector frees it. Nobody had to count the readers.',
+      lanes: [['done', 'current.Store(...)'], ['done', 'finished with v1'], ['run', 'cfg.Limits["api"]', 'reading v2']],
+      tokens: { v2: 'box:0' }, boxes: [{ v: '→ v2', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order. The real run is `config-reload.racefree.go`, just above."
+/>
+
+The one rule: once a config is published, nobody changes it again. It's tempting, because you got the pointer safely. What happens if a writer changes a map entry through it?
+
+<Snippet file="config-mutate.race.go" guess />
+
+A race. The pointer was loaded atomically, but the map behind it is ordinary memory, with one goroutine reading it while another writes. Copy it, change the copy, and `Store` the copy.
+
+If several goroutines can make changes, a plain `Load`, change, `Store` loses updates when two of them overlap. Your loop from before solves it, since `CompareAndSwap` works on pointers too: publish the new one only if `current` still holds the one you copied from.
+
+## Atomics or a mutex?
+
+Use a mutex, unless what you're sharing is one number, one flag or one pointer. Atomics make single operations safe. The moment two values have to change together, such as a balance and its history, each could be atomic and the pair would still be wrong.
+
+| You need | Use |
+|---|---|
+| Wait for goroutines, or hand data over | a `WaitGroup` or a channel |
+| A counter | `atomic.Int64` and its `Add` |
+| A flag one goroutine sets and others read | `atomic.Bool`, or close a channel if they wait for it |
+| New value depends on the old one | a `CompareAndSwap` loop |
+| Settings replaced as a whole | `atomic.Pointer[T]`, never changed after `Store` |
+| Two or more values that change together | a `sync.Mutex` |
+
+The [`sync/atomic` documentation](https://pkg.go.dev/sync/atomic) even tries to talk you out of using it: "Except for special, low-level applications, synchronization is better done with channels or the facilities of the sync package." And the memory model has its own advice, unusually charming for a specification: "If you must read the rest of this document to understand the behavior of your program, you are being too clever. Don't be clever."
+
+<Coming only="python ruby">
+The interpreter lock has been covering for you. In the folded comparison below, the check-then-add code came out right in every round of your version. Goroutines run in parallel with no such lock, so check-then-change has to be one step.
+</Coming>
+
+<Coming only="typescript php">
+You may never have needed any of this, because your code doesn't normally share variables between threads. In Go every goroutine can reach every variable it has a name or pointer for, all the time.
+</Coming>
+
+That's what you need for everyday code. The rest of the page is for the curious, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## The rules, word for word
+
+The memory model's own term is **synchronized before**, which names a single link, such as send to receive. "Happens before" is any chain of those links and of ordinary line order. Here are the links as the specification states them:
+
+| Mechanism | The rule |
+|---|---|
+| `go` statement | "The go statement that starts a new goroutine is synchronized before the start of the goroutine's execution." |
+| Channel send | "A send on a channel is synchronized before the completion of the corresponding receive from that channel." |
+| Channel close | "The closing of a channel is synchronized before a receive that returns a zero value because the channel is closed." |
+| Unbuffered receive | "A receive from an unbuffered channel is synchronized before the completion of the corresponding send on that channel." |
+| `sync.Mutex`, `RWMutex` | "For any sync.Mutex or sync.RWMutex variable l and n < m, call n of l.Unlock() is synchronized before call m of l.Lock() returns." |
+| `sync.Once` | "The completion of a single call of f() from once.Do(f) is synchronized before the return of any call of once.Do(f)." |
+| `sync.WaitGroup` | "a call to Done "synchronizes before" the return of any Wait call that it unblocks" (the [sync documentation](https://pkg.go.dev/sync#WaitGroup)) |
+| `sync/atomic` | "If the effect of an atomic operation A is observed by atomic operation B, then A is synchronized before B." |
+
+The program below has one function for each, apart from the unbuffered receive, and runs clean under `-race`:
+
+<Snippet file="six-ways.racefree.go" />
+
+A goroutine simply ending is not on the list: "The exit of a goroutine is not guaranteed to be synchronized before any event in the program." Something has to wait for it.
+
+## What a race can do to a string
+
+You can picture a lost update or a stale flag. A race can also give you a value that no goroutine ever wrote. A Go string is two machine words, a pointer to the bytes and a length, and they aren't written in one step. Here one goroutine flips a string between 2 bytes and 64 bytes, while `main` reads it ten million times with no synchronisation and counts the reads that are neither:
+
+<Snippet file="torn-string.go" />
+
+It should be zero. A read can land halfway through a write and pair the pointer of one string with the length of the other. The count changes from run to run.
+
+For a value that fits in a single word, the memory model says a racy read "must observe a value actually written to that location". For strings, slices, maps and interfaces it warns that races "can in turn lead to arbitrary memory corruption" ([restrictions](https://go.dev/ref/mem#restrictions)). So "it's only a read" won't save you.
+
+## atomic.Value and atomic.Pointer
+
+`atomic.Value` came before generics and holds `any`. So it has to check while the program runs that every `Store` uses the same type, and it panics if one doesn't:
+
+<Snippet file="value-type.panic.go" />
+
+`atomic.Pointer[T]` holds a `*T`, so the same mistake doesn't compile:
+
+<Snippet file="pointer-type.fail.go" />
+
+Use `atomic.Pointer[T]` in new code.
+
+## The older functions
+
+Besides `Bool`, `Pointer[T]` and `Value`, there are atomic types for the whole numbers: `Int32`, `Int64`, `Uint32`, `Uint64` and `Uintptr`. You'll also meet older functions that work on plain variables, such as `atomic.AddInt64(&hits, 1)`. The catch is that `hits` is still an ordinary variable, so nothing stops you reading it the ordinary way, and once is enough:
+
+<Snippet file="old-functions.race.go" />
+
+With an `atomic.Int64` you couldn't have written that line, because the value is only reachable through its methods. The types also spare you a 32-bit trap: with the old functions, [lining up 64-bit values in memory](https://pkg.go.dev/sync/atomic#pkg-note-BUG) is your job on some 32-bit chips, while `Int64` and `Uint64` do it themselves. Go 1.27's `go fix` can move old code to the types for you ([release notes](https://go.dev/doc/go1.27#go-fix)).
+
+The types have a rule of their own: they "must not be copied after first use". Copying a struct of counters to report them is an easy way to break it, and `go vet` catches it:
+
+<Snippet file="copy-atomic.vet.go" />
+
+<details>
+<summary>Setting single bits</summary>
+
+The integer types also have `And` and `Or`, which clear or set bits and return the old value. That's handy for several yes-or-no flags packed into one number.
+
+<Snippet file="bit-flags.go" />
+
+</details>
+
+## How often a swap loses
+
+A failed `CompareAndSwap` can sound theoretical, so let's count them. Four goroutines add a million each through a swap loop instead of `Add`:
+
+<Snippet file="cas-retries.go" />
+
+The total is always exact. The number of lost attempts changes on every run. When things are busy, one goroutine can lose many times in a row, where a mutex would have made it wait once.
+
+## ABA, and why the garbage collector helps
+
+You park a blue Fiat in space 2 and go shopping. You come back, there's a blue Fiat in space 2, you get in. It was somebody else's. `CompareAndSwap` can make the same mistake: it sees the same value as before and can't tell that it changed and then changed back. This is called the **ABA problem**.
+
+It bites **lock-free** data structures, ones built from swaps with no mutex. Below is a lock-free stack whose items live in numbered slots, and a freed slot gets reused. Removing the top item takes two steps: look at the top, then swap it for the one underneath. We slip another goroutine's work in between, by hand, so it goes wrong on every run:
+
+<Snippet file="aba-index.go" />
+
+D has vanished, and nobody removed it. Goroutine 1 saw slot 2 on top, and when it came back slot 2 was on top again, so its swap succeeded. But slot 2 now held D.
+
+Here's the same stack and the same timing, built with ordinary Go pointers:
+
+<Snippet file="aba-pointer.go" />
+
+This time the swap failed and the retry did the right thing. The **garbage collector**, which frees memory nothing can reach, saved us: memory isn't reused while a goroutine still holds a pointer to it. So D can't sit where A was. The problem comes back if your code reuses memory itself, as the slots did, or through a [`sync.Pool`](/learn/pool-cond-map/).
+
+## False sharing, measured
+
+Four goroutines, four counters, and each goroutine touches only its own. Nothing is shared, yet they can still slow each other down. Processors move memory between cores in fixed-size blocks called **cache lines**, commonly 64 bytes, and 128 on some chips. If two counters sit in one block, that block has to travel between the cores on every write. This is **false sharing**.
+
+The benchmark times the counters side by side, then with each one padded out to a 64-byte or 128-byte slot:
+
+<Snippet file="falseshare.bench_test.go" />
+
+`ns/op` is nanoseconds per `Add`. On this run the padded counters were about twice as fast. The difference depends on the machine and on what else it's doing, so measure yours before padding anything. It pays off for a few very busy counters and wastes memory everywhere else.
+
+## Atomics versus a mutex, measured
+
+What does all this cost? Here are three ways to count, each with one goroutine and then with all cores at once:
+
+<Snippet file="cost.bench_test.go" />
+
+Look at the shape more than the numbers. With nobody competing, an atomic `Add` is a few nanoseconds, a mutex costs two or three times that, and a swap loop sits near the mutex. With every core on one counter, all three slow down. A few nanoseconds are noise next to a network request, so pick whichever reads best, and measure if a counter ever shows up in a profile.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Now write a couple of swap loops yourself. Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test` and `go test -race`.
+
+<Exercise name="peak" title="A maximum that starts empty">
+Write `Observe` and `Value` on a `Max` that many goroutines update at once. There's a trap: a fresh `atomic.Int64` holds 0, which looks exactly like a real value, and a `Max` that has seen only `-5`, `-3` and `-9` must report `-3`. So the maximum lives behind an `atomic.Pointer[int64]`, where `nil` means "nothing yet". `Observe` is the read, decide, swap loop, on a pointer.
+</Exercise>
+
+<Exercise name="config" title="Updates that are never lost">
+Write `Update(change)` on a `Holder` that publishes a `*Config`. It copies the current config, applies `change`, and publishes the copy with `CompareAndSwap`, going round again if another `Update` got there first. The tests check that a config a reader already holds never changes, and that 1,000 updates from 50 goroutines all count.
+</Exercise>
+
+## What you can do now
+
+- Say why one goroutine might never see another's write, and what makes sure it does.
+- Spot "check, then change" and turn it into one step with `CompareAndSwap`.
+- Choose between an atomic, a mutex and a channel.
+
+Next, [Pool, Cond and Map](/learn/pool-cond-map/), three tools from `sync` for particular jobs.
+
+## Read more
+
+- [The Go memory model](https://go.dev/ref/mem): the advice, the [rules](https://go.dev/ref/mem#synchronization), and the [done-flag example](https://go.dev/ref/mem#badsync).
+- [The `sync/atomic` package](https://pkg.go.dev/sync/atomic).
+- [Updating the Go Memory Model](https://research.swtch.com/gomm), Russ Cox's essay behind the 2022 revision.

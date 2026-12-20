@@ -1,0 +1,144 @@
+---
+title: "Read and write Excel files with excelize"
+description: "How to read and write .xlsx files in Go with excelize, what a big export costs in memory, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "excelize"
+lib:
+  name: "excelize"
+  job: "work-with-excel-and-csv"
+  facts:
+    what: 'Excelize is "a library written in pure Go providing a set of functions that allow you to write to and read from XLAM / XLSM / XLSX / XLTM / XLTX files".'
+    source: "From its README. It needs Go 1.26 or later."
+    repo: "https://github.com/xuri/excelize"
+    version: "v2.11.1"
+    released: "2 Nov 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Someone asks for an "Export to Excel" button. Easy! You write a loop, put each value in a cell, test it with twenty rows and go home. Then a customer with 200,000 rows clicks it, and your program wants a gigabyte of memory. excelize has a second way of writing the same file, and when we tried that it used 70 MB.
+
+</div>
+
+[excelize](https://github.com/xuri/excelize) reads and writes Excel files. It's pure Go, so there's nothing else to install, and you talk to cells the way you would in a spreadsheet: put this in `"C4"`.
+
+## Why it makes sense
+
+Before anything else: will they accept a CSV? If yes, send them a CSV with [`encoding/csv`](https://pkg.go.dev/encoding/csv) and go for a walk.
+
+They won't accept a CSV, will they. They want two tabs and a total at the bottom, and finance wants to double-click it. An `.xlsx` file is secretly a zip full of XML files that all point at each other, and you really do not want to write that by hand.
+
+excelize [knows how to do nearly all of it](https://pkg.go.dev/github.com/xuri/excelize/v2@v2.11.1): styles, charts, merged cells, data validation, the lot.
+
+## Is anyone still looking after it?
+
+Very. Someone pushed to it on the day we checked, 17 December. We used v2.11.1, from 2 November 2026. It's BSD licensed, not archived, no known security advisories. ([More at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's write a tiny invoice with two dates and a total, save it, then open it back up and see what's inside. Whole program:
+
+<Files guide="libraries-excelize" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+There isn't much to learn here. `SetSheetRow` takes a slice and lays it across a row. To read, you `OpenFile` and call `GetRows`, and the sheet comes back as a `[][]string`.
+
+<Session guide="libraries-excelize" run="run" />
+
+Two things in that output are a bit weird. Look at the dates. And look at the total. Where's the total?
+
+## What's unusual about it
+
+**You get back what the cell *looks like*.** We ordered a desk lamp on 4 March 2026, wrote that date in, and read back `"03-04-26"`. That's because excelize styled the cell as a date, American style, and `GetRows` gives you the styled version. If you want what's actually stored, pass [`excelize.Options{RawCellValue: true}`](https://pkg.go.dev/github.com/xuri/excelize/v2@v2.11.1#Options). That's where the `46085` comes from, which is how Excel writes down that date: as a number of days.
+
+**Nobody has done the sum yet.** That's why the total came back as `""`. `SetCellFormula` saves the words `SUM(C2:C3)`, and it's Excel that does the adding up, later, when somebody opens the file. If your program wants the answer now, ask for it with [`CalcCellValue`](https://pkg.go.dev/github.com/xuri/excelize/v2@v2.11.1#File.CalcCellValue). That's our `45.75`.
+
+**There are two ways to write a file.** The normal one holds the whole spreadsheet in memory, so you can jump around and change any cell you like. The other one, [`StreamWriter`](https://pkg.go.dev/github.com/xuri/excelize/v2@v2.11.1#File.NewStreamWriter), takes one row at a time, top to bottom, and puts them down on disk as they pile up. You can't go back and fix row 3, but it barely uses any memory.
+
+## Where it bites
+
+<details>
+<summary>A big export with SetCellValue uses memory in proportion to the rows</summary>
+
+Let's race them. Same boring order data, ten columns, first 100,000 rows and then 200,000. The program times itself and reports how much memory it needed:
+
+<Session guide="libraries-excelize" run="big" />
+
+(One run each, on a shared 4-CPU arm64 Linux VM, so yours will differ.) Look at what happens when we double the rows. `SetCellValue` goes from about 500 MB to about 1 GB. `StreamWriter` used about 70 MB, then about 70 MB again. And it was quicker!
+
+The normal writer is holding on to every single cell until you call `SaveAs`. The stream writer gets to 16 MB and [starts putting rows down in a temporary file](https://github.com/xuri/excelize/blob/v2.11.1/stream.go#L40-L48). So if a database or a user decides how many rows there are, use `NewStreamWriter` from day one. And don't forget the `Flush` at the end.
+
+<Files guide="libraries-excelize" dir="ws" files={['big/main.go']} />
+
+</details>
+
+<details>
+<summary>A long ID comes back as 1.84673495902372E+18</summary>
+
+You export your orders with their IDs, someone tidies up the spreadsheet, and you import it again, matching each row by its ID. Here are three IDs, written and then read back:
+
+<Session guide="libraries-excelize" run="ids" />
+
+What is `1.84673495902372E+18`? That's your order. All the digits are safely in the file, as the second read shows, but unless you ask for the raw value, excelize [rounds any number longer than 15 digits](https://github.com/xuri/excelize/blob/v2.11.1/cell.go#L684-L692). Now it matches nothing.
+
+It does that because Excel does that: Excel [only keeps 15 digits of a number](https://support.microsoft.com/en-us/office/excel-specifications-and-limits-1672b34d-7043-467e-8e27-269d656771c3). So `RawCellValue` will fix your Go code, but it can't help once a human has opened the file and hit save. Write IDs as strings. A good rule: if you'd never add two of them together, it isn't a number.
+
+<Files guide="libraries-excelize" dir="ws" files={['ids/main.go']} />
+
+</details>
+
+<details>
+<summary>One blank cell at the end of a row, and your import panics</summary>
+
+A contact list: name, email, phone. Grace didn't give a phone number, which seems like their right. Your import reads `row[0]`, `row[1]` and `row[2]`:
+
+<Session guide="libraries-excelize" run="short" />
+
+If a row ends in empty cells, `GetRows` [just leaves them off](https://github.com/xuri/excelize/blob/v2.11.1/rows.go#L43-L45). So Grace's row is two items long, and `row[2]` doesn't exist. You would never catch this yourself, because when you make a test spreadsheet you fill in every box. Your users don't.
+
+Check `len(row)` before you reach into it, or pad every row out to the width of the header.
+
+<Files guide="libraries-excelize" dir="ws" files={['short/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[encoding/csv](https://pkg.go.dev/encoding/csv)**, again, if it's one plain table and nobody cares what it looks like.
+
+**[xlsxreader](https://github.com/thedatashed/xlsxreader)** only reads. It calls itself "a low-memory high performance library for reading data from an xlsx file", and it hands you rows one at a time. Nice if people upload big files and you only want the data out. It hasn't had a release since June 2024, so try it on your own files first.
+
+**[tealeg/xlsx](https://github.com/tealeg/xlsx)** is the old one, and you might well find it in code you inherit. It still works, but the repository is archived (you can see it in the check below), so if you hit a bug there's nobody to tell. I wouldn't start anything new on it.
+
+## If an AI writes your excelize code
+
+All three of those work perfectly on your twenty-row test file, which is exactly the file your AI assistant will test with. Give it a heads up:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Write excelize exports of unbounded size with f.NewStreamWriter and sw.SetRow, and call sw.Flush. Never loop SetCellValue over database rows.
+- Write IDs, card numbers and other long numeric identifiers to xlsx cells as strings.
+- Never index a row from excelize GetRows without checking len(row). Trailing blank cells are omitted.
+```
+
+## The health check, in full
+
+excelize, with the two xlsx libraries named above for comparison:
+
+<Session guide="libraries-excelize" run="health" />
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for files, readers and writers from the start
+- [Slices and maps](/learn/slices-maps/), for why `row[2]` can panic
+- [time](/learn/time/), for formatting the dates yourself
+- [Allocations and escape analysis](/learn/allocations-escape-analysis/), for where a gigabyte of small values comes from
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and excelize v2.11.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. Times and memory figures are one run on a shared 4-CPU arm64 VM. We read the files back with excelize and did not open them in Excel; what Excel does is from Microsoft's documentation. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,160 @@
+---
+title: "Build and query DNS in Go with miekg/dns"
+description: "What miekg/dns does in Go: build, serve and query DNS messages. A quick example on loopback, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "miekg/dns"
+lib:
+  name: "miekg/dns"
+  job: "do-audio-video-or-low-level-networking"
+  facts:
+    what: 'miekg/dns is a "complete and usable DNS library", for both the server side and the client side.'
+    source: "From its README. Its go.mod needs only golang.org/x/net, sync and sys."
+    repo: "https://github.com/miekg/dns"
+    version: "v1.1.74"
+    released: "2 Dec 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "2 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You ask a DNS server for a name that doesn't exist. It says no, clearly, in the answer, and the function you called hands you back an `error` that is `nil`. This library is for when you want to see the DNS conversation itself, or be the server.
+
+</div>
+
+[miekg/dns](https://github.com/miekg/dns) lets you build a DNS message field by field, send it to a server you choose, and read what comes back. It can also be the server: you write a handler, as for HTTP.
+
+## Why it makes sense
+
+If all you want is "what's the IP address of this name?", you don't need it. The standard library's [`net.Resolver`](https://pkg.go.dev/net#Resolver) has `LookupHost`, `LookupMX`, `LookupTXT` and friends, and it uses the machine's own DNS settings.
+
+You reach for miekg/dns when the question is about DNS itself. Which server answered? What was the TTL? Is the truncation bit set? Or you're writing something that *speaks* DNS: a tiny authoritative server, a test double for your app's resolver, a tool that checks a zone. The README lists projects built on it, starting with CoreDNS, and says "Less is more".
+
+It's easy to try: a server is one struct, and everything on this page talks to a server started inside the same program, on `127.0.0.1`.
+
+## Is anyone still looking after it?
+
+Yes, with one catch. We used v1.1.74, released on 2 December 2026, also the day of the last push. It's BSD-3-Clause, not archived, with no known security advisories (as of 18 December; [the full check is at the bottom](#the-health-check-in-full)).
+
+The catch is in the [README's first lines](https://github.com/miekg/dns/blob/v1.1.74/README.md?plain=1#L6-L9): "DNS version 2 is now available at codeberg.org/miekg/dns" and "The version here will only see specific fixes and nothing else. At some point this repo will be archived." So this page covers the maintenance version. The new one lives on [Codeberg](https://codeberg.org/miekg/dns) and, according to the Go module proxy, its newest tag on 18 December is v0.6.158 from 14 December. It's 0.x, I haven't run it, and everything below is v1. If you're starting a project today, look at both.
+
+## A quick example
+
+Let's serve a tiny zone and ask it questions. The zone is three lines written like a zone file. If we ask for the MX records, will they come back as one answer or two?
+
+<Files guide="libraries-miekg-dns" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-miekg-dns" run="run" />
+
+Two answers: a question gets a *set* of records back. Each `rr` in the loop is a `dns.RR` interface, and `rr.(*dns.MX)` gets you the struct, with `Preference` and `Mx` as plain fields. This is a stand-in, not the internet: nothing on this page asked a real resolver anything.
+
+## What's unusual about it
+
+**Records are Go structs.** The package doc says: ["Resource records are native types. They are not stored in wire format."](https://github.com/miekg/dns/blob/v1.1.74/doc.go#L13-L14) That's why `rr.(*dns.MX)` works, and why `dns.NewRR("example.org. 300 IN A 192.0.2.10")` can read a zone-file line straight into one.
+
+**The server is `net/http` for DNS.** The README says: ["Server side programming (mimicking the net/http package)"](https://github.com/miekg/dns/blob/v1.1.74/README.md?plain=1#L104). There's a `Handler`, a `HandlerFunc`, a `ServeMux` and a `ResponseWriter`. The pattern you register is a zone name, and the mux picks the handler for the closest zone containing the question.
+
+**Names end in a dot.** `example.org.` is a full name and `example.org` is not, and the library won't guess. The [package doc](https://github.com/miekg/dns/blob/v1.1.74/doc.go#L10-L11) says "domain names MUST be fully qualified before sending them, unqualified names in a message will result in a packing failure." If a name comes from a user, wrap it in `dns.Fqdn`. (I didn't run that failure.)
+
+**It is small on purpose.** The README's goals are ["KISS; Fast; Small API. If it's easy to code in Go, don't make a function for it."](https://github.com/miekg/dns/blob/v1.1.74/README.md?plain=1#L25-L27) Where another library would have a helper, this one has you check a field.
+
+## Where it bites
+
+All three come from the library handing you the raw DNS message, with DNS rules a friendlier library would handle for you.
+
+<details>
+<summary>"No such domain" comes back with err == nil</summary>
+
+Here's a server that knows one name. We ask it for that name, for a name under the same zone that doesn't exist, and for a zone it has never heard of, checking `err` first each time.
+
+<Session guide="libraries-miekg-dns" run="bite1" />
+
+The first is fine. The other two have `err=nil` and no answers. `Exchange` returns an error when the *conversation* fails (no route, a timeout, an unreadable message). "That name doesn't exist" is a good DNS answer, so it arrives as a normal reply with `NXDOMAIN` in `r.Rcode`.
+
+When no handler in the mux matches, the mux [answers `REFUSED` itself](https://github.com/miekg/dns/blob/v1.1.74/serve_mux.go#L94-L105), so the third line is the server working as designed.
+
+With `if err == nil { use(r.Answer[0]) }`, the second name sends you off the end of an empty slice. Check `r.Rcode == dns.RcodeSuccess` and `len(r.Answer)` too.
+
+<Files guide="libraries-miekg-dns" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A handler that forgets SetReply gets a timeout</summary>
+
+In one handler of your own server you build the reply from scratch: new message, add the answer, write it. The other handler starts with `reply.SetReply(req)`. What does the client see from the first one?
+
+<Session guide="libraries-miekg-dns" run="bite2" />
+
+It sees nothing, for as long as it's willing to wait. `SetReply` copies the query's ID onto the reply, and over UDP the client throws away any packet whose ID doesn't match. The source [ignores replies with mismatched IDs "because they might be responses to earlier queries that timed out"](https://github.com/miekg/dns/blob/v1.1.74/client.go#L231-L238) and keeps reading. Your reply arrived, the client dropped it, and all you get is a timeout. (I set the timeout to 500ms; the [default is 2 seconds](https://github.com/miekg/dns/blob/v1.1.74/client.go#L16).)
+
+Nothing fails on the server side either. Start every reply from `SetReply(req)`, or `SetRcode(req, code)` for an error.
+
+<Files guide="libraries-miekg-dns" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>A big answer over UDP never arrives, and Exchange won't switch to TCP</summary>
+
+A name with forty TXT records is about 2.5 KB. We try it three ways: a server that writes everything, a client that says it can take 4096 bytes, and a server that trims its answer with a client that retries.
+
+<Session guide="libraries-miekg-dns" run="bite3" />
+
+DNS over UDP starts at 512 bytes. A client that doesn't say otherwise reads into a [512-byte buffer](https://github.com/miekg/dns/blob/v1.1.74/client.go#L284-L289), so the first line is `buffer size too small` and no records. The second line is the same answer, but the question carries an EDNS0 record saying "I can take 4096", which is what the [`Exchange` docs](https://github.com/miekg/dns/blob/v1.1.74/client.go#L161-L166) tell you to do.
+
+The other half is the server's job. [`Msg.Truncate`](https://github.com/miekg/dns/blob/v1.1.74/msg_truncate.go#L3-L29) cuts the answer to fit and sets the TC bit, which means "ask me again over TCP". We got 7 of 40 records back with `truncated=true`. The retry is yours, because the same doc says `Exchange` "does not retry a failed query, nor will it fall back to TCP in case of truncation." Our third line is that retry, over a TCP listener started for the demo.
+
+<Files guide="libraries-miekg-dns" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+None of these five does DNS. They're what people reach for when the job is "talk to something over a network". For DNS itself the neighbours are `net.Resolver` for plain lookups and the [v2 on Codeberg](https://codeberg.org/miekg/dns).
+
+**[Pion WebRTC](/libraries/pion-webrtc/)** is WebRTC for audio, video and data channels, "a pure Go implementation of the WebRTC API" per its README. The health table below uses `/v4`, and a v5 release candidate exists, dated 27 November 2026.
+
+**[LiveKit SDK](/libraries/livekit-sdk/)** is for media that runs through a LiveKit server your Go backend manages. Its README: "Use this SDK to interact with LiveKit server APIs and create access tokens from your Go backend."
+
+**[quic-go](/libraries/quic-go/)** is QUIC ([RFC 9000](https://datatracker.ietf.org/doc/html/rfc9000)) and HTTP/3 ([RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)) in pure Go.
+
+**[gnet](/libraries/gnet/)** is an event-driven networking framework for TCP, UDP and Unix sockets, built on epoll and kqueue. Its README says it's "not designed to displace the Go net".
+
+**[fasthttp](/libraries/fasthttp/)** is an HTTP implementation that [doesn't have the same API as net/http](https://github.com/valyala/fasthttp#switching-from-nethttp-to-fasthttp). Its README opens with "fasthttp might not be for you!". There's more on the [web page](/libraries/fiber/).
+
+## If an AI writes your miekg/dns code
+
+An assistant will write an `Exchange` call that compiles and reads well. These lines come from the runs above and the package doc:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After dns.Client.Exchange, check r.Rcode and len(r.Answer) as well as err. NXDOMAIN and REFUSED come back with err == nil.
+- In a dns.Handler, start every reply with reply.SetReply(req) (or reply.SetRcode(req, code)). A reply with the wrong ID is dropped by a UDP client, which then waits for its timeout.
+- Over UDP, call reply.Truncate(size) before WriteMsg, with 512 or the request's EDNS0 size. On the client, if r.Truncated is set, repeat the query with Client{Net: "tcp"}. Exchange does not fall back by itself.
+- Domain names must end with a dot. Wrap names from users in dns.Fqdn.
+- This is the v1 module, github.com/miekg/dns. Version 2 is a different module, codeberg.org/miekg/dns. Do not mix their import paths.
+```
+
+## The health check, in full
+
+miekg/dns, with the five libraries above for comparison:
+
+<Session guide="libraries-miekg-dns" run="health" />
+
+GitHub's rate limit was used up when this ran, so the archived and last-push columns say "unknown". The GitHub API on 18 December says: `miekg/dns` is not archived and its last push was on 2 December 2026.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the server shape the DNS handlers copy
+- [Interfaces](/learn/interfaces/), for why `dns.RR` is an interface you type-assert
+- [Errors](/learn/errors/), for the error-then-value habit that `Exchange` only half supports
+- [Goroutines](/learn/goroutines/), for why the examples start the server with `go`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and miekg/dns v1.1.74 on Linux (arm64). Every program is complete and every output is from a real run, with all queries going to a server started in the same program on loopback. Not run here: real DNS servers, DNS over TLS, DNSSEC, zone transfers, TSIG, and the v2 module on Codeberg. The health table is one run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

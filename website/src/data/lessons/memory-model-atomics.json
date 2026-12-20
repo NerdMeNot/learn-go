@@ -1,0 +1,412 @@
+{
+ "id": "memory-model-atomics",
+ "title": "The memory model and sync/atomic",
+ "seo_title": "Go memory model and sync/atomic: happens-before, atomic.Int64, CompareAndSwap, atomic.Pointer",
+ "part": "concurrency-depth",
+ "description": "The Go memory model in plain words: happens-before, why a done flag races, atomic types, CompareAndSwap loops, atomic.Pointer and false sharing.",
+ "layout": "steps",
+ "intro": "You set a variable in one goroutine and read it in another. Will the reader see the new value? Only if you arrange it, and this lesson shows you how, using a little web server that has a start-up flag, a request limit and some settings to keep straight.",
+ "coming_from": {
+  "python": "In Python's standard library there are no atomic integers. You put a `threading.Lock` around a shared number, and the GIL quietly forgives you when you don't. Go has `atomic.Int64` and friends, and no GIL. Goroutines really do run at once, so every rule on this page matters.",
+  "typescript": "The nearest thing you know is `Atomics.add` and `Atomics.compareExchange` on a `SharedArrayBuffer`, and you only need those with worker threads. In Go every goroutine shares memory with every other, all the time. So `atomic.Int64`, `CompareAndSwap` and the memory model are everyday tools.",
+  "ruby": "Core Ruby has no atomics (the concurrent-ruby gem does), and you've mostly got away with it, because the VM lock makes most unguarded counters come out right. Go runs goroutines in parallel, so a plain shared variable goes wrong. `sync/atomic` is built in, and `atomic.Int64` is the usual fix.",
+  "php": "PHP shares nothing between requests in memory, so when you've wanted an atomic counter you've gone to APCu or Redis. A Go server handles every request in one process, at once. A counter they share is an `atomic.Int64`, and the memory model says what each goroutine can see.",
+  "java": "You'll feel at home: Go's memory model is built on happens-before, like the JMM. `atomic.Int64` is `AtomicLong`, `atomic.Pointer[T]` is `AtomicReference<T>`, and every Go atomic behaves like a `volatile` access. There's no `volatile` keyword and no weaker access mode to choose.",
+  "kotlin": "You know this problem from `Dispatchers.Default`, where coroutines share memory across threads just like goroutines. And you know the tools, because Kotlin's atomics are the JVM's: `atomic.Int64` is `AtomicLong`, `atomic.Pointer[T]` is `AtomicReference<T>`. You won't find `updateAndGet`, though. You write the `CompareAndSwap` loop out.",
+  "csharp": "`atomic.Int64.Add` is your `Interlocked.Add`, and `CompareAndSwap` is `CompareExchange`. They're methods on a type, so you can't accidentally do a plain read beside them. And every Go atomic is sequentially consistent, so there's no choosing between `Volatile.Read` and plain access.",
+  "c": "`atomic.Int64` is `_Atomic int64_t`, if `memory_order_seq_cst` were the only order you were allowed. Go has no relaxed, acquire or release. A data race is a bug, as in C11, but Go limits what a racy single-word read may see, and the race detector finds races that happen.",
+  "cpp": "`atomic.Int64` is `std::atomic<int64_t>` with `memory_order_seq_cst` and no other order on offer. For a config swap, `atomic.Pointer[T]` plus the garbage collector does what you'd use `std::atomic<std::shared_ptr<T>>` for. The collector also makes ABA far rarer than you're used to."
+ },
+ "notes": [
+  "Once one of them writes to it, two goroutines can only share a variable safely when something orders their accesses: a channel operation, a mutex, a `WaitGroup`, a `Once`, or an atomic. A sleep doesn't count, and neither does luck.",
+  "`atomic.Int64`, `atomic.Bool` and `atomic.Pointer[T]` are types with methods, so there's no way to touch them except atomically. The older functions, `atomic.AddInt64(&n, 1)`, work on plain variables, and one plain access beside them is a race.",
+  "`CompareAndSwap(old, new)` says: store `new`, but only if the value is still `old`. Put it in a loop and \"read, decide, write\" becomes one step that tries again if another goroutine got there first. That's what `Observe` is doing for the slowest request.",
+  "Each atomic operation is indivisible on its own, and that's all. If you check one and then change it, or two atomics have to change together, you need a `CompareAndSwap` loop or a mutex. That's the gotcha below."
+ ],
+ "gotcha": {
+  "title": "A limit checked with Load, then taken with Add",
+  "kind": "wrong",
+  "expected": "rounds that let in more than 100 requests: 0 of 1000",
+  "looks_fine": "You've been careful. Every access to `used` goes through `sync/atomic`: `Load` to check the limit, `Add` to take a place. There isn't a plain read or write anywhere, the race detector has nothing to report, and in a single goroutine the limiter is obviously right.",
+  "go_does": "Hundreds of the 1,000 rounds let in more than 100 requests. Two goroutines can both `Load` 99, both think \"great, room for one more\", and both `Add`: 101. Each operation is atomic, but the pair isn't, and someone changed the value between your check and your change. `go run -race` stays silent, because this is a race condition, not a data race.",
+  "why": "Atomics make one operation indivisible, and the memory model orders them, but nothing glues two of them into one. The fix makes the decision and the change a single step: `CompareAndSwap(n, n+1)` takes a place only if `used` is still the `n` you checked, and otherwise loops round to look again. A mutex around the check and the add works too.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\n// Limiter lets at most limit requests in.\ntype Limiter struct {\n\tlimit int64\n\tused  atomic.Int64\n}\n\nfunc (l *Limiter) Allow() bool {\n\tif l.used.Load() < l.limit {\n\t\tl.used.Add(1)\n\t\treturn true\n\t}\n\treturn false\n}\n\n// together runs f on n goroutines that start at the same moment, and waits for them.\nfunc together(n int, f func()) {\n\tvar ready atomic.Int32\n\tvar wg sync.WaitGroup\n\tfor range n {\n\t\twg.Go(func() {\n\t\t\tready.Add(1)\n\t\t\tfor ready.Load() < int32(n) { // wait for the others\n\t\t\t}\n\t\t\tf()\n\t\t})\n\t}\n\twg.Wait()\n}\n\nfunc main() {\n\tover := 0\n\tfor range 1000 {\n\t\tl := &Limiter{limit: 100}\n\t\tvar admitted atomic.Int64\n\t\ttogether(4, func() { // four handlers, 100 requests each\n\t\t\tfor range 100 {\n\t\t\t\tif l.Allow() {\n\t\t\t\t\tadmitted.Add(1)\n\t\t\t\t}\n\t\t\t}\n\t\t})\n\t\tif admitted.Load() > 100 {\n\t\t\tover++\n\t\t}\n\t}\n\tfmt.Println(\"rounds that let in more than 100 requests:\", over, \"of 1000\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "rounds that let in more than 100 requests: 260 of 1000\n",
+   "exit": 0,
+   "varies": true
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\n// Limiter lets at most limit requests in.\ntype Limiter struct {\n\tlimit int64\n\tused  atomic.Int64\n}\n\nfunc (l *Limiter) Allow() bool {\n\tfor {\n\t\tn := l.used.Load()\n\t\tif n >= l.limit {\n\t\t\treturn false\n\t\t}\n\t\tif l.used.CompareAndSwap(n, n+1) { // only if no one else took a place since the Load\n\t\t\treturn true\n\t\t}\n\t}\n}\n\n// together runs f on n goroutines that start at the same moment, and waits for them.\nfunc together(n int, f func()) {\n\tvar ready atomic.Int32\n\tvar wg sync.WaitGroup\n\tfor range n {\n\t\twg.Go(func() {\n\t\t\tready.Add(1)\n\t\t\tfor ready.Load() < int32(n) { // wait for the others\n\t\t\t}\n\t\t\tf()\n\t\t})\n\t}\n\twg.Wait()\n}\n\nfunc main() {\n\tover := 0\n\tfor range 1000 {\n\t\tl := &Limiter{limit: 100}\n\t\tvar admitted atomic.Int64\n\t\ttogether(4, func() { // four handlers, 100 requests each\n\t\t\tfor range 100 {\n\t\t\t\tif l.Allow() {\n\t\t\t\t\tadmitted.Add(1)\n\t\t\t\t}\n\t\t\t}\n\t\t})\n\t\tif admitted.Load() > 100 {\n\t\t\tover++\n\t\t}\n\t}\n\tfmt.Println(\"rounds that let in more than 100 requests:\", over, \"of 1000\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "rounds that let in more than 100 requests: 0 of 1000\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "race",
+    "says": "This is the same check-then-add on a plain integer, with four threads released together by a `Barrier`. Every round came out right on this run, because the GIL rarely switches threads between two lines. That's luck, not a guarantee, and nothing reports it.",
+    "code": "import threading\n\nclass Limiter:\n    def __init__(self, limit):\n        self.limit = limit\n        self.used = 0\n\n    def allow(self):\n        if self.used < self.limit:\n            self.used += 1\n            return True\n        return False\n\n\nover = 0\nfor _ in range(1000):\n    limiter = Limiter(100)\n    admitted = [0] * 4\n    start = threading.Barrier(4)  # the four handlers start at the same moment\n\n    def handler(i):\n        start.wait()\n        for _ in range(100):\n            if limiter.allow():\n                admitted[i] += 1\n\n    threads = [threading.Thread(target=handler, args=(i,)) for i in range(4)]\n    for t in threads:\n        t.start()\n    for t in threads:\n        t.join()\n    if sum(admitted) > 100:\n        over += 1\nprint(\"rounds that let in more than 100 requests:\", over, \"of 1000\")\n",
+    "cmd": "$ python3 main.py",
+    "out": "rounds that let in more than 100 requests: 0 of 1000\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "runs",
+    "says": "No round goes over. Async handlers share one thread, and with no `await` between the check and the `++`, nothing can get in between them. Worker threads with `Atomics.load` and `Atomics.add` would have Go's problem.",
+    "code": "// Async handlers share one thread. Nothing can run between the check and the\n// increment, because there is no await between them.\nclass Limiter {\n  private used = 0;\n  constructor(private limit: number) {}\n\n  allow(): boolean {\n    if (this.used < this.limit) {\n      this.used++;\n      return true;\n    }\n    return false;\n  }\n}\n\nasync function main() {\n  let over = 0;\n  for (let round = 0; round < 1000; round++) {\n    const limiter = new Limiter(100);\n    let admitted = 0;\n    const handler = async () => {\n      for (let i = 0; i < 100; i++) {\n        if (limiter.allow()) admitted++;\n        await null; // let the other handlers take a turn\n      }\n    };\n    await Promise.all([handler(), handler(), handler(), handler()]);\n    if (admitted > 100) over++;\n  }\n  console.log(\"rounds that let in more than 100 requests:\", over, \"of 1000\");\n}\n\nmain();\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "rounds that let in more than 100 requests: 0 of 1000\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "race",
+    "says": "Every round came out right on this run, because CRuby's VM lock lets one thread run Ruby code at a time. But the check and the `+=` are still two steps, and nothing will tell you.",
+    "code": "class Limiter\n  def initialize(limit)\n    @limit = limit\n    @used = 0\n  end\n\n  def allow\n    if @used < @limit\n      @used += 1\n      true\n    else\n      false\n    end\n  end\nend\n\nover = 0\n1000.times do\n  limiter = Limiter.new(100)\n  admitted = [0] * 4\n  threads = (0...4).map do |i|\n    Thread.new { 100.times { admitted[i] += 1 if limiter.allow } }\n  end\n  threads.each(&:join)\n  over += 1 if admitted.sum > 100\nend\nputs \"rounds that let in more than 100 requests: #{over} of 1000\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "rounds that let in more than 100 requests: 0 of 1000\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "Standard PHP has no threads in one process. You'd keep a shared limit in Redis or APCu, where the same check-then-increment race exists and an atomic increment is the fix."
+   },
+   "java": {
+    "status": "wrong",
+    "says": "`get()` then `incrementAndGet()` on an `AtomicLong` has the same gap, and some rounds let in more than 100. The fix is the same idea too: a `compareAndSet` loop, or `updateAndGet`.",
+    "code": "import java.util.concurrent.atomic.AtomicInteger;\nimport java.util.concurrent.atomic.AtomicLong;\n\npublic class Main {\n    static class Limiter {\n        final long limit;\n        final AtomicLong used = new AtomicLong();\n\n        Limiter(long limit) { this.limit = limit; }\n\n        boolean allow() {\n            if (used.get() < limit) {\n                used.incrementAndGet();\n                return true;\n            }\n            return false;\n        }\n    }\n\n    public static void main(String[] args) throws Exception {\n        int over = 0;\n        for (int round = 0; round < 1000; round++) {\n            Limiter limiter = new Limiter(100);\n            AtomicLong admitted = new AtomicLong();\n            AtomicInteger ready = new AtomicInteger(); // the four handlers start together\n            Thread[] threads = new Thread[4];\n            for (int t = 0; t < 4; t++) {\n                threads[t] = new Thread(() -> {\n                    ready.incrementAndGet();\n                    while (ready.get() < 4) Thread.onSpinWait();\n                    for (int i = 0; i < 100; i++) if (limiter.allow()) admitted.incrementAndGet();\n                });\n                threads[t].start();\n            }\n            for (Thread t : threads) t.join();\n            if (admitted.get() > 100) over++;\n        }\n        System.out.println(\"rounds that let in more than 100 requests: \" + over + \" of 1000\");\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "rounds that let in more than 100 requests: 289 of 1000\n",
+    "exit": 0,
+    "varies": true
+   },
+   "kotlin": {
+    "status": "wrong",
+    "says": "Same `AtomicLong`, same check-then-increment, same gap, and rounds over the limit.",
+    "code": "import java.util.concurrent.Executors\nimport java.util.concurrent.atomic.AtomicInteger\nimport java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.asCoroutineDispatcher\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\n\nclass Limiter(private val limit: Long) {\n    private val used = AtomicLong()\n\n    fun allow(): Boolean {\n        if (used.get() < limit) {\n            used.incrementAndGet()\n            return true\n        }\n        return false\n    }\n}\n\nfun main() = runBlocking {\n    // four threads of our own: Dispatchers.Default has one per core, and the handlers wait for each other\n    val pool = Executors.newFixedThreadPool(4).asCoroutineDispatcher()\n    var over = 0\n    repeat(1000) {\n        val limiter = Limiter(100)\n        val admitted = AtomicLong()\n        val ready = AtomicInteger() // the four handlers start together\n        val handlers = List(4) {\n            launch(pool) {\n                ready.incrementAndGet()\n                while (ready.get() < 4) Thread.yield() // spin until all four are here\n                repeat(100) { if (limiter.allow()) admitted.incrementAndGet() }\n            }\n        }\n        handlers.forEach { it.join() }\n        if (admitted.get() > 100) over++\n    }\n    pool.close()\n    println(\"rounds that let in more than 100 requests: $over of 1000\")\n}\n",
+    "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+    "out": "rounds that let in more than 100 requests: 708 of 1000\n",
+    "exit": 0,
+    "varies": true
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "`Interlocked.Read` and then `Interlocked.Increment`. Each is atomic, the pair isn't, and some rounds let in more than 100. You fix it with an `Interlocked.CompareExchange` loop.",
+    "code": "using System.Linq;\nusing System.Threading;\nusing System.Threading.Tasks;\n\nint over = 0; // 300 rounds, not 1000: a thread per task makes each round slower here\nfor (int round = 0; round < 300; round++)\n{\n    var limiter = new Limiter(100);\n    long admitted = 0;\n    int ready = 0; // the four handlers start together\n    // LongRunning gives each task a thread of its own, so all four can spin at once.\n    var handlers = Enumerable.Range(0, 4).Select(_ => Task.Factory.StartNew(() =>\n    {\n        Interlocked.Increment(ref ready);\n        while (Volatile.Read(ref ready) < 4) Thread.SpinWait(1);\n        for (int i = 0; i < 100; i++) if (limiter.Allow()) Interlocked.Increment(ref admitted);\n    }, TaskCreationOptions.LongRunning)).ToArray();\n    await Task.WhenAll(handlers);\n    if (admitted > 100) over++;\n}\nConsole.WriteLine($\"rounds that let in more than 100 requests: {over} of 300\");\n\nclass Limiter(long limit)\n{\n    long used;\n\n    public bool Allow()\n    {\n        if (Interlocked.Read(ref used) < limit)\n        {\n            Interlocked.Increment(ref used);\n            return true;\n        }\n        return false;\n    }\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "rounds that let in more than 100 requests: 32 of 300\n",
+    "exit": 0,
+    "varies": true
+   },
+   "c": {
+    "status": "wrong",
+    "says": "`atomic_load` then `atomic_fetch_add` with C11 atomics: the same gap, and rounds over the limit. ThreadSanitizer would stay silent too, for the same reason `-race` does. Every access is atomic.",
+    "code": "#include <pthread.h>\n#include <stdatomic.h>\n#include <stdio.h>\n\nstatic long limit = 100;\nstatic atomic_long used, admitted;\nstatic atomic_int ready;\n\nstatic int allow(void) {\n    if (atomic_load(&used) < limit) {\n        atomic_fetch_add(&used, 1);\n        return 1;\n    }\n    return 0;\n}\n\nstatic void *handler(void *arg) {\n    (void)arg;\n    atomic_fetch_add(&ready, 1); // the four handlers start together\n    while (atomic_load(&ready) < 4) {\n    }\n    for (int i = 0; i < 100; i++)\n        if (allow()) atomic_fetch_add(&admitted, 1);\n    return NULL;\n}\n\nint main(void) {\n    int over = 0;\n    for (int round = 0; round < 1000; round++) {\n        atomic_store(&used, 0);\n        atomic_store(&admitted, 0);\n        atomic_store(&ready, 0);\n        pthread_t t[4];\n        for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, handler, NULL);\n        for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);\n        if (atomic_load(&admitted) > 100) over++;\n    }\n    printf(\"rounds that let in more than 100 requests: %d of 1000\\n\", over);\n    return 0;\n}\n",
+    "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+    "out": "rounds that let in more than 100 requests: 195 of 1000\n",
+    "exit": 0,
+    "varies": true
+   },
+   "cpp": {
+    "status": "wrong",
+    "says": "`load` then `fetch_add` on a `std::atomic<long>`, and rounds go over the limit. The fix is a `compare_exchange_weak` loop, the same shape as Go's.",
+    "code": "#include <atomic>\n#include <iostream>\n#include <thread>\n#include <vector>\n\nstruct Limiter {\n    long limit;\n    std::atomic<long> used{0};\n\n    bool allow() {\n        if (used.load() < limit) {\n            used.fetch_add(1);\n            return true;\n        }\n        return false;\n    }\n};\n\nint main() {\n    int over = 0;\n    for (int round = 0; round < 1000; round++) {\n        Limiter limiter{100};\n        std::atomic<long> admitted{0};\n        std::atomic<int> ready{0}; // the four handlers start together\n        {\n            std::vector<std::jthread> handlers;\n            for (int t = 0; t < 4; t++)\n                handlers.emplace_back([&] {\n                    ready.fetch_add(1);\n                    while (ready.load() < 4) {\n                    }\n                    for (int i = 0; i < 100; i++)\n                        if (limiter.allow()) admitted.fetch_add(1);\n                });\n        }\n        if (admitted > 100) over++;\n    }\n    std::cout << \"rounds that let in more than 100 requests: \" << over << \" of 1000\\n\";\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "rounds that let in more than 100 requests: 131 of 1000\n",
+    "exit": 0,
+    "varies": true
+   }
+  }
+ },
+ "faq": [
+  {
+   "q": "Should I use atomics or a mutex?",
+   "a": "Use a mutex, unless the shared state is one number, one flag or one pointer. Even the `sync/atomic` documentation tries to talk you out of it: \"Except for special, low-level applications, synchronization is better done with channels or the facilities of the sync package.\" Atomics cost less when nothing contends (the benchmark on this page measures it on one machine), but if two values have to stay in step you need a lock anyway, and code with a lock is easier to get right and to change."
+  }
+ ],
+ "output_varies": [
+  "falseshare.bench_test.go",
+  "cost.bench_test.go"
+ ],
+ "order": 33,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\n// Stats is shared by every request handler. Its fields are atomic, so it needs no mutex.\ntype Stats struct {\n\trequests atomic.Int64 // how many requests finished\n\tslowest  atomic.Int64 // the longest one, in milliseconds\n}\n\nfunc (s *Stats) Observe(ms int64) {\n\ts.requests.Add(1)\n\tfor { // raise slowest to ms, unless another goroutine got there first\n\t\told := s.slowest.Load()\n\t\tif ms <= old || s.slowest.CompareAndSwap(old, ms) {\n\t\t\treturn\n\t\t}\n\t}\n}\n\nfunc main() {\n\tvar stats Stats\n\tvar wg sync.WaitGroup\n\tfor w := range 4 { // four handlers at once\n\t\twg.Go(func() {\n\t\t\tfor i := range 1000 {\n\t\t\t\tstats.Observe(int64((i*7 + w*13) % 997)) // made-up latencies, 0 to 996ms\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"requests:\", stats.requests.Load())\n\tfmt.Println(\"slowest:\", stats.slowest.Load(), \"ms\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import threading\n\n# Python's standard library has no atomic integers: a lock guards both fields.\nclass Stats:\n    def __init__(self):\n        self._lock = threading.Lock()\n        self.requests = 0\n        self.slowest = 0\n\n    def observe(self, ms):\n        with self._lock:\n            self.requests += 1\n            self.slowest = max(self.slowest, ms)\n\n\nstats = Stats()\n\n\ndef handler(w):\n    for i in range(1000):\n        stats.observe((i * 7 + w * 13) % 997)  # made-up latencies, 0 to 996ms\n\n\nthreads = [threading.Thread(target=handler, args=(w,)) for w in range(4)]\nfor t in threads:\n    t.start()\nfor t in threads:\n    t.join()\nprint(\"requests:\", stats.requests)\nprint(\"slowest:\", stats.slowest, \"ms\")\n",
+   "cmd": "$ python3 main.py",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// Worker threads share no objects, only SharedArrayBuffer memory, and Atomics is how\n// they change it safely: Atomics.add, and Atomics.compareExchange for the maximum.\nimport { Worker, isMainThread, workerData } from \"node:worker_threads\";\n\nconst REQUESTS = 0, SLOWEST = 1;\n\nfunction observe(stats: Int32Array, ms: number): void {\n  Atomics.add(stats, REQUESTS, 1);\n  for (;;) {\n    const old = Atomics.load(stats, SLOWEST);\n    if (ms <= old || Atomics.compareExchange(stats, SLOWEST, old, ms) === old) return;\n  }\n}\n\nif (isMainThread) {\n  const shared = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT);\n  const workers = [0, 1, 2, 3].map(w => new Worker(__filename, { workerData: { shared, w } }));\n  Promise.all(workers.map(wk => new Promise(done => wk.on(\"exit\", done)))).then(() => {\n    const stats = new Int32Array(shared);\n    console.log(\"requests:\", Atomics.load(stats, REQUESTS));\n    console.log(\"slowest:\", Atomics.load(stats, SLOWEST), \"ms\");\n  });\n} else {\n  const { shared, w } = workerData as { shared: SharedArrayBuffer; w: number };\n  const stats = new Int32Array(shared);\n  for (let i = 0; i < 1000; i++) observe(stats, (i * 7 + w * 13) % 997); // made-up latencies\n}\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "# Ruby's core has no atomic integers (the concurrent-ruby gem does): a Mutex guards both.\nclass Stats\n  attr_reader :requests, :slowest\n\n  def initialize\n    @lock = Mutex.new\n    @requests = 0\n    @slowest = 0\n  end\n\n  def observe(ms)\n    @lock.synchronize do\n      @requests += 1\n      @slowest = ms if ms > @slowest\n    end\n  end\nend\n\nstats = Stats.new\nthreads = (0...4).map do |w|\n  Thread.new do\n    1000.times { |i| stats.observe((i * 7 + w * 13) % 997) } # made-up latencies, 0 to 996ms\n  end\nend\nthreads.each(&:join)\nputs \"requests: #{stats.requests}\"\nputs \"slowest: #{stats.slowest} ms\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// Standard PHP has no threads, so nothing is shared and nothing needs to be atomic.\n// Counters shared between requests live in APCu or Redis (apcu_inc, INCR), which are\n// atomic on their side. The same counting, one handler after another:\n$requests = 0;\n$slowest = 0;\nfor ($w = 0; $w < 4; $w++) {\n    for ($i = 0; $i < 1000; $i++) {\n        $ms = ($i * 7 + $w * 13) % 997; // made-up latencies, 0 to 996ms\n        $requests++;\n        $slowest = max($slowest, $ms);\n    }\n}\necho \"requests: $requests\\n\";\necho \"slowest: $slowest ms\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.concurrent.atomic.AtomicLong;\n\npublic class Main {\n    static class Stats {\n        final AtomicLong requests = new AtomicLong();\n        final AtomicLong slowest = new AtomicLong();\n\n        void observe(long ms) {\n            requests.incrementAndGet();\n            slowest.accumulateAndGet(ms, Math::max); // a compare-and-set loop inside\n        }\n    }\n\n    public static void main(String[] args) throws InterruptedException {\n        Stats stats = new Stats();\n        Thread[] threads = new Thread[4];\n        for (int w = 0; w < 4; w++) {\n            final int id = w;\n            threads[w] = new Thread(() -> {\n                for (int i = 0; i < 1000; i++) stats.observe((i * 7 + id * 13) % 997); // made-up latencies\n            });\n            threads[w].start();\n        }\n        for (Thread t : threads) t.join();\n        System.out.println(\"requests: \" + stats.requests.get());\n        System.out.println(\"slowest: \" + stats.slowest.get() + \" ms\");\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.Dispatchers\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\n\n// Kotlin on the JVM uses java.util.concurrent.atomic for atomics.\nclass Stats {\n    val requests = AtomicLong()\n    val slowest = AtomicLong()\n\n    fun observe(ms: Long) {\n        requests.incrementAndGet()\n        slowest.accumulateAndGet(ms, ::maxOf) // a compare-and-set loop inside\n    }\n}\n\nfun main() = runBlocking {\n    val stats = Stats()\n    val handlers = (0 until 4).map { w ->\n        launch(Dispatchers.Default) { // coroutines on a pool of threads, one per core\n            for (i in 0 until 1000) stats.observe(((i * 7 + w * 13) % 997).toLong()) // made-up latencies\n        }\n    }\n    handlers.forEach { it.join() }\n    println(\"requests: ${stats.requests.get()}\")\n    println(\"slowest: ${stats.slowest.get()} ms\")\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Linq;\nusing System.Threading;\nusing System.Threading.Tasks;\n\nvar stats = new Stats();\nvar handlers = Enumerable.Range(0, 4).Select(w => Task.Run(() => // tasks on the thread pool\n{\n    for (int i = 0; i < 1000; i++) stats.Observe((i * 7 + w * 13) % 997); // made-up latencies\n}));\nawait Task.WhenAll(handlers);\nConsole.WriteLine($\"requests: {Interlocked.Read(ref stats.Requests)}\");\nConsole.WriteLine($\"slowest: {Interlocked.Read(ref stats.Slowest)} ms\");\n\nclass Stats\n{\n    public long Requests;\n    public long Slowest;\n\n    public void Observe(long ms)\n    {\n        Interlocked.Increment(ref Requests);\n        while (true) // raise Slowest to ms, unless another thread got there first\n        {\n            long old = Interlocked.Read(ref Slowest);\n            if (ms <= old || Interlocked.CompareExchange(ref Slowest, ms, old) == old) return;\n        }\n    }\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <pthread.h>\n#include <stdatomic.h>\n#include <stdio.h>\n\nstatic atomic_long requests, slowest; // static: start at zero\n\nstatic void observe(long ms) {\n    atomic_fetch_add(&requests, 1);\n    long old = atomic_load(&slowest);\n    // On failure, compare_exchange writes the current value into old: loop and retry.\n    while (ms > old && !atomic_compare_exchange_weak(&slowest, &old, ms)) {\n    }\n}\n\nstatic void *handler(void *arg) {\n    long w = (long)arg;\n    for (long i = 0; i < 1000; i++) observe((i * 7 + w * 13) % 997); // made-up latencies\n    return NULL;\n}\n\nint main(void) {\n    pthread_t t[4];\n    for (long w = 0; w < 4; w++) pthread_create(&t[w], NULL, handler, (void *)w);\n    for (int w = 0; w < 4; w++) pthread_join(t[w], NULL);\n    printf(\"requests: %ld\\nslowest: %ld ms\\n\", atomic_load(&requests), atomic_load(&slowest));\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <atomic>\n#include <iostream>\n#include <thread>\n#include <vector>\n\nstruct Stats {\n    std::atomic<long> requests{0};\n    std::atomic<long> slowest{0};\n\n    void observe(long ms) {\n        requests.fetch_add(1);\n        long old = slowest.load();\n        // On failure, compare_exchange_weak loads the current value into old: retry.\n        while (ms > old && !slowest.compare_exchange_weak(old, ms)) {\n        }\n    }\n};\n\nint main() {\n    Stats stats;\n    {\n        std::vector<std::jthread> handlers;\n        for (long w = 0; w < 4; w++)\n            handlers.emplace_back([&stats, w] {\n                for (long i = 0; i < 1000; i++) stats.observe((i * 7 + w * 13) % 997); // made-up latencies\n            });\n    } // jthreads join here\n    std::cout << \"requests: \" << stats.requests << \"\\n\";\n    std::cout << \"slowest: \" << stats.slowest << \" ms\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "requests: 4000\nslowest: 996 ms\n",
+   "exit": 0
+  }
+ },
+ "snippets": {
+  "aba-index.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n)\n\n// A lock-free stack whose nodes live in an array and are linked by index. Popped\n// slots go on a free list and are reused, the way C code and object pools reuse memory.\ntype node struct {\n\tvalue string\n\tnext  int32 // -1: the end\n}\n\nvar (\n\tslots [8]node\n\tfree  []int32 // slots ready for reuse\n\ttop   atomic.Int32\n)\n\nfunc push(v string) {\n\ti := free[len(free)-1]\n\tfree = free[:len(free)-1]\n\tfor {\n\t\told := top.Load()\n\t\tslots[i] = node{v, old}\n\t\tif top.CompareAndSwap(old, i) {\n\t\t\treturn\n\t\t}\n\t}\n}\n\n// pop, in two halves, so that another goroutine's work can be put between them.\nfunc popStart() (old, next int32) {\n\told = top.Load()\n\treturn old, slots[old].next\n}\n\nfunc popFinish(old, next int32) bool {\n\tif !top.CompareAndSwap(old, next) {\n\t\treturn false\n\t}\n\tfree = append(free, old)\n\treturn true\n}\n\nfunc pop() string {\n\tfor {\n\t\told, next := popStart()\n\t\tif popFinish(old, next) {\n\t\t\treturn slots[old].value\n\t\t}\n\t}\n}\n\nfunc contents() []string {\n\tvar out []string\n\tfor i := top.Load(); i != -1; i = slots[i].next {\n\t\tout = append(out, slots[i].value)\n\t}\n\treturn out\n}\n\nfunc main() {\n\ttop.Store(-1)\n\tfree = []int32{7, 6, 5, 4, 3, 2, 1, 0}\n\tpush(\"C\")\n\tpush(\"B\")\n\tpush(\"A\")\n\tfmt.Println(\"stack:\", contents())\n\n\t// Goroutine 1 starts a pop: it reads top (A, in slot 2) and A's next (B, slot 1)...\n\told, next := popStart()\n\n\t// ...and before its compare-and-swap, goroutine 2 pops A and pushes D.\n\t// D gets the slot A had, slot 2: the free list hands back the last slot freed.\n\tpop()\n\tpush(\"D\")\n\tfmt.Println(\"goroutine 2 left:\", contents())\n\n\t// Goroutine 1 goes on. top is slot 2 again, so its compare-and-swap succeeds.\n\tfmt.Println(\"goroutine 1's swap succeeded:\", popFinish(old, next))\n\tfmt.Println(\"goroutine 1 thinks it popped A; the slot holds:\", slots[old].value)\n\tfmt.Println(\"stack:\", contents(), \"(D was never popped, and it is gone)\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "stack: [A B C]\ngoroutine 2 left: [D B C]\ngoroutine 1's swap succeeded: true\ngoroutine 1 thinks it popped A; the slot holds: D\nstack: [B C] (D was never popped, and it is gone)\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "aba-pointer.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n)\n\n// The same lock-free stack, with pointers and the garbage collector instead of slots.\ntype node struct {\n\tvalue string\n\tnext  *node\n}\n\nvar top atomic.Pointer[node]\n\nfunc push(v string) {\n\tn := &node{value: v} // always a new node: memory is never reused while anyone can see it\n\tfor {\n\t\tn.next = top.Load()\n\t\tif top.CompareAndSwap(n.next, n) {\n\t\t\treturn\n\t\t}\n\t}\n}\n\nfunc popStart() (old, next *node) {\n\told = top.Load()\n\treturn old, old.next\n}\n\nfunc popFinish(old, next *node) bool {\n\treturn top.CompareAndSwap(old, next)\n}\n\nfunc pop() string {\n\tfor {\n\t\told, next := popStart()\n\t\tif popFinish(old, next) {\n\t\t\treturn old.value\n\t\t}\n\t}\n}\n\nfunc contents() []string {\n\tvar out []string\n\tfor n := top.Load(); n != nil; n = n.next {\n\t\tout = append(out, n.value)\n\t}\n\treturn out\n}\n\nfunc main() {\n\tpush(\"C\")\n\tpush(\"B\")\n\tpush(\"A\")\n\tfmt.Println(\"stack:\", contents())\n\n\told, next := popStart() // goroutine 1 reads A and A's next, B\n\tpop()                   // goroutine 2 pops A and pushes D\n\tpush(\"D\")\n\tfmt.Println(\"goroutine 2 left:\", contents())\n\n\t// goroutine 1 still holds A, so D cannot be at A's address: the swap fails.\n\tfmt.Println(\"goroutine 1's swap succeeded:\", popFinish(old, next))\n\tfmt.Println(\"goroutine 1 retries and pops:\", pop())\n\tfmt.Println(\"stack:\", contents())\n}\n",
+   "cmd": "$ go run .",
+   "out": "stack: [A B C]\ngoroutine 2 left: [D B C]\ngoroutine 1's swap succeeded: false\ngoroutine 1 retries and pops: D\nstack: [B C]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "bit-flags.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n)\n\nconst (\n\tstarted uint32 = 1 << iota\n\tdraining\n\tstopped\n)\n\nfunc main() {\n\tvar state atomic.Uint32\n\told := state.Or(started) // set a bit; Or returns the value before\n\tfmt.Printf(\"before Or: %03b, after: %03b\\n\", old, state.Load())\n\tstate.Or(draining)\n\told = state.And(^started) // clear a bit\n\tfmt.Printf(\"before And: %03b, after: %03b\\n\", old, state.Load())\n\tfmt.Println(\"draining:\", state.Load()&draining != 0, \"stopped:\", state.Load()&stopped != 0)\n}\n",
+   "cmd": "$ go run .",
+   "out": "before Or: 000, after: 001\nbefore And: 011, after: 010\ndraining: true stopped: false\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cas-retries.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\nvar hits, lost atomic.Int64\n\n// increment adds one with a compare-and-swap loop, and counts the attempts that lost.\nfunc increment() {\n\tfor {\n\t\told := hits.Load()\n\t\tif hits.CompareAndSwap(old, old+1) {\n\t\t\treturn\n\t\t}\n\t\tlost.Add(1) // another goroutine changed hits between the Load and the swap\n\t}\n}\n\nfunc main() {\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 1_000_000 {\n\t\t\t\tincrement()\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"hits:\", hits.Load())\n\tfmt.Println(\"compare-and-swaps that lost and retried:\", lost.Load())\n}\n",
+   "cmd": "$ go run .",
+   "out": "hits: 4000000\ncompare-and-swaps that lost and retried: 71907\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "config-mutate.race.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\ntype Config struct {\n\tLimits map[string]int\n}\n\nvar current atomic.Pointer[Config]\n\nfunc main() {\n\tcurrent.Store(&Config{Limits: map[string]int{\"api\": 100}})\n\tvar wg sync.WaitGroup\n\twg.Go(func() { // a reader\n\t\tfor range 100 {\n\t\t\t_ = current.Load().Limits[\"api\"]\n\t\t}\n\t})\n\twg.Go(func() { // a writer that changes the published Config in place\n\t\tcfg := current.Load()\n\t\tcfg.Limits[\"api\"] = 200\n\t})\n\twg.Wait()\n\tfmt.Println(\"api limit:\", current.Load().Limits[\"api\"])\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "==================\nWARNING: DATA RACE\nRead at 0x············ by goroutine 8:\n  runtime.mapaccess1_faststr()\n      /usr/local/go/src/internal/runtime/maps/runtime_faststr.go:114 +0x4c\n  runtime.mapaccess1_faststr()\n      /usr/local/go/src/internal/runtime/maps/runtime_faststr.go:115 +0x1c\n\nPrevious write at 0x············ by goroutine 9:\n  runtime.mapaccess2_faststr()\n      /usr/local/go/src/internal/runtime/maps/runtime_faststr.go:120 +0x2bc\n  main.main.func2()\n      /home/you/example/main.go:25 +0x5c\n\nGoroutine 8 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n\nGoroutine 9 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\n==================\nWARNING: DATA RACE\nRead at 0x············ by goroutine 8:\n  main.main.func1()\n      /home/you/example/main.go:20 +0x6c\n\nPrevious write at 0x············ by goroutine 9:\n  main.main.func2()\n      /home/you/example/main.go:25 +0x68\n\nGoroutine 8 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n\nGoroutine 9 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\napi limit: 200\nFound 2 data race(s)\nexit status 66\n",
+   "exit": 66,
+   "varies": true,
+   "lang": "go",
+   "mode": "race"
+  },
+  "config-reload.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\n// Config is never changed once it is published: a reload builds a new one.\ntype Config struct {\n\tVersion int\n\tLimits  map[string]int\n}\n\nvar current atomic.Pointer[Config]\n\nfunc reload(version int) {\n\tlimits := map[string]int{\"api\": version * 100, \"upload\": version * 10}\n\tcurrent.Store(&Config{Version: version, Limits: limits}) // readers see all of it, or none\n}\n\nfunc main() {\n\treload(1)\n\tvar mixed atomic.Int64\n\tvar wg sync.WaitGroup\n\tfor range 4 { // four readers, as request handlers would be\n\t\twg.Go(func() {\n\t\t\tfor range 10_000 {\n\t\t\t\tcfg := current.Load() // one Config, consistent, whatever happens meanwhile\n\t\t\t\tif cfg.Limits[\"api\"] != cfg.Version*100 || cfg.Limits[\"upload\"] != cfg.Version*10 {\n\t\t\t\t\tmixed.Add(1)\n\t\t\t\t}\n\t\t\t}\n\t\t})\n\t}\n\twg.Go(func() { // one writer, reloading four times\n\t\tfor v := 2; v <= 5; v++ {\n\t\t\treload(v)\n\t\t}\n\t})\n\twg.Wait()\n\tfmt.Println(\"version now:\", current.Load().Version)\n\tfmt.Println(\"reads that saw a mix of two configs:\", mixed.Load())\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "version now: 5\nreads that saw a mix of two configs: 0\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "copy-atomic.vet.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n)\n\ntype Stats struct {\n\tRequests atomic.Int64\n\tErrors   atomic.Int64\n}\n\nfunc report(s Stats) {\n\tfmt.Println(\"requests:\", s.Requests.Load(), \"errors:\", s.Errors.Load())\n}\n\nfunc main() {\n\tvar s Stats\n\ts.Requests.Add(3)\n\tsnapshot := s // copies both counters, as plain memory\n\treport(snapshot)\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:13:15: report passes lock by value: example.Stats contains sync/atomic.Int64 contains sync/atomic.noCopy\nmain.go:20:14: assignment copies lock value to snapshot: example.Stats contains sync/atomic.Int64 contains sync/atomic.noCopy\nmain.go:21:9: call of report copies lock value: example.Stats contains sync/atomic.Int64 contains sync/atomic.noCopy",
+   "out": "requests: 3 errors: 0\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "vet"
+  },
+  "done-flag.race.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nvar message string\nvar done bool\n\nfunc setup() {\n\tmessage = \"hello, world\"\n\tdone = true\n}\n\nfunc main() {\n\tgo setup()\n\tfor !done { // wait until setup says it has finished\n\t}\n\tfmt.Println(message)\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "==================\nWARNING: DATA RACE\nWrite at 0x············ by goroutine 8:\n  main.setup()\n      /home/you/example/main.go:10 +0x6c\n\nPrevious read at 0x············ by main goroutine:\n  main.main()\n      /home/you/example/main.go:15 +0x34\n\nGoroutine 8 (running) created at:\n  main.main()\n      /home/you/example/main.go:14 +0x28\n==================\n==================\nWARNING: DATA RACE\nRead at 0x············ by main goroutine:\n  main.main()\n      /home/you/example/main.go:17 +0x50\n\nPrevious write at 0x············ by goroutine 8:\n  main.setup()\n      /home/you/example/main.go:9 +0x28\n\nGoroutine 8 (finished) created at:\n  main.main()\n      /home/you/example/main.go:14 +0x28\n==================\nhello, world\nFound 2 data race(s)\nexit status 66\n",
+   "exit": 66,
+   "varies": true,
+   "lang": "go",
+   "mode": "race"
+  },
+  "done-flag.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n)\n\nvar message string // a plain string: the atomic flag publishes it\nvar done atomic.Bool\n\nfunc setup() {\n\tmessage = \"hello, world\"\n\tdone.Store(true)\n}\n\nfunc main() {\n\tgo setup()\n\tfor !done.Load() {\n\t}\n\tfmt.Println(message)\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "hello, world\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "handover.racefree.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nvar message string\n\nfunc main() {\n\tready := make(chan bool)\n\tgo func() {\n\t\tmessage = \"hello, world\" // 1. write\n\t\tready <- true            // 2. send\n\t}()\n\t<-ready              // 3. receive\n\tfmt.Println(message) // 4. read\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "hello, world\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "limit-check.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\nfunc main() {\n\tvar used atomic.Int64\n\tused.Store(99) // one place left out of 100\n\n\tvar bothLooked, done sync.WaitGroup\n\tbothLooked.Add(2)\n\tfor range 2 { // two requests arrive\n\t\tdone.Go(func() {\n\t\t\tif used.Load() < 100 { // look\n\t\t\t\tbothLooked.Done()\n\t\t\t\tbothLooked.Wait() // make sure the other one has looked too\n\t\t\t\tused.Add(1)       // take\n\t\t\t}\n\t\t})\n\t}\n\tdone.Wait()\n\tfmt.Println(\"used:\", used.Load(), \"of 100\")\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "used: 101 of 100\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "limit-swap.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\nvar used, letIn atomic.Int64\n\nfunc allow() bool {\n\tfor {\n\t\tn := used.Load()\n\t\tif n >= 100 {\n\t\t\treturn false\n\t\t}\n\t\tif used.CompareAndSwap(n, n+1) { // only if it is still n\n\t\t\treturn true\n\t\t}\n\t}\n}\n\nfunc main() {\n\tused.Store(99) // one place left out of 100\n\tvar wg sync.WaitGroup\n\tfor range 2 { // two requests arrive\n\t\twg.Go(func() {\n\t\t\tif allow() {\n\t\t\t\tletIn.Add(1)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"used:\", used.Load(), \"of 100, let in:\", letIn.Load())\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "used: 100 of 100, let in: 1\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "old-functions.race.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\nvar hits int64 // a plain int64: only the calls below make its accesses atomic\n\nfunc main() {\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 1000 {\n\t\t\t\tatomic.AddInt64(&hits, 1)\n\t\t\t}\n\t\t})\n\t}\n\tfmt.Println(\"hits so far:\", hits) // one plain read, and the program has a race\n\twg.Wait()\n\tfmt.Println(\"hits:\", atomic.LoadInt64(&hits))\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "hits so far: 0\n==================\nWARNING: DATA RACE\nWrite at 0x············ by goroutine 11:\n  ??()\n      -:0 +0x3821c\n  sync/atomic.AddInt64()\n      <autogenerated>:1 +0x10\n\nPrevious read at 0x············ by main goroutine:\n  main.main()\n      /home/you/example/main.go:20 +0xa4\n\nGoroutine 11 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\nhits: 4000\nFound 1 data race(s)\nexit status 66\n",
+   "exit": 66,
+   "varies": true,
+   "lang": "go",
+   "mode": "race"
+  },
+  "pointer-type.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n)\n\ntype Config struct{ Port int }\ntype Limits struct{ Max int }\n\nfunc main() {\n\tvar current atomic.Pointer[Config]\n\tcurrent.Store(&Config{Port: 8080})\n\tcurrent.Store(&Limits{Max: 10})\n\tfmt.Println(current.Load().Port)\n}\n",
+   "error": "# example\n./main.go:14:16: cannot use &Limits{…} (value of type *Limits) as *Config value in argument to current.Store",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "six-ways.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\n// Each function writes msg in one goroutine and reads it in another. What makes the\n// read safe is a different \"synchronized before\" rule each time.\n\nfunc goStatement() string {\n\tmsg := \"set before go\"\n\tresult := make(chan string)\n\tgo func() { result <- msg }() // the go statement comes before the goroutine starts\n\treturn <-result\n}\n\nfunc send() string {\n\tvar msg string\n\tch := make(chan int, 1)\n\tgo func() {\n\t\tmsg = \"set before a send\"\n\t\tch <- 1 // a send comes before the receive that gets it completes\n\t}()\n\t<-ch\n\treturn msg\n}\n\nfunc closing() string {\n\tvar msg string\n\tdone := make(chan struct{})\n\tgo func() {\n\t\tmsg = \"set before close\"\n\t\tclose(done) // a close comes before a receive that sees the channel closed\n\t}()\n\t<-done\n\treturn msg\n}\n\nfunc mutex() string {\n\tvar mu sync.Mutex\n\tvar msg string\n\tmu.Lock()\n\tgo func() {\n\t\tmsg = \"set before Unlock\"\n\t\tmu.Unlock() // an Unlock comes before the next Lock returns\n\t}()\n\tmu.Lock()\n\tdefer mu.Unlock()\n\treturn msg\n}\n\nfunc waitGroup() string {\n\tvar wg sync.WaitGroup\n\tvar msg string\n\twg.Go(func() { msg = \"set before the goroutine returns\" }) // Done comes before Wait returns\n\twg.Wait()\n\treturn msg\n}\n\nfunc once() string {\n\tvar o sync.Once\n\tvar msg string\n\tvar wg sync.WaitGroup\n\tfor range 3 { // whichever goroutine runs f, every Do returns after it has finished\n\t\twg.Go(func() { o.Do(func() { msg = \"set inside once.Do\" }) })\n\t}\n\twg.Wait()\n\to.Do(func() {})\n\treturn msg\n}\n\nfunc atomicFlag() string {\n\tvar msg string\n\tvar ready atomic.Bool\n\tgo func() {\n\t\tmsg = \"set before an atomic Store\"\n\t\tready.Store(true) // a Store comes before the Load that sees it\n\t}()\n\tfor !ready.Load() {\n\t}\n\treturn msg\n}\n\nfunc main() {\n\tfor _, f := range []func() string{goStatement, send, closing, mutex, waitGroup, once, atomicFlag} {\n\t\tfmt.Println(f())\n\t}\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "set before go\nset before a send\nset before close\nset before Unlock\nset before the goroutine returns\nset inside once.Do\nset before an atomic Store\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "slowest.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\nvar slowest atomic.Int64 // the longest request so far, in milliseconds\n\nfunc observe(ms int64) {\n\tfor {\n\t\told := slowest.Load()\n\t\tif ms <= old || slowest.CompareAndSwap(old, ms) {\n\t\t\treturn // nothing to do, or we stored it\n\t\t}\n\t}\n}\n\nfunc main() {\n\tvar wg sync.WaitGroup\n\tfor _, ms := range []int64{12, 250, 31, 7, 180} {\n\t\twg.Go(func() { observe(ms) })\n\t}\n\twg.Wait()\n\tfmt.Println(\"slowest:\", slowest.Load(), \"ms\")\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "slowest: 250 ms\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "torn-string.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\nvar s string\n\nfunc main() {\n\tshort, long := \"ab\", strings.Repeat(\"x\", 64)\n\ts = short\n\tstop := make(chan bool)\n\tgo func() {\n\t\tfor i := 0; ; i++ {\n\t\t\tselect {\n\t\t\tcase <-stop:\n\t\t\t\treturn\n\t\t\tdefault:\n\t\t\t}\n\t\t\tif i%2 == 0 {\n\t\t\t\ts = long\n\t\t\t} else {\n\t\t\t\ts = short\n\t\t\t}\n\t\t}\n\t}()\n\ttorn := 0\n\tfor range 10_000_000 {\n\t\tv := s\n\t\tif len(v) != 2 && len(v) != 64 {\n\t\t\ttorn++\n\t\t} else if len(v) == 2 && v[0] == 'x' || len(v) == 64 && v[0] == 'a' {\n\t\t\ttorn++\n\t\t}\n\t}\n\tclose(stop)\n\tfmt.Println(\"strings that were neither value:\", torn)\n}\n",
+   "cmd": "$ go run .",
+   "out": "strings that were neither value: 174152\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "value-type.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n)\n\nfunc main() {\n\tvar port atomic.Value\n\tport.Store(8080)\n\tfmt.Println(\"port:\", port.Load().(int))\n\tport.Store(\"8080\") // a string this time\n\tfmt.Println(\"never printed\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "port: 8080\npanic: sync/atomic: store of inconsistently typed value into Value\n\ngoroutine 1 [running]:\nsync/atomic.(*Value).Store(0x············, {0x············, 0xb9950})\n\t/usr/local/go/src/sync/atomic/value.go:78 +0xd0\nmain.main()\n\t/home/you/example/main.go:12 +0xf8\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "cost.bench_test.go": {
+   "code": "package count // benchmarks: the numbers change with the machine and the run\n\nimport \"testing\"\n\ntype counter interface{ Inc() }\n\nfunc bench(b *testing.B, c counter) {\n\tb.Run(\"one goroutine\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tc.Inc()\n\t\t}\n\t})\n\tb.Run(\"all cores\", func(b *testing.B) {\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tfor pb.Next() {\n\t\t\t\tc.Inc()\n\t\t\t}\n\t\t})\n\t})\n}\n\nfunc BenchmarkAtomic(b *testing.B) { bench(b, &AtomicCounter{}) }\nfunc BenchmarkMutex(b *testing.B)  { bench(b, &MutexCounter{}) }\nfunc BenchmarkCAS(b *testing.B)    { bench(b, &CASCounter{}) }\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkAtomic/one_goroutine-4         \t277997646\t         4.219 ns/op\nBenchmarkAtomic/all_cores-4             \t254783152\t         5.332 ns/op\nBenchmarkMutex/one_goroutine-4          \t106051252\t        10.25 ns/op\nBenchmarkMutex/all_cores-4              \t69648278\t        14.41 ns/op\nBenchmarkCAS/one_goroutine-4            \t134998964\t         8.666 ns/op\nBenchmarkCAS/all_cores-4                \t100000000\t        10.74 ns/op\nPASS\nok  \texample\t7.562s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "cost.go",
+     "code": "package count\n\nimport (\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\ntype AtomicCounter struct{ n atomic.Int64 }\n\nfunc (c *AtomicCounter) Inc() { c.n.Add(1) }\n\ntype MutexCounter struct {\n\tmu sync.Mutex\n\tn  int64\n}\n\nfunc (c *MutexCounter) Inc() {\n\tc.mu.Lock()\n\tc.n++\n\tc.mu.Unlock()\n}\n\n// CASCounter adds one with a compare-and-swap loop, the way a lock-free max works.\ntype CASCounter struct{ n atomic.Int64 }\n\nfunc (c *CASCounter) Inc() {\n\tfor {\n\t\told := c.n.Load()\n\t\tif c.n.CompareAndSwap(old, old+1) {\n\t\t\treturn\n\t\t}\n\t}\n}\n"
+    },
+    {
+     "name": "cost_test.go",
+     "code": "package count // benchmarks: the numbers change with the machine and the run\n\nimport \"testing\"\n\ntype counter interface{ Inc() }\n\nfunc bench(b *testing.B, c counter) {\n\tb.Run(\"one goroutine\", func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tc.Inc()\n\t\t}\n\t})\n\tb.Run(\"all cores\", func(b *testing.B) {\n\t\tb.RunParallel(func(pb *testing.PB) {\n\t\t\tfor pb.Next() {\n\t\t\t\tc.Inc()\n\t\t\t}\n\t\t})\n\t})\n}\n\nfunc BenchmarkAtomic(b *testing.B) { bench(b, &AtomicCounter{}) }\nfunc BenchmarkMutex(b *testing.B)  { bench(b, &MutexCounter{}) }\nfunc BenchmarkCAS(b *testing.B)    { bench(b, &CASCounter{}) }\n"
+    }
+   ]
+  },
+  "falseshare.bench_test.go": {
+   "code": "package counters // benchmarks: the numbers change with the machine and the run\n\nimport (\n\t\"sync/atomic\"\n\t\"testing\"\n)\n\n// Every goroutine adds to its own counter: no counter is shared, only cache lines.\nfunc run(b *testing.B, add func(i int)) {\n\tvar next atomic.Int64\n\tb.RunParallel(func(pb *testing.PB) {\n\t\ti := int(next.Add(1)-1) % 4\n\t\tfor pb.Next() {\n\t\t\tadd(i)\n\t\t}\n\t})\n}\n\nfunc BenchmarkPacked(b *testing.B) {\n\tvar c Packed\n\trun(b, func(i int) { c.n[i].Add(1) })\n}\n\nfunc BenchmarkPadded64(b *testing.B) {\n\tvar c Padded64\n\trun(b, func(i int) { c.n[i].Add(1) })\n}\n\nfunc BenchmarkPadded128(b *testing.B) {\n\tvar c Padded128\n\trun(b, func(i int) { c.n[i].Add(1) })\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkPacked-4      \t227498670\t         4.606 ns/op\nBenchmarkPadded64-4    \t911541248\t         2.087 ns/op\nBenchmarkPadded128-4   \t512137840\t         2.535 ns/op\nPASS\nok  \texample\t6.094s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "falseshare.go",
+     "code": "package counters\n\nimport \"sync/atomic\"\n\n// Packed puts the counters side by side: eight bytes each, sharing cache lines.\ntype Packed struct {\n\tn [4]atomic.Int64\n}\n\n// Padded64 gives each counter a 64-byte slot of its own.\ntype Padded64 struct {\n\tn [4]struct {\n\t\tatomic.Int64\n\t\t_ [56]byte\n\t}\n}\n\n// Padded128 gives each counter a 128-byte slot of its own.\ntype Padded128 struct {\n\tn [4]struct {\n\t\tatomic.Int64\n\t\t_ [120]byte\n\t}\n}\n"
+    },
+    {
+     "name": "falseshare_test.go",
+     "code": "package counters // benchmarks: the numbers change with the machine and the run\n\nimport (\n\t\"sync/atomic\"\n\t\"testing\"\n)\n\n// Every goroutine adds to its own counter: no counter is shared, only cache lines.\nfunc run(b *testing.B, add func(i int)) {\n\tvar next atomic.Int64\n\tb.RunParallel(func(pb *testing.PB) {\n\t\ti := int(next.Add(1)-1) % 4\n\t\tfor pb.Next() {\n\t\t\tadd(i)\n\t\t}\n\t})\n}\n\nfunc BenchmarkPacked(b *testing.B) {\n\tvar c Packed\n\trun(b, func(i int) { c.n[i].Add(1) })\n}\n\nfunc BenchmarkPadded64(b *testing.B) {\n\tvar c Padded64\n\trun(b, func(i int) { c.n[i].Add(1) })\n}\n\nfunc BenchmarkPadded128(b *testing.B) {\n\tvar c Padded128\n\trun(b, func(i int) { c.n[i].Add(1) })\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "config": {
+   "starter": "package config\n\nimport \"sync/atomic\"\n\n// Config is read by many goroutines and never changed once published.\ntype Config struct {\n\tVersion int\n\tName    string\n}\n\n// Holder publishes the current Config. Readers call Load; writers call Update.\ntype Holder struct {\n\tp atomic.Pointer[Config]\n}\n\nfunc NewHolder(c Config) *Holder {\n\th := &Holder{}\n\th.p.Store(&c)\n\treturn h\n}\n\n// Load returns the current Config. The caller must not change it.\nfunc (h *Holder) Load() *Config { return h.p.Load() }\n\n// Update replaces the Config with change(a copy of the current one). Updates from\n// many goroutines at once must all take effect, and a Config that was already\n// published must never change.\nfunc (h *Holder) Update(change func(Config) Config) {\n\tpanic(\"TODO: copy, change, and CompareAndSwap; retry if another Update won\")\n}\n",
+   "test": "package config\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestUpdate(t *testing.T) {\n\th := NewHolder(Config{Version: 1, Name: \"a\"})\n\th.Update(func(c Config) Config { c.Name = \"b\"; return c })\n\tif got := *h.Load(); got != (Config{Version: 1, Name: \"b\"}) {\n\t\tt.Errorf(\"after one Update: %+v\", got)\n\t}\n}\n\nfunc TestPublishedNeverChanges(t *testing.T) {\n\th := NewHolder(Config{Version: 1, Name: \"a\"})\n\tbefore := h.Load()\n\th.Update(func(c Config) Config { c.Version++; return c })\n\tif before.Version != 1 {\n\t\tt.Errorf(\"a Config a reader already had changed to version %d\", before.Version)\n\t}\n}\n\nfunc TestConcurrentUpdates(t *testing.T) {\n\th := NewHolder(Config{})\n\tvar wg sync.WaitGroup\n\tstart := make(chan struct{})\n\tfor range 50 {\n\t\twg.Go(func() {\n\t\t\t<-start\n\t\t\tfor range 20 {\n\t\t\t\th.Update(func(c Config) Config { c.Version++; return c })\n\t\t\t}\n\t\t})\n\t}\n\tclose(start)\n\twg.Wait()\n\tif v := h.Load().Version; v != 1000 {\n\t\tt.Errorf(\"50 goroutines x 20 updates: Version = %d, want 1000 (updates were lost)\", v)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package config\n\nimport \"sync/atomic\"\n\n// Config is read by many goroutines and never changed once published.\ntype Config struct {\n\tVersion int\n\tName    string\n}\n\n// Holder publishes the current Config. Readers call Load; writers call Update.\ntype Holder struct {\n\tp atomic.Pointer[Config]\n}\n\nfunc NewHolder(c Config) *Holder {\n\th := &Holder{}\n\th.p.Store(&c)\n\treturn h\n}\n\n// Load returns the current Config. The caller must not change it.\nfunc (h *Holder) Load() *Config { return h.p.Load() }\n\n// Update replaces the Config with change(a copy of the current one). Updates from\n// many goroutines at once must all take effect, and a Config that was already\n// published must never change.\nfunc (h *Holder) Update(change func(Config) Config) {\n\tpanic(\"TODO: copy, change, and CompareAndSwap; retry if another Update won\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestUpdate (0.00s)\npanic: TODO: copy, change, and CompareAndSwap; retry if another Update won [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Holder).Update(...)\n\t/home/you/example/config.go:29\nexample.TestUpdate(0x············?)\n\t/home/you/example/config_test.go:10 +0x7c\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.022s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package config\n\nimport \"sync/atomic\"\n\n// Config is read by many goroutines and never changed once published.\ntype Config struct {\n\tVersion int\n\tName    string\n}\n\n// Holder publishes the current Config. Readers call Load; writers call Update.\ntype Holder struct {\n\tp atomic.Pointer[Config]\n}\n\nfunc NewHolder(c Config) *Holder {\n\th := &Holder{}\n\th.p.Store(&c)\n\treturn h\n}\n\n// Load returns the current Config. The caller must not change it.\nfunc (h *Holder) Load() *Config { return h.p.Load() }\n\n// Update replaces the Config with change(a copy of the current one). Updates from\n// many goroutines at once must all take effect, and a Config that was already\n// published must never change.\nfunc (h *Holder) Update(change func(Config) Config) {\n\tfor {\n\t\told := h.p.Load()\n\t\tnext := change(*old) // a copy: the published Config is never touched\n\t\tif h.p.CompareAndSwap(old, &next) {\n\t\t\treturn\n\t\t}\n\t\t// another Update published first: apply change to its result instead\n\t}\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.015s\n",
+    "exit": 0
+   }
+  },
+  "peak": {
+   "starter": "package peak\n\nimport \"sync/atomic\"\n\n// Max remembers the largest value observed, from any number of goroutines at once.\n// Its zero value is ready to use and has observed nothing: a nil pointer.\ntype Max struct {\n\tp atomic.Pointer[int64]\n}\n\n// Observe records v. It must never lower the maximum, even when goroutines race.\nfunc (m *Max) Observe(v int64) {\n\tpanic(\"TODO: a compare-and-swap loop on m.p; nil means nothing observed yet\")\n}\n\n// Value returns the maximum so far, and false if nothing has been observed.\nfunc (m *Max) Value() (int64, bool) {\n\tpanic(\"TODO: load m.p once\")\n}\n",
+   "test": "package peak\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestEmpty(t *testing.T) {\n\tvar m Max\n\tif v, ok := m.Value(); ok {\n\t\tt.Errorf(\"Value() of a new Max = %d, true; want 0, false\", v)\n\t}\n}\n\nfunc TestNegative(t *testing.T) {\n\tvar m Max\n\tm.Observe(-5)\n\tm.Observe(-3)\n\tm.Observe(-9)\n\tif v, ok := m.Value(); v != -3 || !ok {\n\t\tt.Errorf(\"after -5, -3, -9: Value() = %d, %v; want -3, true\", v, ok)\n\t}\n}\n\nfunc TestConcurrent(t *testing.T) {\n\tfor round := range 200 {\n\t\tvar m Max\n\t\tvar wg sync.WaitGroup\n\t\tfor g := range 8 {\n\t\t\twg.Go(func() {\n\t\t\t\tfor v := 1000 + g; v >= 0; v -= 8 { // the largest values come first\n\t\t\t\t\tm.Observe(int64(v))\n\t\t\t\t}\n\t\t\t})\n\t\t}\n\t\twg.Wait()\n\t\tif v, _ := m.Value(); v != 1007 {\n\t\t\tt.Fatalf(\"round %d: Value() = %d, want 1007\", round, v)\n\t\t}\n\t}\n}\n",
+   "starter_run": {
+    "code": "package peak\n\nimport \"sync/atomic\"\n\n// Max remembers the largest value observed, from any number of goroutines at once.\n// Its zero value is ready to use and has observed nothing: a nil pointer.\ntype Max struct {\n\tp atomic.Pointer[int64]\n}\n\n// Observe records v. It must never lower the maximum, even when goroutines race.\nfunc (m *Max) Observe(v int64) {\n\tpanic(\"TODO: a compare-and-swap loop on m.p; nil means nothing observed yet\")\n}\n\n// Value returns the maximum so far, and false if nothing has been observed.\nfunc (m *Max) Value() (int64, bool) {\n\tpanic(\"TODO: load m.p once\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestEmpty (0.00s)\npanic: TODO: load m.p once [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Max).Value(...)\n\t/home/you/example/peak.go:18\nexample.TestEmpty(0x············?)\n\t/home/you/example/peak_test.go:10 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package peak\n\nimport \"sync/atomic\"\n\n// Max remembers the largest value observed, from any number of goroutines at once.\n// Its zero value is ready to use and has observed nothing: a nil pointer.\ntype Max struct {\n\tp atomic.Pointer[int64]\n}\n\n// Observe records v. It must never lower the maximum, even when goroutines race.\nfunc (m *Max) Observe(v int64) {\n\tfor {\n\t\told := m.p.Load()\n\t\tif old != nil && v <= *old {\n\t\t\treturn // something at least as large is already there\n\t\t}\n\t\tif m.p.CompareAndSwap(old, &v) {\n\t\t\treturn\n\t\t}\n\t\t// another goroutine stored first: look again\n\t}\n}\n\n// Value returns the maximum so far, and false if nothing has been observed.\nfunc (m *Max) Value() (int64, bool) {\n\tp := m.p.Load() // once: a second Load could see a different pointer\n\tif p == nil {\n\t\treturn 0, false\n\t}\n\treturn *p, true\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.036s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

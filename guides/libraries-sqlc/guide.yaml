@@ -1,0 +1,89 @@
+# The sqlc library page (/libraries/sqlc/). Everything runs against a real PostgreSQL 17, installed
+# and started inside the session as in guides/libraries-postgres/. sqlc itself is the v1.31.1 release
+# binary for linux/arm64 from its GitHub releases, checked against its sha256. ws/ holds one small
+# module per thing the page shows:
+#   app/      the quick example: schema.sql, query.sql, the generated db/ and a program that calls it.
+#             query.renamed.sql is query.sql after the column rename.
+#   byhand/   one of the same queries written into Go by hand, with pgx. It breaks only when it runs.
+#   one/      a :one query that matches two rows
+#   maxnull/  max(...)::integer for a customer with no orders
+#   missed/   a renamed column that `sqlc generate` accepts in a WHERE, and catches once
+#             sqlc.database.yaml gives it a database to ask
+# The db/ folders are committed as `sqlc generate` wrote them in the runner image.
+name: shop
+sessions:
+  run:
+    dir: ws
+    steps:
+      # 0-3: PostgreSQL and sqlc. The page doesn't show these.
+      - cmd: apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql >/dev/null 2>&1 && ls /usr/lib/postgresql
+        timeout: 600
+      - cmd: pg_ctlcluster 17 main start --foreground
+        background: true
+        ready: ready to accept connections
+      - cmd: runuser -u postgres -- psql -c "CREATE ROLE app LOGIN PASSWORD 'secret'" -c "CREATE DATABASE app OWNER app" -c "CREATE DATABASE scratch OWNER app" -c "CREATE DATABASE missed OWNER app"
+      - cmd: f=sqlc_1.31.1_linux_arm64.tar.gz && curl -sSL -o /tmp/$f https://github.com/sqlc-dev/sqlc/releases/download/v1.31.1/$f && echo "b7cae247740d0c51a1e657479e5b2d21e6fef428f596682a01bc55bf4ab8a23d  /tmp/$f" | sha256sum -c --quiet && tar xzf /tmp/$f -C /usr/local/bin sqlc && sqlc version
+      # 4-6: the quick example
+      - cmd: PGPASSWORD=secret psql -h localhost -U app app -f schema.sql
+        cwd: app
+        show: "$ psql app -f schema.sql"
+      - cmd: sqlc generate
+        cwd: app
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: app
+        show: "$ go run ."
+      # 7-9: the column is renamed in the database, and the hand-written query finds out last
+      - cmd: PGPASSWORD=secret psql -h localhost -U app app -c 'ALTER TABLE customers RENAME COLUMN name TO full_name'
+        show: "$ psql app -c 'ALTER TABLE customers RENAME COLUMN name TO full_name'"
+      - cmd: go build -o /tmp/byhand . && echo it compiles
+        cwd: byhand
+        show: "$ cd byhand && go build . && echo it compiles"
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: byhand
+        show: "$ go run ."
+        expect: fail
+      # 10-13: the same rename, told to sqlc
+      - cmd: echo 'ALTER TABLE customers RENAME COLUMN name TO full_name;' >> schema.sql
+        cwd: app
+        show: "$ cd ../app && echo 'ALTER TABLE customers RENAME COLUMN name TO full_name;' >> schema.sql"
+      - cmd: sqlc generate
+        cwd: app
+        expect: fail
+      - cmd: cp query.renamed.sql query.sql && sqlc generate
+        cwd: app
+        show: "$ cp query.renamed.sql query.sql   # name -> full_name in the queries\n$ sqlc generate"
+      - cmd: go build -o /tmp/app .
+        cwd: app
+        show: "$ go build ."
+        expect: fail
+      # 14: :one
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/scratch go run .
+        cwd: one
+        show: "$ go run ."
+      # 15: max of no rows
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/scratch go run .
+        cwd: maxnull
+        show: "$ go run ."
+      # 16-19: a renamed column that sqlc generate lets through, until it is given the database
+      - cmd: PGPASSWORD=secret psql -h localhost -U app missed -f schema.sql
+        cwd: missed
+        show: "$ psql missed -f schema.sql"
+      - cmd: sqlc generate && echo no complaints
+        cwd: missed
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/missed go run .
+        cwd: missed
+        show: "$ go run ."
+        expect: fail
+      - cmd: cat sqlc.database.yaml >> sqlc.yaml && sqlc generate
+        cwd: missed
+        show: "$ cat sqlc.database.yaml >> sqlc.yaml\n$ sqlc generate"
+        expect: fail
+  health:
+    dir: empty
+    overlay:
+      go.mod: ../libraries-health/health/go.mod
+      main.go: ../libraries-health/health/main.go
+    steps:
+      - cmd: go run . -strict github.com/sqlc-dev/sqlc@v1.31.1 github.com/jmoiron/sqlx github.com/Masterminds/squirrel
+        show: "$ go run ./health -strict github.com/sqlc-dev/sqlc@v1.31.1 github.com/jmoiron/sqlx github.com/Masterminds/squirrel"
+        varies: true

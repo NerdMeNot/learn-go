@@ -1,0 +1,145 @@
+---
+title: "Cache in memory with otter"
+description: "What otter does for a Go service: 1,000 simultaneous cache misses against real Postgres become one query. Plus three places it bites, and alternatives."
+sidebar:
+  label: "otter"
+lib:
+  name: "otter"
+  job: "caching"
+  facts:
+    what: 'otter is "a high performance caching library for Go".'
+    source: "From its GitHub description. It runs inside your program. There's no server."
+    repo: "https://github.com/maypok86/otter"
+    version: "v2.4.0"
+    released: "19 Oct 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "2 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A thousand people open the same product page at the same moment. You have a cache, so this should be fine, right? Except the product isn't in it yet. So all thousand check the cache, all thousand see nothing, and all thousand go and ask Postgres. The last one waits five seconds for a 50 millisecond query. We put otter there instead and ran it again: one query, and everybody was done in 50 milliseconds.
+
+</div>
+
+[otter](https://github.com/maypok86/otter) is a cache that lives in your program's memory. You tell it "here's how to fetch a product if you don't have it", and from then on you just ask it for products. It works out when to go to the database, how long to keep things and what to throw away when it's full.
+
+## Why it makes sense
+
+You can build a cache out of a `map` and a [`sync.Mutex`](https://pkg.go.dev/sync#Mutex) in twenty lines, and for a few hundred things that rarely change, you should.
+
+But a map never throws anything away, and it has no idea when something's gone stale. And there's a subtler problem. Say the query takes 50 milliseconds. You check the map, it's empty, you go off to Postgres. For those 50 milliseconds the map is *still empty*, so everybody who arrives behind you checks it, sees nothing and goes to Postgres too. That's called a cache stampede, and it will naturally happen to your most popular page on your best ever day.
+
+## Is anyone still looking after it?
+
+It is. We used v2.4.0, out since 19 October 2026, and the repository had a push on 2 December. Apache-2.0, not archived, no known security advisories as of 17 December. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Let's cause a stampede. `loadProduct` asks Postgres for a product, takes 50ms and counts how many times it's been called. We put a map in front of it (`withMap`), then otter in front of it (`withOtter`), and `rush` hits each one with a thousand goroutines at the same instant. We've got ten database connections.
+
+<Files guide="libraries-otter" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+Real Postgres. Place your bets:
+
+<Session guide="libraries-otter" run="run" only={[3]} />
+
+A thousand queries against one. With the map, everybody got in line for those ten connections, ten at a time, 50ms a go, and there's your five seconds. With otter, the first person went to Postgres and the other 999 were told "someone's already getting that, hang on". And we didn't write any of that. Go and look, there's nothing about concurrency in `withOtter` at all. (One run, on a shared 4-CPU arm64 Linux VM.)
+
+## What's unusual about it
+
+**You give `Get` the recipe.** Most caches give you a `Get` and a `Set` and leave the bit in between to you, which is exactly where the stampede lives. Because otter does the fetching itself, it knows when a fetch is already happening, so [everyone asking for the same thing shares one](https://pkg.go.dev/github.com/maypok86/otter/v2@v2.4.0#Cache.Get). Different products still load in parallel.
+
+**It gets a really fiddly case right.** Picture this: otter is halfway through fetching the kettle, and it has already read the old price. Right then, someone changes the price and you call `Invalidate(42)`. If you wrote the cache yourself, that fetch would come back a moment later and put the old price right back in. otter notices, [throws the old answer away](https://github.com/maypok86/otter/blob/v2.4.0/cache.go#L261-L267) and fetches again.
+
+**It can refresh in the background.** Normally when something expires, some unlucky person has to sit and wait while it's fetched again. With a [`RefreshCalculator`](https://maypok86.github.io/otter/user-guide/v2/features/refresh/), that person gets the slightly old answer immediately and otter fetches the new one behind the scenes.
+
+## Where it bites
+
+None of these throws an error, which is what makes them annoying.
+
+<details>
+<summary>A key that doesn't exist goes to the database every time</summary>
+
+otter's docs say that if the thing isn't in the database, your loader [should return `otter.ErrNotFound`](https://github.com/maypok86/otter/blob/v2.4.0/loader.go#L27-L28). Very reasonable, so you do. Then a search engine finds an old link to a product you deleted last year, and hits it a thousand times:
+
+<Session guide="libraries-otter" run="missing" />
+
+A thousand queries. `ErrNotFound` means "don't cache this", so otter went and checked every single time. Which also means anyone who feels like typing made-up IDs into your URL bar can skip your cache and go straight at your database.
+
+The second line is the fix: return `nil` and no error, so that "there isn't one" becomes an answer otter can remember. Check for the nil where you use it, and if you want those forgotten sooner, there's [`ExpiryWritingFunc`](https://pkg.go.dev/github.com/maypok86/otter/v2@v2.4.0#ExpiryWritingFunc).
+
+<Files guide="libraries-otter" dir="ws" files={['missing/main.go']} />
+
+</details>
+
+<details>
+<summary>ExpiryAccessing on a popular key never expires</summary>
+
+You want to cache prices for three seconds. otter has a few options for this and `ExpiryAccessing(3 * time.Second)` sounds about right. Then you drop the price of the kettle, while a page is reading it four times a second:
+
+<Session guide="libraries-otter" run="accessing" />
+
+Twelve seconds later it's still $39. [`ExpiryAccessing`](https://pkg.go.dev/github.com/maypok86/otter/v2@v2.4.0#ExpiryAccessing) means "three seconds *since anyone last looked*". So as long as people keep looking at the kettle, the kettle never goes down in price. And it'll work perfectly when you test it, because when you test it, you're the only one looking.
+
+If what you mean is "never show a price more than three seconds old", you want `ExpiryWriting`. `ExpiryAccessing` is for things like login sessions, where someone using it is a good reason to keep it.
+
+<Files guide="libraries-otter" dir="ws" files={['accessing/main.go']} />
+
+</details>
+
+<details>
+<summary>Everyone gets the same pointer</summary>
+
+Staff get half price. So in the checkout, you fetch the product and, if it's a member of staff, you halve the price. What could go wrong?
+
+<Session guide="libraries-otter" run="shared" />
+
+Grace works here, so they got the kettle for $20. And then so did every customer after them. The cache is holding a *pointer*, which means it gave all four of them the same struct, and `p.Dollars /= 2` didn't halve Grace's price. It halved *the* price. (With requests running at the same time, it's a data race as well.)
+
+Treat whatever comes out of a cache as borrowed, and don't write on it. If it's a small struct, cache the struct itself instead of a pointer, like the quick example does, and everyone gets their own copy. Just watch out for slices and maps inside it, because those are still shared.
+
+<Files guide="libraries-otter" dir="ws" files={['shared/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[A map and singleflight](/concurrency/x-sync/#singleflight-one-call-for-many-callers)** fixes the stampede with no cache library at all. Good if you only have a handful of known keys and don't mind writing the expiry check yourself.
+
+**[golang-lru](/libraries/golang-lru/)** is about as simple as it gets: pick a size, `Get`, `Add`, and when it's full the thing nobody's touched in longest falls out. It won't fetch anything for you, so add singleflight if stampedes worry you.
+
+**[ristretto](/libraries/ristretto/)** is for big, busy caches, especially if you want to say "use at most this many bytes". The catch is that when you put something in, it might not go in, which [we show happening on the comparison page](/libraries/caching/#gotcha-set-is-a-request-not-a-write).
+
+## If an AI writes your otter code
+
+One extra trap here: otter v1 and v2 are [different import paths](https://github.com/maypok86/otter/blob/v2.4.0/README.md#-installation-), and your AI assistant has read a lot of v1. These lines cover that and the three above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Use github.com/maypok86/otter/v2 and load through cache.Get with a loader. Don't write "get, if missing query, then set".
+- In otter loaders, otter.ErrNotFound means the miss is not cached. If lookups for missing keys can be frequent, cache a nil value with a short expiry.
+- For "no older than N", use otter.ExpiryWriting. ExpiryAccessing restarts the timer on every read.
+- Never modify a value returned from a cache. Copy it first.
+```
+
+## The health check, in full
+
+otter, with the two cache libraries named above:
+
+<Session guide="libraries-otter" run="health" />
+
+## Related on this site
+
+- [Caching](/libraries/caching/), for five caches on the same workload, with hit rates
+- [A thousand requests, one expired key](/articles/thundering-herd/), for the stampede built up and fixed step by step
+- [singleflight and the rest of golang.org/x/sync](/concurrency/x-sync/), for doing the sharing yourself
+- [sync](/learn/sync/), for the mutex in the map version
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and otter v2.4.0 on Linux (arm64, a shared 4-CPU VM). The quick example ran against the PostgreSQL 17 package from Debian 13 with pgx v5.13.0, installed and started inside the same runner; the other three programs need no database. Every program on the page is complete and every output is from a real run of it. Times and the health table are one run and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

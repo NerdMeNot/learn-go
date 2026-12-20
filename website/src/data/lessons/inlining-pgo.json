@@ -1,0 +1,392 @@
+{
+ "id": "inlining-pgo",
+ "title": "Inlining, bounds checks and PGO",
+ "seo_title": "Go inlining and PGO: -gcflags=-m, the budget of 80, go:noinline, bounds check elimination, default.pgo",
+ "part": "performance",
+ "description": "How the Go compiler inlines (budget 80, -gcflags=-m=2, go:noinline), removes bounds checks, devirtualises calls, and what PGO with default.pgo changes.",
+ "layout": "steps",
+ "intro": "Go's compiler makes choices about your code that you never see. One of them can decide whether a tiny function costs next to nothing or leaves a bit of garbage behind on every call. Let's ask it what it decided, and see what you can do about it.",
+ "coming_from": {
+  "python": "You're used to CPython running your bytecode as written: the call stays a call, and every object goes to the heap. Go's compiler inlines small functions before the program ever runs, and you can see it in the run: the inlined `NewPoint` costs no heap allocation, and the same function called costs one.",
+  "typescript": "V8 does this to you all the time, inlining hot functions while the program runs (the Node run shows it did with `newPoint`). Go decides once, at compile time, from the code's size, and `-gcflags=-m` prints every decision. A profile can change them, like V8's feedback does, but only when you rebuild with it.",
+  "ruby": "In the run, CRuby made a heap object for every `Point.new`. Go's compiler inlines small functions at build time, and once it has, a value that never leaves the caller needs no heap at all: 0 allocations in the run, 1 with inlining switched off.",
+  "php": "PHP frees each `Point` as soon as nothing refers to it, so they don't pile up, but each one is still made on the heap. Go inlines small functions while compiling, and the inlined `NewPoint` makes its `Point` on the caller's stack, with no heap allocation at all.",
+  "java": "You know the trick already: HotSpot inlines hot methods at run time (the run shows `inline (hot)`), and escape analysis then removes allocations. Go does both at compile time, with no warm-up, and `-gcflags=-m` prints the decisions. Go's PGO plays the part of the JIT's profile, fed in at build time.",
+  "kotlin": "On the JVM, HotSpot inlines `newPoint` once it's hot, as the run shows. Go's compiler decides before the program runs, from a cost budget. There's no equivalent of Kotlin's `inline fun`. The only switch you get is `//go:noinline`, and it goes the other way.",
+  "csharp": "You're used to nudging the JIT with `AggressiveInlining` and `NoInlining` (in the Debug build this page runs, both allocate 24 bytes). Go gives you only `//go:noinline`. The compiler inlines by budget at build time, and the run shows 0 allocations when it does, 1 when it doesn't.",
+  "c": "In C you return a small struct by copy and only allocate when you `malloc`. In Go, `&Point{}` may or may not reach the heap: if `NewPoint` is inlined, the compiler can see the pointer never leaves the caller, and keeps the value on the stack. `//go:noinline` is GCC's `noinline` attribute.",
+  "cpp": "You know that `inline` in C++ is mostly about linkage and the optimiser does the choosing. Go has no `inline` keyword at all, only `//go:noinline`. The part that's new is that inlining decides allocations: Go's `&Point{}` stays on the stack when the compiler can see the pointer's whole life."
+ },
+ "notes": [
+  "`testing.AllocsPerRun` counts heap allocations per call. `NewPoint` gets inlined, so the compiler can see that the `Point` never leaves the closure, and puts it on the stack: 0.",
+  "`NewPointCalled` is the identical function, except `//go:noinline` (no space after `//`) stops the compiler inlining it. Now its `&Point{}` outlives the call, so it has to go to the heap: 1 per call.",
+  "You'll get these same counts on every run. They follow from the compiler's decisions, and timing doesn't come into it."
+ ],
+ "gotcha": {
+  "title": "A defer stops a small function from being inlined, and every call allocates",
+  "kind": "wrong",
+  "expected": "heap allocations per NewPoint: 0",
+  "looks_fine": "`NewPoint` is three lines. You want to count how many get made, so you add `defer count()`, the way you'd use a `finally` or a scope guard anywhere else. What could that possibly cost?",
+  "go_does": "An allocation on every call. Go 1.27's inliner refuses any function that contains a `defer` (`-gcflags=-m=2` says `cannot inline NewPoint: unhandled op DEFER`). And once `NewPoint` isn't inlined, it's returning a pointer that outlives it, so the `Point` goes to the heap.",
+  "why": "It was inlining that let escape analysis see the caller only reads the `Point`. Lose one and you lose the other. So keep `defer` out of tiny functions on hot paths. Here the deferred call can simply run before the `return`, as the fix does, and `NewPoint` is inlined again.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\nvar made int // how many points were made, for a metrics page\n\nfunc count() { made++ }\n\nfunc NewPoint(x, y int) *Point {\n\tdefer count() // count it on the way out\n\treturn &Point{x, y}\n}\n\nfunc main() {\n\tallocs := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPoint(1, 2)\n\t\t_ = p.X + p.Y\n\t})\n\tfmt.Println(\"heap allocations per NewPoint:\", allocs)\n}\n",
+   "cmd": "$ go run .",
+   "out": "heap allocations per NewPoint: 1\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\nvar made int // how many points were made, for a metrics page\n\nfunc count() { made++ }\n\nfunc NewPoint(x, y int) *Point {\n\tp := &Point{x, y}\n\tcount() // no defer: nothing here can fail or return early\n\treturn p\n}\n\nfunc main() {\n\tallocs := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPoint(1, 2)\n\t\t_ = p.X + p.Y\n\t})\n\tfmt.Println(\"heap allocations per NewPoint:\", allocs)\n}\n",
+   "cmd": "$ go run .",
+   "out": "heap allocations per NewPoint: 0\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "none",
+    "says": "You can't make this mistake. CPython doesn't inline, and every object is created on the heap with or without a `try`/`finally`."
+   },
+   "typescript": {
+    "status": "none",
+    "says": "V8 decides inlining at run time, and this page doesn't show what a `try`/`finally` does to that decision."
+   },
+   "ruby": {
+    "status": "none",
+    "says": "CRuby allocates every object on the heap whatever the method looks like, so an `ensure` block has no allocation to add."
+   },
+   "php": {
+    "status": "none",
+    "says": "Every PHP object is a heap object already, and a `finally` block can't change that."
+   },
+   "java": {
+    "status": "runs",
+    "says": "You get away with it. With the bookkeeping in `finally`, HotSpot still inlines `newPoint` once it's hot, and escape analysis removes the `Point`: 0 bytes per call after warm-up.",
+    "code": "import java.lang.management.ManagementFactory;\n\n// The same constructor with its bookkeeping in a finally block. HotSpot's JIT still\n// inlines it once it is hot, and escape analysis removes the Point.\npublic class Main {\n    record Point(int x, int y) {}\n\n    static int made;\n\n    static Point newPoint(int x, int y) {\n        try {\n            return new Point(x, y);\n        } finally {\n            made++;\n        }\n    }\n\n    static long loop(int n) {\n        long sum = 0;\n        for (int i = 0; i < n; i++) {\n            Point p = newPoint(i, 2);\n            sum += p.x() + p.y();\n        }\n        return sum;\n    }\n\n    public static void main(String[] args) {\n        var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();\n        long sink = 0;\n        for (int i = 0; i < 200; i++) sink += loop(100_000); // warm up the JIT\n        long before = bean.getCurrentThreadAllocatedBytes();\n        sink += loop(1_000_000);\n        long perCall = (bean.getCurrentThreadAllocatedBytes() - before) / 1_000_000;\n        System.out.println(\"bytes allocated per newPoint after warm-up: \" + perCall + \" (sink \" + (sink > 0) + \")\");\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "bytes allocated per newPoint after warm-up: 0 (sink true)\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "Same as Java: the `finally` block doesn't stop the JIT inlining `newPoint`, and after warm-up the `Point` is never allocated.",
+    "code": "import java.lang.management.ManagementFactory\n\n// The same constructor with its bookkeeping in a finally block. On the JVM, the JIT\n// still inlines it once it is hot, and escape analysis removes the Point.\ndata class Point(val x: Int, val y: Int)\n\nvar made = 0\n\nfun newPoint(x: Int, y: Int): Point {\n    try {\n        return Point(x, y)\n    } finally {\n        made++\n    }\n}\n\nfun loop(n: Int): Long {\n    var sum = 0L\n    for (i in 0 until n) {\n        val p = newPoint(i, 2)\n        sum += p.x + p.y\n    }\n    return sum\n}\n\nfun main() {\n    val bean = ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean\n    var sink = 0L\n    repeat(200) { sink += loop(100_000) } // warm up the JIT\n    val before = bean.currentThreadAllocatedBytes\n    sink += loop(1_000_000)\n    val perCall = (bean.currentThreadAllocatedBytes - before) / 1_000_000\n    println(\"bytes allocated per newPoint after warm-up: $perCall (sink ${sink > 0})\")\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "bytes allocated per newPoint after warm-up: 0 (sink true)\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "none",
+    "says": "We can't show you this one. C# programs on this page run as Debug builds, in which the JIT inlines nothing, `finally` or no `finally`."
+   },
+   "c": {
+    "status": "none",
+    "says": "There's no `defer` in C, and a struct returned by value is never on the heap."
+   },
+   "cpp": {
+    "status": "none",
+    "says": "A destructor or scope guard runs at the end of the scope. Whether that stops inlining is up to the optimiser, and nothing allocates unless you write `new`."
+   }
+  }
+ },
+ "test_flags": {
+  "inline-report": [
+   "-gcflags=example/shapes=-m=2"
+  ],
+  "points": [
+   "-gcflags=example/points=-m"
+  ],
+  "midstack": [
+   "-gcflags=example/shapes=-m=2"
+  ],
+  "bce": [
+   "-gcflags=example/wire=-d=ssa/check_bce"
+  ],
+  "devirt": [
+   "-gcflags=example/shapes=-m"
+  ]
+ },
+ "output_varies": [
+  "main.ts",
+  "pgo-speed"
+ ],
+ "order": 54,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\n// NewPoint is small, so the compiler copies its body into each caller: it inlines it.\nfunc NewPoint(x, y int) *Point { return &Point{x, y} }\n\n// NewPointCalled is the same function, with inlining switched off.\n//\n//go:noinline\nfunc NewPointCalled(x, y int) *Point { return &Point{x, y} }\n\nfunc main() {\n\tinlined := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPoint(1, 2)\n\t\t_ = p.X + p.Y\n\t})\n\tcalled := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPointCalled(1, 2)\n\t\t_ = p.X + p.Y\n\t})\n\tfmt.Println(\"heap allocations per call, inlined:    \", inlined)\n\tfmt.Println(\"heap allocations per call, not inlined:\", called)\n}\n",
+   "cmd": "$ go run .",
+   "out": "heap allocations per call, inlined:     0\nheap allocations per call, not inlined: 1\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import dis\nimport tracemalloc\n\n\nclass Point:\n    __slots__ = (\"x\", \"y\")\n\n    def __init__(self, x, y):\n        self.x, self.y = x, y\n\n\ndef new_point(x, y):\n    return Point(x, y)\n\n\ndef use():\n    p = new_point(1, 2)\n    return p.x + p.y\n\n\n# CPython runs the bytecode as written: the call to new_point stays a call.\ncalls = [i.argval for i in dis.get_instructions(use) if i.opname == \"LOAD_GLOBAL\"]\nprint(\"use() still calls new_point:\", \"new_point\" in calls)\n\ntracemalloc.start()\nbefore = tracemalloc.take_snapshot()\nkept = [new_point(i, 2) for i in range(1000)]  # keep them, so they can be counted\nafter = tracemalloc.take_snapshot()\nsize = sum(s.size_diff for s in after.compare_to(before, \"filename\"))\nprint(\"each Point is a heap object:\", size >= 1000 * 32)\n",
+   "cmd": "$ python3 main.py",
+   "out": "use() still calls new_point: True\neach Point is a heap object: True\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// V8 decides what to inline while the program runs, as it optimises hot code. Its\n// --trace-turbo-inlining flag prints each decision; a child process runs with it.\nimport { execFileSync } from \"node:child_process\";\n\nclass Point {\n  constructor(public x: number, public y: number) {}\n}\n\nfunction newPoint(x: number, y: number): Point {\n  return new Point(x, y);\n}\n\nfunction loop(n: number): number {\n  let sum = 0;\n  for (let i = 0; i < n; i++) {\n    const p = newPoint(i, 2);\n    sum += p.x + p.y;\n  }\n  return sum;\n}\n\nif (process.argv[2] === \"child\") {\n  let total = 0;\n  for (let i = 0; i < 200; i++) total += loop(100_000); // hot, so V8 optimises it\n  console.log(total);\n} else {\n  const out = execFileSync(process.execPath, [\"--trace-turbo-inlining\", __filename, \"child\"]).toString();\n  const decided = out.split(\"\\n\").some(l => /Inlining .*newPoint.* into .*loop/.test(l));\n  console.log(\"V8 inlined newPoint into loop:\", decided);\n}\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "V8 inlined newPoint into loop: true\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "# CRuby's interpreter runs each call as a call, and every Point.new makes a heap object.\nPoint = Struct.new(:x, :y)\n\ndef new_point(x, y) = Point.new(x, y)\n\ndef use\n  p = new_point(1, 2)\n  p.x + p.y\nend\n\nuse # warm up\nbefore = GC.stat(:total_allocated_objects)\n1000.times { use }\nper_call = (GC.stat(:total_allocated_objects) - before) / 1000.0\nputs \"heap objects per call: #{per_call.round}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "heap objects per call: 1\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP has no inlining you can ask for or see. Each new Point is a heap object, freed the\n// moment its last reference goes (reference counting), so the memory in use stays flat.\nfinal class Point\n{\n    public function __construct(public int $x, public int $y) {}\n}\n\nfunction newPoint(int $x, int $y): Point\n{\n    return new Point($x, $y);\n}\n\n$before = memory_get_usage();\n$sum = 0;\nfor ($i = 0; $i < 1000; $i++) {\n    $p = newPoint($i, 2);\n    $sum += $p->x + $p->y;\n}\nunset($p);\necho \"sum: $sum\\n\";\necho \"memory in use grew: \", var_export(memory_get_usage() > $before, true), \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "sum: 501500\nmemory in use grew: true\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.io.BufferedReader;\nimport java.io.InputStreamReader;\n\n// HotSpot inlines while the program runs, once a method is hot. -XX:+PrintInlining (a\n// diagnostic flag) prints each decision; a child JVM runs with it.\npublic class Main {\n    record Point(int x, int y) {}\n\n    static Point newPoint(int x, int y) {\n        return new Point(x, y);\n    }\n\n    static long loop(int n) {\n        long sum = 0;\n        for (int i = 0; i < n; i++) {\n            Point p = newPoint(i, 2);\n            sum += p.x() + p.y();\n        }\n        return sum;\n    }\n\n    public static void main(String[] args) throws Exception {\n        if (args.length > 0) {\n            long total = 0;\n            for (int i = 0; i < 200; i++) total += loop(100_000); // hot, so the JIT compiles it\n            System.out.println(total);\n            return;\n        }\n        Process child = new ProcessBuilder(\"java\", \"-XX:+UnlockDiagnosticVMOptions\", \"-XX:+PrintInlining\",\n                \"-cp\", System.getProperty(\"java.class.path\"), \"Main\", \"child\").redirectErrorStream(true).start();\n        boolean inlined = false;\n        try (BufferedReader r = new BufferedReader(new InputStreamReader(child.getInputStream()))) {\n            for (String line; (line = r.readLine()) != null; ) {\n                if (line.contains(\"Main::newPoint\") && line.contains(\"inline (hot)\")) inlined = true;\n            }\n        }\n        child.waitFor();\n        System.out.println(\"HotSpot inlined newPoint: \" + inlined);\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "HotSpot inlined newPoint: true\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "// Kotlin on the JVM: HotSpot inlines while the program runs, once a method is hot.\n// -XX:+PrintInlining (a diagnostic flag) prints each decision; a child JVM runs with it.\ndata class Point(val x: Int, val y: Int)\n\nfun newPoint(x: Int, y: Int) = Point(x, y)\n\nfun loop(n: Int): Long {\n    var sum = 0L\n    for (i in 0 until n) {\n        val p = newPoint(i, 2)\n        sum += p.x + p.y\n    }\n    return sum\n}\n\nfun main(args: Array<String>) {\n    if (args.isNotEmpty()) {\n        var total = 0L\n        repeat(200) { total += loop(100_000) } // hot, so the JIT compiles it\n        println(total)\n        return\n    }\n    val child = ProcessBuilder(\"java\", \"-XX:+UnlockDiagnosticVMOptions\", \"-XX:+PrintInlining\",\n        \"-cp\", System.getProperty(\"java.class.path\"), \"MainKt\", \"child\").redirectErrorStream(true).start()\n    val inlined = child.inputStream.bufferedReader().useLines { lines ->\n        lines.any { it.contains(\"MainKt::newPoint\") && it.contains(\"inline (hot)\") }\n    }\n    child.waitFor()\n    println(\"HotSpot inlined newPoint: $inlined\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "HotSpot inlined newPoint: true\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Runtime.CompilerServices;\n\n// C# can ask: AggressiveInlining and NoInlining are hints to the JIT. This page runs a\n// Debug build, where the JIT does not optimise, so both allocate their Point.\nlong Loop(Func<int, int, Point> make, int n)\n{\n    long sum = 0;\n    for (int i = 0; i < n; i++) { var p = make(i, 2); sum += p.X + p.Y; }\n    return sum;\n}\n\nforeach (var (name, make) in new (string, Func<int, int, Point>)[] { (\"inlined hint\", Points.New), (\"NoInlining\", Points.NewCalled) })\n{\n    Loop(make, 1000);\n    long before = GC.GetAllocatedBytesForCurrentThread();\n    Loop(make, 1_000_000);\n    Console.WriteLine($\"bytes allocated per call, {name}: {(GC.GetAllocatedBytesForCurrentThread() - before) / 1_000_000}\");\n}\n\nclass Point(int x, int y) { public int X = x; public int Y = y; }\n\nstatic class Points\n{\n    [MethodImpl(MethodImplOptions.AggressiveInlining)]\n    public static Point New(int x, int y) => new Point(x, y);\n\n    [MethodImpl(MethodImplOptions.NoInlining)]\n    public static Point NewCalled(int x, int y) => new Point(x, y);\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "bytes allocated per call, inlined hint: 24\nbytes allocated per call, NoInlining: 24\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n\n// In C a small value is returned by copy, and nothing goes to the heap unless you call\n// malloc. `inline` is a hint; GCC decides, and at -O0 (this page's build) it inlines nothing.\nstruct point {\n    int x, y;\n};\n\nstatic inline struct point new_point(int x, int y) {\n    struct point p = {x, y};\n    return p;\n}\n\n__attribute__((noinline)) static struct point new_point_called(int x, int y) {\n    struct point p = {x, y};\n    return p;\n}\n\nint main(void) {\n    long sum = 0;\n    for (int i = 0; i < 1000; i++) {\n        struct point a = new_point(i, 2), b = new_point_called(i, 2);\n        sum += a.x + a.y + b.x + b.y;\n    }\n    printf(\"sum: %ld (no heap allocations: there is no malloc)\\n\", sum);\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "sum: 1003000 (no heap allocations: there is no malloc)\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <iostream>\n\n// In C++ a small struct is returned by value, with no heap allocation unless you write\n// `new` or use a container. `inline` is about linkage; the optimiser decides what to inline.\nstruct Point {\n    int x, y;\n};\n\ninline Point new_point(int x, int y) { return {x, y}; }\n\n[[gnu::noinline]] Point new_point_called(int x, int y) { return {x, y}; }\n\nint main() {\n    long sum = 0;\n    for (int i = 0; i < 1000; i++) {\n        Point a = new_point(i, 2), b = new_point_called(i, 2);\n        sum += a.x + a.y + b.x + b.y;\n    }\n    std::cout << \"sum: \" << sum << \" (no heap allocations: there is no new)\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "sum: 1003000 (no heap allocations: there is no new)\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "bce-hint.panic.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc uint32le(b []byte) uint32 {\n\t_ = b[3] // one check up front: a short slice panics here, before any byte is read\n\treturn uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24\n}\n\nfunc main() {\n\tfmt.Println(uint32le([]byte{1, 2, 0, 0}))\n\tfmt.Println(uint32le([]byte{1, 2}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "513\npanic: runtime error: index out of range [3] with length 2\n\ngoroutine 1 [running]:\nmain.uint32le(...)\n\t/home/you/example/main.go:6\nmain.main()\n\t/home/you/example/main.go:12 +0x58\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "const-index.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tvar header [4]byte\n\tfmt.Println(header[4]) // an array's length is part of its type: checked while compiling\n}\n",
+   "error": "# example\n./main.go:7:21: invalid argument: index 4 out of bounds [0:4]",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "defer-point.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\nvar made int // how many points were made, for a metrics page\n\nfunc count() { made++ }\n\nfunc NewPoint(x, y int) *Point {\n\tdefer count() // count it on the way out\n\treturn &Point{x, y}\n}\n\nfunc main() {\n\tallocs := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPoint(1, 2)\n\t\t_ = p.X + p.Y\n\t})\n\tfmt.Println(\"heap allocations per NewPoint:\", allocs)\n}\n",
+   "cmd": "$ go run .",
+   "out": "heap allocations per NewPoint: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "inline-trace.panic.go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// first is small enough to be inlined into main.\nfunc first(xs []string) string { return xs[0] }\n\nfunc main() {\n\tfmt.Println(first([]string{\"a\", \"b\"}))\n\tfmt.Println(first(nil)) // index out of range, inside the inlined copy\n}\n",
+   "cmd": "$ go run .",
+   "out": "a\npanic: runtime error: index out of range [0] with length 0\n\ngoroutine 1 [running]:\nmain.first(...)\n\t/home/you/example/main.go:6\nmain.main()\n\t/home/you/example/main.go:10 +0x60\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "two-points.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\n// NewPoint is small, so the compiler copies its body into each caller: it inlines it.\nfunc NewPoint(x, y int) *Point { return &Point{x, y} }\n\n// NewPointCalled is the same function, with inlining switched off.\n//\n//go:noinline\nfunc NewPointCalled(x, y int) *Point { return &Point{x, y} }\n\nfunc main() {\n\tinlined := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPoint(1, 2)\n\t\t_ = p.X + p.Y\n\t})\n\tcalled := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPointCalled(1, 2)\n\t\t_ = p.X + p.Y\n\t})\n\tfmt.Println(\"heap allocations per call, inlined:    \", inlined)\n\tfmt.Println(\"heap allocations per call, not inlined:\", called)\n}\n",
+   "cmd": "$ go run .",
+   "out": "heap allocations per call, inlined:     0\nheap allocations per call, not inlined: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "bce": {
+   "code": "package example\n\nimport (\n\t\"example/wire\"\n\t\"testing\"\n)\n\nfunc TestWire(t *testing.T) {\n\tb := []byte{1, 2, 0, 0}\n\tif wire.Uint32(b) != 513 || wire.Uint32Hint(b) != 513 {\n\t\tt.Error(\"Uint32 is wrong\")\n\t}\n\txs := []int{1, 2, 3}\n\tif wire.Sum(xs) != 6 || wire.SumFirst(xs, 2) != 3 || wire.SumFirstHint(xs, 2) != 3 {\n\t\tt.Error(\"Sum is wrong\")\n\t}\n}\n",
+   "cmd": "$ go test -gcflags=example/wire=-d=ssa/check_bce",
+   "out": "# example/wire\nwire/wire.go:5:17: Found IsInBounds\nwire/wire.go:5:32: Found IsInBounds\nwire/wire.go:5:50: Found IsInBounds\nwire/wire.go:5:69: Found IsInBounds\nwire/wire.go:10:7: Found IsInBounds\nwire/wire.go:27:14: Found IsInBounds\nwire/wire.go:34:9: Found IsSliceInBounds\nPASS\nok  \texample\t0.004s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "wire/wire.go",
+     "code": "package wire\n\n// Uint32 reads four bytes, lowest first: four bounds checks.\nfunc Uint32(b []byte) uint32 {\n\treturn uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24\n}\n\n// Uint32Hint checks once, up front. After it, b[0] to b[3] are known to be in range.\nfunc Uint32Hint(b []byte) uint32 {\n\t_ = b[3] // bounds check hint to the compiler\n\treturn uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24\n}\n\n// Sum ranges over the slice: i is always in range, so there is nothing to check.\nfunc Sum(xs []int) int {\n\ttotal := 0\n\tfor i := range xs {\n\t\ttotal += xs[i]\n\t}\n\treturn total\n}\n\n// SumFirst counts to n, which may be past the end: each xs[i] is checked.\nfunc SumFirst(xs []int, n int) int {\n\ttotal := 0\n\tfor i := 0; i < n; i++ {\n\t\ttotal += xs[i]\n\t}\n\treturn total\n}\n\n// SumFirstHint reslices first: one check of n, none in the loop.\nfunc SumFirstHint(xs []int, n int) int {\n\txs = xs[:n]\n\ttotal := 0\n\tfor i := 0; i < n; i++ {\n\t\ttotal += xs[i]\n\t}\n\treturn total\n}\n"
+    },
+    {
+     "name": "wire_test.go",
+     "code": "package example\n\nimport (\n\t\"example/wire\"\n\t\"testing\"\n)\n\nfunc TestWire(t *testing.T) {\n\tb := []byte{1, 2, 0, 0}\n\tif wire.Uint32(b) != 513 || wire.Uint32Hint(b) != 513 {\n\t\tt.Error(\"Uint32 is wrong\")\n\t}\n\txs := []int{1, 2, 3}\n\tif wire.Sum(xs) != 6 || wire.SumFirst(xs, 2) != 3 || wire.SumFirstHint(xs, 2) != 3 {\n\t\tt.Error(\"Sum is wrong\")\n\t}\n}\n"
+    }
+   ]
+  },
+  "devirt": {
+   "code": "package example\n\nimport (\n\t\"example/shapes\"\n\t\"testing\"\n)\n\nfunc TestAreas(t *testing.T) {\n\tif shapes.Known() != 4 || shapes.Total([]shapes.Shape{shapes.Square{Side: 3}, shapes.Circle{R: 1}}) != 9+3.14159 {\n\t\tt.Error(\"wrong area\")\n\t}\n}\n",
+   "cmd": "$ go test -gcflags=example/shapes=-m",
+   "out": "# example/shapes\nshapes/shapes.go:7:6: can inline Square.Area\nshapes/shapes.go:11:6: can inline Circle.Area\nshapes/shapes.go:14:6: can inline Known\nshapes/shapes.go:20:6: can inline Total\nshapes/shapes.go:16:15: devirtualizing s.Area to Square\nshapes/shapes.go:16:15: inlining call to Square.Area\n<autogenerated>:1: inlining call to Square.Area\n<autogenerated>:1: inlining call to Circle.Area\nshapes/shapes.go:15:22: Square{...} does not escape\nshapes/shapes.go:20:12: leaking param content: shapes\nPASS\nok  \texample\t0.003s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "shapes/shapes.go",
+     "code": "package shapes\n\ntype Shape interface{ Area() float64 }\n\ntype Square struct{ Side float64 }\n\nfunc (s Square) Area() float64 { return s.Side * s.Side }\n\ntype Circle struct{ R float64 }\n\nfunc (c Circle) Area() float64 { return 3.14159 * c.R * c.R }\n\n// Known: the compiler can see that s holds a Square.\nfunc Known() float64 {\n\tvar s Shape = Square{2}\n\treturn s.Area()\n}\n\n// Total: shapes can hold anything, so each s.Area() is a call through the interface.\nfunc Total(shapes []Shape) float64 {\n\tsum := 0.0\n\tfor _, s := range shapes {\n\t\tsum += s.Area()\n\t}\n\treturn sum\n}\n"
+    },
+    {
+     "name": "shapes_test.go",
+     "code": "package example\n\nimport (\n\t\"example/shapes\"\n\t\"testing\"\n)\n\nfunc TestAreas(t *testing.T) {\n\tif shapes.Known() != 4 || shapes.Total([]shapes.Shape{shapes.Square{Side: 3}, shapes.Circle{R: 1}}) != 9+3.14159 {\n\t\tt.Error(\"wrong area\")\n\t}\n}\n"
+    }
+   ]
+  },
+  "inline-report": {
+   "code": "package example\n\nimport (\n\t\"example/shapes\"\n\t\"testing\"\n)\n\nfunc TestShapes(t *testing.T) {\n\tfw, fh := shapes.Fit(300, 200, 100, 100)\n\tgot := shapes.Area(3, 2) + shapes.Counted(3, 2) + shapes.Pinned(3, 2) + fw + fh\n\tif got != 6+6+6+100+66 {\n\t\tt.Errorf(\"got %d\", got)\n\t}\n}\n",
+   "cmd": "$ go test -gcflags=example/shapes=-m=2",
+   "out": "# example/shapes\nshapes/shapes.go:4:6: can inline Area with cost 4 as: func(int, int) int { return w * h }\nshapes/shapes.go:7:6: cannot inline Fit: function too complex: cost 85 exceeds budget 80\nshapes/shapes.go:41:8: can inline Counted.func1 with cost 3 as: func() { calls++ }\nshapes/shapes.go:40:6: cannot inline Counted: unhandled op DEFER\nshapes/shapes.go:48:6: cannot inline Pinned: marked go:noinline\nshapes/shapes.go:41:8: func literal does not escape\nPASS\nok  \texample\t0.001s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "shapes/shapes.go",
+     "code": "package shapes\n\n// Area is tiny.\nfunc Area(w, h int) int { return w * h }\n\n// Fit shrinks a size to fit a box, keeping its shape, and rounds it to even numbers.\nfunc Fit(w, h, maxW, maxH int) (int, int) {\n\tif w <= 0 || h <= 0 {\n\t\treturn 0, 0\n\t}\n\tif w > maxW {\n\t\th = h * maxW / w\n\t\tw = maxW\n\t}\n\tif h > maxH {\n\t\tw = w * maxH / h\n\t\th = maxH\n\t}\n\tif w < 2 {\n\t\tw = 2\n\t}\n\tif h < 2 {\n\t\th = 2\n\t}\n\tif w%2 == 1 {\n\t\tw--\n\t}\n\tif h%2 == 1 {\n\t\th--\n\t}\n\tif w > h*4 {\n\t\tw = h * 4\n\t}\n\treturn w, h\n}\n\nvar calls int\n\n// Counted defers its bookkeeping.\nfunc Counted(w, h int) int {\n\tdefer func() { calls++ }()\n\treturn w * h\n}\n\n// Pinned asks not to be inlined.\n//\n//go:noinline\nfunc Pinned(w, h int) int { return w * h }\n"
+    },
+    {
+     "name": "shapes_test.go",
+     "code": "package example\n\nimport (\n\t\"example/shapes\"\n\t\"testing\"\n)\n\nfunc TestShapes(t *testing.T) {\n\tfw, fh := shapes.Fit(300, 200, 100, 100)\n\tgot := shapes.Area(3, 2) + shapes.Counted(3, 2) + shapes.Pinned(3, 2) + fw + fh\n\tif got != 6+6+6+100+66 {\n\t\tt.Errorf(\"got %d\", got)\n\t}\n}\n"
+    }
+   ]
+  },
+  "midstack": {
+   "code": "package example\n\nimport (\n\t\"example/shapes\"\n\t\"testing\"\n)\n\nfunc TestTotal(t *testing.T) {\n\tif got := shapes.Total(3, 2); got != 5+7 {\n\t\tt.Errorf(\"Total(3, 2) = %d\", got)\n\t}\n}\n",
+   "cmd": "$ go test -gcflags=example/shapes=-m=2",
+   "out": "# example/shapes\nshapes/shapes.go:4:6: can inline Sum with cost 16 as: func([]int) int { total := 0; for loop; return total }\nshapes/shapes.go:15:6: cannot inline Pinned: marked go:noinline\nshapes/shapes.go:18:6: can inline Report with cost 64 as: func(int, int) int { return Pinned(w, h) + 1 }\nshapes/shapes.go:20:6: cannot inline Total: function too complex: cost 92 exceeds budget 80\nshapes/shapes.go:20:38: inlining call to Sum\nshapes/shapes.go:20:60: inlining call to Report\nshapes/shapes.go:4:10: xs does not escape\nshapes/shapes.go:20:44: []int{...} does not escape\nPASS\nok  \texample\t0.001s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "shapes/shapes.go",
+     "code": "package shapes\n\n// Sum has a loop. A loop does not stop inlining.\nfunc Sum(xs []int) int {\n\ttotal := 0\n\tfor _, x := range xs {\n\t\ttotal += x\n\t}\n\treturn total\n}\n\n// Pinned asks not to be inlined.\n//\n//go:noinline\nfunc Pinned(w, h int) int { return w * h }\n\n// Report is one line, but it makes a real call.\nfunc Report(w, h int) int { return Pinned(w, h) + 1 }\n\nfunc Total(w, h int) int { return Sum([]int{w, h}) + Report(w, h) }\n"
+    },
+    {
+     "name": "shapes_test.go",
+     "code": "package example\n\nimport (\n\t\"example/shapes\"\n\t\"testing\"\n)\n\nfunc TestTotal(t *testing.T) {\n\tif got := shapes.Total(3, 2); got != 5+7 {\n\t\tt.Errorf(\"Total(3, 2) = %d\", got)\n\t}\n}\n"
+    }
+   ]
+  },
+  "pgo": {
+   "code": "package example\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"slices\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestPGO runs the steps of a PGO build, as you would type them:\n//\n//\tgo build -o app.bin ./app                         a build with no profile\n//\t./app.bin -cpuprofile=app/default.pgo             the real workload, profiled\n//\tgo build -pgo=off -gcflags=example/app=-m ./app   what the compiler did without it\n//\tgo build -gcflags=example/app=-m ./app            and with it (-pgo=auto finds default.pgo)\n//\n// and prints the compiler's report lines that only one of the two builds has.\nfunc TestPGO(t *testing.T) {\n\tos.Remove(\"app/default.pgo\") // start with no profile\n\trun(t, \"go\", \"build\", \"-o\", \"app.bin\", \"./app\")\n\trun(t, \"./app.bin\", \"-cpuprofile=app/default.pgo\")\n\twithout := run(t, \"go\", \"build\", \"-pgo=off\", \"-gcflags=example/app=-m\", \"-o\", \"app.bin\", \"./app\")\n\twith := run(t, \"go\", \"build\", \"-gcflags=example/app=-m\", \"-o\", \"app.bin\", \"./app\")\n\tfmt.Println(\"only in the build with default.pgo:\\n\" + onlyIn(with, without))\n\tfmt.Println(\"only in the build without it:\\n\" + onlyIn(without, with))\n}\n\nfunc run(t *testing.T, name string, args ...string) []string {\n\tout, err := exec.Command(name, args...).CombinedOutput()\n\tif err != nil {\n\t\tt.Fatalf(\"%s %v: %v\\n%s\", name, args, err, out)\n\t}\n\treturn strings.Split(strings.TrimSpace(string(out)), \"\\n\")\n}\n\nfunc onlyIn(a, b []string) string {\n\tvar lines []string\n\tfor _, line := range a {\n\t\tif strings.HasPrefix(line, \"app/\") && !slices.Contains(b, line) {\n\t\t\tlines = append(lines, \"    \"+line)\n\t\t}\n\t}\n\treturn strings.Join(lines, \"\\n\")\n}\n",
+   "cmd": "$ go test",
+   "out": "only in the build with default.pgo:\n    app/main.go:64:23: PGO devirtualizing interface call h.Sum to FNV.Sum\n    app/main.go:37:6: can inline spread\n    app/main.go:62:6: can inline count\n    app/main.go:64:23: inlining call to FNV.Sum\n    app/main.go:64:17: inlining call to spread\n    app/main.go:90:8: inlining call to count\nonly in the build without it:\n\nPASS\nok  \texample\t11.651s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "app/main.go",
+     "code": "// Command app counts keys into buckets. Its hot loop calls a Hasher through an interface.\npackage main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"runtime/pprof\"\n)\n\n// Hasher turns a key into a number. The program has two; FNV is the one in use.\ntype Hasher interface{ Sum(key string) uint64 }\n\ntype FNV struct{}\n\nfunc (FNV) Sum(key string) uint64 {\n\th := uint64(14695981039346656037)\n\tfor i := 0; i < len(key); i++ {\n\t\th ^= uint64(key[i])\n\t\th *= 1099511628211\n\t}\n\treturn h\n}\n\n// Bytes adds up the bytes: a poor hash, kept for an old test setup.\ntype Bytes struct{}\n\nfunc (Bytes) Sum(key string) uint64 {\n\tvar h uint64\n\tfor i := 0; i < len(key); i++ {\n\t\th += uint64(key[i])\n\t}\n\treturn h\n}\n\n// spread mixes the bits of a hash. It costs more than the inlining budget of 80.\nfunc spread(h uint64) uint64 {\n\th ^= h >> 33\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 33\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 33\n\th ^= h >> 31\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 29\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 32\n\th ^= h >> 30\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 28\n\th ^= h >> 31\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 29\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 32\n\th ^= h >> 27\n\th *= 0xc4ceb9fe1a85ec53\n\treturn h\n}\n\n// count adds one to the bucket of each key.\nfunc count(h Hasher, keys []string, buckets []int) {\n\tfor _, k := range keys {\n\t\tbuckets[spread(h.Sum(k))%uint64(len(buckets))]++\n\t}\n}\n\nfunc main() {\n\tprofile := flag.String(\"cpuprofile\", \"\", \"write a CPU profile to this file\")\n\trounds := flag.Int(\"rounds\", 12000, \"how many times to count the keys\")\n\thasher := flag.String(\"hash\", \"fnv\", \"fnv or bytes\")\n\tflag.Parse()\n\n\tkeys := make([]string, 10_000)\n\tfor i := range keys {\n\t\tkeys[i] = fmt.Sprintf(\"k%d\", i%100)\n\t}\n\th := map[string]Hasher{\"fnv\": FNV{}, \"bytes\": Bytes{}}[*hasher]\n\n\tif *profile != \"\" {\n\t\tf, err := os.Create(*profile)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tpprof.StartCPUProfile(f)\n\t\tdefer pprof.StopCPUProfile()\n\t}\n\tbuckets := make([]int, 64)\n\tfor range *rounds {\n\t\tcount(h, keys, buckets)\n\t}\n\tfmt.Println(\"first buckets:\", buckets[:3])\n}\n"
+    },
+    {
+     "name": "pgo_test.go",
+     "code": "package example\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"slices\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestPGO runs the steps of a PGO build, as you would type them:\n//\n//\tgo build -o app.bin ./app                         a build with no profile\n//\t./app.bin -cpuprofile=app/default.pgo             the real workload, profiled\n//\tgo build -pgo=off -gcflags=example/app=-m ./app   what the compiler did without it\n//\tgo build -gcflags=example/app=-m ./app            and with it (-pgo=auto finds default.pgo)\n//\n// and prints the compiler's report lines that only one of the two builds has.\nfunc TestPGO(t *testing.T) {\n\tos.Remove(\"app/default.pgo\") // start with no profile\n\trun(t, \"go\", \"build\", \"-o\", \"app.bin\", \"./app\")\n\trun(t, \"./app.bin\", \"-cpuprofile=app/default.pgo\")\n\twithout := run(t, \"go\", \"build\", \"-pgo=off\", \"-gcflags=example/app=-m\", \"-o\", \"app.bin\", \"./app\")\n\twith := run(t, \"go\", \"build\", \"-gcflags=example/app=-m\", \"-o\", \"app.bin\", \"./app\")\n\tfmt.Println(\"only in the build with default.pgo:\\n\" + onlyIn(with, without))\n\tfmt.Println(\"only in the build without it:\\n\" + onlyIn(without, with))\n}\n\nfunc run(t *testing.T, name string, args ...string) []string {\n\tout, err := exec.Command(name, args...).CombinedOutput()\n\tif err != nil {\n\t\tt.Fatalf(\"%s %v: %v\\n%s\", name, args, err, out)\n\t}\n\treturn strings.Split(strings.TrimSpace(string(out)), \"\\n\")\n}\n\nfunc onlyIn(a, b []string) string {\n\tvar lines []string\n\tfor _, line := range a {\n\t\tif strings.HasPrefix(line, \"app/\") && !slices.Contains(b, line) {\n\t\t\tlines = append(lines, \"    \"+line)\n\t\t}\n\t}\n\treturn strings.Join(lines, \"\\n\")\n}\n"
+    }
+   ]
+  },
+  "pgo-speed": {
+   "code": "package example\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"testing\"\n\t\"time\"\n)\n\n// TestSpeed builds the app with and without a profile of its own workload. Then it runs, five\n// times in turn, the plain binary, the PGO binary and the plain binary again, and compares the\n// CPU time (user time) of the fastest run of each. Plain against plain shows the noise.\nfunc TestSpeed(t *testing.T) {\n\tos.Remove(\"app/default.pgo\")\n\trun(t, \"go\", \"build\", \"-pgo=off\", \"-o\", \"plain.bin\", \"./app\")\n\trun(t, \"./plain.bin\", \"-cpuprofile=app/default.pgo\")\n\trun(t, \"go\", \"build\", \"-o\", \"pgo.bin\", \"./app\") // -pgo=auto: uses app/default.pgo\n\n\tbest := make([]time.Duration, 3)\n\tfor range 5 {\n\t\tfor i, bin := range []string{\"./plain.bin\", \"./pgo.bin\", \"./plain.bin\"} {\n\t\t\tif d := run(t, bin, \"-rounds=4000\"); best[i] == 0 || d < best[i] {\n\t\t\t\tbest[i] = d\n\t\t\t}\n\t\t}\n\t}\n\tfmt.Printf(\"plain build, second set of runs against the first: %.2f\\n\", float64(best[2])/float64(best[0]))\n\tfmt.Printf(\"PGO build against the plain build's first set:      %.2f\\n\", float64(best[1])/float64(best[0]))\n}\n\n// run runs a command and returns the CPU time it used.\nfunc run(t *testing.T, name string, args ...string) time.Duration {\n\tcmd := exec.Command(name, args...)\n\tif out, err := cmd.CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"%s %v: %v\\n%s\", name, args, err, out)\n\t}\n\treturn cmd.ProcessState.UserTime()\n}\n",
+   "cmd": "$ go test",
+   "out": "plain build, second set of runs against the first: 0.78\nPGO build against the plain build's first set:      0.77\nPASS\nok  \texample\t18.650s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "app/main.go",
+     "code": "// Command app counts keys into buckets. Its hot loop calls a Hasher through an interface.\npackage main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"runtime/pprof\"\n)\n\n// Hasher turns a key into a number. The program has two; FNV is the one in use.\ntype Hasher interface{ Sum(key string) uint64 }\n\ntype FNV struct{}\n\nfunc (FNV) Sum(key string) uint64 {\n\th := uint64(14695981039346656037)\n\tfor i := 0; i < len(key); i++ {\n\t\th ^= uint64(key[i])\n\t\th *= 1099511628211\n\t}\n\treturn h\n}\n\n// Bytes adds up the bytes: a poor hash, kept for an old test setup.\ntype Bytes struct{}\n\nfunc (Bytes) Sum(key string) uint64 {\n\tvar h uint64\n\tfor i := 0; i < len(key); i++ {\n\t\th += uint64(key[i])\n\t}\n\treturn h\n}\n\n// spread mixes the bits of a hash. It costs more than the inlining budget of 80.\nfunc spread(h uint64) uint64 {\n\th ^= h >> 33\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 33\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 33\n\th ^= h >> 31\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 29\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 32\n\th ^= h >> 30\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 28\n\th ^= h >> 31\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 29\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 32\n\th ^= h >> 27\n\th *= 0xc4ceb9fe1a85ec53\n\treturn h\n}\n\n// count adds one to the bucket of each key.\nfunc count(h Hasher, keys []string, buckets []int) {\n\tfor _, k := range keys {\n\t\tbuckets[spread(h.Sum(k))%uint64(len(buckets))]++\n\t}\n}\n\nfunc main() {\n\tprofile := flag.String(\"cpuprofile\", \"\", \"write a CPU profile to this file\")\n\trounds := flag.Int(\"rounds\", 12000, \"how many times to count the keys\")\n\thasher := flag.String(\"hash\", \"fnv\", \"fnv or bytes\")\n\tflag.Parse()\n\n\tkeys := make([]string, 10_000)\n\tfor i := range keys {\n\t\tkeys[i] = fmt.Sprintf(\"k%d\", i%100)\n\t}\n\th := map[string]Hasher{\"fnv\": FNV{}, \"bytes\": Bytes{}}[*hasher]\n\n\tif *profile != \"\" {\n\t\tf, err := os.Create(*profile)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tpprof.StartCPUProfile(f)\n\t\tdefer pprof.StopCPUProfile()\n\t}\n\tbuckets := make([]int, 64)\n\tfor range *rounds {\n\t\tcount(h, keys, buckets)\n\t}\n\tfmt.Println(\"first buckets:\", buckets[:3])\n}\n"
+    },
+    {
+     "name": "speed_test.go",
+     "code": "package example\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"testing\"\n\t\"time\"\n)\n\n// TestSpeed builds the app with and without a profile of its own workload. Then it runs, five\n// times in turn, the plain binary, the PGO binary and the plain binary again, and compares the\n// CPU time (user time) of the fastest run of each. Plain against plain shows the noise.\nfunc TestSpeed(t *testing.T) {\n\tos.Remove(\"app/default.pgo\")\n\trun(t, \"go\", \"build\", \"-pgo=off\", \"-o\", \"plain.bin\", \"./app\")\n\trun(t, \"./plain.bin\", \"-cpuprofile=app/default.pgo\")\n\trun(t, \"go\", \"build\", \"-o\", \"pgo.bin\", \"./app\") // -pgo=auto: uses app/default.pgo\n\n\tbest := make([]time.Duration, 3)\n\tfor range 5 {\n\t\tfor i, bin := range []string{\"./plain.bin\", \"./pgo.bin\", \"./plain.bin\"} {\n\t\t\tif d := run(t, bin, \"-rounds=4000\"); best[i] == 0 || d < best[i] {\n\t\t\t\tbest[i] = d\n\t\t\t}\n\t\t}\n\t}\n\tfmt.Printf(\"plain build, second set of runs against the first: %.2f\\n\", float64(best[2])/float64(best[0]))\n\tfmt.Printf(\"PGO build against the plain build's first set:      %.2f\\n\", float64(best[1])/float64(best[0]))\n}\n\n// run runs a command and returns the CPU time it used.\nfunc run(t *testing.T, name string, args ...string) time.Duration {\n\tcmd := exec.Command(name, args...)\n\tif out, err := cmd.CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"%s %v: %v\\n%s\", name, args, err, out)\n\t}\n\treturn cmd.ProcessState.UserTime()\n}\n"
+    }
+   ]
+  },
+  "pgo-wrong": {
+   "code": "package example\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestWrongProfile profiles the app on a test setup that uses the other hasher, then builds\n// with that profile and prints what the compiler devirtualised. Production runs FNV.\nfunc TestWrongProfile(t *testing.T) {\n\tos.Remove(\"app/default.pgo\")\n\trun(t, \"go\", \"build\", \"-o\", \"app.bin\", \"./app\")\n\trun(t, \"./app.bin\", \"-hash=bytes\", \"-cpuprofile=app/default.pgo\") // not production's hasher\n\tfor _, line := range run(t, \"go\", \"build\", \"-gcflags=example/app=-m\", \"-o\", \"app.bin\", \"./app\") {\n\t\tif strings.Contains(line, \"devirtualizing\") {\n\t\t\tfmt.Println(line)\n\t\t}\n\t}\n}\n\nfunc run(t *testing.T, name string, args ...string) []string {\n\tout, err := exec.Command(name, args...).CombinedOutput()\n\tif err != nil {\n\t\tt.Fatalf(\"%s %v: %v\\n%s\", name, args, err, out)\n\t}\n\treturn strings.Split(strings.TrimSpace(string(out)), \"\\n\")\n}\n",
+   "cmd": "$ go test",
+   "out": "app/main.go:64:23: PGO devirtualizing interface call h.Sum to Bytes.Sum\nPASS\nok  \texample\t5.416s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "app/main.go",
+     "code": "// Command app counts keys into buckets. Its hot loop calls a Hasher through an interface.\npackage main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"runtime/pprof\"\n)\n\n// Hasher turns a key into a number. The program has two; FNV is the one in use.\ntype Hasher interface{ Sum(key string) uint64 }\n\ntype FNV struct{}\n\nfunc (FNV) Sum(key string) uint64 {\n\th := uint64(14695981039346656037)\n\tfor i := 0; i < len(key); i++ {\n\t\th ^= uint64(key[i])\n\t\th *= 1099511628211\n\t}\n\treturn h\n}\n\n// Bytes adds up the bytes: a poor hash, kept for an old test setup.\ntype Bytes struct{}\n\nfunc (Bytes) Sum(key string) uint64 {\n\tvar h uint64\n\tfor i := 0; i < len(key); i++ {\n\t\th += uint64(key[i])\n\t}\n\treturn h\n}\n\n// spread mixes the bits of a hash. It costs more than the inlining budget of 80.\nfunc spread(h uint64) uint64 {\n\th ^= h >> 33\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 33\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 33\n\th ^= h >> 31\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 29\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 32\n\th ^= h >> 30\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 28\n\th ^= h >> 31\n\th *= 0xff51afd7ed558ccd\n\th ^= h >> 29\n\th *= 0xc4ceb9fe1a85ec53\n\th ^= h >> 32\n\th ^= h >> 27\n\th *= 0xc4ceb9fe1a85ec53\n\treturn h\n}\n\n// count adds one to the bucket of each key.\nfunc count(h Hasher, keys []string, buckets []int) {\n\tfor _, k := range keys {\n\t\tbuckets[spread(h.Sum(k))%uint64(len(buckets))]++\n\t}\n}\n\nfunc main() {\n\tprofile := flag.String(\"cpuprofile\", \"\", \"write a CPU profile to this file\")\n\trounds := flag.Int(\"rounds\", 12000, \"how many times to count the keys\")\n\thasher := flag.String(\"hash\", \"fnv\", \"fnv or bytes\")\n\tflag.Parse()\n\n\tkeys := make([]string, 10_000)\n\tfor i := range keys {\n\t\tkeys[i] = fmt.Sprintf(\"k%d\", i%100)\n\t}\n\th := map[string]Hasher{\"fnv\": FNV{}, \"bytes\": Bytes{}}[*hasher]\n\n\tif *profile != \"\" {\n\t\tf, err := os.Create(*profile)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tpprof.StartCPUProfile(f)\n\t\tdefer pprof.StopCPUProfile()\n\t}\n\tbuckets := make([]int, 64)\n\tfor range *rounds {\n\t\tcount(h, keys, buckets)\n\t}\n\tfmt.Println(\"first buckets:\", buckets[:3])\n}\n"
+    },
+    {
+     "name": "pgo_test.go",
+     "code": "package example\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestWrongProfile profiles the app on a test setup that uses the other hasher, then builds\n// with that profile and prints what the compiler devirtualised. Production runs FNV.\nfunc TestWrongProfile(t *testing.T) {\n\tos.Remove(\"app/default.pgo\")\n\trun(t, \"go\", \"build\", \"-o\", \"app.bin\", \"./app\")\n\trun(t, \"./app.bin\", \"-hash=bytes\", \"-cpuprofile=app/default.pgo\") // not production's hasher\n\tfor _, line := range run(t, \"go\", \"build\", \"-gcflags=example/app=-m\", \"-o\", \"app.bin\", \"./app\") {\n\t\tif strings.Contains(line, \"devirtualizing\") {\n\t\t\tfmt.Println(line)\n\t\t}\n\t}\n}\n\nfunc run(t *testing.T, name string, args ...string) []string {\n\tout, err := exec.Command(name, args...).CombinedOutput()\n\tif err != nil {\n\t\tt.Fatalf(\"%s %v: %v\\n%s\", name, args, err, out)\n\t}\n\treturn strings.Split(strings.TrimSpace(string(out)), \"\\n\")\n}\n"
+    }
+   ]
+  },
+  "points": {
+   "code": "package example\n\nimport (\n\t\"example/points\"\n\t\"testing\"\n)\n\nfunc TestSum(t *testing.T) {\n\tif got := points.Sum(); got != 10 {\n\t\tt.Errorf(\"Sum() = %d\", got)\n\t}\n}\n",
+   "cmd": "$ go test -gcflags=example/points=-m",
+   "out": "# example/points\npoints/points.go:5:6: can inline NewPoint\npoints/points.go:11:15: inlining call to NewPoint\npoints/points.go:5:41: &Point{...} escapes to heap\npoints/points.go:8:47: &Point{...} escapes to heap\npoints/points.go:11:15: &Point{...} does not escape\nPASS\nok  \texample\t0.001s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "points/points.go",
+     "code": "package points\n\ntype Point struct{ X, Y int }\n\nfunc NewPoint(x, y int) *Point { return &Point{x, y} }\n\n//go:noinline\nfunc NewPointCalled(x, y int) *Point { return &Point{x, y} }\n\nfunc Sum() int {\n\tp := NewPoint(1, 2)\n\tq := NewPointCalled(3, 4)\n\treturn p.X + p.Y + q.X + q.Y\n}\n"
+    },
+    {
+     "name": "points_test.go",
+     "code": "package example\n\nimport (\n\t\"example/points\"\n\t\"testing\"\n)\n\nfunc TestSum(t *testing.T) {\n\tif got := points.Sum(); got != 10 {\n\t\tt.Errorf(\"Sum() = %d\", got)\n\t}\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "new-range": {
+   "starter": "package span\n\n// Range is a span of positions in a text, from Start up to (not including) End.\ntype Range struct{ Start, End int }\n\n// NewRange returns a Range from start to end, swapping them if they come the wrong way\n// round. Callers that only read the result should pay no heap allocation: keep it small\n// enough to inline, and leave out defer.\nfunc NewRange(start, end int) *Range {\n\tpanic(\"TODO: return &Range{...}, with start and end swapped if start > end\")\n}\n\n// Len is the number of positions in r.\nfunc (r *Range) Len() int { return r.End - r.Start }\n",
+   "test": "package span\n\nimport \"testing\"\n\nfunc TestNewRange(t *testing.T) {\n\tfor _, c := range []struct{ start, end, len int }{{2, 5, 3}, {5, 2, 3}, {4, 4, 0}, {-3, 0, 3}} {\n\t\tr := NewRange(c.start, c.end)\n\t\tif r.Start > r.End || r.Len() != c.len {\n\t\t\tt.Errorf(\"NewRange(%d, %d) = %+v, want Len %d with Start <= End\", c.start, c.end, *r, c.len)\n\t\t}\n\t}\n}\n\nfunc TestNewRangeDoesNotAllocate(t *testing.T) {\n\ttotal := 0\n\tallocs := testing.AllocsPerRun(100, func() {\n\t\ttotal += NewRange(7, 3).Len()\n\t})\n\tif allocs != 0 {\n\t\tt.Errorf(\"a caller that only reads the Range allocates %v times per call, want 0\", allocs)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package span\n\n// Range is a span of positions in a text, from Start up to (not including) End.\ntype Range struct{ Start, End int }\n\n// NewRange returns a Range from start to end, swapping them if they come the wrong way\n// round. Callers that only read the result should pay no heap allocation: keep it small\n// enough to inline, and leave out defer.\nfunc NewRange(start, end int) *Range {\n\tpanic(\"TODO: return &Range{...}, with start and end swapped if start > end\")\n}\n\n// Len is the number of positions in r.\nfunc (r *Range) Len() int { return r.End - r.Start }\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestNewRange (0.00s)\npanic: TODO: return &Range{...}, with start and end swapped if start > end [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.NewRange(...)\n\t/home/you/example/new-range.go:10\nexample.TestNewRange(0x············?)\n\t/home/you/example/new-range_test.go:7 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package span\n\n// Range is a span of positions in a text, from Start up to (not including) End.\ntype Range struct{ Start, End int }\n\n// NewRange returns a Range from start to end, swapping them if they come the wrong way\n// round. Callers that only read the result should pay no heap allocation: keep it small\n// enough to inline, and leave out defer.\nfunc NewRange(start, end int) *Range {\n\tif start > end {\n\t\tstart, end = end, start\n\t}\n\treturn &Range{start, end}\n}\n\n// Len is the number of positions in r.\nfunc (r *Range) Len() int { return r.End - r.Start }\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.003s\n",
+    "exit": 0
+   }
+  },
+  "sum-words": {
+   "starter": "package wire\n\n// SumWords adds up b read as 4-byte words, lowest byte first (little-endian), and ignores\n// up to 3 bytes left over at the end. Read four bytes at a time with one bounds check each:\n// a hint like _ = b[3], or binary.LittleEndian.Uint32, which has one.\nfunc SumWords(b []byte) uint32 {\n\tpanic(\"TODO: loop while len(b) >= 4, add the word at the front, then b = b[4:]\")\n}\n",
+   "test": "package wire\n\nimport \"testing\"\n\nfunc TestSumWords(t *testing.T) {\n\tcases := []struct {\n\t\tname string\n\t\tin   []byte\n\t\twant uint32\n\t}{\n\t\t{\"empty\", nil, 0},\n\t\t{\"one word\", []byte{1, 0, 0, 0}, 1},\n\t\t{\"little-endian\", []byte{0, 1, 0, 0}, 256},\n\t\t{\"two words\", []byte{1, 0, 0, 0, 2, 0, 0, 0}, 3},\n\t\t{\"leftover bytes ignored\", []byte{5, 0, 0, 0, 9, 9, 9}, 5},\n\t\t{\"shorter than a word\", []byte{7, 7}, 0},\n\t\t{\"wraps around\", []byte{0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0}, 1},\n\t}\n\tfor _, c := range cases {\n\t\tif got := SumWords(c.in); got != c.want {\n\t\t\tt.Errorf(\"%s: SumWords(%v) = %d, want %d\", c.name, c.in, got, c.want)\n\t\t}\n\t}\n}\n",
+   "starter_run": {
+    "code": "package wire\n\n// SumWords adds up b read as 4-byte words, lowest byte first (little-endian), and ignores\n// up to 3 bytes left over at the end. Read four bytes at a time with one bounds check each:\n// a hint like _ = b[3], or binary.LittleEndian.Uint32, which has one.\nfunc SumWords(b []byte) uint32 {\n\tpanic(\"TODO: loop while len(b) >= 4, add the word at the front, then b = b[4:]\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestSumWords (0.00s)\npanic: TODO: loop while len(b) >= 4, add the word at the front, then b = b[4:] [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.SumWords(...)\n\t/home/you/example/sum-words.go:7\nexample.TestSumWords(0x············?)\n\t/home/you/example/sum-words_test.go:20 +0xf4\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package wire\n\n// SumWords adds up b read as 4-byte words, lowest byte first (little-endian), and ignores\n// up to 3 bytes left over at the end. Read four bytes at a time with one bounds check each:\n// a hint like _ = b[3], or binary.LittleEndian.Uint32, which has one.\nfunc SumWords(b []byte) uint32 {\n\tvar sum uint32\n\tfor len(b) >= 4 {\n\t\t_ = b[3]\n\t\tsum += uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24\n\t\tb = b[4:]\n\t}\n\treturn sum\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.002s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

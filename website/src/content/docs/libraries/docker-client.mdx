@@ -1,0 +1,186 @@
+---
+title: "Control Docker from Go with the Moby client"
+description: "Start, list and pull Docker containers from Go with the Moby client: the import path that moved, a quick example, four real gotchas and the alternatives."
+sidebar:
+  label: "Docker client"
+lib:
+  name: "Docker client"
+  job: "use-a-cloud-or-a-platform"
+  facts:
+    what: 'The "Go client for the Docker Engine API". Its README says the `docker` command uses this package to talk to the daemon.'
+    source: "From its README and its source at the tag client/v0.6.4. Run here against a stand-in daemon, because the runner has no Docker."
+    repo: "https://github.com/moby/moby"
+    version: "v0.6.4"
+    released: "10 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You paste a Docker example from a blog post into a fresh Go project. It imports `github.com/docker/docker/client`, the path everybody has used for years, and it runs fine. Then a security scanner looks at your `go.mod` and finds eleven advisories in a module you only imported to list containers. Meanwhile the client has moved to a different module, and the old examples don't compile against it.
+
+</div>
+
+The [Moby client](https://github.com/moby/moby/tree/client/v0.6.4/client) is the Go library for the Docker Engine API. The README says "the `docker` command uses this package to communicate with the daemon", so anything `docker ps` or `docker run` can do, your program can do too. The import path is `github.com/moby/moby/client`.
+
+## Why it makes sense
+
+If you only need to run `docker build` once in a script, [`os/exec`](https://pkg.go.dev/os/exec) running the `docker` command is shorter. If you want a real Postgres in your tests, [testcontainers-go](/libraries/testcontainers-go/) sits on top of Docker and takes care of start, wait and clean-up.
+
+The client earns its place when your program decides what runs: a build runner, a throwaway container per job, something that watches containers and reacts. There you want typed results and proper errors, not a command's text output.
+
+## Is anyone still looking after it?
+
+Yes, busily. We used v0.6.4, released 10 December 2026. The repository, moby/moby, was last pushed to on 17 December, it's Apache-2.0 and not archived (that's `gh api` on 18 December). No known security advisories for this version.
+
+The client got its own module with [v0.1.0 on 10 November 2025](https://proxy.golang.org/github.com/moby/moby/client/@v/v0.1.0.info), and the [release notes of its first beta](https://github.com/moby/moby/blob/client/v0.6.4/client/releases/v0.1.0-beta.toml#L15-L16) say: "This is a 0.x release since changes to the Go interface are still being considered." It went from v0.1.0 to v0.6.4 in a little over a year, so pin the version and read the release notes before you bump it.
+
+## A quick example
+
+This is the README's example: list all containers, like `docker ps --all`. Right after `client.New`, how many requests has the client sent? And which API version does it think it's speaking, before and after the first call?
+
+<Files guide="libraries-docker-client" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+The runner has no Docker, so this program starts a stand-in daemon, a small `httptest` server that answers the two things we ask. It only proves what the client sends and how it reads an answer. Against a real daemon you'd write `client.New(client.FromEnv)`, as the README does.
+
+<details>
+<summary>The stand-in daemon (four programs on this page use it)</summary>
+
+<Files guide="libraries-docker-client" dir="ws" files={['internal/fakedaemon/fakedaemon.go']} />
+
+</details>
+
+<Session guide="libraries-docker-client" run="run" only={[0]} />
+
+Zero requests, and API 1.57. `client.New` doesn't connect to anything. The first real call sends a `HEAD /_ping` to ask which API version the daemon speaks, [steps down to match](https://github.com/moby/moby/blob/client/v0.6.4/client/client.go#L354-L357) if the daemon is older (1.45 here), and then sends the request on that version's path. The results come back as `result.Items`, in a struct.
+
+## What's unusual about it
+
+**It's two modules.** The client is `github.com/moby/moby/client`, and the types it uses (`container.Summary`, `container.WaitResponse`) are in `github.com/moby/moby/api`. Both are in your `go.mod`, and in all the program pulls in eighteen modules, including OpenTelemetry's HTTP wrapper, because the client [wraps its transport in `otelhttp`](https://github.com/moby/moby/blob/client/v0.6.4/client/client.go#L250):
+
+<Session guide="libraries-docker-client" run="run" only={[1]} />
+
+**The API version moves, not just the library.** The client knows its own range, [`MaxAPIVersion` 1.57 and `MinAPIVersion` 1.40](https://github.com/moby/moby/blob/client/v0.6.4/client/client.go#L111-L115). Negotiation is on by default, and the old option `WithAPIVersionNegotiation` is [still there and does nothing](https://github.com/moby/moby/blob/client/v0.6.4/client/client_options.go#L396-L398). For a fixed version, use `WithAPIVersion` or set `DOCKER_API_VERSION`.
+
+**Streams come out as `iter.Seq2`.** A pull gives you `JSONMessages(ctx)`, which you `range` over. If you don't need progress, `Wait(ctx)` consumes it for you.
+
+**With no Docker around, you find out late.** This one is the real client on the runner with no daemon:
+
+<Session guide="libraries-docker-client" run="nodaemon" />
+
+`New` was happy. The error arrives on the first call, and `client.IsErrConnectionFailed` tells "Docker isn't running" from "Docker said no".
+
+## Where it bites
+
+Each of these uses the stand-in daemon, except the first. It answers in the shapes the client's own documentation describes, so these show what the client does with such an answer, not what a real daemon does.
+
+<details>
+<summary>The examples from before 2026 don't compile</summary>
+
+Here's the program you'd get from most tutorials, or from an assistant that learned Docker's Go API a while back. Only the import path is new.
+
+<Files guide="libraries-docker-client" dir="ws" files={['oldstyle/main.go']} />
+
+<Session guide="libraries-docker-client" run="oldstyle" />
+
+`NewClientWithOpts` and `WithAPIVersionNegotiation` still exist, so they compile. They're both marked deprecated, and the first one [will be removed "in the next release"](https://github.com/moby/moby/blob/client/v0.6.4/client/client.go#L165-L169). The list options are `client.ContainerListOptions` now, and `ContainerList` returns a result struct with `Items`.
+
+`github.com/docker/docker` is still on the module proxy, and its newest version is v28.5.2, from 5 November 2025. This is the health tool pointed at it:
+
+<Session guide="libraries-docker-client" run="oldpath" />
+
+Eleven advisories on v28.5.2. Going by their titles they're about the daemon, which lives in the same module: the Swarm overlay network, plugin checks, `docker cp` races, the archive endpoint, the AuthZ plugin ([for example](https://deps.dev/advisory/osv/GHSA-6m9p-4h64-m6vh)). A program that only imports the client may not run any of that code, but a scanner flags the module anyway. (The tool also noticed a `docker/docker/v2` at v2.0.0-beta.31, from 13 November 2026. I didn't look at what's in it.)
+
+</details>
+
+<details>
+<summary>ImagePull says nothing went wrong, and something did</summary>
+
+What does `ImagePull` return if the download dies halfway through? Here the stand-in sends two progress messages and then an error message, all in one HTTP response, and we read it two ways:
+
+<Files guide="libraries-docker-client" dir="ws" files={['pull/main.go']} />
+
+<Session guide="libraries-docker-client" run="pull" />
+
+`ImagePull` returned `nil` because the pull had started. The failure is one of the JSON messages in the stream, so copying the stream elsewhere finishes without complaint. [`Wait`](https://github.com/moby/moby/blob/client/v0.6.4/client/internal/jsonmessages.go#L86-L104) looks inside each message and returns the error the pull sent. The `ImagePull` doc [lists `Wait` as the first way to use the result](https://github.com/moby/moby/blob/client/v0.6.4/client/image_pull.go#L26-L30). If you want the progress too, range over `JSONMessages(ctx)` and check each error as you go.
+
+</details>
+
+<details>
+<summary>Container logs have bytes in them that aren't logs</summary>
+
+A container started without a TTY gives you stdout and stderr in one stream, each piece with an 8-byte header, as the [`ContainerLogs` docs](https://github.com/moby/moby/blob/client/v0.6.4/client/container_logs.go#L35-L52) describe. The stand-in writes it by hand:
+
+<Files guide="libraries-docker-client" dir="ws" files={['logs/main.go']} />
+
+<Session guide="libraries-docker-client" run="logs" />
+
+The first line is what you'd print copying the stream straight to your terminal. `\x01` and `\x02` say which stream, and `\x11` and `\x18` are the lengths. [`stdcopy.StdCopy`](https://pkg.go.dev/github.com/moby/moby/api/pkg/stdcopy#StdCopy) takes them out and writes each stream to its own writer. With a TTY there are no headers, so you copy it straight through.
+
+</details>
+
+<details>
+<summary>A container that failed is a successful wait</summary>
+
+`ContainerWait` gives you two channels, one with a result and one with an error. The stand-in's container exits with status 3. Which channel speaks?
+
+<Files guide="libraries-docker-client" dir="ws" files={['wait/main.go']} />
+
+<Session guide="libraries-docker-client" run="wait" />
+
+The wait worked, so the error channel stays quiet, and the exit code is in `res.StatusCode`. A job that crashed looks like one that finished unless you check that number. `WaitResponse` also has an `Error` field (a `WaitExitError`), a second thing to check.
+
+</details>
+
+## What else is out there
+
+These talk to different things, so which one fits depends on what you're running on.
+
+**[AWS SDK for Go v2](/libraries/aws-sdk/)** is the official AWS client, one module per service. Pick it when your containers or your data are on AWS.
+
+**[Google Cloud client libraries](/libraries/google-cloud/)** are the official clients for Google Cloud.
+
+**[Azure SDK for Go](/libraries/azure-sdk/)** is the official Azure client.
+
+**[client-go](/libraries/client-go/)** talks to Kubernetes the way `kubectl` does. If your containers run in a cluster, this is the one that starts, lists and watches them; the Docker client only sees one machine's daemon.
+
+**[stripe-go](/libraries/stripe/)** is the official client for payments with Stripe. It has nothing to do with containers, and is here as the same kind of library: a typed Go layer over somebody's HTTP API.
+
+**[go-github](/libraries/go-github/)** is the GitHub API, typed. Pick it when GitHub is the platform you're talking to.
+
+## If an AI writes your Docker client code
+
+Most of what an assistant has seen about Docker and Go is from the old module. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/moby/moby/client (and github.com/moby/moby/api for types), never github.com/docker/docker/client. The old path stopped at v28.5.2 and has 11 advisories.
+- Create the client with client.New(client.FromEnv). NewClientWithOpts and WithAPIVersionNegotiation are deprecated, and negotiation is on by default.
+- The module is v0.x. Pin the exact version in go.mod and read the release notes before changing it. Options and results are in the client package: client.ContainerListOptions, and the list comes back in result.Items.
+- A nil error from ImagePull does not mean the pull worked. Call Wait(ctx) on the result, or range over JSONMessages(ctx) and check each error.
+- For ContainerLogs on a container without a TTY, read the stream with stdcopy.StdCopy. Do not io.Copy it to the terminal.
+- ContainerWait reports a non-zero exit through res.StatusCode, not through the error channel. Select on both channels and check the status.
+```
+
+## The health check, in full
+
+The Docker client, with the other libraries named above for comparison. The GitHub columns say "unknown" because the rate limit ran out, so I took the repository facts from `gh api` on 18 December instead (none of the seven repositories is archived, and every last push was on 17 or 18 December).
+
+<Session guide="libraries-docker-client" run="health" />
+
+## Related on this site
+
+- [Testing libraries](/libraries/testcontainers-go/), for testcontainers-go, when what you want is Docker in your tests
+- [AWS SDK for Go v2](/libraries/aws-sdk/), for the other kind of "start something for me" API
+- [Context](/learn/context/), for the `ctx` every call here takes, and for cancelling a long pull
+- [Errors](/learn/errors/), for telling "the daemon said no" from "I couldn't reach it"
+- [Test doubles](/learn/test-doubles/), for the `httptest`-style stand-in used on this page
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and github.com/moby/moby/client v0.6.4 (with github.com/moby/moby/api v1.57.1) on Linux (arm64). Every program on the page is complete and every output is from a real run of it. There is no Docker in the runner, so nothing here started, pulled or stopped a real container. Apart from the "no daemon" run, the programs talk to a stand-in that I wrote, so they show what the client sends and how it reads answers. The health tables are one run and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

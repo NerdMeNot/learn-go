@@ -1,0 +1,146 @@
+---
+title: "Compare structs and see what differs in Go with go-cmp"
+description: "go-cmp's cmp.Diff shows which field differs when a Go test fails. A real run, two places it bites, and when plain == or testify is the better call."
+sidebar:
+  label: "go-cmp"
+lib:
+  name: "go-cmp"
+  job: "testing"
+  facts:
+    what: 'go-cmp is "intended to be a more powerful and safer alternative to reflect.DeepEqual for comparing whether two values are semantically equal".'
+    source: "From its README. It is meant for tests, and it has no dependencies outside the standard library."
+    repo: "https://github.com/google/go-cmp"
+    version: "v0.7.0"
+    released: "14 Jan 2025"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "13 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A test fails, and the message shows you two values that look exactly the same. You read them again. Same fields, same numbers, same everything. The test is still red! One of them holds a `nil` slice and the other an empty one, and `%v` prints both as `[]`. go-cmp is the library that says "these two differ *here*" and points a finger at the spot.
+
+</div>
+
+[go-cmp](https://github.com/google/go-cmp) compares two Go values and, if you ask, returns a diff of what's different between them. You call `cmp.Diff(want, got)` inside an ordinary `if`. If the answer is an empty string, the values are equal. If not, the string is the report you paste into `t.Errorf`.
+
+## Why it makes sense
+
+You may not need it. For numbers, strings and small structs you can compare with `==`, and for errors you have `errors.Is`. The standard library also has `slices.Equal` and `maps.Equal` for the simple cases, and `reflect.DeepEqual` for the rest. If a test fails and you can see why from the message, there's nothing here to fix.
+
+The trouble starts with nested structs, slices of structs and maps, where "got X, want Y" is two long lines you have to compare by eye. go-cmp prints the structure and marks only the lines that differ. It also lets *you* say what equal means, which `DeepEqual` won't: nil and empty slices can count as the same, a float can be close enough, a slice can be compared without caring about order.
+
+It touches nothing else about how you test. There's no assertion language and no suite type. The Google Go style guide, which tells you not to write assertion libraries, names `cmp` as one of the standard comparison tools to prefer. (There's more on that on [the comparison page](/libraries/testing/#the-standard-library-first-testing).)
+
+## Is anyone still looking after it?
+
+Yes, but quietly. The newest release is v0.7.0 from 14 January 2025, which is almost two years old. The repository, though, was pushed to on 13 November 2026, and the commits since then include a lazily compiled regexp, a CI move to Go 1.27 and a new `cmpopts.EquateApproxDuration`. None of that is in v0.7.0 yet, so `go get` gives you the January 2025 code. The version starts with `v0`, which means no promise that the API stays put. It's BSD-3-Clause, not archived, with no known advisories, and 72 open issues and pull requests. ([The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+We'll test a small function, `orders.Parse`, which turns `A1 apple:2:50 pear:1:75 #gift` into an order with an id, some lines and some tags. Here's the code under test:
+
+<Files guide="libraries-testing" dir="shared" files={['orders.go']} />
+
+And a table test written with go-cmp. This is the whole file:
+
+<Files guide="libraries-testing" dir="cmp" files={['orders_test.go']} />
+
+There are two checks per case. The first compares the error, and `cmpopts.EquateErrors()` says "compare errors with `errors.Is`". The second compares the order, and `cmpopts.EquateEmpty()` says "a `nil` slice and an empty one are the same here". Run it:
+
+<Session guide="libraries-testing" run="cmp" only={[0]} />
+
+Passing tests aren't much of a show, so here are two wrong tests on purpose. One expects 2 pears where the order has 1, and one expects `Tags: []string{}` without the option above:
+
+<Files guide="libraries-testing" dir="cmp" files={['wrong_test.go']} />
+<Session guide="libraries-testing" run="cmp" only={[1]} />
+
+The lines starting with `-` and `+` are the whole story: `Qty: 2` against `Qty: 1`, and `Tags: []string{}` against `Tags: nil`. The rest is context, so you can see which pear.
+
+## What's unusual about it
+
+**You choose the order, and the diff follows it.** `Diff(x, y)` marks lines removed from `x` with `-` and lines added in `y` with `+`, as the [source](https://github.com/google/go-cmp/blob/v0.7.0/cmp/compare.go#L101-L105) says. That's why the messages above say `(-want +got)`: it's what we passed, and nothing checks it. Swap the arguments and the diff reads backwards. The doc also warns you not to depend on the output staying stable, so don't parse it. gotest.tools wraps go-cmp and labels its diff the other way round, which the comparison page's run shows.
+
+**Options are values you pass in.** `cmpopts` has `EquateEmpty`, `EquateErrors`, `EquateApprox` for floats, `SortSlices`, `IgnoreFields` and `IgnoreUnexported`. You build a list of them and hand the list to `Diff`, so each test says what "equal" means for it. A helper that returns a shared `cmp.Options` keeps that in one place.
+
+**A type can decide for itself.** If a type has a method `Equal(T) bool`, go-cmp [calls it](https://github.com/google/go-cmp/blob/v0.7.0/cmp/compare.go#L59-L62). That's how `time.Time` gets compared properly, and it's the way out for your own types when the next section happens to you.
+
+## Where it bites
+
+Two things that will get you. Both compile and pass `go vet`.
+
+<details>
+<summary>Comparing errors, or any struct with unexported fields, panics</summary>
+
+You keep the expected error in your test table and compare it with `cmp.Diff`, no options. `fmt.Errorf` returned the error, so it's a `*fmt.wrapError`:
+
+<Files guide="libraries-testing" dir="cmp" files={['gotcha_test.go']} />
+<Session guide="libraries-testing" run="cmp" only={[2]} />
+
+It doesn't fail the test, it panics, and the message already knows the fix. Structs with unexported fields have no safe default, so go-cmp [refuses to guess](https://github.com/google/go-cmp/blob/v0.7.0/cmp/compare.go#L69-L72) unless you say what to do: ignore them with `cmpopts.IgnoreUnexported`, compare them with `cmp.AllowUnexported`, or give the type an `Equal` method. For errors it's `cmpopts.EquateErrors()`, which is why the example above has it.
+
+Your own types hit this as well. A struct holding a `sync.Mutex` is a very ordinary way to find out. The package doc says it "may panic if it cannot compare the values" and is only meant for tests, so keep it out of production code, where a panic is much more expensive.
+
+</details>
+
+<details>
+<summary>Nil and empty slices are different until you say otherwise</summary>
+
+You saw this one in the diff above, but it's worth a second look because nothing in the failing test looks wrong. A function returns `nil` for "no tags", the test builds `[]string{}`, and both print as `[]`. `cmp.Diff` is as strict as `reflect.DeepEqual` here, and unlike `%v` it tells you: `Tags: []string{}` on one side, `Tags: nil` on the other.
+
+The fix is a choice, not a trick. If your code treats the two as the same, pass `cmpopts.EquateEmpty()` as the example's table test does, and the case called "no tags is the same as empty tags" passes. If callers can tell them apart, for instance because the value gets encoded as JSON `null` or `[]`, leave it strict and fix the code or the test.
+
+</details>
+
+## What else is out there
+
+Three of these compare values like go-cmp does. The rest do other jobs in the same test file, and the [comparison page](/libraries/testing/) runs all of them side by side.
+
+**[testing](/libraries/go-testing/)** is built in: tests, benchmarks and fuzzing. Start here, and most of the time stay here.
+
+**[testify](/libraries/testify/)** is `assert.Equal` and friends, which is familiar if you come from xUnit. Its failures print a diff too.
+
+**[is](/libraries/testing/#matryeris)** does assertions in a handful of functions, for when testify feels big.
+
+**[gotest.tools](/libraries/gotest-tools/)** has assertions plus helpers for temp files, golden files and polling. Its `assert.DeepEqual` runs go-cmp underneath.
+
+**[goleak](/libraries/goleak/)** fails a test if it leaves a goroutine running.
+
+**[gomock](/libraries/gomock/)** is generated mocks, where you declare the calls you expect.
+
+**[mockery](/libraries/mockery/)** generates mocks from your interfaces, testify style.
+
+**[testcontainers-go](/libraries/testcontainers-go/)** starts a real Postgres, Redis or Kafka in Docker for your tests.
+
+## If an AI writes your go-cmp code
+
+An assistant will happily write `cmp.Diff` calls, and the two mistakes above both pass review. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Call cmp.Diff(want, got) in that order and write "(-want +got)" in the message. Diff reports lines from the first argument with "-" and the second with "+".
+- Never call cmp.Diff on errors or on structs with unexported fields without an option: it panics. Use cmpopts.EquateErrors, cmpopts.IgnoreUnexported, cmp.AllowUnexported or an Equal method.
+- Add cmpopts.EquateEmpty only when the code under test treats nil and empty slices as the same.
+- Use go-cmp in test files only, never in code that runs in production.
+```
+
+## The health check, in full
+
+go-cmp is the first row, with the other libraries on the comparison page below it. This is a recording from the comparison page's run on 28 November 2026. The `USED` and `NEWEST` columns for go-cmp matched the proxy again on 18 December (v0.7.0, released 14 January 2025), and the last push to the repository was 13 November 2026.
+
+<Session guide="libraries-testing" run="health" />
+
+## Related on this site
+
+- [Testing](/learn/testing/), for `go test`, table-driven tests and `t.Errorf` against `t.Fatalf`
+- [How tests are organised](/learn/test-organisation/), for `testdata`, `TestMain` and `t.Cleanup`
+- [Test doubles](/learn/test-doubles/), for the fake `Store` that stands in for a real one
+- [Go testing libraries](/libraries/testing/), for go-cmp next to the others, with their gotchas and dependency counts
+
+<Aside type="note" title="How this page was checked">
+Nothing on this page was run again for it: the code and outputs are the recorded runs from the comparison page, made with Go 1.27.5 and go-cmp v0.7.0 on Linux (arm64) in the site's runner image. Health facts were looked up again on 18 December 2026 from proxy.golang.org, the GitHub API and deps.dev. Quotations are from the README and source at v0.7.0. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

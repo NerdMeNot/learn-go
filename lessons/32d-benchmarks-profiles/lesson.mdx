@@ -1,0 +1,214 @@
+You want to glue a shopping list into one line of text. You could add each name to a string with `+=`, or you could call `strings.Join`. Which is faster?
+
+Timing it once tells you very little: the whole thing is over before a stopwatch could move. So you run it many, many times and divide. That's a **benchmark**, and Go builds it into `go test`. (Outputs come from Go 1.27.5 on Linux (64-bit ARM), in a module made with `go mod init example`.)
+
+## Time one function
+
+A benchmark lives in a `_test.go` file, like a test. Its name starts with `Benchmark`, it takes a `*testing.B`, and the code you're timing goes inside `for b.Loop()`. You met this briefly in [Testing](/learn/testing/).
+
+<Snippet file="plus.bench_test.go" />
+
+`go test -bench=.` runs every benchmark (the `.` matches any name). `-run=^$` tells it to skip the ordinary tests. The line to read is the one starting with `BenchmarkPlus`:
+
+- `-4` on the name: the program could use 4 processors.
+- the first number: how many times Go went round the loop. You didn't choose it. Go keeps going until it has enough to measure.
+- `ns/op`: nanoseconds (billionths of a second) per time round. This is the number you came for.
+
+Timings depend on the machine, and change from run to run on the same machine. Every timing on this page is one real run on one machine.
+
+## Two versions, side by side
+
+Now add `strings.Join` as a second benchmark, and ask for two more columns with `-benchmem`:
+
+<Snippet file="join.bench_test.go" />
+
+The new columns are about memory. Some values a program makes live on the **heap**, a shared store that Go's **garbage collector** has to clean up later. Each time the program asks for a piece of it, that's one **allocation**.
+
+- `B/op`: bytes allocated on the heap each time round.
+- `allocs/op`: allocations each time round.
+
+A string can't be changed, so each `+=` has to make a new, longer one and copy the old text across. `strings.Join` can see all the names first, so it asks for the space once. The two allocation columns show it, and unlike the timings, they normally come out the same on every run.
+
+## Try more than one size
+
+Is it quicker to look something up in a map, or to walk along a slice checking each item? Obviously the map... at what size? `b.Run` makes **sub-benchmarks**, one for each size, the same way `t.Run` makes subtests. We look for a number that isn't there, so the slice has to check everything. With 4 items, which do you think wins?
+
+<Snippet file="sizes.bench_test.go" guess />
+
+In this run the slice wins at 4, and the map wins from 16 on. The slice gets slower as it grows. The map barely changes. Where they cross depends on your machine and your data, but if you'd measured one size you'd never have known there was a crossing.
+
+## The compiler deletes unused work
+
+Here's a trap that catches nearly everyone once. The **compiler** (the program that turns your code into something the machine can run) is allowed to throw away work whose result nobody uses.
+
+This benchmarks one leap-year check three ways. The first is the older style you'll see in existing code: a loop that counts up to `b.N`, a number Go chooses. How long do you think it takes to work out whether 2024 is a leap year?
+
+<Snippet file="deadcode.bench_test.go" guess />
+
+A fraction of a nanosecond! That first line isn't a leap-year test. It's an empty loop. `IsLeap` is small, so the compiler **inlined** it (copied its body into the loop instead of calling it), then saw that nobody looks at the answer, and removed it.
+
+The second version stores each answer in a variable outside the function, called a **sink**, so the compiler has to work it out. The third needs no trick: inside `for b.Loop()`, Go keeps the values you pass to a function and the values it returns, so the call stays ([`B.Loop`](https://pkg.go.dev/testing#B.Loop)). **Write `b.Loop` in new code.** And if anything claims to take well under a nanosecond, assume it measured nothing.
+
+<Coming only="python ruby php typescript">
+You've never had to use a result to keep a timer honest with [`timeit`](https://docs.python.org/3/library/timeit.html). Go's compiler rewrites your code before it runs, so here you do.
+</Coming>
+
+<Coming only="java kotlin">
+There's no warm-up to wait for, because Go compiles before the program runs. The optimiser can still delete unused work, and `b.Loop` does the job of [JMH](https://github.com/openjdk/jmh)'s `Blackhole`.
+</Coming>
+
+## Counting allocations in a test
+
+Say you spend an afternoon getting a busy function down to no allocations. Months later someone adds a `Sprintf` to it. A benchmark won't complain, because a benchmark only reports numbers. It never fails.
+
+A test can. [`testing.AllocsPerRun`](https://pkg.go.dev/testing#AllocsPerRun) runs your function many times and returns the average number of allocations per run. Here are two ways to build a **key** (a label such as `user:42`), and a test for each:
+
+<Snippet file="allocs.fail_test.go" />
+
+`fmt.Sprintf` has to make the string it returns, so it failed. `KeyAppend` adds bytes to a slice that the caller already owns, using `strconv.AppendInt` for the number, so it asks for nothing new, and its test passed quietly. These counts don't wobble the way timings do, so your CI (the server that runs your tests on every change) can enforce them.
+
+There's one catch. `AllocsPerRun` counts the allocations of the *whole program* while it runs. A test running beside yours would be counted too. So since Go 1.25 it refuses to run while a parallel test is running, including from a test marked `t.Parallel()` ([release notes](https://go.dev/doc/go1.25#testingpkgtesting)):
+
+<Snippet file="parallel.fail_test.go" />
+
+Leave `t.Parallel()` off your allocation tests and you're fine.
+
+## The same call, two answers
+
+`NewPoint` makes a point and returns a **pointer** to it (its address). Surely that's one allocation every call? This test calls it twice over: once throwing the result away, as benchmarks like to, and once keeping it in a list.
+
+<Snippet file="escape.v_test.go" guess />
+
+Same function, two answers. If the pointer is thrown away, the compiler sees that the point is never needed after this line, and keeps it in the function's own short-lived memory (the **stack**), which costs nothing to clean up. If you keep it, the point has to **escape** to the heap, and that's an allocation.
+
+So a benchmark that drops a result can report 0 where your real program pays 1. `b.Loop` stops the call being deleted, but it doesn't make the result escape. Use results the way your real code does: store them in a sink, or benchmark the caller. [The next lesson](/learn/allocations-escape-analysis/) shows how to make the compiler explain these choices.
+
+## Comparing results honestly
+
+You change something, run the benchmark before and after, and it's 5% faster. Before you tell anyone: here's one benchmark, run six times in a row (`-count=6`), with *nothing* changed. What would you expect the six times to look like?
+
+<Snippet file="count.bench_test.go" guess />
+
+That's a wide spread for the same code. The code held still and the machine didn't: other programs, the processor changing speed, the garbage collector happening to run. A 5% gain measured once fits inside that noise.
+
+So run each version many times and compare the two sets. The Go team's tool for this is [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat). It isn't part of the standard library, so we don't run it here. Its documentation describes the steps:
+
+1. Run the old code: `go test -run='^$' -bench=. -count=10 > old.txt`.
+2. Change the code, and run the same command into `new.txt`.
+3. `benchstat old.txt new.txt` shows the middle value on each side, the change, and whether the difference is likely to be noise. A `~` means it can't tell them apart.
+
+The same documentation asks for at least 10 runs a side, on a quiet machine, ideally alternating old and new. And don't keep re-running until you like the answer. Never compare a number from your laptop with one from another machine.
+
+## CPU profiles from tests
+
+A benchmark says *how long*. It doesn't say *which part* is slow. A **profile** does. With `-cpuprofile cpu.out`, Go looks at your running program 100 times a second ([the rate is set here](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/pprof/pprof.go)), notes which function it's in, and saves the notes. `go tool pprof` reads them.
+
+The function here finds the most common words in a text. Normally you'd run two commands. This page can only run one, so an extra file, `pprof_test.go`, runs the second for us. You don't need it in your project.
+
+<Snippet file="cpu" />
+
+Read the top few rows. `flat` is time spent in that function itself. `cum` is that plus everything it called. Here the biggest are `strings.Fields` (splitting the text into words), `strings.ToLower` and `runtime.mapassign_faststr` (putting a word into the map). That's where to look. The exact figures change from run to run.
+
+That's enough to benchmark your own code without fooling yourself. You can stop here and go to the [exercises](#your-turn).
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## How a benchmark is run: `b.N` and `b.Loop`
+
+How does Go choose the number of times round? With the old `b.N` style, it has to guess. It calls your whole benchmark function with `b.N` set to 1, then again with something bigger, until one call lasts long enough to measure (about a second by default). With `b.Loop`, your function is called **once** and the loop itself keeps going ([the Go blog](https://go.dev/blog/testing-b-loop)). A log line catches both at it:
+
+<Snippet file="calls.bench_test.go" />
+
+The `b.N` function ran several times and only the last round is the result. The `b.Loop` function ran once. That matters for anything you put outside the loop.
+
+## Setup counted in the time
+
+Say the benchmark needs a sorted table of a million numbers to search. Building it isn't what you're measuring. In the `b.N` style the table is built again on every round, and you have to call `b.ResetTimer()` to stop the building being counted. With `b.Loop`, the first call resets the timer for you and the setup runs once:
+
+<Snippet file="setup.bench_test.go" />
+
+Five tables against one. The two lookup times differ only by noise.
+
+## Work that must be redone each iteration
+
+Sorting changes its input. After the first time round you'd be timing how fast Go sorts an already sorted slice. So each round needs a fresh copy, and now the copy is being timed too. You can pause the clock around it with `b.StopTimer()` and `b.StartTimer()`, or time the copy by itself and subtract:
+
+<Snippet file="sorting.bench_test.go" />
+
+Pausing isn't free: [`StopTimer` reads memory statistics](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/testing/benchmark.go) each time, so around something tiny it makes the run slow and the result less trustworthy. And try the subtraction on those three lines. On a busy machine it can be well off.
+
+## Columns of your own
+
+`b.ReportMetric(value, "unit")` adds a column, such as words handled per round. The value is a `float64`, and Go won't convert your `int` for you:
+
+<Snippet file="metric.fail.go" />
+
+Write `float64(words)` and it builds. For speed in megabytes per second, call `b.SetBytes(n)` with the number of bytes each round handles.
+
+## Memory profiles
+
+`-memprofile mem.out` records *where* allocations happen. Go records a sample, about one allocation for every 512 KB allocated ([`MemProfileRate`](https://pkg.go.dev/runtime#MemProfileRate)). `-sample_index=alloc_space` shows the bytes each function asked for over the whole run:
+
+<Snippet file="mem" />
+
+About three quarters of the bytes are `strings.Fields` building its slice of words. The rest is `strings.ToLower` making a new copy of the whole text. You could walk the text once and skip both copies, which is what the first exercise practises on a smaller job. `alloc_objects` counts allocations instead of bytes, and `inuse_space` shows what was still held at the end, which is the one to use when hunting memory that never goes away.
+
+## Execution traces, in outline
+
+A profile adds everything up, so it can't tell you *when* something happened. If you want to know why a goroutine sat waiting, or whether all the processors were busy, record an **execution trace** with `go test -trace trace.out` and open it with `go tool trace trace.out` ([`cmd/trace`](https://pkg.go.dev/cmd/trace)). The viewer is interactive, so this page doesn't show one. The Go blog [walks through it](https://go.dev/blog/execution-traces-2024). For programs already running for real, Go 1.25 added a [flight recorder](https://go.dev/blog/flight-recorder), which keeps the last few seconds of trace and writes them out when you ask.
+
+## Catching performance regressions in CI
+
+Someone will suggest failing the build when a benchmark gets 10% slower. You've seen how much one benchmark moves on one laptop, and a shared build server is noisier. The check would fail at random until people ignored it. These hold up better, strongest first:
+
+| Check | Why it holds up |
+|---|---|
+| Allocation tests with `testing.AllocsPerRun` | a new allocation fails the test on any machine |
+| `allocs/op` and `B/op` compared between versions | usually the same every run, so a change is very likely real |
+| benchstat on old and new, run in the same job | both sides share the machine and its noise |
+| Timings on a quiet machine kept for the purpose | the one place times from different days can be compared |
+
+Let a timing report to a person. Don't let it block a change on its own.
+
+## Flags worth knowing
+
+| Flag | Does |
+|---|---|
+| `-bench=regexp` | runs the benchmarks whose names match |
+| `-run=^$` | runs no ordinary tests |
+| `-benchtime=2s`, `-benchtime=100x` | runs each for about 2 seconds, or exactly 100 times round |
+| `-count=n` | repeats each benchmark n times |
+| `-cpu=1,2,4` | repeats each with that many processors |
+| `-benchmem` | shows memory columns (or call `b.ReportAllocs()` in one benchmark) |
+
+The full list is in [`go help testflag`](https://pkg.go.dev/cmd/go#hdr-Testing_flags).
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Both want zero allocations, and the tests hold you to it. Put each file and its test file in a folder, run `go mod init example` once, and run `go test`. Each has a benchmark too, so `go test -bench=. -benchmem` shows you the number.
+
+<Exercise name="count-words" title="Count words without allocating">
+Write `CountWords(s)`, which counts runs of non-space characters. A space is anything `unicode.IsSpace` says is one, so tabs, newlines and the no-break space count, and there's accented and Japanese text in the tests. `strings.Fields` allocates, so put it down. Range over the string (that gives you characters one at a time) and count each time a word starts.
+</Exercise>
+
+<Exercise name="append-key" title="Build a key into the caller's buffer">
+Write `AppendKey(dst, prefix, id)`, which appends `prefix:id` to the slice of bytes `dst` and returns it, in the style of `strconv.AppendInt`. The test hands you a slice with room to spare and requires 0 allocations, and another checks you kept what was already there. `append(dst, prefix...)` adds a string's bytes.
+</Exercise>
+
+## What you can do now
+
+- Write a benchmark with `b.Loop` and read every column.
+- Spot a number that means nothing: deleted work, one lucky run, a single size.
+- Guard allocations with a test, and use a profile to find the slow part.
+
+Next: [allocations and escape analysis](/learn/allocations-escape-analysis/), where the compiler explains what goes on the heap.
+
+## Read more
+
+- [`testing`: benchmarks](https://pkg.go.dev/testing#hdr-Benchmarks) and [More predictable benchmarking with `testing.B.Loop`](https://go.dev/blog/testing-b-loop).
+- [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat), and its notes on fair comparisons.
+- [Diagnostics](https://go.dev/doc/diagnostics) and [Profiling Go programs](https://go.dev/blog/pprof).
+- [The pprof documentation](https://github.com/google/pprof/blob/main/doc/README.md), for its other views. `go tool pprof -http=localhost:8080 cpu.out` opens one in your browser, starting on the flame graph since [Go 1.26](https://go.dev/doc/go1.26).
+- [A guide to the Go garbage collector](https://go.dev/doc/gc-guide).

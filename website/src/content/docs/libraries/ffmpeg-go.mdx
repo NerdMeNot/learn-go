@@ -1,0 +1,194 @@
+---
+title: "Work with audio and video in Go with ffmpeg-go"
+description: "How to cut, shrink and probe audio and video in Go with ffmpeg-go, which builds ffmpeg commands for you, plus five places it bites with real runs."
+sidebar:
+  label: "ffmpeg-go"
+lib:
+  name: "ffmpeg-go"
+  job: "work-with-audio-and-video"
+  facts:
+    what: 'ffmpeg-go is a "golang binding for ffmpeg": it builds ffmpeg command lines from Go values and runs the ffmpeg program you have installed.'
+    source: "From its GitHub description and README, and from reading its v0.5.0 source."
+    repo: "https://github.com/u2takey/ffmpeg-go"
+    version: "v0.5.0"
+    released: "8 Aug 2023"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "24 May 2024"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You shrink a video with ffmpeg-go. Every call returns `nil`, the new file plays, and it's the right size. It's also silent. The sound was in the original, and somewhere between your code and the new file it quietly went missing, with no error to tell you.
+
+</div>
+
+[ffmpeg-go](https://github.com/u2takey/ffmpeg-go) doesn't know anything about video. What it knows is how to *describe* an ffmpeg job: inputs, filters and outputs as Go values. It turns them into a command line and runs the `ffmpeg` program on your machine. Its README says it's a port of the Python library [ffmpeg-python](https://github.com/kkroening/ffmpeg-python).
+
+## Why it makes sense
+
+ffmpeg can do almost anything with a media file. Its trouble is the command line. For one fixed job, `exec.Command("ffmpeg", "-i", "in.mp4", "out.webm")` is all you need, and [`os/exec`](https://pkg.go.dev/os/exec) is in the standard library. If that's your job, stop here.
+
+It gets more interesting with filters. When you chain several, ffmpeg wants you to name each stage by hand, like `[0:v]scale=160:-2[s0]`, and then connect the names with `-map`. In the example below we wrote `in.Video().Filter("scale", ...)` and ffmpeg-go wrote those labels for us. It also has `Probe`, which runs `ffprobe` and gives you the answer as JSON.
+
+You won't need it if you only want to *read* something: a duration, a title, the boxes inside an MP4. The libraries at the bottom do that without starting any program. And you can only use it where ffmpeg is installed, which means adding it to your container image. ffmpeg has its own [licence terms](https://ffmpeg.org/legal.html), and they depend on how your copy was built.
+
+## Is anyone still looking after it?
+
+It's gone quiet. v0.5.0, the newest release, is from 8 August 2023. The last commit on `master` is from 23 April 2024, and the repository's last push was 24 May 2024 (both from `gh api` on 18 December 2026). I compared `master` with v0.5.0: since the release it has gained README text, one example and two sample images, and no library code has changed.
+
+It's Apache-2.0, not archived, and deps.dev knows of no advisories for v0.5.0. On the day we checked there were 51 open issues and 9 open pull requests. One of them, [#119](https://github.com/u2takey/ffmpeg-go/issues/119), is a bug you'll meet below. It was opened in May 2024 and has no comments. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Before we run anything, here's what ffmpeg-go doesn't contain: ffmpeg. This program makes a three-second test clip (a test picture and a tone, which ffmpeg can generate itself, so we need no sample file), cuts one second out of it, makes the picture smaller and asks `ffprobe` what we ended up with.
+
+<Files guide="libraries-ffmpeg-go" dir="ws" files={['app/main.go', 'go.mod']} />
+
+First, on a machine with no ffmpeg:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[0]} />
+
+That `compiled command:` line is the library telling you what it's about to run. Now let's install ffmpeg and try again:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[1, 2, 3]} />
+
+(The install step prints nothing. It's Debian's package, and the runner hides the noise.) Read the second compiled command, because that's the whole trick: `-ss 1` goes before `-i`, the picture goes through `scale` and gets the label `[s0]`, and `-map [s0] -map 0:a` says "use the scaled picture and the original sound".
+
+Probe hands back a JSON string, so you declare the struct you want and unmarshal it yourself.
+
+## What's unusual about it
+
+**It prints every command it runs.** `Compile` logs `compiled command: ffmpeg ...` through the standard `log` package, every time, unless [`LogCompiledCommand`](https://github.com/u2takey/ffmpeg-go/blob/v0.5.0/run.go#L250) is false. `Silent(true)` looks like it belongs to one stream, but [it sets that same package variable](https://github.com/u2takey/ffmpeg-go/blob/v0.5.0/run.go#L252-L255), so it silences every stream in your program. Issue [#62](https://github.com/u2takey/ffmpeg-go/issues/62) asks for a better way. Meanwhile, the log lines are a great way to see what you built.
+
+**Arguments are a map.** `KwArgs{"c:v": "libx264"}` becomes `-c:v libx264`. The keys are [sorted](https://github.com/u2takey/ffmpeg-go/blob/v0.5.0/utils.go#L186-L193), so the same Go code always gives the same command, which is why `-c:a` comes before `-c:v` above.
+
+**Importing it pulls in the AWS SDK.** If an output name starts with `s3://`, [`Output` uploads to S3](https://github.com/u2takey/ffmpeg-go/blob/v0.5.0/ffmpeg.go#L121-L127) for you, so the library imports the SDK even if you never use S3:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[10]} />
+
+That's the number of `aws-sdk-go` packages in the program's build (`-c` counts lines). We couldn't try the upload, because it needs an AWS account (not run here). Issues [#102](https://github.com/u2takey/ffmpeg-go/issues/102) and [#88](https://github.com/u2takey/ffmpeg-go/issues/88) ask for the dependency to go.
+
+## Where it bites
+
+<details>
+<summary>Filter a whole input and the audio is gone</summary>
+
+Here's the obvious way to shrink `clip.mp4`, which has a picture and a sound: `Input(...).Filter("scale", ...).Output(...)`. Guess how many streams the result has, then look:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[8]} />
+
+Only the video made it. Look at the first compiled command: `-map [s0]`. The `scale` filter's output is a video, and that's the only thing mapped into the file, so ffmpeg has nothing to put the audio in. The `-c:a aac` we asked for has nothing to apply to. Nothing fails, because you asked for exactly that.
+
+The fix is to filter `.Video()`, then give `Output` both streams in a list: `[]*ffmpeg.Stream{in.Video().Filter(...), in.Audio()}`. The last line shows the sound coming back. Open issues about missing sound include [#116](https://github.com/u2takey/ffmpeg-go/issues/116), [#71](https://github.com/u2takey/ffmpeg-go/issues/71), [#55](https://github.com/u2takey/ffmpeg-go/issues/55) and [#52](https://github.com/u2takey/ffmpeg-go/issues/52).
+
+<Files guide="libraries-ffmpeg-go" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+<details>
+<summary>Run() says "exit status 254", or says nothing is wrong</summary>
+
+ffmpeg's own error message goes to its stderr, and unless you wire that up, ffmpeg-go throws it away. So a missing input file is just a number. And what do you think `Run()` returns when you ask ffmpeg to replace a file that already exists, and forget `OverWriteOutput()`? We start with a one-second `short.mp4` and try to replace it with the whole clip:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[4]} />
+
+`nil`. And `short.mp4` is exactly as short as before. ffmpeg asked "Overwrite?", got no answer from the program's empty stdin, printed `Not overwriting - exiting` and, in the version we ran (7.1.6), exited with status 0. ffmpeg-go saw a success and passed it on. `WithErrorOutput(&buf)` is how you see any of this, and `OverWriteOutput()` is how you stop it.
+
+<Files guide="libraries-ffmpeg-go" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A bool flag turns into a filename</summary>
+
+ffmpeg has switches with no value, like `-an` ("no audio"). The `KwArgs` map takes anything, so `true` looks fine:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[9]} />
+
+Strings and ints are handled one by one, and [everything else is printed after the flag](https://github.com/u2takey/ffmpeg-go/blob/v0.5.0/utils.go#L216-L218), so `true` becomes the word `true`. ffmpeg then thinks `true` is an output file. The way to write a switch with no value is the empty string, `"an": ""`.
+
+<Files guide="libraries-ffmpeg-go" dir="ws" files={['bite5/main.go']} />
+
+</details>
+
+<details>
+<summary>Writing one filtered stream to two files panics</summary>
+
+Resizing a picture once and saving it as an MP4 and a GIF is a reasonable thing to want. ffmpeg-go panics, and it does it inside `Run()`:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[6]} />
+
+The message says what's missing, if you read past the odd quotes: a `split` filter. Call `Split()` on the stream, and take one copy from each of its outputs with `Get("0")` and `Get("1")`. The same program with the argument `split`:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[7]} />
+
+<Files guide="libraries-ffmpeg-go" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>SeparateProcessGroup() does nothing</summary>
+
+The library has a [`SeparateProcessGroup()`](https://github.com/u2takey/ffmpeg-go/blob/v0.5.0/run_linux.go#L146-L153) option. Its comment says it makes ffmpeg run "in a separate process group", so that a signal such as SIGINT (Ctrl-C) isn't passed on to ffmpeg along with your program. Does it work? We start ffmpeg both ways and ask whether it ended up in a group of its own:
+
+<Session guide="libraries-ffmpeg-go" run="all" only={[5]} />
+
+No. `Compile` and `Run` accept options like that one, but [`Compile` never applies them](https://github.com/u2takey/ffmpeg-go/blob/v0.5.0/run.go#L256-L275); the only options it uses are the package-wide `GlobalCommandOptions`. This is issue [#119](https://github.com/u2takey/ffmpeg-go/issues/119). Until it's fixed, call `Compile()` yourself, set `cmd.SysProcAttr`, and run the command.
+
+<Files guide="libraries-ffmpeg-go" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+I didn't try the `RunWithResource` helper, which writes to cgroup files and needs a Linux machine set up for it. Not run here.
+
+## What else is out there
+
+**[os/exec](https://pkg.go.dev/os/exec)** and a hand-written argument list is the better answer for one or two fixed commands. Every flag is in front of you, and nothing is swallowed unless you swallow it.
+
+**[go-astiav](/libraries/go-astiav/)** binds FFmpeg's C libraries to Go, so your program decodes and filters frames itself without starting a process. It needs cgo and FFmpeg's headers and libraries (its README has you set `CGO_CFLAGS` and `CGO_LDFLAGS` to point at them), and the README says it's compatible with one FFmpeg version (n9.0). It also warns that breaking changes come without a `v2`. Pick it when you need frames in memory. Not run here.
+
+**[beep](/libraries/beep/)** is for sound only: it decodes and plays WAV, MP3, Ogg Vorbis, FLAC and MIDI, and saves WAV. Its README says it supports stereo only. Pick it to play or process audio in Go with no ffmpeg installed. Playing needs somewhere to play the sound, so not run here.
+
+**[mp4ff](/libraries/mp4ff/)** parses and writes MP4 files, with a focus on fragmented ones as used in streaming. Pick it to inspect or repackage MP4 files, which is a different job from turning one codec into another.
+
+**[tag](/libraries/tag/)** reads the title, artist, album and artwork from MP3, M4A, FLAC and Ogg files, and that's the whole job. Its last commit was in July 2024. Pick it when metadata is all you need.
+
+**[gortsplib](/libraries/gortsplib/)** is an RTSP client and server, written for the MediaMTX project. Pick it to talk to a camera stream directly.
+
+## If an AI writes your ffmpeg-go code
+
+Several of these run, return `nil` and leave you a file, which is hard to spot in a code review. Tell your assistant:
+
+```text title="AGENTS.md or CLAUDE.md"
+- ffmpeg and ffprobe must be installed wherever the program runs; add them to the image.
+- Never call Filter on a whole input stream that has audio. Filter in.Video() and pass Output a list: []*ffmpeg.Stream{filtered, in.Audio()}.
+- Always capture stderr with WithErrorOutput(&buf) and put its last lines in the error. Run() alone returns only "exit status N", or nil when ffmpeg declines to overwrite a file.
+- Call OverWriteOutput() on any output path that might already exist.
+- Write an ffmpeg switch that takes no value as KwArgs{"an": ""}, never true.
+- Call Split() before using one filtered stream for two outputs.
+- Do not rely on SeparateProcessGroup(). Compile(), set cmd.SysProcAttr yourself, then run the command.
+```
+
+## The health check, in full
+
+ffmpeg-go with the five libraries named above for comparison:
+
+<Session guide="libraries-ffmpeg-go" run="health" />
+
+GitHub's rate limit for programs with no token ran out, so the two GitHub columns say `unknown`. From `gh api` on 18 December 2026, none of the six repositories is archived. Last pushes: ffmpeg-go 24 May 2024, go-astiav 29 October 2026, beep 16 July 2025, mp4ff 16 December 2026, tag 30 July 2024, gortsplib 17 December 2026.
+
+## Related on this site
+
+- [Errors](/learn/errors/), for checking and handling errors like the `exit status 254` you get back
+- [Defer, panic and recover](/learn/defer-panic-recover/), for the `Split()` panic and how a program can catch one
+- [Context](/learn/context/), for stopping a long job from the outside
+- [Files and I/O](/learn/os-io/), for the readers and writers behind `WithInput` and `WithOutput`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, ffmpeg-go v0.5.0 and ffmpeg 7.1.6 (Debian's package) on Linux (arm64). Every program on the page is complete and every output is from a real run of it. Not run: uploading to S3 (needs an AWS account), `RunWithResource`, and the five other libraries. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

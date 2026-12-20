@@ -1,0 +1,127 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "The garbage collector"
+seo_title: "Go garbage collector: GOGC, GOMEMLIMIT, gctrace, MemStats and memory in containers"
+part: "performance"
+description: "How Go's concurrent mark-sweep GC works, tuning it with GOGC and GOMEMLIMIT, reading gctrace and MemStats, and why memory stays high after a spike."
+layout: steps
+intro: >-
+  In Go you make things and never free them, and yet your program doesn't fill up the machine.
+  Something is cleaning up behind you. Let's watch it work, learn the two settings that control it,
+  and find out why the memory number on your dashboard doesn't always come back down.
+coming_from:
+  python: >-
+    You're used to CPython freeing most objects the moment their reference count reaches zero, with a
+    generational collector that only mops up cycles. Go has no reference counts at all. A tracing
+    collector finds everything unreachable, cycles included, in the background, every time the heap
+    grows by `GOGC` percent.
+  typescript: >-
+    V8 keeps a young space it collects often and an old space it collects rarely. Go has one heap and
+    no generations, because the compiler keeps most short-lived values on the stack. And where V8 has
+    space sizes, Go has `GOGC` to set the pace.
+  ruby: >-
+    You're used to minor and major collections. Go has one kind of cycle: it marks the whole heap,
+    concurrently with your goroutines, and how often it does that is set by `GOGC`.
+  php: >-
+    PHP gets to cheat a bit: reference counting, a cycle collector, and then it throws everything away
+    at the end of the request. A Go server lives for months, so its tracing collector runs in the
+    background, and `GOGC` and `GOMEMLIMIT` set how much memory it may use.
+  java: >-
+    This'll be refreshingly short. No generations, no compaction, no G1 or ZGC to choose between. One
+    collector, two settings: `GOGC` is roughly the heap headroom, and `GOMEMLIMIT` is a soft limit,
+    like an `-Xmx` that slows the program down instead of throwing `OutOfMemoryError`.
+  kotlin: >-
+    On the JVM, picking a collector and tuning its generations is a small hobby. Go has one
+    concurrent, non-generational collector and two settings: `GOGC` for the memory-for-CPU trade and
+    `GOMEMLIMIT` for a soft ceiling.
+  csharp: >-
+    Take .NET's GC, then remove the three generations and the workstation and server modes. What's
+    left is Go's: one concurrent mark-sweep collector, paced by `GOGC`, with `GOMEMLIMIT` playing the
+    part of a heap hard limit, except that it's soft.
+  c: >-
+    You won't write `free`. A collector finds what nothing points to and frees it while your program
+    keeps running. In exchange the heap is bigger than the live data (twice by default) and the
+    collector costs some CPU. You set both with `GOGC`.
+  cpp: >-
+    The habit to unlearn is destructors. Nothing runs when a value goes out of scope, and a concurrent
+    collector frees the memory later, so close files and release locks with `defer`. You trade memory
+    headroom against GC CPU with `GOGC`, and `GOMEMLIMIT` caps the total.
+notes:
+  - >-
+    After a cycle, the collector lines up the next one for when the heap has grown by `GOGC` percent
+    of the live heap. You can read it straight off the output: 1.5 times at `GOGC=50`, 2 times at the
+    default 100, 5 times at 400.
+  - >-
+    So a larger `GOGC` buys you fewer cycles (less CPU) and charges you a bigger heap (more memory).
+    The exact count of cycles changes a little from run to run, so the program prints only the
+    comparison.
+  - >-
+    `debug.SetGCPercent` changes `GOGC` while the program runs, and `runtime/metrics` reads the live
+    heap and the goal without stopping the program.
+gotcha:
+  title: "Freed memory that doesn't leave the process"
+  kind: wrong
+  expected: |-
+    live heap after the spike: under 50 MB
+    resident memory (RSS):     under 50 MB
+  looks_fine: >-
+    You loaded a 200 MB cache, you dropped it, and you even called `runtime.GC()` to collect it. So the
+    process should be back to its starting size, right? That's the number your container dashboard or
+    `top` shows, and it's where an out-of-memory kill is decided.
+  go_does: >-
+    The live heap is back under 50 MB, and resident memory is still 150 MB or more. The collector did
+    free your objects. But the runtime hung on to the memory they were in, to reuse for the next
+    spike, and it gives that back to the operating system only gradually, in the background.
+  why: >-
+    Freeing objects and returning memory to the OS are two separate steps in Go, as in almost every
+    runtime. So this isn't a leak. In a batch job you can call `debug.FreeOSMemory()` after a spike, as
+    the fix does. In a service, set `GOMEMLIMIT`, which makes the runtime return memory sooner as it
+    nears the limit. And to tell a leak from kept memory, watch the heap in `runtime/metrics`, not RSS.
+  langs:
+    python:
+      status: wrong
+      says: >-
+        Same surprise. Reference counting freed the 200,000 bytes objects at once, and resident memory
+        stayed at 150 MB or more, because CPython's allocator and the C library kept the pages.
+    typescript:
+      status: wrong
+      says: >-
+        Dropping the array makes it garbage, but V8 hadn't collected it yet when we read RSS: still 150 MB
+        or more. There's no standard way to ask for a collection without the `--expose-gc` flag.
+    ruby:
+      status: wrong
+      says: >-
+        A full `GC.start` freed the strings and RSS still stayed at 150 MB or more. Ruby keeps its heap
+        pages, and the C allocator keeps the strings' memory.
+    php:
+      status: wrong
+      says: >-
+        Setting the array to `null` freed every string by reference count, right there. RSS stayed at
+        150 MB or more anyway.
+    java:
+      status: wrong
+      says: >-
+        You get the same two different numbers. After `System.gc()`, G1's committed heap shrank under
+        50 MB, yet the process's RSS was still 150 MB or more in this run.
+    kotlin:
+      status: wrong
+      says: >-
+        It's the same JVM as Java. After `System.gc()` the resident size was still 150 MB or more, and in
+        this run so was the committed heap.
+    csharp:
+      status: wrong
+      says: >-
+        .NET also keeps memory it thinks it might need again. A full blocking `GC.Collect()` freed the
+        arrays, and RSS was still 150 MB or more.
+    c:
+      status: wrong
+      says: >-
+        Even C does this! After 200,000 `free` calls, RSS stayed at 150 MB or more, because glibc keeps
+        freed memory for later `malloc`s. `malloc_trim(0)` gave it back. It's the C cousin of
+        `debug.FreeOSMemory`.
+    cpp:
+      status: wrong
+      says: >-
+        Every `unique_ptr` was destroyed at the end of its scope, and RSS stayed at 150 MB or more.
+        `delete` returns memory to the allocator. That doesn't mean the kernel gets it.
+output_varies:
+  - gctrace.go

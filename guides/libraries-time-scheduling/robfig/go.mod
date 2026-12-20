@@ -1,0 +1,5 @@
+module example.com/jobs
+
+go 1.27.5
+
+require github.com/robfig/cron/v3 v3.0.1

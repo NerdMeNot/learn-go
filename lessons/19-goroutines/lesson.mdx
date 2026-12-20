@@ -1,0 +1,300 @@
+Think about making breakfast. You want the kettle boiled and some bread toasted. The kettle takes a while, the toast is quicker, and neither needs you standing over it.
+
+Let's write that as a program, run it, and change it one step at a time. `time.Sleep` pauses for the length of time you give it, and it stands in for the real work here. The times are tiny so you don't have to wait.
+
+## One thing at a time
+
+Here's the program you could already write:
+
+<Snippet file="one-at-a-time.go" />
+
+The toast is three times quicker than the kettle, and it still came second. Go ran the first line in `main`, waited for it to finish, and only then looked at the next one. So the whole thing takes 300ms plus 100ms.
+
+Nobody makes breakfast like this. You switch the kettle on, put the bread in while it heats, and the two happen together. We want the program to do the same.
+
+## Put `go` in front
+
+Go has a keyword for that, and it's two letters long. Write `go` before a function call and Go starts the call, then moves straight to the next line without waiting.
+
+Here's breakfast with `go` in front of both calls. What do you think it prints?
+
+<Snippet file="go-and-leave.go" guess />
+
+Only `breakfast!`. No kettle, no toast.
+
+A function that's running on its own like this is called a **goroutine**. You've had one all along, because `main` runs in a goroutine too. `go` starts another. Now there are three: `main`, the kettle and the toast, all in progress together. That's what people mean by **concurrent**.
+
+So the kettle and the toast did start on their way. But look at what `main` did next: it printed its line, and then it had nothing left to do.
+
+## When `main` returns, everything stops
+
+When the `main` function ends, the program is over. It doesn't matter what else is still running. The Go specification puts it flatly: "It does not wait for other (non-main) goroutines to complete" ([Program execution](https://go.dev/ref/spec#Program_execution)).
+
+And the stop is abrupt. You met `defer`, which promises to run a call when the function ends. Here a toaster makes that promise, to switch itself off:
+
+<Snippet file="no-cleanup.go" />
+
+`toaster: off` never printed. The goroutine was cut off where it stood, partway through its sleep, so its function never ended and its deferred call never ran. There's no error and no warning.
+
+Now imagine that goroutine was saving a file or sending a receipt. You'd see a program that ran happily and did half its job.
+
+<Coming only="python typescript kotlin">
+Your language may well have waited for you here. Python waits for threads that aren't daemons ([threading](https://docs.python.org/3/library/threading.html#thread-objects)), Node stays alive while a timer is pending, and `runBlocking` waits for the coroutines launched in it ([Coroutines basics](https://kotlinlang.org/docs/coroutines-basics.html)). Go waits for nothing you haven't asked it to.
+</Coming>
+
+## Why not just sleep?
+
+So `main` has to hang around. You already have a tool that makes it hang around: `time.Sleep`. The slowest job takes 300ms, but say you guess 200ms:
+
+<Snippet file="sleep-and-hope.go" guess />
+
+The toast made it. The kettle needed 100ms more, and the program left without it.
+
+You could sleep for longer, and it would work, until the day the kettle is slow. Guess too short and you lose work. Guess too long and you sit there for nothing. What you want to say is "wait until they're done", however long that is.
+
+## Waiting with `sync.WaitGroup`
+
+The standard library's `sync` package has exactly that, called a **WaitGroup**. Picture the clicker a bouncer holds to count people into a club. It's a counter with three buttons:
+
+- `wg.Add(2)` means "two more to wait for".
+- `wg.Done()` means "one of them has finished".
+- `wg.Wait()` means "stop here until the count is zero".
+
+<Snippet file="waitgroup.go" />
+
+Now everything gets made. And look at the order: toast first, although we asked for the kettle first. The two really were going at the same time, and the quicker one finished sooner.
+
+<Flow
+  title="Wait holds main until the count is back to zero"
+  lanes={['main', 'kettle', 'toast']}
+  boxes={[{ name: 'wg counter' }]}
+  beats={[
+    { say: '`main` says there are two things to wait for. Nothing else has started yet.',
+      lanes: [['run', 'wg.Add(2)'], ['idle'], ['idle']], boxes: ['2'] },
+    { say: 'It starts both goroutines and reaches `Wait`. The counter is 2, so `main` stops on that line.',
+      lanes: [['wait', 'wg.Wait()', 'waiting'], ['wait', 'time.Sleep(takes)', '300ms'], ['wait', 'time.Sleep(takes)', '100ms']], boxes: ['2'] },
+    { say: 'The toast is ready first. Its `Done` takes the counter to 1. One is still out, so `main` keeps waiting.',
+      lanes: [['wait', 'wg.Wait()', 'waiting'], ['wait', 'time.Sleep(takes)', '300ms'], ['done', 'defer wg.Done()']], boxes: ['1'] },
+    { say: 'The kettle is ready. Its `Done` takes the counter to 0.',
+      lanes: [['wait', 'wg.Wait()', 'waiting'], ['done', 'defer wg.Done()'], ['done']], boxes: [{ v: '0', tone: 'ok' }] },
+    { say: 'At zero, `Wait` returns and `main` carries on to the last line.',
+      lanes: [['run', 'fmt.Println("breakfast!")'], ['done'], ['done']], boxes: [{ v: '0', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, not measured. The real run is `waitgroup.go` above."
+/>
+
+A goroutine that's stopped like this, waiting for something, is **blocked**. It sits on that line without using the processor until what it's waiting for happens.
+
+Two details in the program matter. The `defer` makes sure `Done` happens however the function ends, even by an early `return`. And we pass `&wg`, a pointer, so that both goroutines click the same counter `main` is watching.
+
+## The shorter way: `wg.Go`
+
+`Add`, `go` and `Done` are three things to remember every single time. Go 1.25 rolled them into one. `wg.Go(f)` adds one to the counter, runs `f` in a new goroutine, and counts it off when `f` returns ([WaitGroup.Go](https://pkg.go.dev/sync#WaitGroup.Go)).
+
+`f` has to be a function that takes nothing and returns nothing, so we wrap each call in one written on the spot, `func() { ... }`:
+
+<Snippet file="wg-go.go" />
+
+Same result, and `prepare` no longer needs to know anything about waiting. Use `wg.Go` in new code. You'll still meet `Add` and `Done` in plenty of existing code, which is why you saw them first.
+
+| You write | What it does |
+|---|---|
+| `wg.Go(f)` | counts one more, runs `f` in a goroutine, counts it off when `f` returns |
+| `wg.Add(n)` | counts `n` more. Do it before the `go` |
+| `wg.Done()` | counts one off. Usually written with `defer` |
+| `wg.Wait()` | blocks until the count is zero |
+
+## Getting an answer back
+
+Printing from inside a goroutine only gets you so far. Usually you want the result. A normal call hands it to you with `return`, but `go` throws the return value away ([the specification](https://go.dev/ref/spec#Go_statements)). Your code has already moved on, so there's nowhere to hand it.
+
+So each goroutine has to write its answer somewhere. The simplest place is a slice with one slot per goroutine:
+
+<Snippet file="results.go" />
+
+The lines come out in the order of `items`, whichever goroutine finished first, because each answer went into its own slot and we printed the slots in order.
+
+Why is this safe? When two goroutines use the same variable at the same time, at least one of them is writing, and nothing says who goes first, you have a **data race** ([the Go memory model](https://go.dev/ref/mem)). The result can be wrong in ways that change from run to run. Here no two goroutines share a slot. And `main` reads the slots only after `Wait`, by which time everything the goroutines wrote is there for it to see ([sync.WaitGroup](https://pkg.go.dev/sync#WaitGroup)).
+
+The other good way to hand results over is a **channel**, which gets [the next lesson](/learn/channels/).
+
+<Coming only="python typescript">
+Sharing a variable takes more care here than you're used to. Node runs your JavaScript on one thread ([the event loop](https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick)), and the usual CPython lets one thread run Python bytecode at a time ([GIL](https://docs.python.org/3/glossary.html#term-global-interpreter-lock)). Goroutines can run on several processor cores at the very same instant.
+</Coming>
+
+## The order is not yours
+
+Quick one. These five goroutines are started in a loop, 0 to 4. What order do they print in?
+
+<Snippet file="print-order.go" guess />
+
+Whatever order Go's scheduler picks. The **scheduler** is the part of Go that decides which goroutine runs when. What you see is one real run, and another can differ.
+
+Breakfast finished in a predictable order only because the kettle took much longer than the toast. Don't build on that. If something has to happen after something else, make it wait, with a `WaitGroup` or a channel.
+
+## A panic in a goroutine ends the whole program
+
+You know `recover` can catch a panic. So you put one in `main` and feel safe. Then a goroutine you started panics. What happens?
+
+<Snippet file="goroutine-panic.panic.go" guess />
+
+The whole program dies, and `recovered:` never prints. A panic climbs back through the calls of the goroutine it happened in, and `main`'s `recover` isn't among them. The trace does tell you who started the culprit: `created by main.main`.
+
+So a goroutine that mustn't take everything down has to recover its own panics, with a deferred function that runs inside it. You can write that once as a helper:
+
+<Snippet file="recover-in-goroutine.go" />
+
+You don't need this everywhere. Use it where one bad job shouldn't ruin all the others. And the docs for `wg.Go` say the function you give it must not panic, so wrap it like this if yours might.
+
+<Coming only="java csharp">
+In Java, an uncaught exception ends the thread it happened in ([JLS 11.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-11.html#jls-11.3)), and in .NET a `Task` holds its exception until somebody awaits it ([exception handling in tasks](https://learn.microsoft.com/en-us/dotnet/standard/parallel-programming/exception-handling-task-parallel-library)). In Go, one unrecovered panic in any goroutine ends the process.
+</Coming>
+
+That's what you need to start goroutines, wait for them and collect what they made. You can stop here and go to the [exercises](#your-turn). The rest shows what goes wrong with the counting, one trap with variables, and what goroutines cost.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Three ways to miscount
+
+A `WaitGroup` is only as good as its count, and all three of these mistakes compile.
+
+**First: `Add` inside the goroutine.** It looks tidy. But `main` starts the goroutines and goes straight to `Wait`, perhaps before any of them has run a line. Since Go 1.25, `go vet` (the checker that comes with Go) looks for exactly this ([release notes](https://go.dev/doc/go1.25#vet)). `atomic.Int32` below is a counter that several goroutines can safely add to.
+
+<Snippet file="add-inside.vet.go" />
+
+`Wait` came back before the work was done. How many had finished is down to timing, and in this run it was 0.
+
+<Flow
+  title="Add has to happen before Wait looks"
+  lanes={['main', 'g1', 'g2', 'g3']}
+  boxes={[{ name: 'wg counter' }]}
+  beats={[
+    { say: '`main` starts three goroutines. None of them has run a line yet, so nobody has called `Add`.',
+      lanes: [['run', 'go func() {...}'], ['idle', 'wg.Add(1)'], ['idle', 'wg.Add(1)'], ['idle', 'wg.Add(1)']], boxes: ['0'] },
+    { say: '`main` reaches `wg.Wait()`. The counter says 0, so as far as `Wait` knows, there is nothing to wait for.',
+      lanes: [['run', 'wg.Wait()', 'Wait sees 0'], ['idle', 'wg.Add(1)'], ['idle', 'wg.Add(1)'], ['idle', 'wg.Add(1)']], boxes: [{ v: '0', tone: 'warn' }] },
+    { say: '`Wait` returns at once, and `main` goes on to print how many goroutines have finished: 0.',
+      lanes: [['run', 'fmt.Println(finished.Load())'], ['idle', 'wg.Add(1)'], ['idle', 'wg.Add(1)'], ['idle', 'wg.Add(1)']], boxes: [{ v: '0', tone: 'bad' }] },
+    { say: 'The goroutines wake up and call `Add` too late, if they get to run at all. With the `Add` in `main`, before each `go`, `Wait` would have seen 3.',
+      lanes: [['run', 'return'], ['run', 'wg.Add(1)'], ['run', 'wg.Add(1)'], ['idle', 'wg.Add(1)']], boxes: [{ v: '2', tone: 'bad' }] },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order. The real run is `add-inside.vet.go` above, which printed 0."
+/>
+
+**Second: more `Add` than `Done`.** The count can never reach zero, so `Wait` waits forever:
+
+<Snippet file="wait-forever.deadlock.go" />
+
+When every goroutine is blocked and nothing can ever wake one, that's a **deadlock**. Go notices and stops the program, and `[sync.WaitGroup.Wait]` tells you where `main` was stuck. Don't count on the service, though. It only happens when *everything* is stuck. If even one goroutine is still sleeping or busy, your program just hangs and says nothing. (The error has [its own page](/errors/all-goroutines-are-asleep-deadlock/).)
+
+**Third: more `Done` than `Add`.** The count goes below zero and the program panics. The classic way is a `defer wg.Done()` at the top, then a helpful second `Done` before an early return:
+
+<Snippet file="negative.panic.go" />
+
+The trace points at line 14, the `return`. That's odd until you remember that deferred calls run at that moment, so the second `Done` happened right there. (This one has [its own page](/errors/sync-negative-waitgroup-counter/) too.)
+
+And one more, for the road: don't copy a `WaitGroup`. If a function takes it by value instead of by pointer, it gets its own clicker and counts down on that one, while you stand outside waiting on yours. `go vet` catches it:
+
+<Snippet file="copy.vet.go" />
+
+## Closures capture variables, not values
+
+A **closure** is a function written inside another one that uses the outer function's variables, like the ones you've been passing to `wg.Go`. It doesn't take a copy of a variable's value. It keeps hold of the variable itself. With goroutines that matters, because the goroutine may read it long after you wrote the `go`.
+
+Here `main` changes `status` right after starting a goroutine that reads it. `-race` switches on Go's **race detector**, which watches a program run and reports data races:
+
+<Snippet file="capture.race.go" />
+
+This time it saw `running`. Another time it might see `starting`. The detector reports the race either way, because nothing put the read and the write in order. The fix is to give the goroutine its own copy by passing the value as an argument. Arguments are worked out right there at the `go` statement:
+
+<Snippet file="capture-arg.racefree.go" />
+
+<Coming only="java cpp">
+Java won't compile a lambda that uses a local which is assigned again ([JLS 15.27.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.27.2)), and C++ makes you [choose between a copy and a reference](https://en.cppreference.com/w/cpp/language/lambda). A Go closure always holds the variable itself, like `[&]`.
+</Coming>
+
+**Loop variables are the exception, since Go 1.22.** Before that, a `for` loop had one variable and reused it on every trip round. Three goroutines would all hold the *same* `i`, and by the time they looked, the loop was over.
+
+The next program forces that. `start` is a channel, used here as a starting gun: each goroutine waits at `<-start` until `close(start)` lets them all go, after the loop has ended. `mu` is a **mutex**, a lock that lets only one goroutine at a time add to the slice ([Sync](/learn/sync/) covers it). Built with Go 1.21.13 and `go 1.21` in `go.mod`, the file that records your project's Go version:
+
+<Snippet file="loop.go121.vet.go" />
+
+Every goroutine saw 3. Since Go 1.22, each trip round the loop gets a fresh variable ([release notes](https://go.dev/doc/go1.22#language)). The same code under Go 1.27.5:
+
+<Snippet file="loop.go" />
+
+What decides it is the `go` line in your `go.mod`, not which compiler you have ([Fixing for loops in Go 1.22](https://go.dev/blog/loopvar-preview)). So if you find `i := i` in old code and wonder what on earth it's for, this is it.
+
+## Cheap, but not free
+
+People keep saying goroutines are cheap. How cheap? Each one needs a **stack**, the memory that holds its function calls and local variables. A goroutine's stack starts tiny, typically around 2 KiB (since [Go 1.4](https://go.dev/doc/go1.4#runtime), and since [Go 1.19](https://go.dev/doc/go1.19) it may start bigger if your program tends to need it), and grows as needed.
+
+Compare a **thread**, the operating system's own version of "something running". On Linux a thread usually reserves several *megabytes* for its stack ([pthread_create(3)](https://man7.org/linux/man-pages/man3/pthread_create.3.html)). Go runs many goroutines on a few threads and switches between them itself. So let's be silly and start a hundred thousand. The channel `release` holds them all still while we count:
+
+<Snippet file="cheap.go" />
+
+No drama at all. `runtime.NumGoroutine()` counts the goroutines that exist, `main` included.
+
+What isn't cheap is a goroutine that never finishes. It keeps its stack, and everything that stack points to, for as long as the program runs. That's called a **goroutine leak**, and it's easy to write. Here `handle` starts fetching something, then notices the request is bad and returns early. The goroutine sends its result on a channel, and on this kind of channel a send waits until somebody takes the value:
+
+<Snippet file="leak.go" />
+
+100 bad requests, 100 goroutines waiting to hand something to a caller who has left. In a long-running server they pile up. [Channels](/learn/channels/) shows the one-line fix, and [Deadlocks and leaks](/learn/deadlocks-leaks/) shows how to find them.
+
+You might think "fine, I'll kill them". You can't. `go` gives you no handle, and nothing outside a goroutine can stop it, short of the whole program ending. It stops when its own function returns. So anything long-running has to listen for a request to stop, which is what [Context](/learn/context/) is for.
+
+## GOMAXPROCS: how many goroutines run at once
+
+You started a hundred thousand goroutines, and you don't have a hundred thousand processor cores. Picture a few desks and a lot of people. The desks are threads, the people are goroutines, and the scheduler seats them. Someone who has to wait gets up, and the next one sits down.
+
+So all of them are in progress, but only a few are running at any instant. The limit on that is a setting called `GOMAXPROCS`, and by default it's the number of CPUs your program may use:
+
+<Snippet file="gomaxprocs.go" />
+
+That depends on the machine. Ours has 4. Since Go 1.25, on Linux, the default also respects a container's CPU limit ([release notes](https://go.dev/doc/go1.25#container-aware-gomaxprocs)). You can change it with [`runtime.GOMAXPROCS`](https://pkg.go.dev/runtime#GOMAXPROCS), and you'll almost never need to.
+
+Now set it to 1, a single desk, and start four goroutines that each sleep for 100ms. Does that take 400ms?
+
+<Snippet file="one-proc.go" />
+
+No, they sleep at the same time. A goroutine that's waiting, whether it's sleeping, waiting on a channel or reading from the network, gets up from the desk. More cores help when you're *computing*. For waiting, one goes a long way.
+
+And if a goroutine never waits, and just spins round a loop on that one desk?
+
+<Snippet file="spin.go" />
+
+`main` still got its turn. Since Go 1.14 the scheduler can interrupt a goroutine that has been running too long ([release notes](https://go.dev/doc/go1.14#runtime)), so you never have to tell one to step aside.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then run `go test`. With `go test -race`, the race detector checks your work as well.
+
+<Exercise name="parallel-sum" title="Sum in parts">
+Adding up a big slice is dull, so share the work. Write `Sum(nums, parts)`, which splits `nums` into `parts` pieces, adds up each piece in its own goroutine, and then adds up those partial sums once every goroutine has finished. Give each goroutine its own slot in a slice of partial sums. The tests try no numbers at all, more parts than numbers, and zero or negative parts.
+</Exercise>
+
+<Exercise name="map-all" title="Run a function on every item at once">
+Write `MapAll(items, f)`, which calls `f` on every item, each call in its own goroutine, and gives back the results in the same order as the items. The tests check the order, that `MapAll` doesn't return before every call has finished, that the calls really do overlap, and that no items gives you an empty slice rather than `nil`.
+</Exercise>
+
+<Exercise name="run-all" title="Survive a panicking task">
+Some of these tasks are going to panic, and your job is to still be standing. Write `RunAll(tasks)`, which runs every task in its own goroutine, waits for all of them, and returns one error per task: `nil` if it returned, or an error that mentions the panic's value if it panicked. Each goroutine has to catch its own.
+</Exercise>
+
+## What you can do now
+
+- Start a function in its own goroutine with `go`, and know what happens if `main` leaves first.
+- Wait for goroutines with `wg.Go` and `wg.Wait`, or with `Add` and `Done`.
+- Collect results safely by giving each goroutine its own slot.
+- Say why a `recover` in `main` can't save you from a goroutine's panic.
+
+Next up: [channels](/learn/channels/), for when goroutines need to hand things to each other.
+
+## Read more
+
+- [The Go specification: Go statements](https://go.dev/ref/spec#Go_statements) and [Program execution](https://go.dev/ref/spec#Program_execution).
+- [Effective Go: Goroutines](https://go.dev/doc/effective_go#goroutines).
+- [`sync.WaitGroup`](https://pkg.go.dev/sync#WaitGroup), including [`WaitGroup.Go`](https://pkg.go.dev/sync#WaitGroup.Go).
+- [Fixing for loops in Go 1.22](https://go.dev/blog/loopvar-preview).

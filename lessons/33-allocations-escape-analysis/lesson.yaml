@@ -1,0 +1,129 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "Allocations and escape analysis"
+seo_title: "Go escape analysis: stack vs heap, -gcflags=-m, counting and reducing allocations"
+part: "performance"
+description: "Where Go puts your values: stack or heap, decided by escape analysis. Read -gcflags=-m, see what escapes, count allocations and cut them where it pays."
+layout: steps
+intro: >-
+  Some of the values your program makes cost nothing to clean up, and some leave work behind for
+  later. You don't choose which by writing a keyword. Go chooses, and this lesson shows you how to
+  ask it what it picked, and how to nudge it when that matters.
+coming_from:
+  python: >-
+    You're used to every object living on the heap, freed by its reference count the moment the last
+    reference goes. Go decides at compile time: if nothing outside the function can reach a value, it
+    goes on the stack and costs no allocation at all. The run below shows both.
+  typescript: >-
+    V8 puts objects on its heap, and its optimising compiler can remove some allocations at run time,
+    where you can't see it happen. Go makes the same kind of decision ahead of time, the same way on
+    every build, and `go build -gcflags=-m` prints it line by line.
+  ruby: >-
+    In Ruby, `Point.new` is one object on the heap whether you keep it or not (`GC.stat` counted it
+    below). In Go a struct is a value like an integer, and the compiler only puts it on the heap when
+    something outlives the call.
+  php: >-
+    You know objects as things on PHP's heap, freed by reference counting when the last variable lets
+    go. In Go a struct is just a value, and whether it needs the heap is the compiler's decision,
+    which you can read with `-gcflags=-m`.
+  java: >-
+    You already have escape analysis, but HotSpot's JIT does it at run time, once a method gets hot:
+    the run below allocated 24 bytes per call until the loop was compiled, then nothing. Go's compiler
+    does it once, ahead of time, so the first call costs what the millionth does.
+  kotlin: >-
+    In the run below, the JVM's JIT removed the allocation of a non-escaping data class, but only once
+    the loop was compiled. Go decides at build time instead. And a Go struct is a value that's copied
+    like an `Int`, not an object you reach through a reference.
+  csharp: >-
+    C# makes you choose up front: a `struct` is a value, a `class` instance goes to the heap (in the
+    Debug build below, 24 bytes per call). Go has only structs, and the compiler moves one to the heap
+    when its address outlives the call.
+  c: >-
+    You're used to choosing: a local is on the stack, `malloc` is the heap, and returning `&local` is
+    a bug. In Go you can return `&local`. The compiler sees the address outlive the call and puts the
+    variable on the heap for you.
+  cpp: >-
+    In C++ you choose between automatic storage, `new` and `make_unique`, and `std::any` keeps a small
+    value inline (0 allocations below). In Go, `&T{}` and `new` don't mean heap, and an `any` holding
+    a 16-byte struct allocates.
+notes:
+  - >-
+    `testing.AllocsPerRun(n, f)` is our allocation counter. It runs `f` n times and returns the average
+    number of heap allocations per run, and it works in a plain program, not only in tests.
+  - >-
+    Same `NewPoint`, two different answers. When the caller uses the pointer and drops it, the
+    compiler inlines the call and keeps the Point on the stack: 0 allocations. When the caller hangs
+    on to the pointer, the Point has to outlive the call, so off to the heap it goes.
+  - >-
+    An `any` needs somewhere to put the value you give it, so the 16-byte struct gets copied to the
+    heap. Pointers and some small values get in without an allocation.
+gotcha:
+  title: "Debug logging that's off still allocates on every call"
+  kind: wrong
+  expected: "allocations per order: 0"
+  looks_fine: >-
+    When debug logging is off, the very first thing `Debugf` does is return. Nothing is formatted,
+    nothing is written. So calling it in a hot loop should cost a function call and a boolean check,
+    nothing more.
+  go_does: >-
+    It allocates on every single call. To call `Debugf(format string, args ...any)`, the caller first
+    has to put `id` into an `any`, and since `fmt.Fprintf` might keep its arguments, escape analysis
+    says that `any` must live on the heap. All of that happens before `Debugf` runs. By the time it
+    reaches its early return, you've already paid.
+  why: >-
+    With a variadic `...any`, the arguments are paid for at the call site, whether the function ever
+    looks at them or not. So check the level before the call (as the fix does), or use `log/slog`'s
+    `LogAttrs` with typed attributes like `slog.Int`, which don't box. Your tests can easily
+    miss it: ids from 0 to 255, constants, and values the compiler can see don't allocate when boxed.
+  langs:
+    python:
+      status: wrong
+      says: >-
+        Python has its own version. An f-string is built before `log.debug` is called, so all 1000 orders
+        were formatted for nothing. Pass `"%s", order` and `logging` can skip the formatting: 0.
+    typescript:
+      status: wrong
+      says: >-
+        Same trap. A template literal is evaluated before the call, so all 1000 orders were turned into
+        text though nothing was logged. Pass a function, or check the level first.
+    ruby:
+      status: wrong
+      says: >-
+        With debug off, `log.debug("... #{id}")` still built 2 objects per call. The block form,
+        `log.debug { "..." }`, runs only when the line is written, and allocated nothing.
+    php:
+      status: wrong
+      says: >-
+        PHP builds the interpolated string before `debug()` runs, so `__toString` was called 1000 times
+        for lines that were never written.
+    java:
+      status: wrong
+      says: >-
+        You pay the same as in Go: `log.log(Level.FINE, "...{0}", id)` boxes `id` into an `Integer` before
+        the call. A capturing lambda allocates too. An `isLoggable` check first allocated nothing.
+    kotlin:
+      status: wrong
+      says: >-
+        The level was off and both still allocated on every call: boxing `id` for `java.util.logging`,
+        and building the string template.
+    csharp:
+      status: wrong
+      says: >-
+        C# pays more than Go here. `params object[]` means a boxed `int` plus the array, 57 bytes per call
+        in this run, even though `Debugf` returns at once.
+    c:
+      status: runs
+      says: >-
+        You're fine here. Variadic arguments in C are copied into registers or onto the stack, never the
+        heap: 1000 calls changed malloc's bytes in use by 0.
+    cpp:
+      status: runs
+      says: >-
+        No problem at all. A variadic template keeps each argument's own type, so nothing is boxed: 1000
+        calls, 0 allocations through `operator new`.
+test_flags:
+  decides.v: ["-gcflags=example/where=-m"]
+  flow.v: ["-gcflags=example/cache=-m=2"]
+  sizes.v: ["-gcflags=example/sizes=-m"]
+  sizes.go121.v: ["-gcflags=example/sizes=-m"]
+  closure.v: ["-gcflags=example/counter=-m"]
+  writer.v: ["-gcflags=example/report=-m"]

@@ -1,0 +1,132 @@
+# "Search your own docs" (/ai/rag/), page 4 of Build AI things in Go: gohelp learns to answer from your documentation.
+#
+# app/ is one module, gohelp, exactly as it stands at the end of this page (guides/gohelp/step4), with these
+# differences, and no others:
+#   go.mod        `replace fakeclaude => ./fakeclaude` (the stand-in model server sits inside this folder)
+#   fakeclaude/   the stand-in model server (guides/gohelp/fakeclaude, unchanged)
+#   scenarios/    its scripts (guides/gohelp/scenarios, unchanged) plus ask-docs.json, written for this page
+#   testdata/     the demo repo and diary the step's tests use (unchanged)
+#   docs/         eleven pages of the Go modules documentation (golang/website at commit 421c42b, see docs/LICENSE),
+#                 and the two frozen question files (rag.Frozen holds their SHA-256)
+#   lab/          NOT part of gohelp: small programs that look inside the pipeline for this page (keyword, embed,
+#                 chunks, compare, scores, tool, pgcheck). They use gohelp/internal/rag and gohelp/internal/minilm.
+#
+# The embedding model (all-MiniLM-L6-v2, Apache-2.0, 90 MB) is fetched at a pinned revision and checked against its
+# SHA-256. PostgreSQL 17 and pgvector are Debian's packages, installed and started inside the session.
+name: gohelp
+sessions:
+  keyword:
+    dir: app
+    steps:
+      # 0
+      - cmd: go install ./lab
+      # 1-
+      - cmd: lab keyword -chunker w120 q01
+        show: "$ lab keyword -chunker w120 q01"
+      - cmd: lab keyword -chunker w120 -stop q01
+      - cmd: lab keyword -chunker w120 -stop q02 q26
+
+  main:
+    dir: app
+    steps:
+      # 0-3: the model, Postgres with pgvector, and the programs. Mostly not shown.
+      - cmd: |
+          mkdir -p .model && cd .model
+          R=1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+          curl -sSfL -O https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/$R/model.safetensors
+          curl -sSfL -O https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/$R/vocab.txt
+          sha256sum -c <<SUMS
+          53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db  model.safetensors
+          07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3  vocab.txt
+          SUMS
+        show: "$ curl -O .../all-MiniLM-L6-v2/resolve/1110a24.../model.safetensors   # and vocab.txt, then check them"
+        timeout: 600
+      - cmd: apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql postgresql-17-pgvector >/dev/null 2>&1 && ls /usr/lib/postgresql
+        timeout: 600
+      - cmd: pg_ctlcluster 17 main start --foreground
+        background: true
+        ready: ready to accept connections
+      - cmd: |
+          runuser -u postgres -- createuser -s root 2>/dev/null
+          runuser -u postgres -- dropdb --if-exists --force root &&
+          runuser -u postgres -- createdb -O root root &&
+          psql -q -c 'CREATE EXTENSION vector' &&
+          go install ./cmd/gohelp ./lab
+        show: "$ go install ./cmd/gohelp ./lab   # after creating a database with the vector extension"
+        timeout: 600
+      # 4: the snapshot builds and passes its tests, PostgreSQL ones included
+      - cmd: export GOHELP_PG='postgres://root@/root?host=/var/run/postgresql'; gofmt -l . ; go vet ./... && go test ./...
+        show: "$ gofmt -l . ; go vet ./... && go test ./..."
+        timeout: 900
+      # 5: embeddings
+      - cmd: lab embed
+      # 6-8: chunking
+      - cmd: lab chunks w30 w60 w120 w120o30 w250 p120 sec doc
+      - cmd: lab chunks -show q05 w30
+      - cmd: lab chunks -show q01 w120
+      # 9-10: index it
+      - cmd: gohelp index docs 2>/dev/null
+        timeout: 600
+      - cmd: gohelp index docs 2>/dev/null
+        timeout: 600
+      # 11: the index remembers its model
+      - cmd: gohelp eval -embedder hash
+        expect: fail
+      # 12-13: the exam
+      - cmd: gohelp eval
+      - cmd: cp docs/questions.json /tmp/questions.json && sed -i 's/Can I just move the tag/Can I move the tag/' /tmp/questions.json && gohelp eval -questions /tmp/questions.json
+        expect: fail
+      # 14-16: chunk size, and a cleanup that sounds smart
+      - cmd: lab compare w30/vec w60/vec w120/vec w250/vec p120/vec sec/vec doc/vec
+        timeout: 900
+      - cmd: lab compare p120/vec p120/vecq
+        timeout: 900
+      - cmd: lab compare -diff p120/vec p120/vecq
+        timeout: 900
+      # 17-19: what helped, and the held-out questions
+      - cmd: lab compare w120/bm25 w120/vec w120/hybrid w120o30/hybrid w120o30+ctx/hybrid p120/bm25 p120/vec p120/hybrid p120+ctx/hybrid
+        timeout: 900
+      - cmd: lab compare -diff p120/bm25 p120+ctx/hybrid
+        timeout: 900
+      - cmd: lab compare -questions questions-test.json w120/bm25 w120/vec w120/hybrid w120o30/hybrid w120o30+ctx/hybrid p120/bm25 p120/vec p120/hybrid p120+ctx/hybrid
+        timeout: 900
+      # 20-22: the choice, in gohelp's own commands
+      - cmd: gohelp index -ctx docs 2>/dev/null
+        timeout: 600
+      - cmd: gohelp eval
+      - cmd: gohelp eval -questions docs/questions-test.json
+      # 23-29: the same index in PostgreSQL
+      - cmd: export GOHELP_PG='postgres://root@/root?host=/var/run/postgresql'; gohelp index -ctx -index postgres docs 2>/dev/null
+        show: "$ gohelp index -ctx -index postgres docs 2>/dev/null"
+        timeout: 600
+      - cmd: psql -c '\d gohelp_chunks'
+      - cmd: |
+          psql -c "SELECT id, doc, left(body, 52) AS body FROM gohelp_chunks ORDER BY embedding <=> (SELECT embedding FROM gohelp_chunks WHERE id = 67) LIMIT 3"
+        show: |-
+          $ psql -c "SELECT id, doc, left(body, 52) AS body FROM gohelp_chunks
+          >           ORDER BY embedding <=> (SELECT embedding FROM gohelp_chunks WHERE id = 67) LIMIT 3"
+      - cmd: |
+          psql -c "EXPLAIN SELECT id FROM gohelp_chunks ORDER BY embedding <=> (SELECT embedding FROM gohelp_chunks WHERE id = 67) LIMIT 5"
+          psql -c "SET enable_seqscan = off" -c "EXPLAIN SELECT id FROM gohelp_chunks ORDER BY embedding <=> (SELECT embedding FROM gohelp_chunks WHERE id = 67) LIMIT 5"
+        show: |-
+          $ psql -c "EXPLAIN SELECT id FROM gohelp_chunks ORDER BY embedding <=> (...) LIMIT 5"
+          $ psql -c "SET enable_seqscan = off" -c "EXPLAIN SELECT id FROM gohelp_chunks ORDER BY embedding <=> (...) LIMIT 5"
+      - cmd: export GOHELP_PG='postgres://root@/root?host=/var/run/postgresql'; lab pgcheck
+        show: "$ lab pgcheck"
+      - cmd: export GOHELP_PG='postgres://root@/root?host=/var/run/postgresql'; gohelp eval -index postgres
+        show: "$ gohelp eval -index postgres"
+      - cmd: gohelp eval -index "postgres://root:hunter2@localhost/root"
+        expect: fail
+      # 30-33: what the model is handed back
+      - cmd: lab tool -k 2 "use a local copy of a dependency replace directive"
+      - cmd: lab tool -search bm25 "how do I bake sourdough bread"
+      - cmd: lab tool -k 2 "how do I bake sourdough bread"
+      - cmd: lab scores
+      # 34-35: gohelp answers
+      - cmd: cd fakeclaude && go install .
+        show: "$ go install ./fakeclaude   # the stand-in model server"
+      - cmd: fakeclaude -scenario scenarios/ask-docs.json
+        background: true
+        ready: listening on
+      - cmd: export GOHELP_PG='postgres://root@/root?host=/var/run/postgresql' ANTHROPIC_API_KEY=stand-in-key ANTHROPIC_BASE_URL=http://127.0.0.1:8080; gohelp ask -index postgres "how do I use a local copy of a module?"
+        show: '$ gohelp ask -index postgres "how do I use a local copy of a module?"'

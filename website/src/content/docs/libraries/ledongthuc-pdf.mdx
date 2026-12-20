@@ -1,0 +1,174 @@
+---
+title: "Read text from PDF files in Go with ledongthuc/pdf"
+description: "How to extract text from a PDF in Go with ledongthuc/pdf, a quick example, four places it bites with real runs (table rows, scans, bad files), and options."
+sidebar:
+  label: "ledongthuc/pdf"
+lib:
+  name: "ledongthuc/pdf"
+  job: "work-with-pdfs"
+  facts:
+    what: 'ledongthuc/pdf is "A simple Go library which enables reading PDF files", forked from rsc/pdf.'
+    source: "From its README. It has no tagged releases, so Go names the version after a commit. Its only dependency is golang.org/x/text."
+    repo: "https://github.com/ledongthuc/pdf"
+    version: "v0.0.0-20261209143936-5d80f2d4399e"
+    released: "9 Dec 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "9 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Ask a PDF library for a page's text and it hands it over. Now ask which words were on the same line, so you can rebuild the table. Here, the answer was: all of them, in one row. A PDF doesn't contain lines or tables. It contains orders like "put this word at this spot", and anything past "give me the words" is a guess.
+
+</div>
+
+[ledongthuc/pdf](https://github.com/ledongthuc/pdf) reads PDFs. It's pure Go (there's no `import "C"` anywhere in it), it's a fork of [rsc/pdf](https://github.com/rsc/pdf), and it does one job: get the text, and where the text sits, out of a file.
+
+## Why it makes sense
+
+Go's standard library has nothing for PDFs. If you need the words (to search them, or to find an invoice number) this is one `go get` and a dozen lines. You might not need it. If a system *made* that PDF from data, ask for the data, because CSV or JSON beats any PDF parser. If the PDF is a scan, there's no text inside, and you need OCR (we run that below).
+
+## Is anyone still looking after it?
+
+Yes. We used the version from 9 December 2026, which is also the last push, and the 2026 log has fixes for broken files, such as ["return an empty outline on a malformed reference"](https://github.com/ledongthuc/pdf/commit/7a39814). It's BSD-3-Clause, not archived, with no known security advisories, and GitHub counts 49 open issues and pull requests together, as of 18 December ([full check at the bottom](#the-health-check-in-full)).
+
+There are no tagged releases, hence the timestamp and commit hash for a version. Pin the commit you tested.
+
+## A quick example
+
+An invoice: a title, a three-column table and a total. A small `sample` package (second tab) writes it with [gopdf](/libraries/gopdf/), so there's nothing to download.
+
+<Files guide="libraries-ledongthuc-pdf" dir="ws" files={['app/main.go', 'sample/sample.go', 'go.mod']} />
+
+<Session guide="libraries-ledongthuc-pdf" run="run" />
+
+The table comes back as a list. Nothing says "Desk lamp", "2" and "18.50" share a row. The library starts a new line [for every block of text it meets](https://github.com/ledongthuc/pdf/blob/5d80f2d4399e7dbf098771b6db05b73fada771a7/page.go#L714), and gopdf wrote each cell as its own block. You get the words in the order the file drew them, and the layout is yours to work out.
+
+## What's unusual about it
+
+**There are two doors in.** `pdf.Open(path)` gives you the `*os.File` and the reader, and you close the file. `pdf.NewReader(file, size)` takes any `io.ReaderAt` plus its size, which suits an upload in memory (`bytes.NewReader` works). The programs below use that one.
+
+**Passwords come from a callback.** [`NewReaderEncrypted`](https://pkg.go.dev/github.com/ledongthuc/pdf@v0.0.0-20261209143936-5d80f2d4399e#NewReaderEncrypted) takes a function and "calls pw repeatedly to obtain passwords to try". It stops when you return the empty string. Here's a PDF that needs `secret`:
+
+<Session guide="libraries-ledongthuc-pdf" run="locked" />
+
+Plain `NewReader` says the password is invalid. With the callback, we offered two wrong ones, ran out, and returned `""` to give up, then tried again with the right one second. [The loop only ends](https://github.com/ledongthuc/pdf/blob/5d80f2d4399e7dbf098771b6db05b73fada771a7/read.go#L332-L340) when a password works or you return `""`, so a function that keeps handing back a wrong one is asked again forever.
+
+**You can get where text sits.** `Page.Content().Text` is a list of `Text` values with the font, size, `X`, `Y` and the text. There are also `GetTextByRow` and `GetTextByColumn`.
+
+**It only reads.** No writing, editing or rendering, so the test files here come from other libraries.
+
+**`pdf.DebugOn` is a package variable.** The [README's first example](https://github.com/ledongthuc/pdf#read-plain-text) sets it to `true`, which logs to stdout. Leave it off.
+
+## Where it bites
+
+These PDFs were written by [gopdf](/libraries/gopdf/) or [go-pdf/fpdf](https://github.com/go-pdf/fpdf), and how a PDF behaves here depends on what wrote it.
+
+<details>
+<summary>GetTextByRow puts the whole page in one row</summary>
+
+`GetTextByRow` sounds right for a table. We try it on the invoice, and on the same page written by fpdf, in case it's a gopdf thing. Then we group the text by hand:
+
+<Session guide="libraries-ledongthuc-pdf" run="rows" />
+
+One row, and one column. gopdf moves its text with `TD`, fpdf with `Td`, and neither uses `Tm`. The row and column methods [only learn a position from `Tm`](https://github.com/ledongthuc/pdf/blob/5d80f2d4399e7dbf098771b6db05b73fada771a7/page.go#L920-L929). On a `Td` they record an empty piece of text at the position they already had, which is why fpdf's page shows twice as many pieces. Every word ends up at 0, 0, in the same row.
+
+`Content().Text` does follow `Td` and `TD`, so grouping by `Y` yourself gives the table back. It holds one entry per *letter*, each with the same `X` and `W` at 0 within a cell, so we tell cells apart by where they start. We also skip a `\uFFFD` character, which the next example explains.
+
+<Files guide="libraries-ledongthuc-pdf" dir="ws" files={['rows/main.go']} />
+
+</details>
+
+<details>
+<summary>Styled text has a stray character after every piece, and runs the cells together</summary>
+
+`GetStyledTexts` gives you text with its font and size, joining pieces on the same line. We ran the invoice with a TrueType font and with built-in Helvetica.
+
+<Session guide="libraries-ledongthuc-pdf" run="styled" />
+
+With the TrueType font (`/Type0`, `/Identity-H`), a `\uFFFD` turned up after every piece of text. That's Unicode's "couldn't decode this" character. After each `TJ` operator, [`Content` also feeds a newline through the font's decoder](https://github.com/ledongthuc/pdf/blob/5d80f2d4399e7dbf098771b6db05b73fada771a7/page.go#L1118), and as far as we can tell a lone `\n` can't be decoded by that two-byte encoding. Helvetica doesn't have the problem.
+
+The second thing is the same for both: cells on one line are glued together, as in `ItemQtyPrice`. Searching for "Qty" works, splitting on spaces doesn't. Strip `\uFFFD`, and use `Content().Text` if you need the cells apart.
+
+<Files guide="libraries-ledongthuc-pdf" dir="ws" files={['styled/main.go']} />
+
+</details>
+
+<details>
+<summary>One damaged operator: some methods return an error, and Content panics</summary>
+
+A user uploads a PDF in which one operator is wrong: a `Tj` that has two things to show instead of one. We made that file ourselves, keeping the length the same, and asked four methods about it.
+
+<Session guide="libraries-ledongthuc-pdf" run="damaged" />
+
+Three gave you an `error`. The fourth panicked. `Page.Content` has [no way to report this](https://github.com/ledongthuc/pdf/blob/5d80f2d4399e7dbf098771b6db05b73fada771a7/page.go#L936-L939), and its comment says callers handling untrusted files "should either recover, or use GetPlainText, GetStyledTexts, GetTextByRow or GetTextByColumn". In a `net/http` handler, [the server recovers a panic](https://pkg.go.dev/net/http#Handler). In any other goroutine it takes the program down. `Content` is how you get positions, so put a `recover` around it.
+
+<Files guide="libraries-ledongthuc-pdf" dir="ws" files={['damaged/main.go']} />
+
+</details>
+
+<details>
+<summary>A scanned page gives you an empty string and no error</summary>
+
+Somebody scans an invoice and emails you the PDF. It opens without complaint:
+
+<Session guide="libraries-ledongthuc-pdf" run="scan" />
+
+(Our "scan" is a stand-in: a gopdf page with a picture on it and nothing else.)
+
+`""` and `nil` look like success, and the library is right, because the page has no text to find. Treat an empty result as its own case and send the file to OCR.
+
+<Files guide="libraries-ledongthuc-pdf" dir="ws" files={['scan/main.go']} />
+
+</details>
+
+## What else is out there
+
+We ran ledongthuc/pdf, with gopdf and fpdf writing its test files. The rest is from each project's README and docs, read on 18 December 2026.
+
+**[pdfcpu](/libraries/pdfcpu/)** works on existing PDFs, from a command line or a Go API. Its README lists "validation, optimization, encryption, signing, document assembly, content extraction". Its [`extract` command](https://pdfcpu.io/extract/extract) writes out images, fonts, raw page content, single pages and metadata, with no plain-text mode we could find.
+
+**[go-pdfium](/libraries/go-pdfium/)** wraps PDFium and can render pages as well as read them. Its README lists text handling "(extract, search, text size/color/font information)". The single-threaded and multi-threaded modes need CGO; the WebAssembly one doesn't.
+
+**[go-fitz](/libraries/go-fitz/)** wraps MuPDF and turns pages into images, text, HTML or SVG. It reads EPUB and DOCX too. Its licence is the AGPL-3.0. It uses cgo by default, with an experimental `nocgo` tag.
+
+**[UniPDF](/libraries/unipdf/)** is a whole toolkit, with text extraction "with size, position and formatting info". It's commercial: the README says it "requires a license code to operate", and mentions a free metered tier.
+
+**[maroto](/libraries/maroto/)**, **[gopdf](/libraries/gopdf/)** and **[Gotenberg](/libraries/gotenberg/)** make PDFs rather than read them. Maroto's README says you write "like you are creating a site using Bootstrap", with rows that have columns. gopdf draws on a page, with Unicode fonts and images, and wrote the files above. Gotenberg is "a Docker-based API for PDF": you send the container HTML or an Office file as `multipart/form-data`, and get a PDF back.
+
+## If an AI writes your ledongthuc/pdf code
+
+Your assistant will probably test with one PDF it just wrote:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Don't treat ledongthuc/pdf GetPlainText output as lines or table rows. It starts a new line for every text block, so one table cell can be one line.
+- Don't use GetTextByRow or GetTextByColumn to rebuild a table without testing on the real PDFs. They only follow the Tm operator and put text moved with Td or TD at 0,0. Group Page.Content().Text by Y instead.
+- Strip \uFFFD from GetStyledTexts and Content().Text results. TrueType (Identity-H) fonts add one after every piece of text.
+- Wrap Page.Content() in recover when the PDF isn't yours. Other Get* methods return an error, but Content panics.
+- An empty string and a nil error from GetPlainText means the PDF has no text layer (probably a scan), not that it worked. Send it to OCR.
+- Give NewReaderEncrypted a password function that returns "" when it runs out of guesses, or it is called forever.
+```
+
+## The health check, in full
+
+ledongthuc/pdf and the seven libraries above:
+
+<Session guide="libraries-ledongthuc-pdf" run="health" />
+
+The GitHub columns say "unknown" because the unauthenticated rate limit ran out. Asking the API directly on 18 December, none of the eight was archived, and the last pushes were: ledongthuc/pdf 9 Dec, maroto 22 Oct, gopdf 12 Dec, pdfcpu 2 Nov, go-pdfium 16 Dec, go-fitz 13 Nov, Gotenberg 18 Dec, UniPDF 3 Dec. UniPDF's licence shows as "unknown" because it's the UniDoc EULA, not a standard one.
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for `io.ReaderAt` and files
+- [defer, panic and recover](/learn/defer-panic-recover/), for guarding `Content`
+- [Errors](/learn/errors/), for what a nil error promises
+- [Strings, bytes and runes](/learn/strings-bytes-runes/), for what `\uFFFD` is
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and ledongthuc/pdf v0.0.0-20261209143936-5d80f2d4399e on Linux (arm64). Every output is from a real run. Every PDF was written inside the program by gopdf v0.39.1 or go-pdf/fpdf v0.9.0; the scan is a stand-in picture and the damaged file has one operator replaced. We did not try PDFs from Word, Chrome or a scanner, non-Latin text, or large files, or run the other libraries. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

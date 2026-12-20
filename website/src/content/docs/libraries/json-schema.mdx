@@ -1,0 +1,134 @@
+---
+title: "Validate JSON requests in Go with a JSON Schema"
+description: "Check a JSON body against a schema before decoding it in Go: invopop/jsonschema writes it, santhosh-tekuri/jsonschema checks it. Two real gotchas."
+sidebar:
+  label: "JSON Schema"
+lib:
+  name: "JSON Schema"
+  job: "validation"
+  facts:
+    what: 'santhosh-tekuri/jsonschema is "JSONSchema (draft 2020-12, draft 2019-09, draft-7, draft-6, draft-4) Validation using Go". It checks a document against a schema. invopop/jsonschema "can be used to generate JSON Schemas from Go types through reflection", so the two together are the Go side of JSON Schema.'
+    source: "From each repository's description and README at the versions below."
+    repo: "https://github.com/santhosh-tekuri/jsonschema"
+    version: "v6.0.3 (invopop/jsonschema v0.14.0)"
+    released: "28 Jun 2026 (invopop: 23 Apr 2026)"
+    licence: "Apache-2.0 (invopop: MIT)"
+    advisories: "0 (invopop: 0)"
+    pushed: "8 Dec 2026 (invopop: 23 Apr 2026)"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your handler decodes a signup into a struct, and the struct has an `Age int`. A body with no age at all and a body with `"age": 0` come out identical. By the time you can look at the struct, Go has already filled in the blanks for you, and the evidence of what the client actually sent is gone. The fix is to check the JSON *before* it becomes a struct, and that is the job of a JSON Schema.
+
+</div>
+
+A [JSON Schema](https://json-schema.org/) is a JSON document that describes other JSON documents: this property is a string, that one is an integer between 13 and 130, these three are required. It's a standard, so a browser form, a Python service and your Go server can all read the same file. In Go it takes two small libraries: [invopop/jsonschema](https://github.com/invopop/jsonschema) writes the schema from your struct, and [santhosh-tekuri/jsonschema](https://github.com/santhosh-tekuri/jsonschema) checks a body against it.
+
+## Why it makes sense
+
+You want this when the rules have to exist outside Go. A frontend that wants to show the same "name must be 1 to 50 characters" message, or API docs that should list the rules, can both read a schema. Struct tags can't do that, because a tag is a string only Go reads.
+
+It also tells "missing" from "zero", because the schema is checked against the raw JSON. And it reports where each problem is as a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) (`/tags/1`), which a client can map straight back to its own input.
+
+You might not need it. If only your Go code ever reads the rules, [validator](/libraries/validator/) and [ozzo-validation](/libraries/ozzo-validation/) are shorter, and for a type with a handful of rules a constructor that returns [`errors.Join`](https://pkg.go.dev/errors#Join) of every problem is shorter still (the [constructors lesson](/learn/constructors-options/) shows how). A schema also costs you a dependency or two, and the check works on bytes, not on your types, so you still decode afterwards.
+
+## Is anyone still looking after it?
+
+The checker, santhosh-tekuri/jsonschema, is. We used v6.0.3 (28 June 2026), and someone pushed to the repository on 8 December 2026. It's Apache-2.0, not archived, and has no known advisories. Its README says it passes the official JSON-Schema-Test-Suite, "excluding optional" tests, for drafts 4 through 2020-12 ([README, v6.0.3](https://github.com/santhosh-tekuri/jsonschema/blob/v6.0.3/README.md)).
+
+The generator is quieter. invopop/jsonschema v0.14.0 came out on 23 April 2026, and the last push was the same day. It's MIT, not archived, and has no known advisories either. It's v0, and its [README](https://github.com/invopop/jsonschema/blob/v0.14.0/README.md?plain=1#L26) says so: "breaking changes are likely. Please pin go modules to version tags or branches". The schema it writes is plain JSON, so a test that compares the output with a saved copy will tell you when an upgrade changes it. All of this is as of 18 December 2026; [the full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A signup has an email, a name of 1 to 50 characters, an age from 13 to 130 and up to five tags. Here's the whole thing: the struct, the schema made from it, and a check run on each raw body before anything is decoded. (`demo.go`, which isn't shown, holds five request bodies and prints what each check said.)
+
+<Files guide="libraries-validation" dir="schema" files={['main.go', 'go.mod']} />
+
+First, the schema invopop wrote from the struct:
+
+<Session guide="libraries-validation" run="schema" only={[0]} />
+
+Every field without `omitempty` in its `json` tag became `required`, and the tags in `jsonschema:"..."` became `minLength`, `maximum` and friends. Now the five bodies against it:
+
+<Session guide="libraries-validation" run="schema" only={[1]} />
+
+Body 3 has no age and the answer is `(body): missing property 'age'`. That's the point of the page: no zero value in the way. Body 5 has `"forty"` for the age, and it fails as an ordinary schema error (`got string, want integer`) instead of a decoding error halfway through your handler.
+
+The program is 5.7 MB built and compiles in 8 modules, counting itself ([the numbers](/libraries/validation/#dependencies) sit next to the other approaches).
+
+## What's unusual about it
+
+**Tags on a slice describe the array, not what's inside it.** `jsonschema:"maxItems=5"` on `Tags` limited the array to five entries. There's no tag for "each entry is 1 to 20 characters", so the example adds that in a `JSONSchemaExtend` method, which the README says is called "after the schema has been generated". You can see the result in the schema above, under `items`.
+
+**You can skip the Go-side generator entirely.** The checker only needs the schema as JSON. If a frontend team already owns the schema file, load that and don't use invopop at all. Or run the generator once with `go generate`, commit the file, and compile only the checker into your server.
+
+**The errors arrive in a different order every run.** The check reports one unit per broken keyword, and the order changed between runs, so the program sorts them before printing. If a test compares error lists, do the same.
+
+## Where it bites
+
+Two defaults that decide what gets through. Both compile, and both give you a working program that's quietly stricter or looser than you meant.
+
+<details>
+<summary>"format" is ignored unless you ask for it</summary>
+
+The schema above says `"format": "email"`. You'd expect `ada-at-example.com` to be refused. This is a one-field schema checked by two compilers, one with `AssertFormat()` and one without:
+
+<Session guide="libraries-validation" run="schema-strict" />
+
+The first line says `ok`. The default compiler let a string with no `@` through as an email. In the current draft, 2020-12, `format` is an annotation until you turn on assertions. The [source of `AssertFormat`](https://github.com/santhosh-tekuri/jsonschema/blob/v6.0.3/compiler.go#L47-L53) says: "for draft/2020-12: disabled unless metaschema says `format-assertion` vocabulary is required". Call `c.AssertFormat()` on the compiler, as the quick example does, and the second line shows the failure you wanted.
+
+<Files guide="libraries-validation" dir="snippet-schema-strict" files={['main.go']} />
+
+</details>
+
+<details>
+<summary>An unknown field is a rejection, not something that gets ignored</summary>
+
+The last line of the same run sends `{"email":"ada@example.com","plan":"pro"}` to a schema that only knows about `email`:
+
+<Session guide="libraries-validation" run="schema-strict" />
+
+It's refused: `additional properties 'plan' not allowed`. Plain `encoding/json` would have skipped `plan` without a word. invopop/jsonschema [sets `additionalProperties: false`](https://github.com/invopop/jsonschema/blob/v0.14.0/reflect.go#L468) on every object it generates unless you set `Reflector.AllowAdditionalProperties`. That's often what an API wants. But a client that starts sending a new field will break against a server that hasn't been updated, so decide on purpose.
+
+</details>
+
+## What else is out there
+
+**[validator](/libraries/validator/)** puts the rules in struct tags next to each field. It's the most common choice for large request structs, and it runs after you've decoded, so it can't tell a missing number from a zero one without pointers.
+
+**[ozzo-validation](/libraries/ozzo-validation/)** writes the rules as ordinary Go code, so the compiler checks them and there are no tags to misspell. Like validator, the rules stay in Go and nothing else can read them.
+
+**[xeipuuv/gojsonschema](https://github.com/xeipuuv/gojsonschema)** is the older JSON Schema checker that many tutorials still use. It supports drafts 4, 6 and 7, and its newest release, v1.2.0, is from 2019, so for new code we used v6 of the checker above. It wasn't run here. The side-by-side of the Go approaches is on the [validation comparison page](/libraries/validation/#json-schema-one-set-of-rules-for-every-language).
+
+## If an AI writes your JSON Schema code
+
+An assistant will write this happily and it will compile. These lines come from the two bites above and the runs before them:
+
+```text title="AGENTS.md or CLAUDE.md"
+- When compiling a JSON Schema with santhosh-tekuri/jsonschema v6, call AssertFormat() on the compiler. Without it, "format" (email, uri, date) is not checked in draft 2020-12.
+- invopop/jsonschema writes additionalProperties: false on every object. Set Reflector.AllowAdditionalProperties if clients may send fields the struct does not have.
+- invopop/jsonschema is v0: pin the version and keep a test that compares the generated schema with a saved copy.
+- A jsonschema tag on a slice field applies to the array. Put rules for each element in a JSONSchemaExtend method.
+- Sort validation errors before comparing them in tests; their order changes between runs.
+```
+
+## The health check, in full
+
+Both Go libraries on this page, with validator and ozzo-validation for comparison. This table is the one recorded for the comparison page, run on 28 November 2026, so the dates in it are earlier than the ones above:
+
+<Session guide="libraries-validation" run="health" />
+
+## Related on this site
+
+- [Validation](/libraries/validation/), for all four approaches run on the same five bodies
+- [JSON](/learn/encoding-json/), for what `encoding/json` does with unknown fields and zero values
+- [Constructors and options](/learn/constructors-options/), for checking rules where a value is built
+
+<Aside type="note" title="How this page was checked">
+The programs and runs are the ones recorded for the validation comparison page: Go 1.27.5 on Linux (arm64), santhosh-tekuri/jsonschema v6.0.3 and invopop/jsonschema v0.14.0, run on 19 December 2026. Nothing was re-run for this page. Versions, dates, licences and advisories were looked up again on 18 December 2026. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

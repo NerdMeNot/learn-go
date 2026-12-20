@@ -1,0 +1,567 @@
+---
+title: "You probably don't need Kafka"
+description: "Send a welcome email after a signup in Go: goroutines, channels, a Postgres outbox, SKIP LOCKED, LISTEN/NOTIFY, and the point where Kafka is right."
+sidebar:
+  label: "You probably don't need Kafka"
+read:
+  order: 20
+  shelf: "The ones with opinions"
+  dek: "You already have Postgres. Let's use it as the queue until it hurts, and find out exactly where that is."
+  cover: "$ ./bin/signup you@example.com\n500  Something went wrong. Please try again.\n$ ./bin/signup you@example.com\n409  That email address is already taken."
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Bookmark from '../../../components/read/you-probably-dont-need-kafka/Bookmark.astro'
+import Claims from '../../../components/read/you-probably-dont-need-kafka/Claims.astro'
+import Log from '../../../components/read/you-probably-dont-need-kafka/Log.astro'
+import TwoWrites from '../../../components/read/you-probably-dont-need-kafka/TwoWrites.astro'
+
+You're signing up for some website. You type your email address, you press the big friendly button, and it says:
+
+> Something went wrong. Please try again.
+
+Fine. These things happen. You press it again, and it says:
+
+> That email address is already taken.
+
+Taken? By *who?*
+
+By you. Four seconds ago. The first press worked perfectly well. It made your account, then it tried to send you a welcome email, the email company was having a bad minute, and the whole request reported failure. You are now the owner of an account that you've been officially told doesn't exist.
+
+This happens on your website, on a Thursday, and on Friday there's a meeting about it. You explain the bug. People nod. And about eight minutes in, somebody lovely, somebody who brings in banana bread and has never wished harm on anyone, says:
+
+"Honestly? I think this is where we bring in Kafka."
+
+Kafka, if you've been spared so far, is a separate server that keeps a long list of messages. Some programs add to the end of the list, other programs read from it. It's very good software, it was built to move enormous amounts of data between systems, and what we have is a welcome email.
+
+"Plus," they add, "eventually analytics will want the signups too."
+
+Hold on to that sentence. It comes back.
+
+So here's the deal. We're going to start with the dumbest thing that could possibly work and climb up one rung at a time. We'll build each rung in Go, run it for real, and we're only allowed to climb to the next one when the current one has actually broken in front of us. At some point Kafka will be the right answer, and when we get there we'll run that for real too.
+
+If you can read a Go function and you've written an `INSERT` before, you know enough. Everything else I'll explain when we walk into it.
+
+## Rung 1: just send the email
+
+We have a signup form, and a Postgres database with a `users` table in it. When somebody signs up, we insert them and send the email. Here's the whole handler:
+
+```go
+_, err := db.Exec(ctx, `INSERT INTO users (email) VALUES ($1)`, email)
+if err != nil {
+	return err // if the address is in there already, this becomes "already taken"
+}
+return kit.SendWelcome(email) // and if this fails, "something went wrong"
+```
+
+(`kit` is a little package of boring stuff: the web server, the database connection, the call to the email provider. It's all [at the bottom of the page](#run-it-yourself). The email provider is a stand-in too, a tiny program on the same machine that sends nothing and counts how many times it's asked.)
+
+It's the code anybody would write. So let's sign up, on a day when the email provider is down. And because we're only human, when it says try again, let's try again.
+
+<Session guide="articles-you-probably-dont-need-kafka" run="call" only={[3, 4, 5, 6]} />
+
+There it is, the whole Friday meeting in two commands. And the last one is the confession: there you are, row 1, alive and well.
+
+Nothing exotic happened here. That handler talks to two different computers, first the database and then the email company, and it reports on them as if they were one thing. When the first says yes and the second says no, there's no honest single answer to give, so it gives a wrong one.
+
+The way out is to stop making the person wait for the email at all. Save the user, say welcome, and send the email *later*.
+
+## Rung 2: put `go` in front of it
+
+Go has a famously short word for later. If you write `go` before a function call, Go starts that function running on its own and carries straight on with the next line. That's a [goroutine](/learn/goroutines/), and it makes this almost too easy:
+
+```go
+go func() {
+	for kit.SendWelcome(email) != nil {
+		time.Sleep(time.Second) // provider's down? try again in a second
+	}
+}()
+return nil // "Welcome!", immediately
+```
+
+Look at that. It answers instantly, *and* it retries. If the provider is down for a minute, this thing will patiently knock once a second until somebody opens the door. I'd approve this pull request with a little party emoji.
+
+So, same situation. The provider is down, you sign up. While it's still down, a colleague fixes a typo on the pricing page and deploys, which means our program gets stopped and a new one gets started. Then the provider comes back, and we give the app a generous ten seconds to send you your email.
+
+<Session guide="articles-you-probably-dont-need-kafka" run="goroutine" only={[3, 4, 5, 6, 7, 8]} />
+
+`Welcome!` at the top. `emails delivered: 0` at the bottom.
+
+A goroutine that's waiting to retry is a few variables in your program's memory. The address, the loop, the fact that anybody is owed anything at all: that's the only copy. We stopped the program and the copy stopped existing. The new program started up with a completely clear conscience.
+
+And notice how quiet it was. Rung 1 at least had the decency to show somebody an error.
+
+## Rung 3: a channel
+
+The next idea is to be a bit more organised about it. Instead of a goroutine per email, we keep a list of emails to send, and have one goroutine work down the list.
+
+In Go that list is a [channel](/learn/channels/). Think of the metal rail above the pass in a restaurant kitchen, where the order tickets get clipped up. Waiters clip a ticket on at one end, the cook takes the oldest one off the other. And you decide how long the rail is when you make it. Ours holds ten:
+
+```go
+todo := make(chan string, 10) // a rail with room for ten tickets
+
+go func() { // the cook
+	for email := range todo {
+		for kit.SendWelcome(email) != nil {
+			time.Sleep(time.Second)
+		}
+	}
+}()
+
+// and in the signup handler:
+todo <- email // clip it up
+return nil    // "Welcome!"
+```
+
+Before we run it, a prediction, please. The provider is down again, so the cook is going to get the first ticket and stand there retrying it. Then fifteen people sign up, one after another. Each of them will wait two seconds for an answer before giving up.
+
+How many of the fifteen see `Welcome!`?
+
+<details>
+<summary>Got a number? Open this</summary>
+
+<Session guide="articles-you-probably-dont-need-kafka" run="channel" only={[3, 4]} />
+
+</details>
+
+Eleven. One ticket in the cook's hand, ten on the rail, and then the rail is full.
+
+[Sending on a full channel waits until there's room.](https://go.dev/ref/spec#Send_statements) So person 12's request stopped on the line `todo <- email` and sat there, and so did 13, 14 and 15, each one staring at a spinner. We added a queue specifically so that signups wouldn't depend on the email provider, and after eleven people, signups depend on the email provider.
+
+You could make the rail longer. A million tickets, say. But it would still be a rail in this program's memory, and you already know the other thing that happens to this program:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="channel" only={[5, 6, 7, 8, 9]} />
+
+Fifteen accounts. Zero emails. Four of those people watched a spinner for the privilege, and we have no list of who was owed what, because the list was the thing we just turned off.
+
+So whatever "later" is, it has to be written down somewhere that's still there after a restart. A disk, ideally. With some sort of software in front of it that's good at not losing things. If only we had...
+
+We do. It's been in every single run so far. It's holding the users.
+
+## Rung 4: a table
+
+We add a second table, called `outbox`. A row in it means *somebody is owed an email*. When the email has gone, we fill in `sent_at`.
+
+```sql
+CREATE TABLE outbox (
+    id      bigserial PRIMARY KEY,
+    email   text NOT NULL,
+    sent_at timestamptz  -- empty until it's been sent
+);
+```
+
+And the signup handler writes two rows instead of one:
+
+```go
+_, err := db.Exec(ctx, `INSERT INTO users (email) VALUES ($1)`, email)
+if err != nil {
+	return err
+}
+
+kit.Die() // hm
+
+_, err = db.Exec(ctx, `INSERT INTO outbox (email) VALUES ($1)`, email)
+return err
+```
+
+That line in the middle is our power cord. If we start the program with `DIE=1`, it sends itself a `kill -9` right there, the signal that ends a process on the spot with no goodbye. If we don't, it does nothing.
+
+I've put it there because there *is* a moment between those two lines, whether I point at it or not. Deploys happen in it. Out-of-memory kills happen in it. It's a very short moment, and if you have enough signups, somebody eventually lands in it. I'd just like it to be now, while we're watching.
+
+So: sign up, die in the gap, look in both tables. Then start the app again, normally, and do what a person does when a website cuts them off.
+
+<Session guide="articles-you-probably-dont-need-kafka" run="twowrites" only={[3, 4, 5, 6, 7]} />
+
+Read the last line.
+
+We have rebuilt the bug from the top of the page. Same message, from scratch, with *more infrastructure*. There's a user, there's no row in the outbox, so no email will ever be sent, and nothing anywhere knows that anything is missing.
+
+This one has a name, the **dual write**: two writes that only make sense together, done as two separate operations. Rung 1 was one too, with the email company as the second write.
+
+In rung 1 the two writes went to two different companies, so we were stuck. These two are going into the same database, and databases have had an answer to this since before most of us were born.
+
+It's called a **transaction**. You say `BEGIN`, you do as many writes as you like, and none of them counts until you say `COMMIT`. I think of it as writing in pencil. Everything before the commit is pencil, which only you can see, and the commit inks the lot in at once. If you die before you get there, Postgres rubs it out.
+
+```go
+tx, err := db.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx) // if we leave before Commit, none of it happened
+
+_, err = tx.Exec(ctx, `INSERT INTO users (email) VALUES ($1)`, email)
+if err != nil {
+	return err
+}
+
+kit.Die() // same place, same power cord
+
+_, err = tx.Exec(ctx, `INSERT INTO outbox (email) VALUES ($1)`, email)
+if err != nil {
+	return err
+}
+return tx.Commit(ctx) // ink
+```
+
+The only real change is that both inserts go through `tx` instead of `db`. Here's what that buys:
+
+<TwoWrites
+  title="The same death, on the same line"
+  caption="A drawing of the previous run and the next one, slowed right down."
+/>
+
+And for real. Die in the same place, look in both tables, then start it up and try again:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="outbox" only={[3, 4, 5, 6, 7, 8]} />
+
+After the crash, both tables are empty. No account, so no "already taken". You try again, it works, and there's your user with a row next to it saying you're owed an email.
+
+(Look closely and your user is `id` 2, even though it's the only user in the table. Number 1 was handed to the attempt that died, and Postgres doesn't take numbers back. Put that in your pocket. It's going to matter a lot in about ten minutes.)
+
+Sending the email is now somebody else's job. A second, very dull program called a worker: find a row with no `sent_at`, send it, fill in `sent_at`, repeat until there aren't any.
+
+<Session guide="articles-you-probably-dont-need-kafka" run="outbox" only={[9, 10, 11]} />
+
+One email. If the provider's down, the row waits. If the app restarts, the row waits. If the worker restarts, the row waits. Rows are *extremely* good at waiting.
+
+This pattern is called the **transactional outbox**, which is a good thing to know for meetings, and it's most of the answer to this article.
+
+<Remember>If something has to happen because you saved a row, write it down in the same transaction as the row. Then do it later.</Remember>
+
+## Rung 5: more than one worker
+
+A month goes by. Signups are up, the email provider takes about 300 milliseconds per email, and one worker doing them in single file is falling behind. So we run three.
+
+This is the kind of thing a database queue is meant to be good at. Any number of workers can look at the same table. Here's how ours looks for work:
+
+```sql
+SELECT id, email FROM outbox
+WHERE sent_at IS NULL
+ORDER BY id
+LIMIT 1
+```
+
+The oldest unsent row, please. Then it sends the email and runs the `UPDATE`.
+
+Thirty people are waiting. Three workers. How many emails go out?
+
+<details>
+<summary>Have a guess first</summary>
+
+<Session guide="articles-you-probably-dont-need-kafka" run="workers" only={[3, 4, 5, 6]} />
+
+</details>
+
+Ninety! Everybody got three.
+
+All three workers asked for the oldest unsent row at the same moment, and a `SELECT` is only looking. Looking at a row doesn't reserve it. So all three were told "person 1", all three spent 300ms emailing person 1, and then they all went back and were all told "person 2". We tripled our email bill and got precisely no faster.
+
+We need taking a row to *take* it. Postgres has a way to say that, and it's two words on the end of the query:
+
+```diff lang="sql"
+  SELECT id, email FROM outbox
+  WHERE sent_at IS NULL
+  ORDER BY id
+  LIMIT 1
++ FOR UPDATE
+```
+
+`FOR UPDATE` means "lock this row for me, I'm about to change it". The lock lasts until the end of the transaction, so the worker now does its select, its send and its update inside one.
+
+Same thirty people:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="workers" only={[7, 8, 9]} />
+
+Thirty emails, thirty people. Correct!
+
+But read the last line. `most emails going out at once: 1`. We are running three workers and getting the work of one. It took as long as the broken version, because when B asks for the oldest unsent row, that row is locked by A, and B's instructions are to lock it too. So B waits. C waits. We've hired two people to stand behind the first person and watch.
+
+What we want B to say is "oh, that one's taken, give me the next one". And I find it delightful that this is, almost word for word, the syntax:
+
+```diff lang="sql"
+  SELECT id, email FROM outbox
+  WHERE sent_at IS NULL
+  ORDER BY id
+  LIMIT 1
+- FOR UPDATE
++ FOR UPDATE SKIP LOCKED
+```
+
+<Session guide="articles-you-probably-dont-need-kafka" run="workers" only={[10, 11, 12]} />
+
+Thirty emails, thirty people, three going out at once, in about a third of the time. (The seconds will wobble if you run it yourself. The counts are the point.)
+
+This is what the feature is for, by the way. The Postgres manual [says so in as many words](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE): it "can be used to avoid lock contention with multiple consumers accessing a queue-like table".
+
+Here are all three next to each other, because once you've seen it move you won't need to look it up again:
+
+<Claims
+  title="Same three workers, three different SELECTs"
+  caption="A drawing of the three runs above, slowed right down and cut to the first three people."
+/>
+
+And if a worker dies halfway through? Its connection drops, Postgres rolls its transaction back, the lock goes, the row still has no `sent_at`, and another worker picks it up. You get crash recovery without writing any.
+
+You also get a question I'm going to walk straight past: what if it died *after* the email went and *before* the commit? Then that person gets a second email. That is a whole story, with leases and idempotency keys and a murder in it, and it's already been told in [the job queue that survives kill -9](/articles/job-queue-kill-9/). Go and read it afterwards.
+
+## Rung 6: isn't polling a bit embarrassing?
+
+At some point somebody looks at the worker's loop and makes a face. "So it just... asks the database if there's anything to do? Over and over?"
+
+Yes. And honestly, a worker that runs that query once a second will never trouble your database. But it does mean a new signup can sit there for up to a second before anyone notices, and Postgres has a feature for this which is too nice not to show you.
+
+A connection can say `LISTEN outbox` and go to sleep. Any transaction can say `NOTIFY outbox`, and when it commits, [everybody listening gets woken up](https://www.postgresql.org/docs/17/sql-notify.html). We add one line to the signup transaction, just before the commit:
+
+```go
+_, err = tx.Exec(ctx, `NOTIFY outbox`)
+```
+
+And we write a worker that sleeps until it's notified, and only then looks in the outbox. Start it, sign Ada up, and give it one second:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="notify" only={[5, 6, 7]} />
+
+Lovely. No polling, no delay. You can probably feel where this is going, so see if you can say it before you read on. What happens to somebody who signs up while we're deploying the worker?
+
+<Session guide="articles-you-probably-dont-need-kafka" run="notify" only={[8, 9, 10, 11, 12]} />
+
+Grace's row is in the table. The worker is up, healthy, listening. And we gave it fifteen whole seconds, and it did nothing, because a notification goes to whoever is listening at that moment and it isn't stored anywhere for later. It's a doorbell. If nobody's home when it rings, it has rung.
+
+The fix is to remember which part is which. The table is the parcel on the mat, and the notification is only the doorbell. So the worker looks on the mat when it gets home, looks whenever the bell goes, and looks every ten seconds regardless in case the bell is broken:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="notify" only={[13, 14, 15]} />
+
+And there's Grace's email.
+
+And, look. **For most applications, this is the end of the article.** A table, a transaction, `SKIP LOCKED`, maybe a doorbell. There's nothing new to deploy, nothing new to back up, nothing new to be paged about, and when support asks whether someone got their email you can find out with `SELECT`. If you'd rather not write the worker yourself, [River](/libraries/river/) is this exact design as a Go library, finished and tested.
+
+You can climb off here. A lot of companies should.
+
+## "Eventually analytics will want the signups too"
+
+Told you it would come back.
+
+It's six months later and there is now an analytics team, and they would like to count every signup on a dashboard. You are delighted, because you have *built* for this. The signups are already going into the outbox. All analytics has to do is run a worker that reads the outbox and, instead of sending an email, adds one to the dashboard. It's the same worker with a different last line. You ship it in an afternoon.
+
+Then 200 people sign up, with both workers running.
+
+How many emails go out, and what does the dashboard say?
+
+<details>
+<summary>Think about it for a second, then open this</summary>
+
+<Session guide="articles-you-probably-dont-need-kafka" run="steal" only={[4, 5, 6]} />
+
+</details>
+
+This run split them perfectly down the middle, which is almost rude. Yours will split them some other way, but the two numbers will add up to 200.
+
+`SKIP LOCKED` hands each row to exactly one worker. That was the whole point of it, ten minutes ago. So when the analytics worker takes a row, the email worker never sees it, and when the email worker takes a row, the dashboard never sees it. A hundred people didn't get a welcome email because they were busy being counted.
+
+This is the first real fork in the road, and if you bring one distinction to these meetings, bring this one:
+
+- **A job** should be done once, by whoever gets to it first. "Send Ada her email."
+- **An event** should be heard by everyone who cares, each in their own time. "Ada signed up."
+
+We built a job queue, and then handed it an event.
+
+The cheap fix is to turn the event back into jobs. When somebody signs up, write one row *per reader*, in the same transaction, and have each worker only take the rows with its name on:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="fanout" only={[4, 5, 6]} />
+
+200 and 200. (I inserted the rows with `psql` so you can see the shape of them. In the app it's the same outbox insert, twice.) If you have two or three readers and you know who they are, do this, and climb off here instead.
+
+## Rung 7, in which you accidentally write Kafka
+
+But then the requests start to change shape.
+
+"We had a bug in the dashboard for three weeks, can we re-count November?" "The fraud team wants to read signups as well, can they have the old ones?" "Can we add a reader *without* changing the signup code every time?"
+
+A to-do list can't do any of that. Its rows are addressed to readers that existed when they were written, and they're finished once they're ticked off. What these people are describing is a diary. You write down what happened, once, you never cross anything out, and each reader keeps a bookmark in it.
+
+Which still sounds extremely doable in Postgres. An `events` table that only grows, and each reader remembers the `id` of the last event it read:
+
+```sql
+SELECT id, email FROM events
+WHERE id > $1   -- my bookmark
+ORDER BY id
+```
+
+Read what comes back, move the bookmark to the last `id`, come back later. New reader? Start its bookmark at 0. Re-count November? Move the bookmark back. It's about six lines and it does everything they asked for.
+
+It also has a bug in it, and it's one of my favourite bugs. Remember what you put in your pocket, the user with `id` 2? Postgres hands out that number when you `INSERT`. Other people can see your row when you `COMMIT`. Those are two different moments.
+
+Here are two signups and one reader, run against the real database with the steps in a fixed order. Ada inserts first, but takes a while to commit. Watch the bookmark.
+
+<Session guide="articles-you-probably-dont-need-kafka" run="gap" only={[3]} />
+
+Two events in the table. The reader has been told about one of them, and it will never, ever be told about the other.
+
+<Bookmark
+  title="The row that committed behind the bookmark"
+  caption="A drawing of the run above, slowed down."
+/>
+
+No crash, no error, no retry to save you. And it passes every test you'd think to write, because it needs two signups to overlap. You'd find this in about March, when somebody notices that the dashboard is 0.1% short and spends a week being told it's probably a timezone thing.
+
+It can be fixed. You can make writers take turns, or have readers refuse to read past the oldest transaction that's still open. But take a step back from the desk for a second and look at what's on it. You're now building:
+
+- an append-only log of events
+- a bookmark per reader, stored somewhere
+- a guarantee that nothing appears behind a bookmark
+- a policy for how long to keep old events
+- a tool for moving a reader's bookmark back
+
+Friend, that's Kafka. You are writing Kafka.
+
+## Okay. Kafka.
+
+This is Apache Kafka 4.3.2, one broker, on the same little machine as everything else. (It runs on its own these days, in what's called [KRaft mode](https://kafka.apache.org/43/operations/kraft/). If you remember needing ZooKeeper, you can stop remembering.) There's one topic called `signups`, which is Kafka's word for one of those diaries, and two tiny Go programs using [franz-go](https://github.com/twmb/franz-go): `produce` writes messages, and `read <name>` prints whatever that name hasn't read yet and then moves its bookmark.
+
+Three people sign up. The email service reads them. Then it reads again.
+
+<Session guide="articles-you-probably-dont-need-kafka" run="kafka" only={[6, 7, 8]} />
+
+Three, and then none. Kafka kept the bookmark. It calls it an **offset**, and it calls a named reader with a bookmark a **consumer group**.
+
+Now it's analytics' first day. We have never mentioned them to Kafka. We haven't created anything, registered anything or changed the program that writes the messages.
+
+<Session guide="articles-you-probably-dont-need-kafka" run="kafka" only={[9]} />
+
+All three, from the beginning. Reading a message doesn't remove it, so [any number of readers can have it](https://kafka.apache.org/43/getting-started/introduction/), including ones that didn't exist when it was written.
+
+One more signup, and then we can ask Kafka how everybody is getting on:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="kafka" only={[10, 11]} />
+
+That `LAG` column is how far behind each reader is. You'll come to love that column. And now the dashboard had a bug for three weeks and they'd like to re-count everything. That request, the one that sent us off building our own log, is one command:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="kafka" only={[12, 13, 14]} />
+
+Analytics read all four again. And look at the last command: the email service, which was not consulted about any of this, got exactly one message, Barbara, the one it hadn't seen. Nobody got re-welcomed. Each bookmark belongs to its reader.
+
+<Log
+  title="One log, and everybody brings their own bookmark"
+  caption="A drawing of the topic right after the reset in the run above, before either reader read again."
+/>
+
+So here's the fair version of the case for it, the one I'd want the banana bread person to be able to make. Kafka is the right answer when:
+
+- **Several systems need the same events**, especially when different teams own them, and you don't want the team that writes signups to have to know who's reading.
+- **You need to replay.** Fix a bug and reprocess last month, or bring up a new service and feed it history.
+- **Keeping the events is the point.** Retention is a setting on the topic ([seven days by default](https://kafka.apache.org/43/configuration/broker-configs/#brokerconfigs_log.retention.hours)), and Kafka deals with deleting the old ones.
+- **The volume is big enough that you don't want it going through your main database.** A topic can be split into partitions and spread over many machines. Your primary Postgres is one machine that also has a website to run.
+
+If two or three of those are true today, get Kafka, or one of the things that works like it, and don't let an article with a smug title talk you out of it.
+
+The price is real as well. It's another stateful system, in production it's usually at least three machines, somebody has to upgrade it and watch that `LAG` column and get woken up by it, and the shape of your messages becomes an API between teams. That's a great deal to buy for a welcome email.
+
+## One more thing for the meeting
+
+If I could bring one terminal window to that Friday meeting, it would be this one.
+
+The original proposal was: keep the users in Postgres, and when somebody signs up, put a message in Kafka. In Go, that's this:
+
+```go
+_, err := db.Exec(ctx, `INSERT INTO users (email) VALUES ($1)`, email)
+if err != nil {
+	return err
+}
+
+kit.Die()
+
+event := &kgo.Record{Topic: "signups", Value: []byte(email)}
+return kafka.ProduceSync(ctx, event).FirstErr()
+```
+
+You've seen this code before. I'll give you a moment.
+
+<details>
+<summary>What's in Postgres, and what's in Kafka?</summary>
+
+<Session guide="articles-you-probably-dont-need-kafka" run="kafka" only={[15, 16, 17, 18]} />
+
+</details>
+
+A user in Postgres. Nothing in Kafka. It's the dual write, again, because a row in Postgres and a message in Kafka are two writes to two systems, and no `BEGIN` reaches across both.
+
+**Kafka would not have fixed the bug we had the meeting about.** It would have moved it somewhere with more YAML.
+
+The standard way to do this safely, when you do get Kafka, is to write the event into an outbox table in the same transaction as the user, and have something copy rows from the outbox into Kafka afterwards. There's a well-known tool, Debezium, with [a whole feature for exactly that](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html). Which is to say that rung 4 was never in competition with Kafka. You build it either way.
+
+<Remember>A queue doesn't fix a dual write. A transaction does. You want the outbox before Kafka, and you still want it after.</Remember>
+
+## So, about Friday
+
+Here's the whole ladder. I'd put this on the whiteboard.
+
+| You do this | It's fine until | Climb to |
+| --- | --- | --- |
+| Call the function | the other service is down | doing it later |
+| `go` in front of it | the program restarts | somewhere to keep the list |
+| A buffered channel | the buffer fills, or the program restarts | a list on disk |
+| An outbox table, same transaction | one worker isn't enough | `FOR UPDATE SKIP LOCKED` |
+| Several workers, maybe `LISTEN`/`NOTIFY` | a second system wants the same events | a row per reader |
+| A row per reader | you need replay, history, or readers you don't know yet | a log |
+| A log | ...you're maintaining a log | Kafka |
+
+The question to ask in the meeting is "which of those things has happened to us?" Then you climb to there, and no further.
+
+For our welcome email, the answer was rung 4. So let's finish where we started. The outbox version of the app is running, the email provider is down, and you're signing up for some website:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="comeback" only={[3, 4, 5]} />
+
+`Welcome!`, with the provider flat on its back. And `already taken`, which for the first time all day is a completely reasonable thing to say to you, because you do in fact have an account.
+
+Now someone deploys. Then the provider wakes up, and the worker has a look in the outbox:
+
+<Session guide="articles-you-probably-dont-need-kafka" run="comeback" only={[6, 7, 8, 9, 10]} />
+
+One email.
+
+## If you keep three things
+
+**Write down what you owe in the same transaction as the thing that made you owe it.** If the row and the promise can be saved separately, one day they will be.
+
+**Know whether you have a job or an event.** A job wants one worker to do it once, and a table with `SKIP LOCKED` is great at that. An event wants every interested reader to hear it, and that's the thing that eventually wants a log.
+
+**Climb when something breaks.** Every rung here was the right answer for a while, and you can move up later. An outbox is a perfectly good place to feed Kafka from on the day you need it.
+
+## What this still doesn't do
+
+Our worker holds a transaction open while it waits for the email provider. That's fine at 300 milliseconds. If your jobs take minutes you don't want to hold a connection and a lock that long, and you'll want leases instead, which is [the other article](/articles/job-queue-kill-9/).
+
+A row that always fails will be retried forever. A real worker counts attempts, backs off and gives up eventually. Sent rows also pile up until you delete them, and a table with a lot of churn wants an eye kept on its autovacuum.
+
+And I haven't benchmarked anything. There is a volume at which a Postgres queue stops being a good idea, and it depends on your database, your hardware and what else they're doing, so a number measured on a small container would have told you nothing about yours.
+
+If you want to go further: there's [pgx](/libraries/pgx/), the Postgres driver used throughout, [River](/libraries/river/) for the job queue you don't have to write, [messaging in Go](/libraries/messaging-rpc/) for NATS and the Kafka clients, and a lesson on [shutting a Go program down properly](/learn/shutdown-structured/), which would have saved some of those goroutines.
+
+Back in the meeting, you've gone through all of it. The outbox, the three workers, the ladder. It's going in on Monday. The banana bread person looks a little bit crushed.
+
+"So we're never getting Kafka?"
+
+"No, no," you tell them. "Of course we are. I've put it in the outbox."
+
+## Run it yourself
+
+<details>
+<summary>Every version of the app, the worker, and the stand-ins</summary>
+
+Each `cmd/app-*` is one rung. They share `kit`, and they all want Postgres on this machine with the tables from `schema.sql`.
+
+<Files guide="articles-you-probably-dont-need-kafka" dir="app" files={['kit/kit.go', 'schema.sql', 'cmd/app-call/main.go', 'cmd/app-go/main.go', 'cmd/app-chan/main.go', 'cmd/app-twowrites/main.go', 'cmd/app-outbox/main.go', 'cmd/app-notify/main.go']} />
+
+<Files guide="articles-you-probably-dont-need-kafka" dir="app" files={['cmd/worker/main.go', 'cmd/listener/main.go', 'cmd/gap/main.go']} />
+
+<Files guide="articles-you-probably-dont-need-kafka" dir="app" files={['cmd/app-kafka/main.go', 'cmd/produce/main.go', 'cmd/read/main.go']} />
+
+<Files guide="articles-you-probably-dont-need-kafka" dir="app" files={['cmd/mail/main.go', 'cmd/signup/main.go', 'go.mod']} />
+
+<Session guide="articles-you-probably-dont-need-kafka" run="versions" only={[1]} />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run on 19 December 2026, on Linux (64-bit ARM, 4 CPUs), with Go 1.27.5, PostgreSQL 17.12, pgx v5.13.0, franz-go v1.22.4 and Apache Kafka 4.3.2. Postgres and Kafka were the real servers, started inside the same container, Kafka as a single broker, so nothing here says anything about replication or performance. The email provider and the dashboard are one small stand-in program that counts requests and sends nothing. "The provider is down" means that program wasn't running. The crashes are real `SIGKILL`s, which the program sends to itself on a chosen line, and the bookmark run does its steps in a fixed order so that the overlap happens every time. How long the workers took, how many duplicates the plain `SELECT` produces and how the two workers split 200 rows change between runs. Some code in the prose is shortened or has comments added. The animations and diagrams are drawings of what the runs did, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

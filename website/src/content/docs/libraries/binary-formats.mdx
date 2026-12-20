@@ -1,0 +1,146 @@
+---
+title: "Go binary serialization: MessagePack, CBOR and Protocol Buffers"
+description: "Go binary formats by running them: vmihailenco/msgpack, fxamacker/cbor and protobuf on one order, with sizes, the time each one loses and dependency counts."
+sidebar:
+  label: "Binary formats"
+library:
+  order: 8
+  group: "Work with data"
+  need: "Encode to compact bytes"
+  libs:
+    - { name: "encoding/gob", at: "the-standard-library-first-encodinggob", about: "Built in and easy, as long as both ends are Go." }
+    - { name: "msgpack", at: "messagepack-vmihailencomsgpack", about: "Like JSON, but binary and smaller. Readable from most languages." }
+    - { name: "cbor", at: "cbor-fxamackercbor", about: "The same idea as msgpack, as an IETF standard." }
+    - { name: "Protocol Buffers", at: "protocol-buffers-as-a-format", about: "You define a schema first and generate the code. Small and strict." }
+    - { name: "Frugal", url: "https://github.com/cloudwego/frugal", about: "Very fast Thrift encoding and decoding, without generated serialization code. Also ByteDance." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+JSON is easy to read and easy to debug, and it is bigger and slower to parse than it needs to be. A binary format fixes that, but you can't read the bytes by eye, so a mistake in the round trip is harder to spot. Here the same order as on the [serialization page](/libraries/serialization/) goes through MessagePack, CBOR and Protocol Buffers. Each program encodes the order, decodes it back and checks that it got the same value. Two of the three didn't, and nothing reported an error.
+
+The short answer: fxamacker/cbor for a compact format with no schema, vmihailenco/msgpack when the other side already speaks MessagePack, and Protocol Buffers when both sides share a schema. The versions are **vmihailenco/msgpack v5.4.1**, **fxamacker/cbor v2.10.0** and **google.golang.org/protobuf v1.36.12**.
+
+<Remember>For a binary format with no schema, use fxamacker/cbor, with an `EncMode` and a `DecMode` made once so its defaults don't drop fractions of a second. Call `.UTC()` on every time msgpack decodes. With Protocol Buffers (proto3), a field at its zero value is not sent, and the JSON mapping writes 64-bit integers as strings.</Remember>
+
+## The value every program encodes
+
+The order is the one the serialization page uses, `shared/order.go`, copied into every program. Each format reads its own struct tag, so every field carries a `msgpack` and a `cbor` tag next to the text formats' ones. The time has a quarter of a second in it on purpose, so a format that drops fractions of a second shows up in the round trip:
+
+<Files guide="libraries-serialization" dir="shared" files={['order.go']} />
+
+## The standard library first: encoding/gob
+
+The standard library has no MessagePack, CBOR or Protocol Buffers, so those formats need a library. It has [`encoding/gob`](https://pkg.go.dev/encoding/gob), but gob is Go-only. Use it for Go programs talking to each other, not for files or other languages.
+
+## MessagePack and CBOR: JSON's data model in binary
+
+A binary format is smaller than JSON and faster to parse, but you can't read it by eye. MessagePack and CBOR both encode the same data model as JSON (maps, arrays, strings, numbers), so the order needs no schema.
+
+### MessagePack: vmihailenco/msgpack
+
+[vmihailenco/msgpack](/libraries/msgpack/) is the most imported MessagePack-only library: on 28 November 2026, pkg.go.dev listed 1,848 known modules importing `msgpack/v5`, against 956 for [tinylib/msgp](https://github.com/tinylib/msgp), which generates code instead of using reflection. Its newest release, v5.4.1, is from October 2023 (the [health table](#health-as-of-the-run) has the date):
+
+<Files guide="libraries-binary-formats" dir="msgpack" files={['main.go']} />
+<Session guide="libraries-binary-formats" run="msgpack" only={[0, 1]} />
+
+The order is 126 bytes against JSON's 166. **The round trip was not equal.** The time is the same instant (`same instant: true`), but it came back in the `Local` location. In the image the local zone is UTC, so it printed the same. With `TZ=America/New_York` the decoded time printed as `04:30:00.25 -0500 EST`. The library decodes with `time.Unix` ([time.go](https://github.com/vmihailenco/msgpack/blob/v5.4.1/time.go)), which returns local time.
+
+So a test that compares structs, or code that formats the time without a zone, behaves differently on a server set to another zone. Call `.UTC()` after decoding, and compare times with `Equal`.
+
+Decoded into a `map[string]any`, the numbers came back as the smallest type that holds them: `qty` is an `int8`, while `id` and `cents` are `int64`, and `m["id"] == 1042` is false because `1042` is an `int`. JSON gives `float64` for every number, which is at least the same type every time.
+
+### CBOR: fxamacker/cbor
+
+[CBOR](https://www.rfc-editor.org/info/std94) is an IETF standard (RFC 8949), and fxamacker/cbor is "a CBOR codec in full conformance with IETF STD 94 (RFC 8949)" whose "API is mostly same as `encoding/json`" ([cbor README, v2.10.0](https://github.com/fxamacker/cbor/blob/v2.10.0/README.md)). Its README lists users from Arm and Microsoft to Kubernetes and Tailscale. It has the highest OpenSSF Scorecard on this page:
+
+<Files guide="libraries-binary-formats" dir="cbor" files={['main.go']} />
+<Session guide="libraries-binary-formats" run="cbor" only={[0]} />
+
+103 bytes, and **the round trip lost the quarter of a second**: `09:30:00.25` came back as `09:30:00`. No error says so. The default time mode is `TimeUnix`, which the source documents as "the integer format specified by RFC 8949 for whole seconds, with 1-second precision" ([encode.go](https://github.com/fxamacker/cbor/blob/v2.10.0/encode.go)). Decoded into `any`, a map is a `map[interface {}]interface {}` (CBOR allows keys of any type) and an integer is a `uint64`.
+
+Both are fixed with options, set once into an encoding mode and a decoding mode. `TimeRFC3339Nano` kept the time (122 bytes), and `DefaultMapType` gave `map[string]interface {}`. Make the modes once at start-up and use them everywhere, so no code calls the package-level `cbor.Marshal` with the defaults.
+
+**Between the two, this page picks CBOR** for new work. It's a standard, it's maintained (released October 2026), and you can change its defaults in one place. Choose MessagePack when the other side already speaks it.
+
+### Gotcha: a struct with only json tags
+
+Both libraries read their own struct tag, so a type that has only `json` tags gets different keys from each. msgpack used the Go field names (`FullName`, `VIP`) and ignored `omitempty`, while fxamacker/cbor falls back to the `json` tag when there is no `cbor` one. The [serialization page runs it](/libraries/serialization/#gotcha-every-library-reads-its-own-struct-tag) through every library.
+
+## Protocol Buffers as a format
+
+Protocol Buffers is a different kind of format. Both sides share a schema, the `.proto` file, and only field numbers and values go on the wire. The usual workflow runs `protoc` with `protoc-gen-go` to generate Go types from the schema. That, and gRPC, belongs to the [messaging and RPC page](/libraries/messaging-rpc/).
+
+The site's image has no `protoc`, so this program builds the same schema as a descriptor in Go (`schema.go`, the form `protoc` hands to its plugins) and uses `dynamicpb`. The bytes on the wire are what generated code would produce:
+
+<Files guide="libraries-binary-formats" dir="protobuf" files={['orders.proto', 'main.go']} />
+<Session guide="libraries-binary-formats" run="protobuf" only={[0]} />
+
+59 bytes: a third of the JSON. Two things in the output surprise people coming from JSON:
+
+- **The JSON mapping writes 64-bit integers as strings**: `"id":"1042"`, `"cents":"1250"`. The [ProtoJSON format](https://protobuf.dev/programming-guides/json/) specifies it ("JSON value will be a decimal string"), because "Many implementations follow the original JS behavior that JSON was derived from and interpret all numbers as binary64", which cannot hold every int64. A client that reads `id` as a number gets a string.
+- **`false` was not sent.** In proto3 a field at its zero value is not written, so the unpaid order has no `paid` at all, and `Has` reports it as absent. A receiver cannot tell "false" from "not set" unless the field is declared `optional`.
+
+The protojson package also says of its output: "Do not depend on the output being stable. Its output will change across different builds of your program" ([protojson](https://pkg.go.dev/google.golang.org/protobuf/encoding/protojson#Marshal)). Its spacing is chosen from a hash of the program binary ([internal/detrand](https://github.com/protocolbuffers/protobuf-go/blob/v1.36.12/internal/detrand/rand.go): "the output is unstable across different builds"), so no one comes to depend on comparing it as a string.
+
+## How much smaller than JSON
+
+The sizes from the runs on this page, with JSON's as each program printed it:
+
+| Format | Library | Bytes |
+| --- | --- | --- |
+| JSON | `encoding/json` | 166 |
+| MessagePack | vmihailenco/msgpack | 126 |
+| CBOR | fxamacker/cbor, default / `TimeRFC3339Nano` | 103 / 122 |
+| Protocol Buffers | google.golang.org/protobuf | 59 |
+
+For one small order the differences are small. They matter for millions of messages, and much less once the bytes are compressed. The [serialization page](/libraries/serialization/#how-big-the-order-is-in-each-text-format) has the YAML and TOML sizes.
+
+## Dependencies
+
+Each session ended with the same four commands as the other Libraries pages: the size of the built program in bytes, `go mod graph | wc -l` (edges in the module requirement graph), `go list -m all | wc -l` (the build list, this module included) and the number of modules that provide a package compiled into the program. For protobuf, with the modules compiled in:
+
+<Session guide="libraries-binary-formats" run="protobuf" only={[1, 2, 3, 4, 5]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| encoding/json (v1 and v2), for comparison | 3,802,169 | 2 | 1 | 1 |
+| vmihailenco/msgpack/v5 v5.4.1 | 4,112,480 | 9 | 7 | 3 |
+| fxamacker/cbor/v2 v2.10.0 | 4,587,187 | 6 | 3 | 3 |
+| google.golang.org/protobuf v1.36.12 | 6,891,346 | 6 | 4 | 2 |
+
+<Session guide="libraries-binary-formats" run="msgpack" only={[2, 3, 4, 5]} title="msgpack" />
+<Session guide="libraries-binary-formats" run="cbor" only={[1, 2, 3, 4]} title="CBOR" />
+
+The `encoding/json` row is the [serialization page's run](/libraries/serialization/#dependencies). Every library here is light. protobuf compiles nothing outside itself, but it makes the largest program. That number includes the descriptor code in `schema.go`; generated code would replace that with tables of its own.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for every module this page recommends or shows, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-binary-formats" run="health" />
+
+None has an advisory. The table's first line gives the day it ran. It comes from a run with an authenticated GitHub API call (the site's builds pass a token: GitHub allows 60 unauthenticated requests an hour per address, which a page of libraries can use up), so every GitHub row has its archived status and last push. google.golang.org/protobuf isn't on GitHub, so it shows `n/a` for Scorecard, archived and last push.
+
+**vmihailenco/msgpack's newest release is from 2023-10-26**, and its Scorecard (3.1) is the lowest in the table. Its repository is not archived, and its last push was on 4 June 2024, so it is quiet rather than active. That is part of why CBOR is this page's pick for a binary format.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| A compact binary format with no schema | fxamacker/cbor, with an `EncMode` and `DecMode` made once |
+| MessagePack, because the other side speaks it | vmihailenco/msgpack, with times made `.UTC()` after decoding |
+| A schema shared across languages and services | Protocol Buffers with generated code |
+| Go programs talking only to each other | `encoding/gob` from the standard library |
+| JSON, YAML or TOML | the [serialization page](/libraries/serialization/#which-one-to-use) |
+
+## Read more
+
+- [msgpack/v5](https://pkg.go.dev/github.com/vmihailenco/msgpack/v5), [cbor/v2](https://pkg.go.dev/github.com/fxamacker/cbor/v2), [protobuf](https://pkg.go.dev/google.golang.org/protobuf) and the [Protocol Buffers Go tutorial](https://protobuf.dev/getting-started/gotutorial/).
+- The [serialization page](/libraries/serialization/) for JSON, YAML and TOML, and the [messaging and RPC page](/libraries/messaging-rpc/) for `.proto` files, generated code and gRPC.
+- [How this section picks libraries](/libraries/how-we-pick/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 (UTC) in the site's runner image (Go 1.27.5, linux/arm64), against the newest releases on proxy.golang.org on 29 November 2026: vmihailenco/msgpack v5.4.1, fxamacker/cbor v2.10.0 and google.golang.org/protobuf v1.36.12. The versions are pinned in each folder's `go.mod` and `go.sum`, and every output shown is from those runs. The protobuf output and the health table change between runs and are one run each; the health table was made with an authenticated GitHub API request. The `encoding/json` dependency row is from the serialization page's run on 28 November 2026. The "Imported by" counts were read from pkg.go.dev on 28 November 2026. Quotations are from each project's README and source at the pinned tag and from the package docs at those versions. The health table is re-run weekly. A newer release may change a detail here, and a detail found out of date is a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

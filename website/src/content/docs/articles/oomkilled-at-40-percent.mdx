@@ -1,0 +1,469 @@
+---
+title: "OOMKilled at 40% memory"
+description: "Why a Go service gets OOMKilled while its memory graph sits at 40%: cgroup limits, exit code 137, GOGC, GOMEMLIMIT and streaming, with real kills."
+sidebar:
+  label: "OOMKilled at 40% memory"
+read:
+  order: 11
+  shelf: "When it's in production"
+  dek: "Your service was killed for running out of memory. The memory graph says it was using 40%. They're both right, and we're going to make it happen on purpose."
+  cover: "  0:30   █████████░░░░░░░░░░░  43%\n  0:45   ████████░░░░░░░░░░░░  40%\nthe highest this dashboard ever saw: 43%\ntimes the service was restarted:     1"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Held from '../../../components/read/oomkilled-at-40-percent/Held.astro'
+import Night from '../../../components/read/oomkilled-at-40-percent/Night.astro'
+import Pile from '../../../components/read/oomkilled-at-40-percent/Pile.astro'
+
+Your service restarted last night. Nobody deployed anything. You ask Kubernetes what happened, and it gives you one word:
+
+`OOMKilled`
+
+Out Of Memory, Killed. Well, that's clear enough. A leak, probably. So you open the memory graph, fully prepared to see a line climbing for hours until it smacks into the ceiling.
+
+It's flat.
+
+It has been flat all night, at about 40%. At the very moment your program was being put to death for using too much memory, it had, according to the graph, more than half of its memory free.
+
+So you now have one computer saying it ran out and another computer saying it didn't come close, and you have a standup in twenty minutes.
+
+Both computers are telling the truth. By the end of this you'll know how, because we're going to make it happen on purpose, watch it happen, and then fix it. (We'll fix it three times. The first two don't hold.)
+
+If you can read a Go function with a loop in it, you know enough. You don't need Kubernetes, and you don't need to know anything about how memory works.
+
+## First, what does "running out" even look like?
+
+Your laptop might have 16 or 32 GB of memory, and a program on it can take more or less what it likes. A program in production usually can't. Somebody has put a number on it:
+
+```yaml
+resources:
+  limits:
+    memory: 256Mi
+```
+
+That's a line from a Kubernetes pod, and it says this container gets 256 MB.
+
+Kubernetes doesn't enforce that number itself. It passes it down to Linux, which has a feature called a **cgroup** (control group): a box you can put processes in, with a limit written on the side. In the words of [the Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/), memory limits "are enforced by the kernel with out of memory (OOM) kills".
+
+This is good news for us, because it means we don't need a cluster to study this. Docker uses the same Linux feature. [`docker run --memory 256m`](https://docs.docker.com/engine/containers/resource_constraints/) puts a container in a cgroup with the same limit, so that's what everything on this page runs in: a Docker container, 256 MB, no swap. No Kubernetes is involved. The part that does the killing is identical.
+
+From inside the container, the number on the side of the box is just a file:
+
+<Session guide="articles-oomkilled-at-40-percent" run="box" only={[0]} />
+
+That's 256 × 1024 × 1024. That's our ceiling. ([The kernel docs](https://docs.kernel.org/admin-guide/cgroup-v2.html) call it "memory usage hard limit", which is about as friendly as they get.)
+
+Now let's hit it. Here's a program that grabs 10 MB, then another 10 MB, then another, and never lets go. And because we are responsible people, it has a `recover` in case anything goes wrong, and a `defer` to clean up on the way out:
+
+```go
+func main() {
+	defer fmt.Println("deferred: cleaning up, as promised")
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println("recovered from:", r)
+		}
+	}()
+
+	var hoard [][]byte
+	for mb := 10; mb <= 1000; mb += 10 {
+		chunk := make([]byte, 10<<20) // 10 MB more
+		for i := range chunk {
+			chunk[i] = 1 // write to it, so the memory is really ours
+		}
+		hoard = append(hoard, chunk)
+		fmt.Printf("holding %d MB\n", mb)
+	}
+	fmt.Println("got to the end with", len(hoard), "chunks")
+}
+```
+
+It wants a gigabyte and it's got a quarter of one. So it isn't going to finish. My question is what the last few lines of output say. Do we see `recovered from: out of memory`? Do we at least see `cleaning up, as promised`?
+
+<details>
+<summary>Have a guess, then open this</summary>
+
+<Session guide="articles-oomkilled-at-40-percent" run="box" only={[2]} />
+
+</details>
+
+`holding 240 MB`, and then `Killed`.
+
+The `recover` didn't run and neither did the `defer`. There's no stack trace, no error message, no last words of any kind. Even that word `Killed` wasn't printed by our program. It's the shell, reporting that the thing it was running has stopped existing.
+
+If you've only ever seen Go programs fail by panicking, this is a different sort of event. A panic is something your program *does*. It walks back up the stack, running your defers as it goes. This was done *to* your program. Linux sent it signal 9, `SIGKILL`, which is one of the two signals that [cannot be caught, blocked, or ignored](https://man7.org/linux/man-pages/man7/signal.7.html). The process isn't told. It's just removed, between one instruction and the next.
+
+It's the difference between being asked to leave a party and the building losing power.
+
+The exit code is the only note it leaves. When a signal kills something, the shell reports [128 plus the number of the signal](https://www.gnu.org/software/bash/manual/html_node/Exit-Status.html). 128 + 9 is **137**. If you ever see a container exit with 137, somebody sent it a SIGKILL, and if the word next to it is `OOMKilled`, you know who and why.
+
+So file that away: when this happens to your service, your logs will not mention it. The last line will be whatever cheerful thing it happened to be saying at the time.
+
+## A perfectly nice little service
+
+Now let's build the thing from the top of the page.
+
+It's a service with one job. You upload a CSV file of contacts, and it tells you how many of them you're allowed to email. To know that, it keeps a list of everybody who has ever clicked "unsubscribe", about 930,000 addresses, in a map in memory. That list is why it sits at around 40% of its limit while doing absolutely nothing.
+
+Here's the handler, all of it:
+
+```go
+func importContacts(w http.ResponseWriter, r *http.Request) {
+	log.Print("import started")
+	defer log.Print("import finished")
+
+	data, err := io.ReadAll(r.Body) // read the file
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	ok := 0
+	for _, row := range bytes.Split(data, []byte("\n")) { // cut it into rows
+		fields := strings.Split(string(row), ",") // cut the row into columns
+		if len(fields) < 4 {
+			continue
+		}
+		email := strings.ToLower(fields[1])
+		if !unsubscribed[email] { // are we allowed to email them?
+			ok++
+		}
+	}
+	fmt.Fprintf(w, "%d contacts imported\n", ok)
+}
+```
+
+Read the file, cut it into rows, check each row against the list. I would approve this pull request. I suspect you would too, or you'd leave one comment about using `encoding/csv` and then approve it.
+
+## Let's have that night again
+
+To reproduce this we need three more things: some users, a Kubernetes, and a dashboard. I wrote a small program called `night` that plays all three.
+
+- **The users** upload a tiny file every second. And 31 seconds in, one of them uploads `everyone.csv`, the whole customer list. It's 50 MB.
+- **Kubernetes** is a loop. If the service dies, it starts it again, which is [what the kubelet does](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
+- **The dashboard** reads another file from the cgroup, `memory.current`, which is how much memory the container is using right now. It reads it every 15 seconds and draws a bar.
+
+Fifteen seconds is not me being unfair to dashboards. It's how often Kubernetes' own [metrics-server](https://github.com/kubernetes-sigs/metrics-server) collects, and Prometheus, out of the box, [looks once a minute](https://prometheus.io/docs/prometheus/latest/configuration/configuration/).
+
+Here's one minute of it:
+
+<Session guide="articles-oomkilled-at-40-percent" run="night" only={[1]} />
+
+That's the whole mystery, on your screen. Look at the last line first: the service was restarted once. It died. It was killed for using 100% of its memory, sometime in that minute.
+
+Now look at the graph and find the moment it happened.
+
+You can't! 39, 41, 43, 40, 41. The highest number this dashboard ever saw was 43. If I hadn't told you there was a crash in there, you would screenshot this and send it to somebody as proof that everything's fine.
+
+## Look harder
+
+So let's have exactly the same night, and change one thing. This time the dashboard looks ten times a second, starting just before the upload.
+
+It's a long output, and there are three places to look. At `31.0s`, the file starts arriving. At `33.1s`, look at the bar. And then, a line or two below that, look at the times down the left-hand side and see if anything bothers you.
+
+<Session guide="articles-oomkilled-at-40-percent" run="closeup" only={[1]} />
+
+So that's where it was.
+
+For two seconds the file arrives and memory climbs: 40, 49, 58, 67. Then the handler has the whole thing and starts cutting it up, and in a tenth of a second it goes from 67% to the ceiling.
+
+And then the left-hand column goes `33.2s`, `39.1s`. Six seconds are missing.
+
+That isn't a printing bug. When a cgroup is full, Linux doesn't shoot straight away. The kill is for when usage reaches the limit ["and can't be reduced"](https://docs.kernel.org/admin-guide/cgroup-v2.html), so first it tries hard to find *anything* in the box it can take back, and every process in the box that asks for memory gets made to wait while it looks. Our dashboard is in the same box. It was trying to take a reading, and it was frozen along with everybody else.
+
+When it could move again it got one reading off, 91%, and the service was dead. A tenth of a second later memory was at 34%, a tenth after that the service was back up, and by `39.3s` the graph says 40% as though nothing had ever happened. The next time the slow dashboard looks is at 45.
+
+Here are both runs on top of each other.
+
+<Night
+  title="The same minute, twice"
+  caption="The dots are the five readings from the first run, and the red line is the ten-a-second readings from the second. The line is drawn flat outside the close-up and across the six seconds with no readings, and the playback slows down for the crash."
+/>
+
+And that's the answer to the riddle, which is almost annoyingly simple: the dashboard takes samples, and the limit doesn't.
+
+I think of it like the fuse box at home. Your electricity bill can say, completely accurately, that you use a very modest amount of electricity. And the fuse will still blow the one morning you run the kettle, the toaster and a hairdryer at the same time, because the fuse has never seen your bill. It only cares about right now, all the time.
+
+<Remember>A memory graph shows you a few moments. A memory limit applies to every moment. "It was at 40%" means "it was at 40% when somebody looked".</Remember>
+
+## Hang on. It's a 50 MB file
+
+Right, but something still doesn't add up.
+
+We were at 40% of 256, so there was something like 150 MB free. The file is 50. How do you run out of 150 MB by reading 50?
+
+We can ask. But asking a program what it was about to do is difficult when it keeps being executed halfway through the answer, so let's give it a bigger box for a minute. Same service, same file, in a container with 1 GB.
+
+I'm running it with a little tool called `try`, which starts the service, uploads a file, and tells us whether it lived. The `-gc` flag turns on [`GODEBUG=gctrace=1`](https://pkg.go.dev/runtime#hdr-Environment_Variables), which makes Go print a line every time the garbage collector runs.
+
+<Session guide="articles-oomkilled-at-40-percent" run="wants" only={[1]} />
+
+It lived, because it had room. Look at the last line of all first: **at its biggest it was using 274 MB**. Our real box is 256. So that's that, it was never going to fit.
+
+But *why* 274? The answer is in the last `gc` line, and you only need two bits of it. Find `258->264->153 MB` and then, right after it, `303 MB goal`.
+
+The `153` is how much was left after the collector finished: the memory the program actually needs at that moment. It's about what you'd guess. There's the unsubscribe list, there's the 50 MB file, and there's another 23 MB or so that's easy to miss, because `bytes.Split` hands back a slice for every row, a slice is 24 bytes, and there are a million rows.
+
+And the `303` is a decision. Go has just said: *right, we need 153. I won't bother collecting again until we get to 303.*
+
+That's the garbage collector's default setting, and it has a name, [`GOGC=100`](https://go.dev/doc/gc-guide#GOGC). It means "let memory grow by about 100% of what's in use before cleaning up". Think of somebody who does the washing up only once the pile of dirty plates is as big as the pile of plates in use. It's a really sensible policy. Cleaning costs CPU, and doing it less often makes your program faster.
+
+It's a much less sensible policy when the kitchen is smaller than the pile. Every row we check makes a few little strings and throws them away. That rubbish is allowed to pile up until 303. The box ends at 256.
+
+So the service died holding a big heap of memory *it had already finished with*, and a garbage collector that could have freed it and was waiting for a better time.
+
+## Fix one: tell Go how big the box is
+
+You might assume Go looks at the cgroup and works this out. It doesn't. There is a setting for it, [`GOMEMLIMIT`](https://pkg.go.dev/runtime#hdr-Environment_Variables), and its default is "no limit". Unless you set it, the runtime plans as though memory goes on forever.
+
+`GOMEMLIMIT` says: whatever `GOGC` would like to do, start collecting harder as you approach this number. You set it under the real limit, because it only counts memory Go manages. The GC guide [suggests leaving 5 to 10%](https://go.dev/doc/gc-guide#Suggested_uses). Our scaffolding is living in the same box, so I'll leave a bit more: for our 256, let's say 220.
+
+<Pile
+  title="The cleaner was booked for 303. The building closes at 256."
+  caption="A drawing. 153 and 303 are from the gctrace line above; how fast the rubbish piles up and how many times it's cleared are drawn."
+/>
+
+Back in the small box. First without it, so we know the crash is still there:
+
+<Session guide="articles-oomkilled-at-40-percent" run="died" only={[1]} />
+
+Dead, 137. And look at the two lines from `app`, or rather the one line. It printed `import started`. `import finished` is in a `defer`, and we know what happens to those. If you ever find a log like that, a "started" with no "finished" and no error, this should be one of your first suspects.
+
+Now the same thing, with one environment variable in front:
+
+<Session guide="articles-oomkilled-at-40-percent" run="memlimit" only={[1]} />
+
+Over a million contacts imported, 206 MB at its biggest, service is fine. We didn't change a character of the code.
+
+I love a fix like this. You add one line to the deployment, you write "set GOMEMLIMIT" in the ticket, you go to standup a hero.
+
+## Nothing happened, so they clicked again
+
+The following week, somebody uploads `everyone.csv`. The page has a button that says Import. They press it, and for a second or two nothing appears to happen.
+
+So they do what every human being has done to every button since buttons were invented. They press it again.
+
+Now there are two copies of the same 50 MB upload arriving at the same moment. `GOMEMLIMIT` is still set. What happens?
+
+<details>
+<summary>You know what happens. Open it anyway</summary>
+
+<Session guide="articles-oomkilled-at-40-percent" run="double" only={[1]} />
+
+</details>
+
+Two `import started`, no `import finished`, 137.
+
+This is the important thing to understand about `GOMEMLIMIT`, and it's easy to miss when it has just saved you. It's an instruction to the garbage collector. All it can do is make the collector come *sooner*. And a collector can only take away memory you've finished with.
+
+One upload was mostly a rubbish problem. Two uploads is a different problem, because a handler that uses `io.ReadAll` needs the whole file, in memory, until it's done. Two handlers need two whole files. None of that is rubbish. You could run the collector a thousand times a second and it would look at those files, see that we're using them, and leave them exactly where they are.
+
+(The [GC guide](https://go.dev/doc/gc-guide#Memory_limit) is upfront about this. The limit is a soft one, and if the live memory doesn't fit under it, Go will go over.)
+
+<Held
+  title="A garbage collector can clear the space between these. It can't shrink them."
+  caption="A drawing of what has to be in memory at the same moment, before any rubbish. 153 MB for one upload is from the gctrace line; how it divides up, and the other two rows, are arithmetic."
+/>
+
+<Remember>GOMEMLIMIT fixes memory you're slow to give back. It does nothing for memory you're still using.</Remember>
+
+## Stop holding the file
+
+So we need to need less. And if you look at what the handler actually does with the file, it's a bit embarrassing: it looks at one row, decides yes or no, adds one to a counter, and never thinks about that row again.
+
+We're loading a million rows so that we can look at them one at a time.
+
+It's like being asked how many times the word "whale" appears in Moby-Dick, and starting by photocopying Moby-Dick. You can just read it, and keep a tally.
+
+The request body is an `io.Reader`, which means it will hand us the file a piece at a time, as it arrives over the network. [`bufio.Scanner`](https://pkg.go.dev/bufio#Scanner) turns those pieces into lines. So the change is small:
+
+```diff lang="go"
+-	data, err := io.ReadAll(r.Body)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusBadRequest)
+-		return
+-	}
+-
+ 	ok := 0
+-	for _, row := range bytes.Split(data, []byte("\n")) {
+-		fields := strings.Split(string(row), ",")
++	rows := bufio.NewScanner(r.Body)
++	for rows.Scan() {
++		fields := strings.Split(rows.Text(), ",")
+ 		if len(fields) < 4 {
+ 			continue
+ 		}
+ 		email := strings.ToLower(fields[1])
+ 		if !unsubscribed[email] {
+ 			ok++
+ 		}
+ 	}
++	if err := rows.Err(); err != nil {
++		http.Error(w, err.Error(), http.StatusBadRequest)
++		return
++	}
+ 	fmt.Fprintf(w, "%d contacts imported\n", ok)
+```
+
+The loop body hasn't changed at all. We just never have the file. We have the current row, the list and a number.
+
+Double click:
+
+<Session guide="articles-oomkilled-at-40-percent" run="stream" only={[1]} />
+
+Both of them, finished, at the same time, 177 MB at the biggest. (It still climbs well above 40%, and that's fine. That's `GOGC` letting rubbish pile up for a while, like before. The difference is that now it's *all* rubbish, so the collector can always get rid of it.)
+
+I want to push on this, though, because "it survived the file that used to kill it" is a fairly low bar. Our container has 256 MB of memory. What do you think happens if we upload a file that is **one gigabyte**? Four times the size of the box?
+
+<details>
+<summary>Commit to an answer, then open this</summary>
+
+<Session guide="articles-oomkilled-at-40-percent" run="gigabyte" only={[1]} />
+
+</details>
+
+Twenty million contacts. At its biggest, 162 MB, which is *less* than the two 50 MB files used.
+
+This still delights me. The size of the file has simply stopped being a number that matters. Nothing in that handler would care if it were ten. It would just take longer.
+
+## And then somebody in Paris uses it
+
+The import is now so good that product has a request. When a row in the file is broken, could we tell people which one? Just show them the first three, and say how many more there are.
+
+Easy. Keep a slice of problems as we go, and print the top of it at the end:
+
+```go
+	var problems []string
+	rows := bufio.NewScanner(r.Body)
+	for rows.Scan() {
+		line++
+		fields := strings.Split(rows.Text(), ",")
+		if len(fields) < 4 {
+			problems = append(problems, fmt.Sprintf("line %d: expected 4 columns, found %d", line, len(fields)))
+			continue
+		}
+		// ... same as before
+	}
+
+	fmt.Fprintf(w, "%d contacts imported\n", ok)
+	// show them the first three
+	for _, p := range problems[:min(3, len(problems))] {
+		fmt.Fprintln(w, "  "+p)
+	}
+	if len(problems) > 3 {
+		fmt.Fprintf(w, "  and %d more\n", len(problems)-3)
+	}
+```
+
+It's still streaming, still one row at a time. It has tests, I assume, with a five-line file that has one bad row in it.
+
+And then someone in the Paris office exports their contacts from Excel. In a lot of Europe the comma is the decimal point, so Excel [uses a semicolon to separate the columns](https://support.microsoft.com/en-us/office/import-or-export-text-txt-or-csv-files-5250ac4c-663c-47ce-937b-339e391393ba). The file is 150 MB, which we know is fine, because we just did a gigabyte.
+
+Before you open this: how many commas are in that file?
+
+<details>
+<summary>Then open this</summary>
+
+<Session guide="articles-oomkilled-at-40-percent" run="semicolons" only={[1]} />
+
+</details>
+
+None. There are no commas. So every row in the file, all three million of them, has one column, and every row is a problem, and we lovingly write an error message for each one and append it to a slice. So that we can show three.
+
+We took the file out of memory and then built a new one, in memory, out of complaints.
+
+This is the version of the bug I'd actually worry about at work, because it survives the lesson. You can know all about streaming, review the code, see the `Scanner` and relax. The input was streamed. The *output* was growing with the size of the file.
+
+The fix is to keep what we're going to show, and count the rest:
+
+```diff lang="go"
+ 		if len(fields) < 4 {
+-			problems = append(problems, fmt.Sprintf("line %d: expected 4 columns, found %d", line, len(fields)))
++			bad++
++			if len(problems) < 3 {
++				problems = append(problems, fmt.Sprintf("line %d: expected 4 columns, found %d", line, len(fields)))
++			}
+ 			continue
+ 		}
+```
+
+<Session guide="articles-oomkilled-at-40-percent" run="capped" only={[1]} />
+
+Three complaints, a count of the rest, and 155 MB at its biggest. Someone in Paris gets a very useful error message about their semicolons.
+
+So the question to ask about a handler is slightly bigger than "does it stream?". It's: **is there anything in here that gets bigger when the file gets bigger?** A slice you append to per row, a map you add to per row, a `strings.Builder` for the response. Any one of those, and whoever uploads the file decides how much memory you use.
+
+## Back to last night
+
+We have everything now, so let's go back and have that night one more time. Same minute, same users, same `everyone.csv` at 31 seconds. The fixed service, `GOMEMLIMIT` set, and the original slow dashboard that only looks every 15 seconds.
+
+Last time this produced a beautiful flat line and a dead service. Before you scroll: what does the graph look like now that everything is fine?
+
+<Session guide="articles-oomkilled-at-40-percent" run="morning" only={[1]} />
+
+It looks *worse*.
+
+Zero restarts, nobody died, the import worked, and the graph has jumped to 65% and stayed there. The healthy service has the scary graph. (That's the rubbish from a 50 MB import, sitting there waiting for a collection that there's currently no reason to do.)
+
+If you'd been shown these two graphs without the restart counts and asked which service needed attention, you would have picked this one, and so would I. The flat one was flat *because* it died. Dying is extremely good for your memory usage.
+
+So if there's one thing to go and change at work this week, it's what's on the dashboard:
+
+- **Put the restart count next to the memory graph.** It's the number that would have solved this in five seconds.
+- **Alert on OOM kills themselves.** Linux counts them, in [`memory.events`](https://docs.kernel.org/admin-guide/cgroup-v2.html), on a line called `oom_kill`. A counter doesn't care how often you look at it.
+- **If you want to know how close you get, record the peak.** Linux keeps that too, in [`memory.peak`](https://docs.kernel.org/admin-guide/cgroup-v2.html): the most the cgroup has ever used, including all the moments nobody was watching.
+
+## So, the standup
+
+It's twenty minutes later and they've asked you what happened. You can now say:
+
+"Somebody uploaded a big file. We read the whole thing into memory, so for a few seconds we needed more than our limit, and Linux killed the process. The graph samples every fifteen seconds and the whole thing was over between two samples."
+
+And if you only keep three things from this page:
+
+**A graph is samples, and a limit is continuous.** Low memory usage on a dashboard is no evidence at all that you didn't run out. Look at restarts and OOM kills.
+
+**Set `GOMEMLIMIT` whenever you set a memory limit.** A bit under it. Go won't work it out by itself, and it's the cheapest fix on this page. Just remember that it only helps with memory you've finished with.
+
+**Don't let the size of the input decide how much memory you use.** Stream what comes in, and cap whatever you build up as it goes past.
+
+There's plenty our service still doesn't handle. It splits on commas, which is not how you parse CSV ([`encoding/csv`](https://pkg.go.dev/encoding/csv) is). It will happily accept a file forever, where a real one wants [`http.MaxBytesReader`](https://pkg.go.dev/net/http#MaxBytesReader) and some timeouts. A `Scanner` gives up on a line longer than [64 KB](https://pkg.go.dev/bufio#pkg-constants), which may or may not be what you want. And a small amount of memory per request is still a large amount of memory at ten thousand requests, so at some point you also have to decide how many you'll do at once.
+
+If you'd like to take the pieces more slowly, there are lessons on [the garbage collector](/learn/garbage-collector/), [readers and files](/learn/os-io/), [what makes Go allocate](/learn/allocations-escape-analysis/) and [defer, panic and recover](/learn/defer-panic-recover/), including all the situations where `defer` does keep its promises.
+
+And the next time a graph tells you everything was fine, ask it what it was doing at 33.2 seconds.
+
+## Run it yourself
+
+<details>
+<summary>The service, the four versions of it, and the scaffolding</summary>
+
+You need Docker. From a folder with these files in it, this gets you a shell in a 256 MB box:
+
+```sh
+docker run --rm -it --memory 256m --memory-swap 256m -v "$PWD":/oom -w /oom golang:1.27.5 bash
+```
+
+Then build everything once, and clear out the build cache, because files the compiler has just written count against the container's memory too:
+
+```sh
+go build -o bin/ ./... && go clean -cache
+```
+
+After that, you can run the commands from this page as they're printed (the one with `-gc` wants a bigger box, so start that container with `1g` in place of both `256m`s). Your percentages will be a bit different from mine, and if your machine is very different you may have to nudge the file sizes to get the same deaths.
+
+The four versions of the service:
+
+<Files guide="articles-oomkilled-at-40-percent" dir="oom" files={['app/readall/main.go', 'app/stream/main.go', 'app/report/main.go', 'app/capped/main.go', 'list/list.go', 'go.mod']} />
+
+The program that eats memory, `try`, and `night`:
+
+<Files guide="articles-oomkilled-at-40-percent" dir="oom" files={['hoard/main.go', 'try/main.go', 'night/main.go']} />
+
+<Session guide="articles-oomkilled-at-40-percent" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM, kernel 6.8, 4 CPUs), on 19 December 2026. Each run had its own Docker container limited to 256 MB with no swap (1 GB for the one that says so), and the kills are real. None of it ran on Kubernetes; the claims about Kubernetes come from the linked docs. Before each run the build cache was deleted and the new binaries dropped from the page cache, so that compiler files didn't count as memory use. MB means 1024 × 1024 bytes. "At its biggest" is the peak resident memory Linux reports for the service process, and the percentages are `memory.current` for the whole container, scaffolding included. Memory readings, timings and how long a full container freezes before the kill change from run to run, and each output shows one run. The list of contacts and the uploaded files are generated. A few code snippets are shortened or have extra comments added to explain them. The animations and diagrams are drawings, with their sources in the captions. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

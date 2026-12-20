@@ -1,0 +1,273 @@
+## Four doors, one count
+
+A museum has four doors, and you want to know how many people came in today. Each door gets a goroutine, and all four add to the same number.
+
+Here 100,000 people walk through each door. `wg.Go` is the one from [Goroutines](/learn/goroutines/): it starts a goroutine, and `wg.Wait` waits for all of them. What total do you expect?
+
+<Snippet file="doors.go" guess />
+
+400,000 people went in and the number is far smaller. It also changes every time you run it. Nothing crashed and nothing complained.
+
+<Coming only="python ruby typescript php">
+If a shared counter like this has always worked for you, your language was probably letting only one piece of your code run at a time. Go runs goroutines on every CPU core, so data that several of them share, and that any of them writes, needs a guard.
+</Coming>
+
+<ForLang only="python ruby">
+
+<details>
+<summary>"But my Python counter gets it right"</summary>
+
+The same unguarded counter in CPython did come out right in this run:
+
+<Snippet file="counter.py" />
+
+CPython's global interpreter lock makes that likely, which is a long way from guaranteed. Go has no such lock.
+
+</details>
+
+</ForLang>
+
+## The race a mutex prevents
+
+`visitors++` looks like one step. It's three: read the number, add one, write it back. Two goroutines can read the same number before either writes:
+
+<Flow
+  title="Two visitors come in, and the count goes up by one"
+  lanes={['door 1', 'door 2']}
+  boxes={[{ name: 'visitors' }]}
+  tokens={[{ id: 'r1', label: '41' }, { id: 'r2', label: '41' }, { id: 'w1', label: '42' }, { id: 'w2', label: '42', tone: 'bad' }]}
+  beats={[
+    { say: 'The count is 41. A visitor arrives at each door at about the same moment.',
+      lanes: [['run', 'visitors++'], ['run', 'visitors++']], boxes: ['41'] },
+    { say: 'Step one, read. Door 1 reads 41. Before it gets any further, door 2 reads too, and gets the same 41.',
+      lanes: [['run', 'visitors++', 'read'], ['run', 'visitors++', 'read']], boxes: ['41'], tokens: { r1: 'lane:0', r2: 'lane:1' } },
+    { say: 'Step two, add one. Each works on its own copy, so both now hold 42.',
+      lanes: [['run', 'visitors++', 'add'], ['run', 'visitors++', 'add']], boxes: ['41'], tokens: { w1: 'lane:0', w2: 'lane:1' } },
+    { say: 'Step three, write. Door 1 writes 42.',
+      lanes: [['run', 'next visitor'], ['run', 'visitors++', 'write']], boxes: ['42'], tokens: { w1: 'box:0', w2: 'lane:1' } },
+    { say: 'Door 2 writes its 42 over the top. Two people came in, and the count went up by one.',
+      lanes: [['run', 'next visitor'], ['run', 'next visitor']], boxes: [{ v: '42', tone: 'bad' }], tokens: { w2: 'box:0' } },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order: on many turns the steps don't collide. The real run is `doors.go` above."
+/>
+
+This is a **data race**: two goroutines use the same variable at the same time, at least one of them writes, and nothing says who goes first.
+
+You learned one cure in [Channels](/learn/channels/): send each arrival over a channel, and let a single goroutine do the counting. That suits data that's **going somewhere**, such as a result or a job. A count just sits there while several goroutines change it. For that, it's usually simpler to leave it where it is and guard it, which is what the `sync` package is for ([mutex or channel?](https://go.dev/wiki/MutexOrChannel)).
+
+<details>
+<summary>Can Go spot the race for me?</summary>
+
+Yes. Run with `-race` and Go reports two goroutines touching a variable with nothing to order them. Don't study the report yet, [the race detector](/learn/race-detector/) has its own lesson.
+
+<Snippet file="counter-race.race.go" />
+
+</details>
+
+## sync.Mutex: one at a time
+
+Picture a visitor book with a single pen on a string. To write in the book you need the pen. If somebody else has it, you wait.
+
+A `sync.Mutex` is that pen. `Lock` picks it up, `Unlock` puts it down, and only one goroutine can hold it. (The name is short for "mutual exclusion": one in, everybody else out.) You don't need to set it up, because an empty `var mu sync.Mutex` is ready to use.
+
+<Snippet file="counter-mutex.racefree.go" />
+
+400,000, every time, and clean under `-race`. The lines between `Lock` and `Unlock` are called the **critical section**. While one goroutine is in there, nobody else can get in halfway through the three steps.
+
+Reading needs the pen too. An `Unlock` makes what you wrote visible to whoever does the next `Lock` ([the Go memory model](https://go.dev/ref/mem#locks)). A goroutine that reads without locking gets no such promise: it may see an old value, and that read is a data race as well.
+
+## Keep the lock next to the data
+
+A loose `mu` and a loose `visitors` are easy to use wrongly. The usual Go way is to put them in one struct and let its methods do the locking:
+
+<Snippet file="museum.go" />
+
+`defer mu.Unlock()`, written straight after `Lock`, puts the pen down when the method returns.
+
+Go has no idea that `mu` guards `visitors`. The compiler won't stop code that reads the field without locking. So the link is a promise you keep: comment what the lock guards, keep the fields lowercase, and reach them only through methods.
+
+<Coming only="c cpp">
+`defer` runs when the **function** returns, where a `std::lock_guard` lets go at the end of a block. If you lock inside a loop, move the loop body into a small function of its own.
+</Coming>
+
+## A copy gets its own lock
+
+Now delete one character. `Enter` takes `(m Museum)` where it took `(m *Museum)`. What gets printed?
+
+<Snippet file="value-receiver.vet.go" guess />
+
+Zero! You met this in [Methods](/learn/methods/): a method with a value receiver works on a **copy**. Here the copy includes the mutex. So every call locks its own private lock, adds one to its own private count, and throws the lot away. The real museum is never touched.
+
+It compiles without a complaint. `go vet`, the checker that comes with Go, is the one that says `Enter passes lock by value`. Passing the struct to a function by value copies the lock the same way, and the [`sync.Mutex` documentation](https://pkg.go.dev/sync#Mutex) is blunt: "A Mutex must not be copied after first use."
+
+So a type that holds a mutex gets **pointer receivers**, and you pass it around as a pointer. Run `go vet ./...` in your build, because `go test` [runs only a few of vet's checks](https://pkg.go.dev/cmd/go#hdr-Test_packages) and this isn't one of them.
+
+## Unlock on every way out
+
+The museum is tiny and holds two people. Later you add an early `return` for "we're full". Look at where it sits:
+
+<Snippet file="forgot-unlock.deadlock.go" guess />
+
+The third visitor was turned away, and `Enter` returned with the pen still in its hand. The fourth waited for a pen that was never coming back. Here that was the only goroutine, so Go saw that nothing could move and stopped with a **deadlock**, showing `sync.Mutex.Lock` as the thing it waited on.
+
+With `defer`, you can add as many early returns as you like:
+
+<Snippet file="defer-unlock.go" />
+
+So write `Lock` and `defer Unlock` as a pair, one line after the other, before you write anything else.
+
+## Don't lock twice
+
+Holding the pen, you ask for the pen. What happens?
+
+<Snippet file="reentrant.deadlock.go" guess />
+
+`Report` locked, then called `Count`, which locks too. Go's mutex doesn't care that the same goroutine is asking. `Count` waits for `Report` to unlock, and `Report` waits for `Count` to return. The usual cure is to do the work directly (`m.visitors`) or in a small unexported method that expects the lock to be held already.
+
+<Coming only="java csharp">
+[`synchronized`](https://docs.oracle.com/javase/tutorial/essential/concurrency/locksync.html) and C#'s [`lock`](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/statements/lock) let the thread that holds a lock take it again. `sync.Mutex` doesn't, so a locked method that calls another locked method hangs.
+</Coming>
+
+## Two locks: always in the same order
+
+Sometimes you need two locks at once, say to move visitors from one museum's count to another's. Suppose one goroutine locks A and then B, while another locks B and then A. Each can end up holding one and waiting for the other, forever.
+
+The rule is to have **every goroutine take them in the same order**. Give each thing a number, and always lock the lower number first, whichever way you're moving. [Deadlocks and leaks](/learn/deadlocks-leaks/#lock-ordering-the-classic-deadlock) runs this one and its fix.
+
+## Just one number? sync/atomic
+
+A lock is a lot of ceremony for a single counter. The `sync/atomic` package has number types whose methods do the whole read, change and write as one step that can't be interrupted. That's what **atomic** means.
+
+<Snippet file="counter-atomic.racefree.go" />
+
+Use it for a counter or an on/off flag (`atomic.Bool`). As soon as **two** values have to change together, say a count and a total, go back to the mutex. Each would be atomic by itself, and the pair wouldn't.
+
+## sync.Once, OnceFunc and OnceValue
+
+The first visitor of the day switches on the lights. All four doors open at the same moment, and you don't want the switch flicked four times.
+
+`sync.Once` runs a function exactly once. Anyone else who calls `Do` while it's running waits until it has finished, so nobody walks into a dark room:
+
+<Snippet file="once.go" />
+
+Often you want a **value** that's worked out on first use and then reused. `sync.OnceValue` wraps your function and gives you a new one that runs it once and returns the same result every time. `sync.OnceValues` does the same for a function with two results, usually a value and an error. (`sync.OnceFunc` is the version with no result.)
+
+<Snippet file="once-value.go" />
+
+Look at the last two lines. The file was tried once, and the **error was remembered** too. If a failure might be temporary and you want to try again, use a mutex and a field instead.
+
+## Which one do I use?
+
+| You have | Use |
+|---|---|
+| one counter or flag | `atomic.Int64`, `atomic.Bool` |
+| a struct or map that goroutines read and change | a `sync.Mutex` field and methods that lock it |
+| set-up that should run once | `sync.Once`, `sync.OnceValue` |
+| data moving from one goroutine to another | a [channel](/learn/channels/) |
+| goroutines to wait for | `sync.WaitGroup` |
+
+A map needs a lock like anything else. [Maps](/learn/maps/#maps-and-goroutines) shows why.
+
+That's enough to share data safely. The rest of the page is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## RWMutex: many readers, one writer
+
+Picture the board in the lobby that shows ticket prices. Many people can read it at once, and only changing it needs everyone to stand back. A `sync.RWMutex` works like that, with two kinds of lock. `RLock` is shared by any number of readers. `Lock` is for one writer, alone.
+
+`TryLock` and `TryRLock` take the lock only if they can do so without waiting, and say whether they did. That lets us ask who'd get in:
+
+<Snippet file="rwmutex.go" />
+
+In real code it looks like this:
+
+<Snippet file="rw-cache.go" />
+
+It does more bookkeeping than a plain `Mutex`, so it only pays off when many readers overlap and each holds the lock for a while. Start with `Mutex`, and switch when a measurement says so ([Atomics versus a mutex, measured](/learn/memory-model-atomics/#atomics-versus-a-mutex-measured) shows how one looks).
+
+One rule surprises people. Once a writer is waiting, new readers wait behind it, so that a stream of readers can't keep the writer out:
+
+<Flow
+  title="A waiting writer goes ahead of new readers"
+  lanes={['R1', 'R2', 'writer', 'R3']}
+  boxes={[{ name: 'rw' }]}
+  beats={[
+    { say: 'R1 and R2 both hold `RLock`. Readers share, so they are in at the same time.',
+      lanes: [['run', 'read', 'reading'], ['run', 'read', 'reading'], ['idle'], ['idle']], boxes: ['2 readers in'] },
+    { say: 'The writer calls `Lock`. It has to wait until both readers have left.',
+      lanes: [['run', 'read', 'reading'], ['run', 'read', 'reading'], ['wait', 'rw.Lock()', 'blocked: Lock'], ['idle']], boxes: [{ v: '2 in, writer waiting', tone: 'warn' }] },
+    { say: 'R3 calls `RLock`. Readers are inside, but a writer is waiting, so R3 queues behind it.',
+      lanes: [['run', 'read', 'reading'], ['run', 'read', 'reading'], ['wait', 'rw.Lock()', 'blocked: Lock'], ['wait', 'rw.RLock()', 'blocked: RLock']], boxes: [{ v: '2 in, writer waiting', tone: 'warn' }] },
+    { say: 'R1 and R2 finish. The writer goes in alone.',
+      lanes: [['done', 'rw.RUnlock()'], ['done', 'rw.RUnlock()'], ['run', 'write', 'writing'], ['wait', 'rw.RLock()', 'blocked: RLock']], boxes: ['writer in'] },
+    { say: 'The writer unlocks, and R3 gets its read lock.',
+      lanes: [['done'], ['done'], ['done', 'rw.Unlock()'], ['run', 'read', 'reading']], boxes: ['1 reader in'] },
+  ]}
+  caption="Drawn from a script, not measured. The queueing rule comes from the `sync.RWMutex` documentation."
+/>
+
+The same rule means a reader must never call `RLock` again while it holds one: if a writer arrived in between, each would wait for the other. The [documentation](https://pkg.go.dev/sync#RWMutex) says it "prohibits recursive read-locking". You also can't turn a read lock into a write lock.
+
+## sync.Map, or a map with a mutex
+
+The standard library also has a map that's safe to share without any lock of yours, `sync.Map`. It has methods where a normal map has `[ ]`. Here five goroutines race to store a session, and `LoadOrStore` keeps only the first:
+
+<Snippet file="sync-map.go" />
+
+The last lines show the price. Keys and values are `any`, meaning any type at all, so it happily took a 42 where the others were text. Every read has to check the type. Its [documentation](https://pkg.go.dev/sync#Map) names the two cases it's built for: a key written once and read many times, or goroutines that each work on their own keys. Otherwise use a normal map with a mutex, which keeps your types and lets you make several changes under one lock.
+
+## Unlocking twice
+
+The opposite mistake is putting down a pen you aren't holding. Unlocking a mutex that isn't locked is a **fatal error**. That's worse than a panic, because `recover` can't catch it. It usually comes from "releasing early" in a function that already defers the `Unlock`:
+
+<Snippet file="unlock-unlocked.panic.go" />
+
+The deferred `recover` in `main` never printed. So pick one: a single `defer mu.Unlock()`, and no other `Unlock` in the function.
+
+## Once and panics
+
+If the function you gave `Once.Do` panics, has it run "once"? Compare the second and fourth lines:
+
+<Snippet file="once-panic.go" />
+
+`Once.Do` counts a panic as done, so set-up never runs again and the next call returns as if all were well. `OnceFunc`, `OnceValue` and `OnceValues` panic again, with the same value, on every call, so every caller finds out.
+
+## A stuck lock that Go can't see
+
+The forgotten `Unlock` earlier got a clear deadlock message only because nothing else could run. In a server there's nearly always something else going on. Here a clock is still ticking while three goroutines wait:
+
+<Snippet file="forgot-unlock-hang.go" />
+
+No crash and no error message, only three goroutines that will sit in `Lock` for as long as the program lives. `runtime.NumGoroutine`, which counts goroutines, is what gives them away. [Deadlocks and leaks](/learn/deadlocks-leaks/) covers how to find these.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then `go test`. Add `-race` to have the detector check your answer too.
+
+<Exercise name="tally" title="A vote tally safe for many goroutines">
+`Tally` holds a mutex and a map, and you fill in `Vote` and `Votes`. An empty `Tally` has to work, so `Vote` makes the map the first time. The second test votes from eight goroutines at once. Without the lock, Go will usually stop the program with `concurrent map writes`.
+</Exercise>
+
+<Exercise name="lazy" title="Load once, from any number of goroutines">
+Write `Cached(load)`, which returns a function that runs `load` at most once and gives back its value and error on every call. The test calls it from fifty goroutines, and an error must be remembered like a value. The standard library has a one-line answer.
+</Exercise>
+
+<Exercise name="bank" title="Transfers that cannot deadlock">
+Write `Transfer(from, to, n)`, holding both accounts' locks while it moves the money. The test runs 2,000 transfers in each direction at once, so take the lock of the account with the lower `ID` first.
+</Exercise>
+
+## What you can do now
+
+- Say what a data race is, and why `++` on shared data loses updates.
+- Guard data with a `sync.Mutex` in a struct, with `Lock` and `defer Unlock`.
+- Reach for `sync/atomic` for a single number and `sync.Once` for set-up.
+
+Next: how to tell a whole tree of goroutines to stop, with [Context](/learn/context/).
+
+## Read more
+
+- [The `sync` package](https://pkg.go.dev/sync) and [`sync/atomic`](https://pkg.go.dev/sync/atomic).
+- [The Go memory model](https://go.dev/ref/mem), on what a lock guarantees other goroutines will see.

@@ -1,0 +1,150 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "Worker pools, pipelines and parallel map"
+seo_title: "Go worker pools, pipelines, fan-out/fan-in and bounded parallelism with context"
+part: "concurrency-depth"
+layout: steps
+description: "Go concurrency patterns, run for real: worker pools, channel semaphores, pipelines with context, fan-out/fan-in, ordered parallel map, backpressure, pub/sub."
+output_varies:
+  - backpressure.go
+intro: >-
+  You have a folder of a thousand photos and each one needs a thumbnail. One at a time is
+  slow, and all thousand at once is asking for trouble. Let's get a few going at a time,
+  collect what they make, and stop cleanly when something goes wrong.
+coming_from:
+  python: >-
+    You know this from `asyncio`: a `TaskGroup` that waits for its tasks, with a
+    `Semaphore(3)` as the limit. In Go a buffered channel is your semaphore, and `wg.Wait()` is the end of the
+    `async with`. The nice part is that the calls run in parallel on several cores, instead
+    of taking turns on one event loop.
+  typescript: >-
+    Same as in the TypeScript version, you need a small helper for "at most three at once".
+    The difference is that the calls really run in parallel, on several cores. A buffered
+    channel is the limit, and each goroutine writes its own element of the result slice, so
+    you keep the order.
+  ruby: >-
+    You'd probably write threads taking indexes from a closed `Queue`. Go's version is
+    shorter, because a buffered channel is a counting semaphore and `wg.Go` starts and
+    counts a goroutine for you. And unlike your threads under the GVL, the calls run on
+    several cores.
+  php: >-
+    Without threads, PHP runs the calls one after another, so the peak is one. In Go each
+    call is a goroutine, which is great until someone hands you a list of ten thousand
+    items. The channel of three slots is what stops you starting ten thousand calls at once.
+  java: >-
+    You'd reach for `newFixedThreadPool(3)` and `invokeAll`, and get a pool and ordered
+    futures. In Go you write the pool by hand, in a few lines. Goroutines are cheap, so the
+    limit is a channel of tokens rather than a fixed set of threads, and there's no
+    `shutdown()` to forget.
+  kotlin: >-
+    You'd write `coroutineScope`, `async` and `awaitAll` with a `Semaphore`, as the Kotlin
+    version does, and the scope would wait for its children by itself. Go has no scope.
+    `wg.Wait()` is the join, and you write it. Return before it and you've left goroutines
+    writing into a slice nobody reads.
+  csharp: >-
+    This is your `SemaphoreSlim` with `Task.WhenAll`, order kept and all
+    (`Parallel.ForEachAsync` with `MaxDegreeOfParallelism` is the other common way). In Go a
+    buffered channel is the semaphore, `wg.Go` starts each call, and `wg.Wait()` is
+    `WhenAll`.
+  c: >-
+    You'd start a fixed set of pthreads and have them pull indexes. In Go you can just make
+    a goroutine per item, because one costs a few kilobytes, and limit how many run with a
+    channel of tokens. The garbage collector frees everything, and `-race` checks the slice
+    writes.
+  cpp: >-
+    `std::jthread` workers and an atomic index carry over directly. But a goroutine per item
+    is much cheaper than a thread per item, so the question changes from "how many threads?"
+    to "how many tokens in a buffered channel?". The ordering trick, one slot per index, is
+    the same.
+notes:
+  - >-
+    `slots` is a channel with room for three empty structs. You take a slot by sending into
+    it, and if all three are taken, the send blocks. So the loop can't start a fourth call
+    until one of the three has finished and received its token back.
+  - >-
+    Each goroutine writes `out[i]`, its own element. No two of them touch the same memory,
+    and the results come back in the order of the inputs however the calls happen to finish.
+  - >-
+    `wg.Go` (Go 1.25) adds one to the `WaitGroup`, starts the function and calls `Done` when
+    it returns. Don't lose the `wg.Wait()` before `return`: without it you'd hand back a
+    half-filled slice.
+gotcha:
+  title: "Waiting for the workers before reading their results"
+  kind: deadlock
+  shows: "\\[sync\\.WaitGroup\\.Wait\\]"
+  looks_fine: >-
+    Start the workers, feed them, wait until they're done, then read the results. That's the
+    order things happen in, and it's how you'd use a thread pool in most languages. You even
+    try it with three jobs and it works!
+  go_does: >-
+    Then you try it with ten. The results channel has room for three values. The workers
+    fill it, and each one blocks on its next send, because nobody reads `results` until
+    `wg.Wait()` returns. And `wg.Wait()` is waiting for those same workers. With every
+    goroutine stuck, the runtime stops the program: `main` is in `[sync.WaitGroup.Wait]`,
+    the workers in `[chan send]`.
+  why: >-
+    A Go channel holds at most its capacity, so if you're sending into one, somebody has to
+    be reading at the same time. The fix moves `wg.Wait()` and `close(results)` into their
+    own goroutine, so `main` can start reading straight away. Sizing the buffer to the
+    number of jobs also works, but only while that number is known and small.
+  langs:
+    python:
+      status: runs
+      says: >-
+        This works, because an `asyncio.Queue()` with no `maxsize` has no limit. `put` never
+        waits, the workers finish, the `TaskGroup` ends and the sum is 385. An unbounded
+        default queue is exactly the habit Go will break.
+    typescript:
+      status: runs
+      says: >-
+        The "workers" push into an array, which grows as needed. Nothing can fill up, so
+        waiting first and reading after is fine.
+    ruby:
+      status: runs
+      says: >-
+        This is fine, because `Queue.new` is unbounded (`SizedQueue` is the bounded one).
+        Every push returns at once and `join` comes back.
+    php:
+      status: none
+      says: >-
+        There are no threads in the standard build, so there are no workers to wait for.
+    java:
+      status: runs
+      says: >-
+        A `LinkedBlockingQueue` made without a capacity is effectively unbounded, so the
+        workers never block and `join` returns. Give it a capacity of 3 and you'd be
+        waiting, just like Go.
+    kotlin:
+      status: hangs
+      says: >-
+        Write the same thing with coroutines and `Channel<Int>(3)` and it fails the same way,
+        only more quietly. The workers suspend on a full channel, `coroutineScope` waits for
+        them, and the program hangs until it's killed. Nobody says the word deadlock.
+    csharp:
+      status: runs
+      says: >-
+        `Channel.CreateUnbounded` never makes a writer wait, so `Task.WhenAll` returns and
+        the sum is printed. It's `CreateBounded` that waits when full, like Go's channel.
+    c:
+      status: none
+      says: >-
+        C has no queue type. Write a bounded buffer with condition variables, join before you
+        drain it, and you'd hang the same way, without a message.
+    cpp:
+      status: none
+      says: >-
+        The standard library has no blocking queue. Build a bounded one on
+        `std::condition_variable`, join before draining, and you'd hang silently.
+faq:
+  - q: "How many workers should a pool have?"
+    a: >-
+      If the work keeps a CPU busy, about `runtime.GOMAXPROCS(0)`: more goroutines than cores
+      only take turns. If the work mostly waits (HTTP calls, disk, a database), the real limit
+      is usually on the other end: the connections your database allows, the requests per
+      second an API will accept. Measure it with a benchmark rather than guess.
+  - q: "Worker pool or a goroutine per item with a semaphore?"
+    a: >-
+      Both cap how many items are worked on at once. A pool keeps n long-lived goroutines, so
+      it's the one you want if each worker owns something (a connection, a buffer). A
+      goroutine per item, started after taking a token, is shorter to write and never starts a
+      goroutine that has nothing to do. Just take the token before `go`. Take it after and
+      you've started a goroutine per item at once, which defeats the limit on memory.

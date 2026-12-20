@@ -1,0 +1,143 @@
+---
+title: "Wire an app's dependencies at start-up in Go with dig"
+description: "What dig does in Go, a small example, three ways it bites with real runs, and when hand wiring, Wire, fx or samber/do is the better fit."
+sidebar:
+  label: "dig"
+lib:
+  name: "dig"
+  job: "dependency-injection"
+  facts:
+    what: 'dig is "a reflection based dependency injection toolkit for Go".'
+    source: "From its README. It compiles in nothing but itself."
+    repo: "https://github.com/uber-go/dig"
+    version: "v1.19.0"
+    released: "13 May 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "13 May 2025"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your program compiles. `go vet` says nothing. You start it, and it prints one very long line that begins "could not build arguments for function" and says "failed to build" three more times before it gets to the actual problem, which is at the very end. That line is what dig gives you when you wire your app wrong, because dig works out the wiring while the program is running, not while it's being compiled. It's a fair trade for some programs and a bad one for others.
+
+</div>
+
+[dig](https://github.com/uber-go/dig) is a container for the objects your program is made of. You tell it how to build each one (a function that takes what it needs and returns the thing), then ask for the one you want, and dig builds everything underneath it in the right order. It reads the function signatures with reflection, so you never write the order down.
+
+## Why it makes sense
+
+Here's the thing to try first: don't use it. In Go, dependency injection mostly means "a constructor takes its dependencies as parameters", and you can call those constructors in order in `main`. If you get a part wrong, the compiler tells you. The comparison page [shows that version running](/libraries/dependency-injection/#by-hand-first-the-composition-root-in-main). A long `main` is cheaper than any container until it really hurts.
+
+dig's own README is unusually straight about this. It's "Good for" powering a framework like fx and resolving the object graph at start-up, and "Bad for" using it in place of that framework, resolving things after the program has started, and handing the container to the rest of your code as a service locator. So it fits if you're building the framework, or your graph is big and shifting, or you want constructors registered from many packages without `main` knowing about all of them.
+
+It's also easy to leave. The constructors are ordinary functions that have never heard of dig, so the only file that imports it is the one that calls `Provide`. Swap it for fx or hand wiring and the constructors don't change. It adds about half a megabyte to the program (10,368,056 bytes against 9,867,325 by hand, from [the side-by-side table](/libraries/dependency-injection/#dependencies-side-by-side)).
+
+## Is anyone still looking after it?
+
+Quietly, yes, maybe. We used v1.19.0, the newest release, which came out on 13 May 2025. The last push to the repository was the same day. That's more than a year and a half with nothing new. It's MIT licensed, not archived, and has no known advisories as of 18 December 2026. The README promises "no breaking changes will be made to exported APIs before v2.0.0", so a library that's finished and one that's been forgotten look the same from outside. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A small app has five parts: a config, a logger, a store of users, a greeter that needs the config and the users, and an HTTP mux that needs the greeter and the logger. Each one is a plain constructor. The greeter asks for a `Users` interface rather than the concrete store, so a test could pass a fake. First the program that uses dig, then the parts it wires:
+
+<Files guide="libraries-dependency-injection" dir="dig" files={['main.go']} />
+<Files guide="libraries-dependency-injection" dir="shared" files={['app.go', 'demo.go']} />
+
+`Provide` only records a constructor, what it takes and what it returns. Nothing has run yet. `Invoke` is where the work happens: the function asks for a `*http.ServeMux`, so dig builds the mux, and to do that it builds the greeter and the logger, and so on down. Every `Provide` returns an error (a function with no results, say, or the same type provided twice), so the loop checks each one.
+
+<Session guide="libraries-dependency-injection" run="dig" only={[0]} />
+
+The store logged that it was ready, the first greeting worked, and user 7 gave a clean 404. We never wrote "build the logger first". Look at `NewStore` in `app.go`: it takes a `*slog.Logger` and has no idea dig exists.
+
+## What's unusual about it
+
+**Constructors are matched by exact type.** There's no name lookup, no tags, nothing to keep in sync. If one function takes a `Config` and another returns a `Config`, they're connected. This is also where the first bite below comes from.
+
+**A struct can carry the parameters.** When a constructor wants eight things, you can [embed `dig.In`](https://pkg.go.dev/go.uber.org/dig#In) in a struct and make each field a dependency, and [`dig.Out`](https://pkg.go.dev/go.uber.org/dig#Out) does the same for several results. Not run here; it's from the docs.
+
+**Two values of the same type are fine, if you name them.** The docs' own example provides a read-only and a read-write database connection with [`dig.Name("ro")` and `dig.Name("rw")`](https://github.com/uber-go/dig/blob/v1.19.0/provide.go#L104-L105). There's also [`dig.Group`](https://pkg.go.dev/go.uber.org/dig#Group) for collecting many values of one type. Also not run here.
+
+## Where it bites
+
+Three things that will get you. All of them compile, and `go vet` is happy with all of them.
+
+<details>
+<summary>A type that satisfies the interface isn't used for it</summary>
+
+The compiler knows `*Store` satisfies `Users`. dig doesn't look. Here the program is the one above, with `dig.As(new(Users))` taken off `NewStore`:
+
+<Files guide="libraries-dependency-injection" dir="snippet-dig-missing" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="dig-missing" />
+
+Read it from the end. The greeter needs `main.Users`, nobody provides one, and dig adds "did you mean `*main.Store`?", which is about as kind as a run-time error gets. Every container makes you say which concrete type stands for each interface; hand wiring doesn't. A test that calls `Invoke` on your real graph will catch this before production does.
+
+</details>
+
+<details>
+<summary>dig.As replaces the type, it doesn't add to it</summary>
+
+You'd think `dig.As(new(Users))` means "this is also a Users". The [doc comment](https://github.com/uber-go/dig/blob/v1.19.0/provide.go#L220-L226) says otherwise: the value is available as the interface, "but not as the value itself". We provided the store that way and then asked for each:
+
+<Session guide="libraries-dig" run="bite1" />
+
+Asking for `Users` works. Asking for `*Store` fails, so any other constructor that took the concrete type just broke. It's a one-line fix once you know, and a puzzling one if you don't.
+
+<Files guide="libraries-dig" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A constructor nobody asks for never runs</summary>
+
+Say `NewAuditLog` opens a file or registers a metric, and you've provided it. Does that happen? The [docs for `Provide`](https://github.com/uber-go/dig/blob/v1.19.0/provide.go#L373-L378) say a constructor is called at most once, and only when something it produces, or something that needs it, is requested through `Invoke`:
+
+<Session guide="libraries-dig" run="bite2" />
+
+The store's constructor ran when we invoked something that needed the store. The audit log's didn't run until we asked for it directly. If you were counting on a side effect at start-up, it never came. fx [does the same thing](/libraries/dependency-injection/#fx-an-application-framework-built-on-di), and hand wiring can't, because a function you call is a function that runs. Make something ask for it, or call it yourself.
+
+<Files guide="libraries-dig" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[Hand wiring](/libraries/dependency-injection/#by-hand-first-the-composition-root-in-main)** is the one where the compiler checks the whole graph. If your `main` is still readable, stay there.
+
+**[Wire](/libraries/wire/)** generates the wiring code you would have written by hand, so mistakes are caught when you generate. Its repository is archived, with a last release of v0.7.0 in August 2025, and its README says it is no longer maintained.
+
+**[fx](/libraries/dependency-injection/#fx-an-application-framework-built-on-di)** is the framework built on dig. It adds starting and stopping your app in order, and modules shared between services. Most of what you'd want from dig, you'd get from fx plus those.
+
+**[samber/do](/libraries/samber-do/)** is a small container on generics, so lookups are typed and there's no reflection. Its README says it "may replace the fantastic `uber/dig` package". Its providers pull what they need out of the container, which is the style dig's README warns against.
+
+## If an AI writes your dig code
+
+An assistant will write dig readily, and the code will compile whatever it gets wrong. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Check the error from every dig Provide and Invoke.
+- When a constructor is provided with dig.As(new(I)), ask for I everywhere, never the concrete type: dig.As removes the concrete type from the container.
+- A provided constructor runs only when Invoke needs its type. Do not rely on a constructor for start-up side effects unless something asks for it.
+- The compiler does not check dig wiring. After changing a constructor's parameters, run a test that calls Invoke on the real container.
+```
+
+## The health check, in full
+
+dig, with fx and samber/do beside it (the comparison page's run; Wire has a [table of its own there](/libraries/dependency-injection/#health-as-of-the-run) because its archive would fail the strict check):
+
+<Session guide="libraries-dependency-injection" run="health" />
+
+## Related on this site
+
+- [Dependency injection compared](/libraries/dependency-injection/), for the same app wired by hand, Wire, fx and samber/do
+- [Constructors and options](/learn/constructors-options/), for the style of constructor dig expects
+- [Interfaces](/learn/interfaces/), for why `*Store` satisfies `Users` without saying so
+- [Test doubles](/learn/test-doubles/), for the fake that makes the interface worth having
+
+<Aside type="note" title="How this page was checked">
+The example, the missing-interface run and the health table are the recorded runs of the comparison page, made on 19 December 2026 with Go 1.27.5 and dig v1.19.0 on Linux (arm64). The two other bites ran in a small guide of their own with the same versions. Version, licence, advisories and push dates were read from proxy.golang.org, GitHub and deps.dev on 18 December 2026. `dig.In`, `dig.Out`, `dig.Name` and `dig.Group` are from the docs and were not run here. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

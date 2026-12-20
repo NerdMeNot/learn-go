@@ -1,0 +1,323 @@
+## Two friends, one lift
+
+You need a ride. You text two friends, Asha and Ben, and you'll happily go with whoever answers first.
+
+In Go, each friend can be a goroutine that sends its answer on a channel. You know how to receive from a channel, so you receive from one and then from the other. Ben answers much sooner than Asha here:
+
+<Snippet file="one-at-a-time.go" />
+
+Ben was ready after 20ms, and you didn't hear it until Asha replied, at 200ms. `<-asha` waits for Asha and nothing else. While you're blocked on that line, Ben can't get through.
+
+And if Asha never replies, you never find out that Ben did.
+
+<Coming only="ruby">
+Go's `select`, coming next, has nothing to do with `Enumerable#select`. It waits on channels and filters nothing.
+</Coming>
+
+## select takes whichever is ready first
+
+`select` is a statement that waits on several channels at once. You write one `case` for each thing you're waiting for, and it runs the first one that can go ahead:
+
+<Snippet file="first-ready.go" />
+
+Ben first this time, although Asha's case is written first.
+
+A `select` picks **one** case, runs the lines under it, and then it's finished. There are two replies to hear, so we put it in a loop that goes round twice.
+
+Remember from [Channels](/learn/channels/) that a blocked goroutine stands in line at a channel. A `select` with nothing to do yet stands in **every** line at once. Whichever serves it first wins, and it steps out of the others:
+
+<Flow
+  title="select waits in both lines at once"
+  lanes={['you', 'Asha', 'Ben']}
+  chans={[{ name: 'asha' }, { name: 'ben' }]}
+  tokens={[{ id: 'a', label: 'Asha' }, { id: 'b', label: 'Ben' }]}
+  beats={[
+    { say: 'Neither friend is ready, so your `select` waits to receive from `asha` and from `ben` at the same time.',
+      lanes: [['wait', 'select {', 'blocked: select'], ['run', 'time.Sleep(takes)'], ['run', 'time.Sleep(takes)']] },
+    { say: 'At 20ms Ben sends. That case can go ahead, so it runs, and you leave the line at `asha`.',
+      lanes: [['run', 'case msg := <-ben:'], ['run', 'time.Sleep(takes)'], ['done']], tokens: { b: 'lane:0' } },
+    { say: 'The loop comes round and you wait again. Ben has finished, so only Asha can serve you.',
+      lanes: [['wait', 'select {', 'blocked: select'], ['run', 'time.Sleep(takes)'], ['done']] },
+    { say: 'At 200ms Asha sends, her case runs, and the loop is over. Both replies are in.',
+      lanes: [['run', 'case msg := <-asha:'], ['done'], ['done']], tokens: { a: 'lane:0', b: 'lane:0' } },
+  ]}
+  caption="Drawn from a script, not measured. The real run is `first-ready.go` above."
+/>
+
+## Give up after a while
+
+Now the harder problem. If nobody replies soon, you'll take the bus.
+
+For that you need a clock, and Go gives you one shaped like a channel. [`time.After(d)`](https://pkg.go.dev/time#After) hands you a channel, and after the length of time `d` a value arrives on it. So a time limit is just one more case. This is called a **timeout**:
+
+<Snippet file="timeout.go" />
+
+The quick friend replied before the 100ms were up. For the slow one, the clock's case was ready first, and you took the bus. The `case <-time.After(...)` line has no `msg :=` because you don't care what arrives, only that it did.
+
+<Coming only="python java">
+You may be used to passing the limit to the wait itself, as in `timeout=` or `get(50, MILLISECONDS)`. In Go it's one more case in the `select`.
+</Coming>
+
+## The friend who replies too late
+
+Look at `ask` again. Its channel has no buffer, so the send waits until somebody receives. You've given up and gone for the bus. What happens to your friend's goroutine?
+
+This program gives up on three friends, waits long enough for all of them to reply, and counts the goroutines still around, not counting `main`:
+
+<Snippet file="late-reply.go" guess />
+
+All three are still there. Each one is standing at `ch <- "on my way"`, holding a reply, waiting for a receiver that left long ago. Nothing will ever free them.
+
+That's a **goroutine leak**, the thing you met in [Goroutines](/learn/goroutines/#cheap-but-not-free). Every timeout adds one more, and a busy server slowly fills up with them.
+
+The fix is tiny. Give the channel a buffer of one:
+
+<Snippet file="late-reply-fixed.go" />
+
+Now a late friend can put the reply down and leave. Nobody reads it, and the channel is cleared away along with it. Whenever a goroutine might outlive whoever is waiting for it, give its channel room for what it has to send.
+
+The timeout stopped **your waiting**. It did nothing to the friend, who carried on until the reply was sent. Stopping the work itself takes a signal the worker listens for, which is further down this page.
+
+<ForLang only="kotlin">
+
+The same idea ported line for line behaves differently in Kotlin: a `coroutineScope` waits for its children, so instead of leaking the stuck sender, the call never returns. `withTimeoutOrNull` is different again, because it cancels the work inside it.
+
+<Snippet file="timeout-port.kt" />
+
+</ForLang>
+
+## default: don't wait at all
+
+Sometimes you only want to glance. Is there a message? No? Carry on.
+
+Add a `default` case and `select` never waits. If no other case can go ahead right now, `default` runs. It works for sending too. Here a notification tray holds two:
+
+<Snippet file="non-blocking.go" />
+
+The third notification found the tray full and was dropped, where a plain send would have waited. The last receive found it empty and moved on.
+
+One trap comes with it. Here `default` sits inside a loop that's waiting 50 milliseconds for something to happen. Look at how many times it goes round:
+
+<Snippet file="busy-loop.go" />
+
+Millions, and the number changes from run to run. (`struct{}` is a value with nothing in it. A `chan struct{}` is used when the signal is the whole message, here by closing it.) A whole CPU core was busy asking "anything yet?". This is called a **busy loop**. Take the `default` out and the goroutine sleeps until there's news:
+
+<Snippet file="blocking-loop.go" />
+
+## When both are ready, Go picks at random
+
+What if Asha and Ben have both replied by the time you look? Your instinct might be that the top case wins.
+
+A closed channel is always ready to receive from, so this program closes two and runs the same `select` 10,000 times:
+
+<Snippet file="random-choice.go" guess />
+
+Close to half each, with counts that change from run to run. The specification says one of the ready cases is chosen by ["uniform pseudo-random selection"](https://go.dev/ref/spec#Select_statements), so that a busy channel can't shut the others out.
+
+So the order of your cases means nothing. If one channel really must go first, check it in a `select` of its own with a `default`, and then do the full `select`.
+
+<Coming only="kotlin">
+kotlinx.coroutines' `select` is [biased to the first clause](https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines.selects/select.html). Go's picks at random, so putting a case first gives it no priority.
+</Coming>
+
+## Looping, and getting out
+
+Messages keep coming, so most `select`s sit inside a `for` loop, one case per turn. At some point you want out, and you write `break`.
+
+This chat has two messages and is then closed. Remember `ok` from [Channels](/learn/channels/): it's `false` once a channel is closed and empty. How many times will this program say `break`?
+
+<Snippet file="break-select.vet.go" guess />
+
+It said it three times and never left. Inside a `select`, `break` leaves the **`select`**, and the loop carries straight on. (`continue` does go to the loop, which is why the first two rounds behaved.) The compiler and `go vet` are both happy with it. The `ineffective break` message is from another checker, staticcheck.
+
+To leave the loop, give it a name, called a **label**, and break that:
+
+<Snippet file="labeled-break.go" />
+
+The other way out is `return`, when there's nothing left to do after the loop.
+
+## A time limit for a whole loop
+
+Your friend sends an update every 100ms, six in all. You'll wait 250ms for the lot. This looks right:
+
+<Snippet file="deadline-reset.go" guess />
+
+It read all six, over 600ms, and the limit never fired. `time.After` is called again every time the loop enters the `select`, so each turn gets a **brand new** 250ms clock:
+
+<Flow
+  title="A new time.After on every turn never gets to fire"
+  lanes={['friend', 'you']}
+  boxes={[{ name: 'this turn\'s clock fires at' }, { name: 'updates read' }]}
+  beats={[
+    { say: 'Turn one. Entering the `select` calls `time.After`, which starts a clock due at 250ms.',
+      lanes: [['run', 'time.Sleep(100ms)'], ['wait', 'select {', 'blocked: select']], boxes: ['250ms', '0'] },
+    { say: 'At 100ms an update arrives, so that case runs. This turn\'s clock is forgotten.',
+      lanes: [['run', 'ch <- "nearly there"'], ['run', 'got++']], boxes: [{ v: '250ms (forgotten)', tone: 'warn' }, '1'] },
+    { say: 'Turn two calls `time.After` again: a new clock, due 250ms from now.',
+      lanes: [['run', 'time.Sleep(100ms)'], ['wait', 'select {', 'blocked: select']], boxes: ['350ms', '1'] },
+    { say: 'The next update arrives at 200ms, well before 350ms, and the deadline moves again.',
+      lanes: [['run', 'time.Sleep(100ms)'], ['wait', 'select {', 'blocked: select']], boxes: [{ v: '450ms', tone: 'warn' }, '2'] },
+    { say: 'It goes on like that. All six updates are read, the channel is closed at 600ms, and no clock ever fired.',
+      lanes: [['done', 'close(ch)'], ['run', 'return']], boxes: [{ v: 'never fired', tone: 'bad' }, '6'] },
+  ]}
+  caption="Drawn from a script, not measured. The real run is `deadline-reset.go` above."
+/>
+
+What it really measured was the gap between two updates. For a limit on the whole loop, start one clock **before** the loop and wait on that same channel every turn:
+
+<Snippet file="deadline.go" />
+
+## Switching a case off with a nil channel
+
+Now read from both friends until both chats are closed. There's a snag: a closed channel is always ready, so once Asha's closes, her case would be chosen again and again, handing you empty strings.
+
+You need to switch that case off. A channel variable that holds `nil` isn't connected to any channel, and receiving from it blocks forever. Inside a `select`, "blocks forever" means "never chosen":
+
+<Snippet file="nil-channel.go" />
+
+Each friend's variable is set to `nil` the moment `ok` comes back `false`. When both are `nil`, the loop condition is false and the program ends, with all 3 + 2 messages read.
+
+## Telling a goroutine to stop
+
+Your friend keeps texting "still on my way". You've read enough. How do you make them stop?
+
+Make a second channel, usually called `done`, and close it. In [Channels](/learn/channels/) you saw that receiving from a closed channel returns at once, so closing `done` makes every `case <-done:` ready, in every goroutine that's watching.
+
+The friend here has a `select` with two cases: send another update, or notice that you're done. A send can be a case too:
+
+<Snippet file="send-or-quit.go" />
+
+After three updates you stopped receiving. The friend was waiting in the `select` with a send that couldn't go ahead. Closing `done` gave it another way to move, and it returned. Without that case it would have leaked.
+
+Go has a standard version of this, `context.Context`, where the case reads `case <-ctx.Done():`. It gets [its own lesson](/learn/context/) after the next one.
+
+## The cases at a glance
+
+| You write | It's ready when |
+|---|---|
+| `case v := <-ch:` | a value can be received, or `ch` is closed |
+| `case ch <- v:` | the send can go ahead |
+| `case <-time.After(d):` | `d` has passed |
+| `default:` | nothing else is ready right now |
+
+That's what you need to use `select`. The rest of the page is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## A send case on a closed channel panics
+
+You might hope `select` would notice a closed channel and choose another case. For a send, it won't. A send case on a closed channel counts as ready, and if it's chosen the program panics:
+
+<Snippet file="send-closed.panic.go" />
+
+The `quit` case was right there and didn't help. The rule from [Channels](/learn/channels/) still holds: the sender closes, and only when nothing will send again.
+
+## select that waits forever
+
+`select {}` has no cases, so it blocks for good. If nothing else in the program can run, Go calls it a **deadlock** and stops:
+
+<Snippet file="select-forever.deadlock.go" />
+
+Go only says this when nothing could ever wake anyone. A clock that hasn't fired yet counts as something that could, so a goroutine stuck for good can go unreported while one is running:
+
+<Snippet file="timer-hides.go" />
+
+With an hour-long clock, that program would sit there for an hour. [Deadlocks and leaks](/learn/deadlocks-leaks/) covers what Go can't see.
+
+## Every case is looked at first
+
+Before it waits, `select` works out the channel in every case, and the value in every send case, including the cases that won't be chosen ([the specification](https://go.dev/ref/spec#Select_statements)):
+
+<Snippet file="evaluated.go" />
+
+The value for `full` was computed and then never sent. This is also why `time.After` in a loop starts a new clock on every turn.
+
+## One clock you can reset
+
+Sometimes the gap is what you want to limit: "hang up after 200ms of silence". `time.After` in the loop would do it, making a new clock on every turn. [`time.NewTimer`](https://pkg.go.dev/time#NewTimer) gives you one clock, called a timer, that you can push back with `Reset`. Its channel is the field `C`:
+
+<Snippet file="idle-timeout.go" />
+
+Each message pushed the deadline back, and the timer fired 200ms after the last one.
+
+A relative of the timer is the [**ticker**](https://pkg.go.dev/time#NewTicker), which sends on its channel again and again at a steady rate. It's what you'd use for a heartbeat:
+
+<Snippet file="ticker.go" />
+
+## Advice you'll find in older code
+
+Timers changed in Go 1.23, and a lot of what's written about them online is older than that. Skip this until you meet it.
+
+**Memory.** You may read that `time.After` in a loop leaks. This program receives a million messages and makes a one-minute timer on every turn:
+
+<Snippet file="time-after-loop.go" />
+
+Here is the identical program under Go 1.21:
+
+<Snippet file="time-after-loop.go121.go" />
+
+Back then a timer that hadn't fired couldn't be cleared away, so they piled up. Since Go 1.23, timers that nothing refers to are collected at once ([release notes](https://go.dev/doc/go1.23#timer-changes)).
+
+**Stale values.** In older Go, a timer that fired while nobody was receiving kept its value, even through a `Reset`:
+
+<Snippet file="timer-stop.go121.go" />
+
+The same program on current Go waits the full second:
+
+<Snippet file="timer-stop.go" />
+
+That's why older code does `if !t.Stop() { <-t.C }` before `Reset`: it throws the old value away. With Go 1.23 and later you don't need to.
+
+<details>
+<summary>Can I get the old timers back?</summary>
+
+From Go 1.23 to 1.26 the new behaviour depended on your `go.mod` saying `go 1.23` or later, and a setting called `asynctimerchan=1` could bring the old timers back. Go 1.27 removed it ([GODEBUG history](https://go.dev/doc/godebug#go-127)), and the build now refuses:
+
+<Snippet file="asynctimerchan.fail.go" />
+
+For code that must also build on older Go, make one `time.NewTimer` before the loop and use the `Stop` and drain lines above.
+
+</details>
+
+## select does not protect variables
+
+`select` coordinates channels and does nothing for ordinary variables. When two goroutines use the same variable at the same time and at least one of them writes to it, that's a **data race**. Go can watch for them if you run with `-race`. Here one goroutine counts and `main` reads the count after a timeout:
+
+<Snippet file="shared-count.race.go" />
+
+It printed 1000, which looks right, and the detector still reports that nothing put the write and the read in order. The fix is to keep the count in one goroutine and send the total over a channel:
+
+<Snippet file="shared-count.racefree.go" />
+
+Whatever a goroutine did before a send is visible to the one that receives it ([Go memory model](https://go.dev/ref/mem#chan)). The other fix is a lock, which is the [next lesson](/learn/sync/).
+
+## What select costs
+
+A `select` is more work than a single receive: Go's runtime locks every channel in it, checks the cases in a random order, and if none is ready puts the goroutine in every line ([`runtime/select.go`](https://go.dev/src/runtime/select.go)). For a few cases that's cheap. The number of cases is fixed when you write the code. If you only know it while the program runs, there's [`reflect.Select`](https://pkg.go.dev/reflect#Select), though merging the channels into one is usually simpler.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then `go test`.
+
+<Exercise name="merge" title="Merge two channels">
+Write `Merge(a, b)`, which returns one channel carrying every value from `a` and `b`, and closes it once both are closed. Start a goroutine that loops over a `select`, and switch a case off with `nil` when its channel closes. The tests check that no zeros from a closed channel sneak into the output, and they try two empty inputs.
+</Exercise>
+
+<Exercise name="collect" title="Collect with a limit for the whole call">
+Write `Collect(in, limit)`, which reads values until `in` is closed or `limit` has passed since the call began, and returns them. If nothing arrived, return an empty slice rather than a nil one. The last test sends a value every 30ms with a 100ms limit, so think about where your `time.After` goes.
+</Exercise>
+
+## What you can do now
+
+- Wait on several channels at once and act on whichever is ready first.
+- Put a time limit on a wait, or on a whole loop, and stop a goroutine by closing `done`.
+- Spot the leak a timeout can leave behind, and fix it with a buffer of one.
+
+Next: what to do when goroutines share data instead of passing it around, in [Mutexes, Once and the sync package](/learn/sync/).
+
+## Read more
+
+- [The Go specification: select statements](https://go.dev/ref/spec#Select_statements).
+- [Go Concurrency Patterns: Timing out, moving on](https://go.dev/blog/concurrency-timeouts) and [Pipelines and cancellation](https://go.dev/blog/pipelines) on the Go blog.

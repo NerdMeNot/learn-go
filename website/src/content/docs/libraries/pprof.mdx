@@ -1,0 +1,121 @@
+---
+title: "Profile a running Go program with pprof"
+description: "How to use net/http/pprof and go tool pprof to see where a Go program spends CPU and memory, plus three traps, each with a real run."
+sidebar:
+  label: "pprof"
+lib:
+  name: "pprof"
+  job: "logging-observability"
+  facts:
+    what: 'Package pprof "serves via its HTTP server runtime profiling data in the format expected by the pprof visualization tool."'
+    source: "From the package documentation. It ships with Go."
+    repo: "https://github.com/golang/go"
+    version: "Go 1.27.5"
+    released: "8 Dec 2026"
+    licence: "BSD-3-Clause"
+    advisories: "none"
+    pushed: "18 Dec 2026"
+    checked: "19 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your server is using far more memory than you expected, and you have a theory about why. You could spend the afternoon rewriting the function you suspect. Or you could ask the running program, and it'll tell you which line is holding the memory.
+
+</div>
+
+Asking is called *profiling*: measuring where a program spends its time or memory, function by function. Go can do this while your program runs. The [`net/http/pprof`](https://pkg.go.dev/net/http/pprof) package puts the measurements on web addresses under `/debug/pprof/`, and the `go tool pprof` command downloads and reads them. Both come with Go.
+
+## What it's for
+
+Use it when a program is slow, busy or growing and you want to know where. The ones you'll ask for most:
+
+- the *CPU* profile: which functions were keeping the processor busy
+- the *heap* profile: which lines allocated the memory the program is holding
+- the *goroutine* profile: every goroutine (Go's lightweight threads) and what it's doing
+
+It shows you what's going on inside one program, right now. It won't keep a history or draw a dashboard for you. For that you want metrics.
+
+## A quick example
+
+This program runs two servers: the public one, and a second one just for pprof. It then holds on to about 125 MiB of memory and asks itself where it went.
+
+<Files guide="libraries-logging-observability" dir="pprof" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="pprof" only={[1, 2]} />
+
+The public server says 404, so strangers find nothing there. The debug server answers. Then `go tool pprof -top` reads the saved heap profile and lists the heaviest functions first. `main.main` is at the top with about 128 MB, which is exactly the loop that kept those buffers.
+
+`flat` is what a function allocated itself, and `cum` adds everything it called. The numbers come from sampling, so treat them as close estimates.
+
+On a real server you'd skip the file and point the tool at the address:
+
+```sh
+go tool pprof http://localhost:6060/debug/pprof/heap
+go tool pprof 'http://localhost:6060/debug/pprof/profile?seconds=30'
+```
+
+The second line takes 30 seconds of CPU profile. The program needs to be doing something during that time, or there's nothing to see.
+
+## What's unusual about it
+
+**It's already in your program's toolbox.** There's no agent to install and no separate build. You add the handlers, and the running binary can describe itself.
+
+**Importing it is enough to switch it on.** The usual instruction is a single line, `import _ "net/http/pprof"`. The `_` means "I won't call anything, just run your setup", and that setup adds the handlers to Go's shared default router. Handy, and also the first trap below.
+
+## Where it bites
+
+<details>
+<summary>The one-line import can publish your profiles to everyone</summary>
+
+`http.DefaultServeMux` is the router you get when you write `http.HandleFunc`, or pass `nil` to `http.ListenAndServe`. If your public server uses it, pprof is public too:
+
+<Files guide="libraries-logging-observability" dir="snippet-pprof-default" files={['main.go']} run="pprof-default" />
+
+Both debug addresses answered 200 on the public server. `cmdline` shows the command the program was started with, and some programs pass passwords there. Do what the quick example does: give pprof its own router, and serve it on `localhost` or a private port.
+
+</details>
+
+<details>
+<summary>The mutex and block profiles stay empty until you ask</summary>
+
+A *mutex* is a lock that lets one goroutine in at a time. These two profiles show where goroutines queue for locks or get stuck waiting. Here four goroutines fight over one lock:
+
+<Files guide="libraries-pprof" dir="ws" files={['quiet/main.go']} />
+<Session guide="libraries-pprof" run="quiet" />
+
+The first time, both addresses answered 200 and neither mentioned the fight. You could easily read that as "no contention here". The program has to switch recording on, with [`runtime.SetMutexProfileFraction`](https://pkg.go.dev/runtime#SetMutexProfileFraction) and [`runtime.SetBlockProfileRate`](https://pkg.go.dev/runtime#SetBlockProfileRate). Recording every event, as the example does with `1`, adds work to a busy program.
+
+</details>
+
+<details>
+<summary>The CPU profile can't see waiting</summary>
+
+This pretend request spends a long time waiting for a database and a little time hashing a password:
+
+<Files guide="libraries-pprof" dir="ws" files={['waiting/main.go']} />
+<Session guide="libraries-pprof" run="waiting" />
+
+The program's own stopwatch says nearly all the time went on waiting. The profile (`-show` keeps only our functions) lists `hashPassword` and no `waitForDatabase` at all. Go's [diagnostics guide](https://go.dev/doc/diagnostics) says why: a CPU profile counts time actively using the processor, "as opposed to while sleeping or waiting for I/O". So if requests are slow and the CPU is quiet, look elsewhere. An execution trace, from `/debug/pprof/trace` and `go tool trace`, does show the waiting.
+
+</details>
+
+## If an AI writes your pprof code
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never serve net/http/pprof on a public server. Register its handlers on a separate mux bound to localhost or a private port.
+- Before reading a mutex or block profile, check the program calls runtime.SetMutexProfileFraction or runtime.SetBlockProfileRate.
+- For slow requests with low CPU use, don't rely on a CPU profile. Take an execution trace.
+```
+
+## Related on this site
+
+- [Profiling in depth](/learn/profiling-in-depth/), for reading what these profiles say
+- [net/http/pprof on pkg.go.dev](https://pkg.go.dev/net/http/pprof), the full package docs
+- [Go logging and observability](/libraries/logging-observability/), for metrics and traces over time
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026. Every output is from a run with Go 1.27.5 on Linux (arm64). The first two programs are shared with the logging comparison. Timings and sampled figures change from run to run. No advisory for this package was listed on <a href="https://vuln.go.dev">vuln.go.dev</a>. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

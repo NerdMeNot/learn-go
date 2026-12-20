@@ -1,0 +1,126 @@
+---
+title: "Encode Go structs to compact bytes with MessagePack (vmihailenco/msgpack)"
+description: "MessagePack in Go with vmihailenco/msgpack: a 126-byte order, a round trip that comes back unequal, and why a map decodes to int8. Real runs."
+sidebar:
+  label: "msgpack"
+lib:
+  name: "msgpack"
+  job: "binary-formats"
+  facts:
+    what: 'msgpack is "MessagePack encoding for Golang", the repository description of vmihailenco/msgpack.'
+    source: "From its repository description and README. It needs one other module, vmihailenco/tagparser."
+    repo: "https://github.com/vmihailenco/msgpack"
+    version: "v5.4.1"
+    released: "26 Oct 2023"
+    licence: "BSD-2-Clause"
+    advisories: "0"
+    pushed: "4 Jun 2024"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You encode an order, decode it, and compare the result with the original using `reflect.DeepEqual`. It says `false`. You print both, and they look identical, down to the nanosecond. Nothing is lost and nothing returned an error. One field has a different *zone*, and your test has been failing for it ever since. That's the first thing msgpack will teach you.
+
+</div>
+
+[msgpack](https://github.com/vmihailenco/msgpack) writes your Go structs as [MessagePack](https://msgpack.org/): "like JSON but small and fast". The data model is JSON's (maps, lists, strings, numbers), so you don't write a schema, but the bytes are binary and you can't read them by eye. Libraries for it exist in nearly every language, which is the main reason to pick it.
+
+## Why it makes sense
+
+You'd reach for it when the other end already speaks MessagePack: a Python service, a Redis value another team reads, an RPC protocol that specifies it. You also get it when you want JSON's "no schema" convenience with smaller bytes. For the order on this page it's 126 bytes against JSON's 166.
+
+You might not need it. If both ends are Go, the standard library's [`encoding/gob`](https://pkg.go.dev/encoding/gob) is built in. If you want the smallest bytes and can agree on a schema, [Protocol Buffers](/libraries/protocol-buffers/) is smaller still (59 bytes for the same order). And for a small payload, plain [`encoding/json`](/learn/encoding-json/) is often fast enough that the format isn't your bottleneck.
+
+## Is anyone still looking after it?
+
+Quietly, at best. The newest release is v5.4.1 from 26 October 2023, and the last push to the repository was on 4 June 2024. It's BSD-2-Clause licensed, not archived, and the advisory database knows of none (as of 18 December 2026). The [full check is below](#the-health-check-in-full).
+
+That doesn't make it broken, and the two bites below are how it behaves today. But if you hit a bug of your own, expect to work around it rather than wait for a fix.
+
+## A quick example
+
+Here's an order with a customer, two items and a timestamp with a quarter of a second in it, on purpose. The program encodes it, decodes it back, and checks:
+
+<Files guide="libraries-binary-formats" dir="msgpack" files={['main.go']} />
+<Files guide="libraries-serialization" dir="shared" files={['order.go']} />
+
+<Session guide="libraries-binary-formats" run="msgpack" only={[0]} />
+
+`msgpack.Marshal` and `msgpack.Unmarshal` work like their `encoding/json` twins, and the `msgpack:"..."` struct tag does what the `json` tag does. The time kept its quarter of a second, which is more than the next format over can say for itself. But look at the second line from the bottom: `round trip equal: false`, and `location: Local`. We'll get to that.
+
+## What's unusual about it
+
+**Structs can travel as arrays.** [`Encoder.UseArrayEncodedStructs`](https://pkg.go.dev/github.com/vmihailenco/msgpack/v5#Encoder.UseArrayEncodedStructs) drops the field names and sends values in order, which is smaller and also much easier to break when someone reorders a field. Both ends have to agree.
+
+**You can plug in your own encoding for a type.** The README lists [`CustomEncoder` and `CustomDecoder`](https://pkg.go.dev/github.com/vmihailenco/msgpack/v5#CustomEncoder) and registered [extensions](https://pkg.go.dev/github.com/vmihailenco/msgpack/v5#example-RegisterExt), which is how you'd carry a type MessagePack has no word for.
+
+**Map keys can be sorted.** [`SetSortMapKeys`](https://pkg.go.dev/github.com/vmihailenco/msgpack/v5#Encoder.SetSortMapKeys) makes the same map produce the same bytes every time, which helps if you hash or diff what you encoded.
+
+## Where it bites
+
+Two things, both real runs. Neither is an error, and neither will stop `go vet`.
+
+<details>
+<summary>The decoded time is in Local, so the round trip isn't equal</summary>
+
+The first run above printed `location: Local` and `round trip equal: false`. The time is the same instant (`same instant: true`), and in our container the local zone happens to be UTC, so even the printed text looked the same. Run the same program on a machine in New York:
+
+<Session guide="libraries-binary-formats" run="msgpack" only={[1]} />
+
+Same bytes, and a different `placed` on the way back: `04:30:00.25 -0500 EST`. The decoder builds times with `time.Unix`, which returns local time ([time.go, v5.4.1](https://github.com/vmihailenco/msgpack/blob/v5.4.1/time.go#L128-L146)). So a test that compares structs, or code that prints a time without its zone, behaves differently on a server set to another zone.
+
+The fix is small. Call `.UTC()` on every time you decode, and compare times with `Equal` instead of `==` or `DeepEqual`.
+
+</details>
+
+<details>
+<summary>Decode into a map and numbers come back as odd types</summary>
+
+You don't always have a struct to decode into. Sometimes you have a `map[string]any` and you look at what's inside. The same program does it at the bottom of its output, and `id: 1042 (int64), qty: 2 (int8), cents: 1250 (int64)` is what came back. The library gives each number the smallest type that holds it, so `qty` is an `int8`, and `id` is an `int64`. That's why the last line says `m["id"] == 1042` is false: the constant `1042` is an `int`, and an `int64` doesn't equal an `int` inside an `any`.
+
+If you do a type switch on these numbers, you need a case for each of them. [`Decoder.UseLooseInterfaceDecoding`](https://github.com/vmihailenco/msgpack/blob/v5.4.1/decode.go#L133-L142) exists for this, and the doc comment says it "causes decoder to use DecodeInterfaceLoose". We didn't run it, so we can't tell you what it returns. Decoding into a struct sidesteps the problem entirely.
+
+</details>
+
+## What else is out there
+
+**[encoding/gob](/libraries/encoding-gob/)** is built in and easy, as long as both ends are Go. It isn't for files you keep or for other languages.
+
+**[cbor](/libraries/cbor/)** is the same idea as msgpack, as an IETF standard (RFC 8949). The comparison page runs it on the same order, where it makes its own mistakes with fractions of a second.
+
+**[Protocol Buffers](/libraries/protocol-buffers/)** makes you define a schema first and generate the code. It's small and strict, and both sides must have the schema.
+
+The [side-by-side](/libraries/binary-formats/) runs all of them on the same order, with sizes and dependency counts.
+
+## If an AI writes your msgpack code
+
+An assistant will write `msgpack.Marshal` and `Unmarshal` correctly and then write a test that fails on your CI machine. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Call .UTC() on every time.Time that msgpack decodes, and compare times with Equal, never == or reflect.DeepEqual.
+- Decode into a struct, not a map[string]any. A map gives int8, int64 and others depending on the value, so m["id"] == 1042 is false.
+- Check that the other side reads the same field names. A struct encoded as an array (UseArrayEncodedStructs) must be decoded as an array.
+```
+
+## The health check, in full
+
+The shared check ran on 29 November 2026 for msgpack and the two other modules on the comparison page. The first row is ours:
+
+<Session guide="libraries-binary-formats" run="health" />
+
+The msgpack Scorecard (3.1) is the lowest of the three. The table changes between runs, and the facts at the top of this page were checked again on 18 December.
+
+## Related on this site
+
+- [Binary formats](/libraries/binary-formats/), for msgpack, CBOR and Protocol Buffers on the same order
+- [Serialization](/libraries/serialization/), for the same order in JSON, YAML and TOML
+- [Time](/learn/time/), for why a `time.Time` carries a location at all
+- [encoding/json](/learn/encoding-json/), for the struct tags msgpack copies
+
+<Aside type="note" title="How this page was checked">
+The runs are the recorded ones from the binary formats guide, made with Go 1.27.5 and msgpack v5.4.1 on Linux (arm64). The health table is one run from 29 November 2026. Version, release date, licence, push date and advisories were checked again on 18 December 2026. We didn't run `UseLooseInterfaceDecoding` or the array form of structs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

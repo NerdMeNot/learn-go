@@ -1,0 +1,176 @@
+---
+title: "Talk to Redis in Go with go-redis"
+description: "What go-redis does for Go programs that use Redis, a quick example on a real server, three places it bites (retries, redis.Nil, TTLs), and the alternatives."
+sidebar:
+  label: "go-redis"
+lib:
+  name: "go-redis"
+  job: "talk-to-redis-search-or-object-storage"
+  facts:
+    what: 'go-redis is "the official Redis client library for the Go programming language".'
+    source: "From its README. Building the example on this page also pulls in three small modules: xxhash, atomic and x/sys."
+    repo: "https://github.com/redis/go-redis"
+    version: "v9.24.1"
+    released: "27 Nov 2026"
+    licence: "BSD-2-Clause"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You ask Redis to add one to a counter. The network hiccups at the worst possible moment, your client quietly tries again, and the counter goes up by two. What you get back is a clean `2`, no error, and nothing in the logs. That's go-redis doing what its defaults say, and [we'll make it happen on purpose](#where-it-bites) below.
+
+</div>
+
+[go-redis](https://github.com/redis/go-redis) is, in the words of its README, "the official Redis client library for the Go programming language". Redis is a server that keeps keys and values in memory and answers over the network. Your program connects to it, and so can the nine other copies of your program, which is the whole point.
+
+## Why it makes sense
+
+Redis earns its place when more than one program needs to see the same small, quickly-changing thing: a login session, a rate-limit counter, a cache that all your servers share. go-redis is how a Go program talks to it. The standard library has nothing for Redis, so the alternative to a client is writing the wire protocol yourself, and nobody's weekend needs that.
+
+You might not need any of it. If there's only ever one copy of your program, a map or an in-process cache like [otter](/libraries/otter/) is faster, because it's a memory lookup and not a trip over the network. If it's data you can't afford to lose and want to query, that's a job for [Postgres](/libraries/databases/). And Redis is one more server to run, patch and pay for.
+
+The library itself is light. Here's everything the example below pulls into your build:
+
+<Session guide="libraries-go-redis" run="demo" only={[8]} />
+
+## Is anyone still looking after it?
+
+Yes. We used v9.24.1, from 27 November 2026, and the last push to the repository was on 17 December. BSD-2-Clause, not archived, no known security advisories, as of 18 December. The README lists Redis 8.0 and newer as supported, and adds that although it isn't official, go-redis v9 "should be able to work with any Redis 7.0+". We ran everything against Redis 8.0.2. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Two questions before you look. A key with no expiry: what does `TTL` print? And what does `Get` give you for a key that was never set?
+
+<Files guide="libraries-go-redis" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Every program on this page talks to a real Redis server, version 8.0.2, installed and started inside the same container just before the program runs. The one stand-in is the flaky network in the last gotcha.
+
+<Session guide="libraries-go-redis" run="demo" only={[2]} />
+
+`-1ns` is Redis saying "this key never expires" (it answers -1), which go-redis [turns into a duration](https://github.com/redis/go-redis/blob/v9.24.1/command.go#L1944-L1951) and prints as one nanosecond backwards. And a missing key gives you the error `redis: nil`, which gets its own bite below.
+
+## What's unusual about it
+
+**Every call returns a command, and the error is inside it.** `rdb.Get(ctx, "x")` hands back a `*StringCmd`. You ask it for `.Result()` to get the value and the error together, or `.Val()` for just the value. `Val()` on a failed command gives you the zero value and says nothing, which is what the last line of the example did. It's convenient, and nothing reminds you to look at the error.
+
+**`NewClient` doesn't connect.** It doesn't return an error, because it hasn't done anything yet. The first command is the first time anything touches the network. Here's a client pointed at a port nobody is listening on, followed by what you get when you set nothing at all:
+
+<Session guide="libraries-go-redis" run="demo" only={[3]} />
+
+The client printed that log line itself, to the standard logger, before returning the error: it tried to dial five times. Then the defaults. [RESP3 is the protocol unless you say otherwise](https://github.com/redis/go-redis/blob/v9.24.1/options.go#L787-L789), the pool is [ten connections per CPU](https://github.com/redis/go-redis/blob/v9.24.1/options.go#L816-L818), and a command is [retried up to three times](https://github.com/redis/go-redis/blob/v9.24.1/options.go#L138-L145). Redis agrees about the protocol.
+
+One `*redis.Client` is a pool. Its [documentation](https://github.com/redis/go-redis/blob/v9.24.1/redis.go#L3089-L3093) says it's safe for concurrent use by many goroutines, so make one at startup and share it. Don't make one per request.
+
+**You can pass it almost anything, and then find out at run time.** The value in `Set` is an `any`, so everything compiles. Here's what happens to ten kinds of value:
+
+<Session guide="libraries-go-redis" run="demo" only={[4]} />
+
+Numbers, bools, times and bytes are turned into text. A struct, a map or a slice [is an error](https://github.com/redis/go-redis/blob/v9.24.1/internal/proto/writer.go#L217-L219) unless the type has a `MarshalBinary` method, which is the usual way in. The quiet ones are `true`, which is stored as `1`, and `nil`, which is stored as an empty string.
+
+<details>
+<summary>The program</summary>
+
+<Files guide="libraries-go-redis" dir="ws" files={['values/main.go']} />
+
+</details>
+
+The README also lists Pub/Sub, transactions, Sentinel, Cluster, client-side caching and experimental automatic pipelining. We haven't run those.
+
+## Where it bites
+
+The third one is the one from the opening.
+
+<details>
+<summary>A missing key is an error, and it spreads through a pipeline</summary>
+
+Redis answers a missing key with a null, and go-redis turns that into an error value, `redis.Nil`. If your code does what most of us write first, `if err != nil { return err }`, a cache miss is now a failure. Here's that, and then the same thing in a pipeline, where one of three lookups misses:
+
+<Session guide="libraries-go-redis" run="demo" only={[5]} />
+
+`errors.Is(err, redis.Nil)` is the check you want, before the general one. The pipeline part is the sneaky bit: `Exec` [returns the error of the first command that failed](https://github.com/redis/go-redis/blob/v9.24.1/pipeline.go#L108-L113), so one miss makes the whole batch look broken, even though users 1 and 3 came back fine. Look at each command's own result.
+
+<Files guide="libraries-go-redis" dir="ws" files={['nilbite/main.go']} />
+
+</details>
+
+<details>
+<summary>Updating a value with Set removes its expiry</summary>
+
+You store a token for ten minutes. Later you update it. Does it still expire?
+
+<Session guide="libraries-go-redis" run="demo" only={[6]} />
+
+`Set` with an expiry of `0` means "no expiry", and it applies to the key you're overwriting too. The [doc comment](https://github.com/redis/go-redis/blob/v9.24.1/string_commands.go#L474-L479) says so: "Zero expiration means the key has no expiration time." So the token you thought would vanish in ten minutes is now immortal. `redis.KeepTTL` is the way to update a value and leave the clock alone.
+
+<Files guide="libraries-go-redis" dir="ws" files={['ttl/main.go']} />
+
+</details>
+
+<details>
+<summary>A retried INCR counts twice</summary>
+
+On a real network, the connection sometimes dies after Redis has done the work and before you hear about it. We can't make a real network do that on demand, so this program has a stand-in: about fifty lines of Go that sit between the client and the real Redis, and hang up the first time an `INCR` goes by, after Redis has run it and before the reply gets back. Everything else is the real client and the real server. One client has the default settings, and one has `MaxRetries: -1`, which [turns retries off](https://github.com/redis/go-redis/blob/v9.24.1/options.go#L138-L145). The counter should end up at 1 each time.
+
+<Session guide="libraries-go-redis" run="demo" only={[7]} />
+
+With the defaults, go-redis saw the connection close, thought "that didn't work", and sent the `INCR` again. [An end-of-file error is retried](https://github.com/redis/go-redis/blob/v9.24.1/error.go#L89-L97) whatever the command was. So the counter is 2, and you were told "2, no error". With retries off you get an honest `EOF`, and the counter is 1, so you at least know the command might have run.
+
+For a counter that bills someone, neither is good. Use a command that is safe to repeat, like a `SET` with a value you worked out yourself, or accept the occasional double count. 
+<Files guide="libraries-go-redis" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+## What else is out there
+
+The job on the Libraries page is "talk to Redis, search or object storage", so this list has the other Redis client first and then the clients and engines for the other jobs. They're all active, as the table at the bottom shows.
+
+**[rueidis](/libraries/rueidis/)** is also a Redis client, from the same GitHub organisation. Its README calls it "a fast Golang Redis client that does auto pipelining and supports server-assisted client-side caching". It has a go-redis-like adapter, `rueidiscompat`, listed in the README, which helps if you're moving a codebase over. Its README builds commands with a chain, `client.B().Set().Key("key").Value("val").Nx().Build()`, and `NewClient` returns an error, so expect it to look different. Look at it if you've measured and Redis round trips are your cost.
+
+**[Bleve](/libraries/bleve/)** is search that lives inside your program. Its README calls it "a modern indexing + search library in GO". You index your own structs or JSON and query them, with no server at all. It fits a program that needs full-text search over data it already holds, and doesn't want a second thing to deploy.
+
+**[Meilisearch client](/libraries/meilisearch-client/)** is the official client for Meilisearch, a separate search server. The README describes the server as "a search engine for fast, relevant full-text, semantic, and hybrid search". You run Meilisearch (or buy their cloud) and this library talks to it.
+
+**[Elasticsearch client](/libraries/elasticsearch-client/)** is Elastic's own Go client. The README says it has a low-level API and a typed one. It's the one to pick when the search engine is already Elasticsearch.
+
+**[MinIO client](/libraries/minio-client/)** reads and writes files ("objects") in anything that speaks the S3 protocol, as its README puts it, "any Amazon S3 compatible object storage". That's for storing uploads, images and exports, which Redis is not a good home for.
+
+**[MongoDB driver](/libraries/mongodb-driver/)** is "the MongoDB supported driver for Go", for when the thing you're storing is documents and you want to query inside them.
+
+We didn't run any of these for this page. The table at the bottom is all we checked about them.
+
+## If an AI writes your go-redis code
+
+Everything above compiles, and `go vet` doesn't say a word, so an assistant will happily write all three. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After rdb.Get, check errors.Is(err, redis.Nil) before the general err != nil. A missing key is not a failure.
+- After pipe.Exec, look at each command's own Err(). Exec returns only the first error, and redis.Nil counts.
+- To update a key that has an expiry, call Set with redis.KeepTTL. Set with 0 removes the expiry.
+- go-redis retries a command after a dropped connection, including INCR. Don't count anything that matters with a bare INCR. Use something repeatable, or set MaxRetries to -1 and handle the error.
+- Create one redis.Client at startup and share it. Pass structs through MarshalBinary or encode them yourself, because Set takes any value and fails only at run time.
+```
+
+## The health check, in full
+
+go-redis, with the other six libraries named above for comparison:
+
+<Session guide="libraries-go-redis" run="health" />
+
+## Related on this site
+
+- [Caching](/libraries/caching/), for in-process caches that don't need a server at all
+- [otter](/libraries/otter/), for a cache that lives in your program's memory
+- [Databases](/libraries/databases/), for data that has to survive and be queried
+- [River](/libraries/river/), for a job queue that uses Postgres instead of Redis
+- [Errors](/learn/errors/), for `errors.Is` and why `redis.Nil` needs it
+- [Context](/learn/context/), for the `ctx` every go-redis call takes first
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-redis v9.24.1 on Linux (arm64), against Redis 8.0.2 from Debian's package. Every program on the page is complete and every output is from a real run of it, except that the retry program puts a small Go proxy between the client and the server to cut the connection. Search and object-storage clients were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

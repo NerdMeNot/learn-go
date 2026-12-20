@@ -1,0 +1,534 @@
+---
+title: "The nil that wasn't"
+description: "Why err != nil can be true when nothing went wrong: Go interfaces and the typed nil pointer trap, plus what go vet, staticcheck and testify make of it."
+sidebar:
+  label: "The nil that wasn't"
+read:
+  order: 15
+  shelf: "The basics, done properly"
+  dek: "You sign up with a perfectly good email and it says signup failed: <nil>. Let's find out how a nil can be not nil."
+  cover: "$ go run ./v1 gopher@example.com\nsignup failed: <nil>"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import FillBox from '../../../components/read/the-nil-that-wasnt/FillBox.astro'
+import Floors from '../../../components/read/the-nil-that-wasnt/Floors.astro'
+import FmtCovers from '../../../components/read/the-nil-that-wasnt/FmtCovers.astro'
+import ThreeBoxes from '../../../components/read/the-nil-that-wasnt/ThreeBoxes.astro'
+import Tools from '../../../components/read/the-nil-that-wasnt/Tools.astro'
+import TwoQuestions from '../../../components/read/the-nil-that-wasnt/TwoQuestions.astro'
+import TwoReturns from '../../../components/read/the-nil-that-wasnt/TwoReturns.astro'
+
+You've written a signup function. You try it with a perfectly good email address, and you hit enter.
+
+<Session guide="articles-the-nil-that-wasnt" run="v1" />
+
+The signup failed. And the reason it failed, the actual error, is `<nil>`.
+
+`nil` is Go's word for nothing. So your program checked whether anything had gone wrong, nothing had, and it told you off anyway.
+
+This is the whole program:
+
+<Files guide="articles-the-nil-that-wasnt" dir="signup" files={['v1/main.go']} />
+
+The bug is in there, and you can see all of it at once. By the end of this you'll know what it is, and also why it printed `<nil>` while insisting the error wasn't nil, which I think is the funnier question.
+
+## Read it with me
+
+Start in `main`. We take the email you typed, pass it to `validate`, and if we get an error back we print it and stop. You've written that `if err != nil` a thousand times.
+
+Now `validate`. Its first line makes a variable called `problem`:
+
+```go
+var problem *ValidationError
+```
+
+The `*` makes it a pointer. It can point at a `ValidationError`, or it can point at nothing, and "pointing at nothing" is called `nil`. We haven't given it anything yet, so right now it's nil.
+
+Next, if the email is empty, we make an error and point `problem` at it:
+
+```go
+if email == "" {
+	problem = &ValidationError{"please enter your email"}
+}
+```
+
+But your email wasn't empty. So that never runs, and `problem` is still nil.
+
+And then we return it:
+
+```go
+return problem
+```
+
+So we returned nil. And back in `main`, `err != nil` was true.
+
+I'd have approved this in a code review.
+
+## Let's just ask it
+
+When a value is behaving impossibly, a good first move is to ask it some questions. We'll call `validate` with the same email and print three things: the error, whether it equals nil, and its type. (`%T` is how you ask `Printf` for a type.)
+
+```go
+err := validate("gopher@example.com")
+
+fmt.Printf("err prints as   %v\n", err)
+fmt.Printf("err == nil is   %v\n", err == nil)
+fmt.Printf("err's type is   %T\n", err)
+```
+
+<Session guide="articles-the-nil-that-wasnt" run="ask" />
+
+It prints as nil. It is not equal to nil. You could put those two lines on a poster about despair.
+
+But look at the third line. We asked a nil thing what type it was, and it *had an answer*. It said `*main.ValidationError`.
+
+So there's more in `err` than a nil. Something in there remembers that it used to be a `*ValidationError`.
+
+## What's an error made of?
+
+Let's take this slowly, because once this bit clicks the rest of the article is easy.
+
+Think about a variable like `var age int`. You know what's in there before the program even runs. It's an int. It might be 7 or 40, but it's an int.
+
+Now think about `var err error`. What's in there?
+
+You don't know. It might be our `*ValidationError`. It might be a "file not found" from the `os` package. It might be a timeout from a database. All of those can go into an `error` variable, because all of them have an `Error()` method. (That's what Go calls an **interface**: a type that says which methods you need, and will hold anything that has them. `error` is one.)
+
+That gives Go a problem. Each of those types has its *own* `Error()` method, with its own code in it. So when you write `err.Error()`, which one is Go supposed to run?
+
+The only way it can know is if it took a note at the time. When you put something into `err`, Go has to write down what type it was.
+
+So an `error` variable has two slots in it:
+
+1. **the type** of the thing you put in
+2. **the value** you put in
+
+That's all an interface value is. Two slots.
+
+Now let's put three different things into one and see what the slots look like.
+
+<ThreeBoxes
+  title="Three errors, and only the first one is nil"
+  caption="Every error variable has a type slot and a value slot. It equals nil only when both are empty."
+/>
+
+The first one makes sense. We never put anything in, so there's nothing in either slot. That's a nil error.
+
+The second one makes sense too. We put a real error in, so Go wrote down the type and stored the value.
+
+The third one is our bug. We put in a pointer that happened to be nil. So the value slot is nil, fine. But the type slot got filled in, because a nil `*ValidationError` is still a `*ValidationError`, and Go wrote that down like it always does.
+
+And `err == nil` only says yes to the first picture, where **both** slots are empty. The [language spec](https://go.dev/ref/spec#Comparison_operators) puts it this way: two interface values are equal "if they have identical dynamic types and equal dynamic values or if both have value `nil`". ("Dynamic type" is the spec's name for what's in the first slot, and "dynamic value" is what's in the second.)
+
+So `err != nil` was never asking "is the pointer nil?". It was asking "are both slots empty?". And they weren't.
+
+## I don't believe you
+
+That's fair. It's a slightly outrageous claim, that there are two slots physically sitting in there.
+
+We can look. The two slots are two numbers next to each other in memory, and Go has a package called `unsafe` which will let us read them if we promise to feel bad about it:
+
+```go
+func peek(label string, err error) {
+	// pretend err is just two numbers, and read them
+	slots := *(*[2]uintptr)(unsafe.Pointer(&err))
+	// ...then print both, and whether err == nil
+}
+```
+
+We'll peek at the same three errors as in the picture, in the same order.
+
+<Session guide="articles-the-nil-that-wasnt" run="peek" />
+
+The numbers themselves are memory addresses and don't matter. Just look at which slots say `(empty)`.
+
+First one: empty, empty. Second one: something, something. Third one: something, empty.
+
+Now compare the type slot in the second and the third. **It's the same number.** That number means "this is a `*ValidationError`". The nil pointer got written down as exactly the same type as the real error.
+
+<details>
+<summary>The whole program</summary>
+
+<Files guide="articles-the-nil-that-wasnt" dir="signup" files={['peek/main.go']} />
+
+</details>
+
+## So who filled in the type?
+
+We did, on this line:
+
+```go
+return problem
+```
+
+`problem` is a `*ValidationError`. The function says it returns an `error`. Those are two different types, so on the way out Go converts one into the other. It takes a fresh `error`, writes the type of `problem` in the first slot, and copies the value of `problem` into the second.
+
+It doesn't check whether the pointer is nil first. A nil pointer is a perfectly good value of type `*ValidationError`, so it goes in like any other.
+
+Here it is slowly.
+
+<FillBox
+  title="The type gets filled in on the way out"
+  caption="A drawing of the program from the top of the page, slowed right down. The function is shortened to the lines that matter."
+/>
+
+And that's the whole bug. The pointer was nil the entire time. The `error` we put it in wasn't.
+
+## The fix that looks right
+
+Now that we know, this seems very fixable. `err != nil` is too blunt. What we really want to know is "is this a validation error?"
+
+Go has a function for asking exactly that. [`errors.As`](https://pkg.go.dev/errors#As) checks whether an error is a particular type, and if it is, hands it to you. So we'll only fail the signup if it's really a `ValidationError`:
+
+```go
+err := validate(os.Args[1])
+
+var problem *ValidationError
+if errors.As(err, &problem) {
+	fmt.Println("signup failed:", problem.Message)
+	return
+}
+fmt.Println("welcome!")
+```
+
+I like this. It's more specific, it's modern Go, it looks like the work of somebody who has learned something.
+
+Same perfectly good email. Before you open this, decide what it prints.
+
+<details>
+<summary>Got a prediction? Run it</summary>
+
+<Session guide="articles-the-nil-that-wasnt" run="asfix" />
+
+</details>
+
+We've upgraded from a signup form that doesn't work to a signup form that crashes.
+
+Go through it with the two slots in your head. `errors.As` asks "is this a `*ValidationError`?", and it answers by reading the type slot. The type slot says `*ValidationError`. So the answer is yes. It copies the value slot into `problem` and returns true.
+
+The value slot is nil. So `problem` is nil.
+
+And on the very next line we ask for `problem.Message`. There is no `Message`, because there is no `ValidationError`. There's a pointer to nothing and we tried to read a field off it. That's what `nil pointer dereference` means.
+
+We asked a more precise question and got a more precise wrong answer. The trouble isn't how we're checking the error. That error should never have had a type in it.
+
+## Hang on. So why did it print nil?
+
+Before we fix it, there's something here that should be bothering you.
+
+Printing an error calls its `Error` method. Our `Error` method reads `e.Message`. And we've just seen what happens when you read `Message` off a nil pointer.
+
+So the very first run, the one that said `signup failed: <nil>`, should have crashed too. Why didn't it?
+
+Let's do both. Same nil pointer, same `error` variable. First we'll ask `fmt` to print it, then we'll call `Error()` ourselves:
+
+```go
+var problem *ValidationError // nil
+var err error = problem
+
+fmt.Println("asking fmt to print it:")
+fmt.Println(err)
+
+fmt.Println("calling Error() ourselves:")
+fmt.Println(err.Error())
+```
+
+<Session guide="articles-the-nil-that-wasnt" run="cover" />
+
+It *does* crash. Look at the stack trace: `main.(*ValidationError).Error`, line 8, which is `return e.Message`.
+
+It crashed the first time too, inside `Println`. You just never heard about it, because `fmt` caught the panic, saw that it had been printing a nil pointer, and printed `<nil>` instead.
+
+<FmtCovers
+  title="fmt has been covering for us"
+  caption="A drawing of what happens inside the first Println in the run above."
+/>
+
+I promise I'm not making this up. It's [in the fmt docs](https://pkg.go.dev/fmt#hdr-Format_errors):
+
+> If the panic is caused by a nil receiver to an Error, String, or GoString method, however, the output is the undecorated string, "&lt;nil&gt;".
+
+And if you go and read [the source](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/fmt/print.go#580), there's a comment from whoever wrote it, saying that in this situation `"<nil>"` is "a nice result".
+
+Most days it is. You don't want a log line to take down your program. But on the day you have this bug, it means the one clue on your screen has been swapped for the most misleading word available. `signup failed: <nil>` was never a description of the error. It was the sound of the error message crashing.
+
+## The fix that is right
+
+We don't need a cleverer check. We need `validate` to return an error with both slots empty. And there's a very easy way to ask for one:
+
+```go
+func validate(email string) error {
+	if email == "" {
+		return &ValidationError{"please enter your email"}
+	}
+	return nil // the word itself
+}
+```
+
+The `problem` variable is gone. If something's wrong, we return the error right there. If nothing's wrong, we return `nil`, literally, the three letters.
+
+Why is that different? Because last time we handed Go a variable, and a variable has a type, so there was something to write in the first slot. The bare word `nil` doesn't come with a type. In a function that returns `error`, `return nil` means both slots empty.
+
+Here are the two versions next to each other, for the same email:
+
+<TwoReturns
+  title="Same email, two different returns"
+  caption="A drawing of validate before and after the fix."
+/>
+
+And for real. Once with the good email, and once with an empty one, to make sure we didn't fix it by breaking the validation:
+
+<Session guide="articles-the-nil-that-wasnt" run="fixed" />
+
+That's a signup form.
+
+<Remember>When nothing went wrong, return the word `nil`. A variable that happens to be nil has a type, and the type comes with it.</Remember>
+
+## The same bug, three calls deep
+
+A few months go by. Signing up now does a bit more: it saves your account, and then it sends you a welcome email.
+
+And you know about this bug now. You would never declare a `var problem` and return it. So you write this, with a nice literal `return nil`:
+
+```go
+func sendWelcome(email string) *EmailError {
+	if !strings.Contains(email, "@") {
+		return &EmailError{"we couldn't email you"}
+	}
+	return nil // the word itself!
+}
+```
+
+Creating an account saves it, and finishes by sending that email:
+
+```go
+func createAccount(email string) error {
+	if accounts[email] {
+		return errors.New("that email is already taken")
+	}
+	accounts[email] = true // saved!
+	return sendWelcome(email)
+}
+```
+
+And `signup` calls that, and adds a bit of context if it fails, like a good citizen:
+
+```go
+func signup(email string) error {
+	if err := createAccount(email); err != nil {
+		return fmt.Errorf("creating your account: %w", err)
+	}
+	return nil
+}
+```
+
+Three short functions. There's no nil variable anywhere.
+
+`main` is going to sign up with `gopher@example.com`. And then, because this is what every human being does when a form says it failed, it's going to try again.
+
+The email address is fine. The welcome email will send. **What do we see on the first try, and what do we see on the second?**
+
+<details>
+<summary>Got both? Run it</summary>
+
+<Session guide="articles-the-nil-that-wasnt" run="deep" />
+
+</details>
+
+I love this one. The first time, you're told it failed. So you try again, and you're told that your email is already taken. *By you.* The account was created perfectly on the first try, and then the program lied about it.
+
+The bug is this line:
+
+```go
+return sendWelcome(email)
+```
+
+`sendWelcome` returns a `*EmailError`. `createAccount` returns an `error`. So this is the same conversion as before: Go writes `*EmailError` in the type slot and copies the nil pointer into the value slot.
+
+The difference is that the pieces are now far apart. The `nil` is written in one function, the type gets filled in by another, and the wrong message is printed by a third.
+
+<Floors
+  title="The account is created, and you're told it failed"
+  caption="A drawing of the first try in the run above, going up through the four functions."
+/>
+
+That `return nil` in `sendWelcome` looks identical to the one that fixed our form. The difference is at the top of the function, in the return type. In a function that returns `error`, `return nil` gives you two empty slots. In a function that returns `*EmailError`, `return nil` gives you a nil pointer, and whoever turns that into an `error` later will fill in the type.
+
+### You know the trick now, and it won't help
+
+"Fine," you say, "`%T`. I'll print the type of the error and it'll say `*EmailError` and I'll know."
+
+I'll save you the trip:
+
+<Session guide="articles-the-nil-that-wasnt" run="deeptype" />
+
+The first line says `*fmt.wrapError`. That's what `fmt.Errorf` makes when you use `%w`, and it's a completely real error with a message and everything. Our broken one is now *inside* it. You have to unwrap it to find the `*main.EmailError`, which you'd only think to do if you already suspected.
+
+So every layer that handles the error correctly makes it look more legitimate.
+
+### The fix is one word
+
+```diff lang="go"
+-func sendWelcome(email string) *EmailError {
++func sendWelcome(email string) error {
+```
+
+Nothing inside the function changes. Its `return nil` now means two empty slots, and `createAccount` has nothing left to convert.
+
+<Session guide="articles-the-nil-that-wasnt" run="deepfix" />
+
+First try, welcome. Second try, that email is already taken, which is now true.
+
+The Go FAQ has [an entry for this exact bug](https://go.dev/doc/faq#nil_error), and its advice is what we just did:
+
+> It's a good idea for functions that return errors always to use the `error` type in their signature (as we did above) rather than a concrete type such as `*MyError`, to help guarantee the error is created correctly.
+
+It can feel backwards, because usually returning the more precise type is better. For errors it isn't. If a caller needs the `*EmailError` and its fields, `errors.As` will get it out for them, and that works fine once nil means nil.
+
+<Remember>If a function can fail, its return type is `error`, never `*MyError`. Then its `return nil` is a real nil, and nobody further up can turn it into something else.</Remember>
+
+## Surely a computer can spot this
+
+It seems like the sort of thing. We have a compiler. We have `go vet`, which exists to notice suspicious code. We have [staticcheck](https://staticcheck.dev/), which is very clever. And we have broken code lying around, so we don't need to speculate.
+
+The compiler we already know about: it built all of this without a murmur. Let's try `go vet`, on the first program, the three-calls-deep one, and one more that I'll show you in a minute:
+
+<Session guide="articles-the-nil-that-wasnt" run="vet" />
+
+Nothing, on any of them. Okay, staticcheck, on the first program:
+
+<Session guide="articles-the-nil-that-wasnt" run="staticcheck-v1" />
+
+Oh, that's *good*. Read it from the bottom up. `validate` never returns a nil interface value (never returns two empty slots), so the `if err != nil` up on line 22 is always true. That's our bug, found, in three lines. The check is called [SA4023](https://staticcheck.dev/docs/checks/#SA4023).
+
+Can it do the deep one?
+
+<Session guide="articles-the-nil-that-wasnt" run="staticcheck-deep" />
+
+It can! It worked out that `createAccount` can't ever return a nil error, and flagged the `if` in `signup`. I'd install it for this alone.
+
+Now for that third program. It's the same code with one small, sensible feature: a switch to turn welcome emails off, in case the email provider is having a bad day.
+
+```go
+var welcomeEmails = true
+
+func createAccount(email string) error {
+	if accounts[email] {
+		return errors.New("that email is already taken")
+	}
+	accounts[email] = true // saved!
+	if !welcomeEmails {
+		return nil // emails are switched off, so we're done
+	}
+	return sendWelcome(email)
+}
+```
+
+The switch is on. Emails are sending, same as before. We'll run staticcheck, and then we'll run the program. What do you think each of them says?
+
+<details>
+<summary>Two guesses, then open it</summary>
+
+<Session guide="articles-the-nil-that-wasnt" run="switch" />
+
+</details>
+
+The bug is completely intact, and staticcheck has nothing to say.
+
+Look back at its message from before: `createAccount` **never** returns a nil interface value. That "never" is the thing it was able to prove. Now `createAccount` *sometimes* returns a real nil, when the switch is off, so the `if` in `signup` is no longer always true and there's nothing impossible to report. We silenced the warning by adding an unrelated feature.
+
+<Tools
+  title="The same bug three times, and who noticed"
+  caption="From the runs above, with go vet from Go 1.27.5 and staticcheck 2026.2.2."
+/>
+
+So staticcheck is well worth running, and it'll catch this when a function gets it wrong every single time. But real functions often have some other `return nil` in them, and one is enough to hide it.
+
+## Fine, I'll write a test
+
+This is the right instinct. A test doesn't have to prove anything about all possible signups. It can create one account and see what comes back.
+
+Lots of Go code uses [testify](https://pkg.go.dev/github.com/stretchr/testify@v1.12.1/assert) for assertions, so let's say yours does. We create an account with a good email, so the error should be nil, so we assert that it's nil. This runs against the broken three-calls-deep code:
+
+```go
+func TestCreateAccountWithNil(t *testing.T) {
+	err := createAccount("one@example.com")
+	assert.Nil(t, err)
+}
+```
+
+You know what `createAccount` returns here. You know it isn't equal to nil. So this fails, right?
+
+<details>
+<summary>Right?</summary>
+
+<Session guide="articles-the-nil-that-wasnt" run="test-nil" />
+
+</details>
+
+It passes. A green test, with the bug right there.
+
+`assert.Nil` is trying to be helpful. If the thing you give it isn't nil, it uses reflection to look in the value slot and check whether there's a nil pointer in there. There is, so it says yes, that's nil. ([It's about fifteen lines](https://github.com/stretchr/testify/blob/v1.12.1/assert/assertions.go#L719-L748) if you'd like to see it do it.)
+
+That's a reasonable answer to "is this pointer nil?". But we wanted to know "did this function return an error?", and for that testify has a different assertion. `assert.NoError` does the boring thing, `if err != nil`, which is the same check our real code does.
+
+<TwoQuestions
+  title="Two assertions, one error, opposite answers"
+  caption="A drawing of where each assertion looks. Both results are real runs: the one above, and the one below."
+/>
+
+One word different:
+
+```go
+func TestCreateAccountWithNoError(t *testing.T) {
+	err := createAccount("two@example.com")
+	assert.NoError(t, err)
+}
+```
+
+<Session guide="articles-the-nil-that-wasnt" run="test-noerror" />
+
+`Received unexpected error: <nil>`.
+
+At the top of this page that would have been a nonsense sentence. Read it now. We received an error, because the type slot is filled in. It was unexpected, because the email is fine. And it prints as nil, because the value is a nil pointer and `fmt` is covering for it again. It's a completely accurate description of the bug.
+
+So test the path where nothing goes wrong, and test it with `NoError`, or with a plain `if err != nil { t.Fatal(err) }`. "It works when it works" feels too obvious to be worth a test, and it would have caught every version of this.
+
+## What to keep from this
+
+If you remember three things by next week:
+
+**An error variable has two slots, a type and a value, and it's only nil when both are empty.** Put a nil pointer in one and the type slot still gets filled in.
+
+**Functions that can fail return `error`, and say `return nil` when they didn't.** Those two habits together make this bug very hard to write. If you're reviewing code and see a `*SomethingError` as a return type, that's the line to leave a comment on.
+
+**In tests, use `NoError` to check for no error.** `assert.NoError` asks the question your real code asks. `assert.Nil` asks a different one.
+
+There's more of this that we didn't touch. It isn't special to `error`: [any interface](https://go.dev/ref/spec#Comparison_operators) has the same two slots, so a nil `*bytes.Buffer` passed in as an `io.Writer` isn't a nil `io.Writer`, and a nil pointer put into an `any` isn't a nil `any`. And we only fixed functions we own. If a package you import hands you a concrete error pointer, check it against nil yourself *before* you return it as an `error`.
+
+If you want to go further into any of the pieces, we have lessons on [pointers](/learn/pointers/), [interfaces](/learn/interfaces/), [errors](/learn/errors/), [type switches and assertions](/learn/type-switches/) and [testing](/learn/testing/). Russ Cox also wrote [a lovely post about how interface values are laid out in memory](https://research.swtch.com/interfaces), if the `unsafe` bit was your favourite part.
+
+And the next time a website tells you your signup failed, and then tells you your email is already taken, spare a thought for them. There's a decent chance somebody over there is staring at a log line that says `<nil>`.
+
+## Run it yourself
+
+<details>
+<summary>Every program in this article</summary>
+
+One module, one folder per stage. Start with `go run ./v1 gopher@example.com`.
+
+<Files guide="articles-the-nil-that-wasnt" dir="signup" files={['go.mod', 'v1/main.go', 'ask/main.go', 'peek/main.go', 'asfix/main.go', 'cover/main.go', 'fixed/main.go', 'deep/main.go', 'deeptype/main.go', 'switch/main.go', 'deepfix/main.go']} />
+
+The two tests are in a module of their own, next to a copy of `deep`, so only they need testify:
+
+<Files guide="articles-the-nil-that-wasnt" dir="tests" files={['main_test.go', 'main.go', 'go.mod']} />
+
+<Session guide="articles-the-nil-that-wasnt" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM), staticcheck 2026.2.2 and testify 1.12.1, on 19 December 2026. The addresses printed by `peek` change between builds and runs; which slots are empty doesn't. `unsafe` is there to show how this compiler lays out an interface value and isn't something to build on. No email is actually sent and the "database" is a map. Some code excerpts have comments added or lines left out. The animations and diagrams are drawings of what the code does, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

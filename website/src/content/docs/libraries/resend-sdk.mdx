@@ -1,0 +1,174 @@
+---
+title: "Send an email in Go with the Resend SDK"
+description: "What the Resend Go SDK does, a quick example you can run, four places it bites (retries, 429s, old import paths, attachments), and the alternatives."
+sidebar:
+  label: "Resend SDK"
+lib:
+  name: "Resend SDK"
+  job: "send-an-email"
+  facts:
+    what: 'The repository describes itself as "Resend''s Official Go SDK", a client for Resend''s email API.'
+    source: "From its GitHub description and README. Outside its tests it imports only the standard library (a go list run is below)."
+    repo: "https://github.com/resend/resend-go"
+    version: "v4.18.0"
+    released: "17 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your signup handler asks Resend to send a welcome email. Ten seconds go by, and the call comes back with `context deadline exceeded`. Did Ada get her email? You don't know, and neither does your code. So you retry, and now maybe she's got two. Sending the email is one line of Go. Not sending it twice is the interesting part.
+
+</div>
+
+[The Resend SDK](https://github.com/resend/resend-go) is the official Go client for Resend's email API. You hand it a `From`, a `To`, a subject and a body, and it makes the HTTPS call. Resend does the actual delivering.
+
+## Why it makes sense
+
+You're sending through Resend, and you'd rather call `client.Emails.Send` than build the JSON and the `Authorization` header yourself. It covers more than sending, too: domains, contacts, broadcasts, templates, webhooks and inboxes are all fields on the same client.
+
+You might not need it, though. The quick example below prints every byte the SDK puts on the wire: one POST with a bearer token and a JSON body. That's a short function of `net/http`. And if you'd rather speak SMTP, Resend documents [an SMTP endpoint](https://resend.com/docs/send-with-smtp), so a mail library like go-mail (below) can send through it, and so can any other provider that does SMTP (not run here). The standard library's [`net/smtp`](https://pkg.go.dev/net/smtp) is another way in, although its docs say it's "frozen and is not accepting new features".
+
+The SDK only makes sense if you're staying with Resend. It's an API client for one provider, not an email library.
+
+## Is anyone still looking after it?
+
+Yes, and busily. We used v4.18.0, released on 17 December 2026, the day before we checked, and someone pushed to the repository that day too. It's MIT licensed, not archived, and `deps.dev` lists no security advisories for that version. The table at the bottom could not reach GitHub (the unauthenticated rate limit was used up), so the "not archived" and "last pushed" facts come from `gh api repos/resend/resend-go` run on 18 December.
+
+The module path has been through four major versions. `v3.17.0` and `v4.0.0` came out on the same day, 24 August 2026, and v3 hasn't had a release since. That matters in the last bite below.
+
+## A quick example
+
+The runner has no Resend account or API key, so this program starts a stand-in for `api.resend.com` in the same process (Go's [`httptest`](https://pkg.go.dev/net/http/httptest)) and points the client's `BaseURL` at it. The stand-in prints what it receives and answers `{"id": ...}`. Nothing was sent to Resend, and the real API's answers are *not run here*.
+
+<Files guide="libraries-resend-sdk" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-resend-sdk" run="run" />
+
+That's everything the SDK did: a `POST /emails`, your key as a bearer token, a `User-Agent` with its own version, and your `SendEmailRequest` as JSON. The answer comes back as a struct with an `Id`, which you'd keep if you want to look the email up later.
+
+## What's unusual about it
+
+**Almost every method has a twin that takes a context.** `Send` is [a one-line wrapper](https://github.com/resend/resend-go/blob/v4.18.0/emails.go#L574-L578) that calls `SendWithContext(context.Background(), ...)`, so you can't cancel it. The default HTTP client has [a one-minute timeout](https://github.com/resend/resend-go/blob/v4.18.0/resend.go#L22-L26), which is a long time inside a web request. Use the `WithContext` versions.
+
+**The base URL is a field you can change.** That's how we pointed it at a stand-in. The default is also read from a `RESEND_BASE_URL` environment variable [when the program starts](https://github.com/resend/resend-go/blob/v4.18.0/resend.go#L22). To test your own code without calling Resend, swap that field for a test server.
+
+**It brings nothing with it.** Its `go.mod` lists a testing library, but only its own tests use it. This is every package outside the standard library that the SDK needs:
+
+<Session guide="libraries-resend-sdk" run="deps" />
+
+**It never retries.** The [README says so](https://github.com/resend/resend-go/blob/v4.18.0/README.md#error-handling): "The SDK does not automatically retry requests. The application decides whether and when to retry." That's the setup for the first two bites.
+
+## Where it bites
+
+Three are about how you use the SDK, and one is about which version you've got.
+
+<details>
+<summary>A timeout doesn't mean the email wasn't sent</summary>
+
+This is the story from the top. The stand-in accepts every email the moment it arrives, then takes 300 milliseconds to say so, and our client gives up after 100. The client sees a failure and the server saw a success. We retry, first the obvious way and then with an idempotency key, a label on the request that lets the server tell two requests are the same email.
+
+<Session guide="libraries-resend-sdk" run="bite2" />
+
+Without a key, the retry sent a second email. With one, the second request carried the same `Idempotency-Key` header and got the first email's id back. (The stand-in does that because [Resend's docs](https://resend.com/docs/dashboard/emails/idempotency-keys) say the API does: "Resend checks whether an email with the same idempotency key has already been sent in the last 24 hours". We couldn't test the real server's side of this, only what the SDK sends.)
+
+The catch is that `Send` and `SendWithContext` can't carry a key. Only [`SendWithOptions`](https://github.com/resend/resend-go/blob/v4.18.0/emails.go#L524) can. Build the key from the event, like `welcome-user/42`. A new random key on every retry is the same as having no key.
+
+<Files guide="libraries-resend-sdk" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Every 429 looks the same, and printing the error hides the rest</summary>
+
+Resend answers `429 Too Many Requests` when you go too fast, so you retry on `errors.Is(err, resend.ErrRateLimit)`, which is what the SDK's README suggests for spotting a rate limit. Here are three failures, with that check next to a stricter one.
+
+<Session guide="libraries-resend-sdk" run="bite3" />
+
+Resend [uses 429 for two different problems](https://resend.com/docs/api-reference/rate-limit): going over the per-second limit (the docs say 10 requests per second per team by default), and using up your daily or monthly sending quota. Waiting a second fixes the first. It does nothing for the second, and the SDK's source [says so in a comment](https://github.com/resend/resend-go/blob/v4.18.0/errors.go#L36-L41): the `Name` field "tells a per-second rate limit ... apart from an exhausted sending quota ... which retrying will not fix until the quota resets". `errors.Is` can't see that. Only the name can.
+
+Look at the first case too. `Println(err)` for the 422 printed `[ERROR]: ` and the message. The status and the name are in the struct, and you only get them with `errors.As` to a `*resend.ResendError`. If your logs just say `err`, they won't tell you which error you had.
+
+(The stand-in's messages and header values are ones I made up, and its messages start with "stand-in" to say so. What this run shows is how the SDK reads them.)
+
+<Files guide="libraries-resend-sdk" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>The old import path installs a client from 2023</summary>
+
+Say an old tutorial, or an AI assistant that learned from one, tells you to `go get github.com/resend/resend-go`. Here's a program written for the current client, in a clean module:
+
+<Files guide="libraries-resend-sdk" dir="bite1" files={['main.go']} />
+
+<Session guide="libraries-resend-sdk" run="bite1" />
+
+There are two tripwires. The path without a version is not a module that exists: the newest `v1` tag declares itself as `github.com/resendlabs/resend-go`, and Go refuses the mismatch. And the old name still works, so you get v1.7.0 from July 2023. It has `Send` and not `SendWithContext` or `SendWithOptions`. The current client is at `github.com/resend/resend-go/v4`, and the version in the path is not optional.
+
+Here that fails at build time, which is the kind you want. If your code only calls `Send`, the old path compiles fine and you'd never know you're on a client with no context and no idempotency key. (This run asks for a path with no version, which Go resolves to the newest tag, and the old module hasn't been tagged since 2023.)
+
+</details>
+
+<details>
+<summary>Before v4.16.1, an attachment went out as a JSON array of numbers</summary>
+
+This one is about the version you're on. We sent a 1,000-byte attachment with the current release, and then with v4.16.0, from 7 December. Same program, different `go.mod`:
+
+<Session guide="libraries-resend-sdk" run="bite4" />
+
+<Session guide="libraries-resend-sdk" run="bite4old" />
+
+Each byte of the file became a decimal number in a list: 4,166 bytes of request for a 1,000-byte file, against 1,503 with base64. [The fix](https://github.com/resend/resend-go/pull/196) landed in v4.16.1 on 9 December 2026. Its description says the API now documents `content` as a base64 string, and measures a 1 MiB attachment going from 3,744,348 to 1,398,195 bytes of body. We couldn't check what the real API did with either form.
+
+The v3 line, which stopped at v3.17.0, [still has the old format](https://github.com/resend/resend-go/blob/v3.17.0/emails.go#L375). If you send attachments from v3, upgrading is the fix, and it changes the import path as well as the version.
+
+<Files guide="libraries-resend-sdk" dir="old" files={['go.mod']} />
+
+</details>
+
+## What else is out there
+
+These fit different situations, and none replaces the others.
+
+**[go-mail](/libraries/go-mail/)** sends through SMTP, which means any provider with an SMTP server, Resend included. Its README lists TLS and STARTTLS policies, SMTP auth mechanisms, attachments, DKIM and S/MIME signing, and context support. It fits if you might change provider one day, or run your own mail server. The latest release is v0.8.2 from 8 November 2026, so it hasn't reached 1.0 yet.
+
+**[go-imap](/libraries/go-imap/)** is for the other direction: reading a mailbox over IMAP, which Resend's sending API doesn't do. It's a different job, so it sits next to the others. Its newest release is `v2.0.0-beta.10` from 11 December 2026, and its README says v2 is "still in development". The older v1 is on the module's bare path and its last release is from May 2022.
+
+**net/http on its own** works if all you ever do is send. The app run above shows the entire request. Once you add your own timeout, retries and error types you're rewriting the SDK, so the choice depends on how much of Resend's API you use.
+
+## If an AI writes your Resend code
+
+An assistant will happily write a `Send` call that looks fine in review. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/resend/resend-go/v4. Never github.com/resend/resend-go or github.com/resendlabs/resend-go without /vN: they resolve to a 2023 client (v1.7.0) with no SendWithContext or SendWithOptions.
+- Use v4.16.1 or newer. Earlier v4 releases and all v3 releases send attachment content as a JSON array of numbers instead of base64.
+- Call Emails.SendWithContext or SendWithOptions with a context that has a deadline. Emails.Send cannot be cancelled.
+- Any send that may be retried must use Emails.SendWithOptions with SendEmailOptions{IdempotencyKey}, built from the event (for example "welcome-user/42"), the same on every attempt. A timeout does not mean the email was not sent.
+- On *resend.RateLimitError, retry only when Name is "rate_limit_exceeded". daily_quota_exceeded and monthly_quota_exceeded will not clear by waiting. errors.Is(err, resend.ErrRateLimit) is true for both.
+- Log API failures with errors.As to *resend.ResendError (StatusCode and Name). Printing err alone drops both.
+```
+
+## The health check, in full
+
+The SDK, with the two libraries named above for comparison (go-imap is its `v2` module):
+
+<Session guide="libraries-resend-sdk" run="health" />
+
+## Related on this site
+
+- [Context and cancellation](/learn/context/), for the deadline that `SendWithContext` takes
+- [Errors](/learn/errors/), for `errors.Is` and `errors.As`, which this SDK's errors rely on
+- [net/http](/learn/net-http/), for the client the SDK wraps and `httptest`, which we used as the stand-in
+- [HTTP clients](/libraries/http-clients/), for retries with backoff and what makes a POST safe to retry
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Resend SDK v4.18.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it, except that the runner has no Resend account or key, so each program talks to a stand-in server in the same process and the real API's behaviour is not run here. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

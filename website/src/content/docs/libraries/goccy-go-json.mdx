@@ -1,0 +1,136 @@
+---
+title: "Speed up JSON in Go with goccy/go-json"
+description: "goccy/go-json in Go: a near drop-in for encoding/json, a real run, benchmarks on arm64, and two places it bites. Plus when json/v2 or sonic fits better."
+sidebar:
+  label: "goccy/go-json"
+lib:
+  name: "goccy/go-json"
+  job: "serialization"
+  facts:
+    what: 'go-json is a "Fast JSON encoder/decoder compatible with encoding/json for Go".'
+    source: "From its README. It compiles nothing outside itself."
+    repo: "https://github.com/goccy/go-json"
+    version: "v0.12.0"
+    released: "29 Oct 2026"
+    licence: "MIT, BSD-3-Clause"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a cheap experiment. Open a Go file that calls `json.Marshal`, change one import line, and run your tests. If nothing breaks and your service gets quicker, you've just done the entire job of goccy/go-json. If something breaks, you've learned which of your tests were leaning on a standard library habit you didn't know you had. Both outcomes cost you about a minute.
+
+</div>
+
+[goccy/go-json](https://github.com/goccy/go-json) is a JSON encoder and decoder with the same functions as `encoding/json`. Its README calls it a "Drop-in replacement of `encoding/json`" and gives the whole install story as `-import "encoding/json"` and `+import "github.com/goccy/go-json"`. The reason to bother is speed.
+
+## Why it makes sense
+
+You might not need it. For almost every program the standard library's [`encoding/json`](https://pkg.go.dev/encoding/json) is fine, and it costs you no dependency. If a request spends its time waiting on a database, making JSON twice as fast changes nothing you can feel. Profile first. The [benchmarks and profiles lesson](/learn/benchmarks-profiles/) shows how, and if `json.Marshal` isn't near the top, stop reading and go do something else.
+
+But say it is near the top: an endpoint that returns big lists, a queue worker that does little besides decode and re-encode. Then goccy/go-json is the smallest change that can help. You don't rewrite your structs, your tags or your error handling, and you undo it by changing the import back. Here's the comparison page's benchmark, one run on 4 arm64 CPUs. It marshals and unmarshals 200 orders (33 KB of JSON) with `encoding/json` (`std`), `encoding/json/v2` (`v2`), goccy and sonic:
+
+<Session guide="libraries-serialization" run="jsonbench" />
+
+For marshalling, goccy took 32 microseconds against `std`'s 105, so about a third of the time, with the same bytes allocated. Unmarshalling took 56 against 154. Timings move around from run to run, so take the shape and not the digits. The comparison page [ran it four times](/libraries/serialization/#the-measured-difference) and goccy was the fastest at marshalling every time.
+
+## Is anyone still looking after it?
+
+Yes, and recently. Here's the full history, because it's a little lumpy. The releases list on GitHub shows v0.10.5 in January 2025 and v0.10.6 in March 2026. Then v0.11.0 on 27 September, v0.11.1 the same day, v0.11.2 on 30 September and v0.12.0 on 29 October. The repository was pushed to on 12 December, and it's MIT licensed (deps.dev also lists BSD-3-Clause), not archived, and has no known advisories. That's all as of 18 December 2026.
+
+Two cautions. It's a v0 module, so by the [index's criteria](/libraries/how-we-pick/#how-a-library-is-picked) it makes no compatibility promise, which is a good reason to pin the version. And with that quiet stretch before September, don't assume the pace holds. The [health check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This is the comparison page's order program: encode, decode it back, check it's equal, then feed in some awkward input. The only thing that's different from a standard library program is the import, which keeps the name `json` so the rest of your code doesn't notice:
+
+<Files guide="libraries-serialization" dir="goccy" files={['main.go', 'go.mod']} />
+
+And its run:
+
+<Session guide="libraries-serialization" run="goccy" only={[0]} />
+
+The 166 bytes are exactly what `encoding/json` printed for the same order, including the quarter second in the timestamp, and `<b>Tom & Jerry</b>` came out HTML-escaped as `\u003cb\u003e`, as the standard library does it.
+
+## What's unusual about it
+
+**It tracks Go 1.27, whichever Go you have.** The README says values are decoded "as `encoding/json` of Go 1.27 (built on `encoding/json/v2`) does, on every Go version". So on an older toolchain you still get the newer decoding behaviour.
+
+**There's a copy of json/v2 too.** `github.com/goccy/go-json/v2` copies `encoding/json/v2`, and `github.com/goccy/go-json/jsontext` copies `jsontext`, with the API of Go 1.27 on Go 1.23 and later. The README says to replace both imports together. We didn't run this one here, so it's the README's word.
+
+**There are typed entry points.** `MarshalOf` and `UnmarshalOf` take the value by its type, and per the README they save the allocations that `Marshal` and `Unmarshal` need for an `interface{}` argument. Also not run here.
+
+## Where it bites
+
+Two things, both seen in the runs above.
+
+<details>
+<summary>"Drop-in" includes the loose habits of the old package</summary>
+
+Look at the last two lines of the goccy run again. The input had `"id"` twice, a `"Customer"` key in the wrong case and a misspelt `"custmer"`. goccy returned `id=2 customer="Bob" err=<nil>`: the last duplicate won, the wrong-case key matched anyway and the typo vanished. That's exactly what `encoding/json` does. Here's the same input through the standard library, where the `v2:` lines are `encoding/json/v2`:
+
+<Session guide="libraries-serialization" run="std" only={[0]} />
+
+v2 refused the duplicate key (`jsontext: duplicate object member name "id"`), and with `RejectUnknownMembers` it refused the typo. goccy's main package follows v1, so it didn't. If two systems read the same JSON and one takes the first duplicate while the other takes the last, they disagree about the value, and a faster decoder won't fix that. If you want the strictness, that's what `encoding/json/v2` is for, or goccy's own `go-json/v2` package above (we didn't run its strictness here).
+
+<Files guide="libraries-serialization" dir="std" files={['main.go']} />
+
+</details>
+
+<details>
+<summary>It's quicker, and it allocates more when decoding</summary>
+
+Back in the benchmark: `Unmarshal/std` made 410 allocations and `Unmarshal/goccy` made 808, with 88,287 bytes against 84,043. The allocation counts were the same in every run the comparison page made. For a service that decodes a lot, the speed gain is real, but your garbage collector gets more to do, so measure your whole process and not just the decode call. The benchmark is a loop and the numbers are for these types:
+
+<Files guide="libraries-serialization" dir="jsonbench" files={['bench_test.go']} />
+
+The program also grew. A tiny program built with goccy was 6,331,604 bytes, against 3,802,169 with the standard library:
+
+<Session guide="libraries-serialization" run="goccy" only={[1]} />
+
+The standard library's figure is on the [comparison page](/libraries/serialization/#dependencies). With goccy, `go list -m all` printed 2 lines (your program and goccy), so the cost is bytes in your binary and not a dependency tree.
+
+</details>
+
+I looked for a third, a case where goccy's output differs from `encoding/json`, and the runs on this page found none. That's one order and one benchmark type, though, and your own types are the ones that count. The README points to a separate repository for fuzzing, [go-json-fuzz](https://github.com/goccy/go-json-fuzz), which we didn't run.
+
+## What else is out there
+
+**[encoding/json, and json/v2](/libraries/encoding-json/)** is built in, with json/v2 for stricter decoding. Start here, and move only when a profile says to.
+
+**[sonic](/libraries/sonic/)** is ByteDance's JSON library, accelerated by JIT and SIMD. It's very fast on the CPUs it was built for, but check how it behaves on yours first. On the comparison page's arm64 run its marshalling was close to the standard library's.
+
+**[go-yaml](/libraries/go-yaml/)** and **[TOML](/libraries/toml/)** are for when the format isn't JSON. The comparison page puts all of these side by side on one value.
+
+## If an AI writes your goccy/go-json code
+
+Assistants love "just swap the import" and will happily do it everywhere. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Use encoding/json by default. Switch to github.com/goccy/go-json only where a profile shows JSON encoding or decoding is the cost, and import it as json so the change is one line.
+- goccy/go-json decodes like encoding/json v1: the last duplicate key wins, keys match without regard to case, and misspelt keys are ignored. Do not rely on it to reject bad input; use encoding/json/v2 for that.
+- Benchmark Marshal and Unmarshal on our own types before and after the switch. Unmarshal allocated about twice as much in the comparison benchmark.
+- goccy/go-json is a v0 module. Pin the exact version in go.mod.
+```
+
+## The health check, in full
+
+The comparison page's check, which covers goccy/go-json (first row) and the other libraries on that page. It ran on 29 November 2026, and my own checks on 18 December match its row (same version, 0 advisories, not archived):
+
+<Session guide="libraries-serialization" run="health" />
+
+## Related on this site
+
+- [The JSON lesson](/learn/encoding-json/), for tags, `omitempty`, streaming and both json versions
+- [Benchmarks and profiles](/learn/benchmarks-profiles/), for finding out whether JSON is your cost
+- [Serialization libraries compared](/libraries/serialization/), for goccy next to sonic, YAML and TOML
+- [sonic](/libraries/sonic/), for the other fast JSON library
+
+<Aside type="note" title="How this page was checked">
+The programs and benchmark are the recorded runs of the comparison page, made on 19 December 2026 with Go 1.27.5 and goccy/go-json v0.12.0 on Linux (arm64). Nothing new was run for this page. The health table is one run from 29 November. The version, release date, licence, advisories and push date were read again on 18 December 2026. The benchmark is one run and changes between runs. `go-json/v2`, `MarshalOf` and `UnmarshalOf` are described from the README and were not run here. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

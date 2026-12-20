@@ -1,0 +1,178 @@
+---
+title: "Resize, convert and edit images in Go with govips"
+description: "What govips (libvips for Go) is like for resizing and converting images, a quick example, four places it bites with real runs, a timing, and the alternatives."
+sidebar:
+  label: "govips"
+lib:
+  name: "govips"
+  job: "resize-convert-and-edit-images"
+  facts:
+    what: 'govips is "a lightning fast image processing and resizing library for Go", a wrapper around the C library libvips.'
+    source: "From its README. It needs libvips 8.14 or newer, a C compiler and cgo."
+    repo: "https://github.com/davidbyttow/govips"
+    version: "v2.20.0"
+    released: "16 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You make a thumbnail with govips and save it as a JPEG. Lovely. Then you save the same thumbnail as a WebP, and the second save fails with "out of order read". The error message also has eighteen lines of Go stack trace stuffed inside it. It's fast, and it's a thin wrapper around a C library, so some of C's manners come through.
+
+</div>
+
+[govips](https://github.com/davidbyttow/govips) is Go bindings for [libvips](https://www.libvips.org/), a C image library. You give it an image and get methods like `Thumbnail`, `Resize`, `Crop`, `GaussianBlur` and `ExportWebp`.
+
+## Why it makes sense
+
+If you only need to shrink a JPEG now and then, you probably don't need it. The standard library can decode and encode [JPEG, PNG and GIF](https://pkg.go.dev/image), and [golang.org/x/image/draw](https://pkg.go.dev/golang.org/x/image/draw) can scale. That's pure Go, and nothing has to be installed.
+
+govips earns its place when images are the job: an upload service, a gallery, a product catalogue. It offers formats (our run wrote WebP and GIF without a single extra import) and speed, which we measured [below](#a-timing-one-run).
+
+The price is in the README's requirements: [libvips 8.14 or newer, a C compiler and Go 1.23 or newer](https://github.com/davidbyttow/govips/blob/v2.20.0/README.md#requirements). So the machine that builds your program needs libvips's development files. I'd expect the machine that runs it to need libvips too, but we didn't try a Docker build. The two build failures in the next section are what it looks like when libvips or cgo is missing.
+
+## Is anyone still looking after it?
+
+Yes, in bursts. We used v2.20.0, released on 16 October 2026, which was also the last push. That was two months before we checked. MIT, not archived, no known security advisories. GitHub shows 9 open issues and pull requests.
+
+The releases go like this: v2.15.0 in June 2024, v2.16.0 in January 2025, then nothing until v2.17.0 in March 2026, and three more since then, the newest on 16 October. So there was a gap of more than a year, and it ended. September's commits include ["Fix three cgo memory bugs"](https://github.com/davidbyttow/govips/commit/f1d8d530488116ac3be3340f0cb69b85358314ec), which tells you where this kind of library gets its bugs. ([The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+The program makes itself a 2000x1500 stand-in for a photo (`testimg`, in the second tab, is a few lines of standard library), saves it, then shrinks it to fit in 400x400 and saves it three ways. Which of JPEG, WebP and PNG do you think will be smallest?
+
+<Files guide="libraries-govips" dir="ws" files={['app/main.go', 'internal/testimg/testimg.go', 'go.mod']} />
+
+<Session guide="libraries-govips" run="run" only={[3]} />
+
+WebP, by a long way, and PNG is the heavy one. Don't take those proportions to your own pictures. The stand-in is a gradient with noise on top, which PNG can't squash. A real photo will land somewhere else.
+
+## What's unusual about it
+
+**It's C underneath, and you can see it.** Building without libvips installed gives you a `pkg-config` error. Building with cgo switched off (which is what you get from `CGO_ENABLED=0`, or from many cross-compile and scratch-image setups) gives you a wall of "undefined". Here are both:
+
+<Session guide="libraries-govips" run="run" only={[0, 1]} />
+
+(libvips came from `apt-get install libvips-dev` on Debian, version 8.16.1.)
+
+**Methods change the image you called them on.** `img.Resize(0.5, ...)` doesn't return a smaller image. It makes `img` smaller. The [project's own notes](https://github.com/davidbyttow/govips/blob/v2.20.0/AGENTS.md) call an `ImageRef` "a mutable handle", and say it isn't safe to use from several goroutines either. You should `Close()` it when you're done. The [doc comment](https://github.com/davidbyttow/govips/blob/v2.20.0/vips/image.go#L901-L903) says the GC will close images eventually, but in high-volume applications it "can't keep up with the amount of memory".
+
+**Errors carry a stack trace.** [`handleVipsError`](https://github.com/davidbyttow/govips/blob/v2.20.0/vips/error.go#L34-L39) builds every error as the libvips message, then `"\nStack:\n"`, then `debug.Stack()`. Handy for debugging, but `log.Println(err)` now puts twenty lines in your logs for every bad upload.
+
+**It logs a lot by default.** The [doc comment on `LoggingSettings`](https://github.com/davidbyttow/govips/blob/v2.20.0/vips/logging.go#L52-L54) says the default level is "quite verbose for a library" and suggests at least `LogLevelWarning`. Our programs all set that.
+
+## Where it bites
+
+<details>
+<summary>A thumbnail made while loading can only be saved once</summary>
+
+`NewThumbnailFromFile` is the one the README recommends: it ["decodes only the pixels it needs"](https://github.com/davidbyttow/govips/blob/v2.20.0/README.md#3-create-a-thumbnail-with-smart-crop). Let's save one twice, then do it the other way round: load the picture, and make the thumbnail afterwards.
+
+<Session guide="libraries-govips" run="run" only={[4]} />
+
+For JPEG, libvips opens the file in [sequential mode](https://github.com/libvips/libvips/blob/v8.16.1/libvips/resample/thumbnail.c#L1103-L1111) when it makes a thumbnail. That means pixels are read once, top to bottom, as the save pulls them through. The first save uses them up. The second finds nothing, so you get the error and seven warnings (the program counted them in a log handler). The README says so too: ["Sequential images may only be read top-to-bottom, once."](https://github.com/davidbyttow/govips/blob/v2.20.0/README.md#16-end-to-end-streaming-transcode)
+
+If you need several outputs, load the image first and call `Thumbnail` on it, as the second half of the program does. The result isn't byte for byte the same, either: 7,891 bytes the first way, 7,849 the second.
+
+<Files guide="libraries-govips" dir="ws" files={['sequential/main.go']} />
+
+</details>
+
+<details>
+<summary>Making two sizes from one image gives you the wrong second size</summary>
+
+You want a half-size picture and a quarter-size picture. Load once, `Resize(0.5)`, save, `Resize(0.25)`, save. What size is the second one?
+
+<Session guide="libraries-govips" run="run" only={[5]} />
+
+200x150. The first resize left `img` at 800x600, so the second one took a quarter of that. `Resize` takes a *scale*, not a target size, and applies it to whatever the image is right now. Start each size from a fresh load, as the last two lines do.
+
+<Files guide="libraries-govips" dir="ws" files={['resize/main.go']} />
+
+</details>
+
+<details>
+<summary>Strip the metadata and your phone photos go sideways</summary>
+
+A phone held upright stores the picture sideways, as 1600x1200 pixels, and writes an EXIF tag that says "turn it 90 degrees". Programs that understand the tag show it upright. Now follow the README's [example 13](https://github.com/davidbyttow/govips/blob/v2.20.0/README.md#13-load-from-a-byte-buffer-and-strip-metadata): strip the metadata for privacy. (The tag is added by hand to a generated picture, in `testimg.WithOrientation`.)
+
+<Session guide="libraries-govips" run="run" only={[6]} />
+
+After "Resize, then strip" the picture is 400x300 and has no tag, so it's now a landscape picture forever, lying on its side. With `AutoRotate` first, the stripped result is 300x400 and correct. `NewThumbnailFromBuffer` did it by itself, because libvips thumbnails [rotate upright by default](https://www.libvips.org/API/current/ctor.Image.thumbnail.html).
+
+So the trap is the combination: `Resize` doesn't turn the pixels, and stripping throws away the tag that was the only record of which way up the photo goes. Call `AutoRotate` first.
+
+<Files guide="libraries-govips" dir="ws" files={['sideways/main.go']} />
+
+</details>
+
+<details>
+<summary>An animated GIF becomes one frame</summary>
+
+A three-frame GIF (red, green, blue), loaded the default way, then loaded asking for every frame:
+
+<Session guide="libraries-govips" run="run" only={[7]} />
+
+`Pages()` says 3 either way, because that's true of the file. The default load only brings in the first frame, so the GIF you save has one. Setting `NumPages` to -1 in the `ImportParams` loads all three, stacked into a 200x300 image, and `Resize` and `ExportGIF` keep them as frames. (A recent commit, ["Keep animated frames intact in Flip, Rotate 180, Zoom and Resize"](https://github.com/davidbyttow/govips/commit/795218895ba39be0ec9e007b7f045031220436cc), suggests that part has had bugs recently, so test with your own GIFs.)
+
+<Files guide="libraries-govips" dir="ws" files={['gifs/main.go']} />
+
+</details>
+
+We also looked for a concurrency bite and didn't reproduce one. The project says an `ImageRef` isn't safe to share between goroutines, so keep one image to one goroutine.
+
+## A timing, one run
+
+Is it really fast? Here's the same job three ways: take a 4000x3000 JPEG, make one that fits 800x600, save it at quality 80. Each is decode, resize and encode, from bytes to bytes. The median of nine runs, after one warm-up:
+
+<Session guide="libraries-govips" run="run" only={[8]} />
+
+On this shared 4-CPU arm64 VM, govips took about a sixth of the time of the next one. A second run gave 41, 183 and 248 ms, so the order held and the gaps moved. Some of the gap is shrink-on-load: libvips [asks the JPEG decoder to hand back a smaller image](https://www.libvips.org/API/current/ctor.Image.thumbnail.html) instead of decoding all 12 million pixels. The pure-Go versions decode everything and then scale. Our program also used govips's default setup, which is [one thread](https://github.com/davidbyttow/govips/blob/v2.20.0/vips/govips.go#L20), while imaging spreads its work over every CPU. So this compares what you get by just calling each one, not the best each can do. Try your own pictures and sizes.
+
+<Files guide="libraries-govips" dir="ws" files={['bench/main.go']} />
+
+## What else is out there
+
+**[The standard library plus x/image](/libraries/x-image/)** ([golang/image](/libraries/x-image/), from the Go team) adds more formats and scaling. Pure Go, so it builds anywhere. Its [WebP package](https://pkg.go.dev/golang.org/x/image/webp) only decodes, which matters if you need to write WebP.
+
+**[imaging](/libraries/imaging/)** is the maintained fork of disintegration/imaging: resize, crop, rotate and adjust, in pure Go. Its README says it applies the EXIF orientation tag on load, so the sideways bite above doesn't arise. That's a real difference in what you'd have to remember.
+
+**[bild](/libraries/bild/)** is "a collection of parallel image processing algorithms in pure Go": blur, blend, adjust and effects. It's the one to look at if you want to change how pictures look.
+
+**[imgproxy](/libraries/imgproxy/)** isn't a library. It's a server you run, in Docker, and your app asks it for `/resize` URLs. Its README says it uses libvips as well. That keeps C out of your own program. Its newest release is v4.0.27 from 9 December 2026 (Apache-2.0). It's not in the health table below: Go's module proxy can't serve its v4 module ("malformed file path"), so the table would show an old v3 with six advisories, and the ones we read say they're fixed in v4.0.x.
+
+## If an AI writes your govips code
+
+Every one of these works on the one-photo, one-size test an assistant will write. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- govips needs cgo and libvips's development files (pkg-config vips) to build. Never set CGO_ENABLED=0 for it.
+- An ImageRef changes in place. For two sizes of one image, load it twice (or call Thumbnail on a fresh load). Always Close() it.
+- Do not save an image made by NewThumbnailFromFile or NewThumbnailFromBuffer more than once. Load first and call Thumbnail for several outputs.
+- Call AutoRotate() before Resize and before stripping metadata from a photo. Resize doesn't turn the pixels, and stripping removes the EXIF orientation tag.
+- To keep every frame of an animated GIF or WebP, load with ImportParams NumPages set to -1.
+- Log err.Error() carefully: govips errors contain a Go stack trace. Call vips.LoggingSettings with LogLevelWarning.
+```
+
+## The health check, in full
+
+govips, with the three Go libraries named above for comparison. GitHub's rate limit ran out for the last two columns, so on 18 December we read them with `gh api`: none is archived, and the last pushes were 16 October (govips), 9 December (x/image), 15 December (imaging) and 7 September (bild).
+
+<Session guide="libraries-govips" run="health" />
+
+## Related on this site
+
+- [x/image](/libraries/x-image/), for the pure-Go side of image work
+- [imagemeta](/libraries/imagemeta/), for reading EXIF and other metadata without decoding the picture
+- [Errors](/learn/errors/), for why an error that carries a stack trace is unusual
+- [Allocations and escape analysis](/learn/allocations-escape-analysis/), for what the Go side of a 12-million-pixel image costs
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, govips v2.20.0 and libvips 8.16.1 (Debian's package) on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The pictures are generated, not photographs, so file sizes are for illustration. The timing is one run on a shared 4-CPU VM. We didn't run AVIF, HEIC, `TranscodeStream` or imgproxy. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

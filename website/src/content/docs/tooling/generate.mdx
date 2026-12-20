@@ -1,0 +1,167 @@
+---
+title: "Go code generation: go generate, //go:generate, stringer, mockgen and //go:embed"
+description: "go generate and //go:generate with go tool stringer, the Code generated DO NOT EDIT marker and how tools treat it, mockgen, and //go:embed hidden-file gotchas."
+sidebar:
+  label: "Code generation and embedding"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+
+You go looking for Go's macros, or its annotation processors, and there aren't any. When some code is so repetitive that a program should write it, Go's answer is charmingly low-tech: a program writes a `.go` file, you commit it, and the compiler sees ordinary Go. `go generate` is the convention for running those programs. (`//go:embed` is the one place where the build itself pulls in files that aren't Go.) We'll run both, with [stringer](https://pkg.go.dev/golang.org/x/tools/cmd/stringer) (golang.org/x/tools v0.53.0) and [mockgen](https://pkg.go.dev/go.uber.org/mock/mockgen) (go.uber.org/mock v0.6.0) each pinned as a [tool dependency](/tooling/go-tool/), on **Go 1.27.5**.
+
+<Remember>`go generate` never runs by itself. A generated file is exactly as fresh as the last time somebody remembered to run it, and the compiler can't tell the difference.</Remember>
+
+## go generate and //go:generate
+
+"Generate runs commands described by directives within existing files", and "Go generate is never run automatically by go build, go test, and so on. It must be run explicitly" (`go help generate`, the same text as [pkg.go.dev/cmd/go](https://pkg.go.dev/cmd/go#hdr-Generate_Go_files_by_processing_source)). A directive is a comment, basically a note to `go generate`: a line of the form `//go:generate command argument...`, "(note: no leading spaces and no space in "//go")".
+
+Let's take the classic job. You've got an enum-ish type and you'd like it to print as `Green` instead of `2`, which means somebody has to write a `String` method:
+
+<Files guide="tooling-generate" dir="colors" files={['color.go', 'main.go', 'go.mod']} />
+
+That somebody is stringer. The `tool` line in `go.mod` pins it, so `go tool stringer` runs exactly golang.org/x/tools v0.53.0 for everyone who clones the module, with nothing installed globally (how that works, and what it costs, is on the [go tool page](/tooling/go-tool/)):
+
+<Session guide="tooling-generate" run="generate" />
+
+- Before we generate anything, the program compiles fine and prints numbers. `Color` is an `int`, and nothing requires a `String` method.
+- `go generate -x` prints each command as it runs it. "The generator is run in the package's source directory."
+- stringer wrote `color_string.go`. Its first line is the generated-code marker (next section). There's also an odd little function called `_()`, with one array index per constant. It's a booby trap, so that a change in the constants' values breaks the build: "An "invalid array index" compiler error signifies that the constant values have changed."
+- Afterwards `fmt` finds the `String` method, and we get `Red Amber Green`, plus `Color(7)` for a value with no name.
+
+### What the directive line can use
+
+Here are two directives, or so it appears. How many do you think will run?
+
+<Files guide="tooling-generate" dir="snippet-space" files={['notes.go']} />
+
+<Session guide="tooling-generate" run="directives" />
+
+- One. The line with a space after `//` is an ordinary comment, so it never runs and nothing tells you. A `// go:build` line fails the same way ([the go command page shows it](/tooling/go-command/#build-tags-and-gobuild)).
+- `$GOFILE`, `$GOPACKAGE`, `$GOLINE` and `$GOARCH` are set for each directive. The list also has `$GOOS`, `$GOROOT`, `$DOLLAR` and `$PATH`, which has `$GOROOT/bin` first: "This causes generators that execute 'go' commands to use the same 'go' as the parent 'go generate' command."
+- `-v` names each file as it's processed and `-n` prints the commands without running them. `-run regexp` and `-skip regexp` select directives by their text, which helps when one generator is slow.
+- There's no shell: "no special processing such as "globbing" is performed on the command line". If your directive needs a pipe or a glob, it has to call a shell itself (`sh -c "..."`, which Windows doesn't have) or a small Go program.
+- "Within a package, generate processes the source files in a package in file name order", and "If any generator returns an error exit status, "go generate" skips all further processing for that package."
+
+## The gotcha: a stale generated file still compiles
+
+So you come along a month later and add `Blue` to the constants. Perfectly reasonable. You don't run `go generate`, because why would you be thinking about that?
+
+<Files guide="tooling-generate" dir="stale" files={['color.go']} />
+
+<Session guide="tooling-generate" run="stale" />
+
+It compiles. `go vet` is silent. And `Blue` prints as `Color(3)`. What about the booby trap? It only checks the constants stringer knew about (`Red-0`, `Amber-1`, `Green-2`), and you didn't touch those. A new constant, a new interface method a mock lacks, or a new column a query doesn't select can all leave you with a generated file that still compiles and is wrong.
+
+The `diff` step is how CI catches it: regenerate, then fail if anything changed. In a git repository the usual form is `go generate ./... && git diff --exit-code`, which exits 1 when a committed generated file is out of date.
+
+If the values themselves change, the trap does go off. Let's renumber the constants to start at 1:
+
+<Files guide="tooling-generate" dir="renumber" files={['color.go']} />
+
+<Session guide="tooling-generate" run="renumber" />
+
+The comment in the generated file promised an "invalid array index" error, and the compiler has changed its wording since: Go 1.27.5 says `invalid argument: index 1 out of bounds [0:1]`. Same check, different words, pointing at `color_string.go`. Regenerating fixes it, and `Green` is now 3.
+
+## "Code generated ... DO NOT EDIT."
+
+How does a linter know that a file was written by a program and it shouldn't nag you about it? There's a magic comment. "To convey to humans and machine tools that code is generated, generated source should have a line that matches the following regular expression (in Go syntax):"
+
+```
+^// Code generated .* DO NOT EDIT\.$
+```
+
+"This line must appear before the first non-comment, non-blank text in the file" (`go help generate`). The standard library has tested for it since Go 1.21 with [`go/ast.IsGenerated`](https://pkg.go.dev/go/ast#IsGenerated), which "reports whether the file was generated by a program, not handwritten". And it's exact. Put a dash instead of a full stop, or leave the full stop off, and the file is handwritten as far as tools are concerned. Here are three files with the same two mistakes in each, an unused function and a `%d` for a string:
+
+<Files guide="tooling-generate" dir="lint" files={['generated.go', 'almost.go', 'cmd/isgen/main.go']} />
+
+<Session guide="tooling-generate" run="lint" />
+
+- **staticcheck** (v0.8.2, the image's) let the unused function in `generated.go` go, but still reported the wrong verb there. So it skips some checks in generated code and not others. And `almost.go` (`- DO NOT EDIT` without the full stop) got the full handwritten treatment. Its [FAQ](https://staticcheck.dev/docs/faq/) doesn't list which checks are skipped, so the run is the evidence here.
+- **go vet** doesn't look at the marker at all: the `printf` check reported all three files.
+- **golangci-lint** has a setting for this, `linters.exclusions.generated`. Its default is `strict`: files are excluded "by strictly following the Go generated file convention", the regular expression above. `lax` also matches looser phrases such as "autogenerated file", "code generated" and "do not edit" ([golangci-lint configuration](https://golangci-lint.run/docs/configuration/file/)). We didn't run it here.
+- **gopls** (v0.24.0) shows "Warning: editing %s, a generated file." the first time you edit a generated file, and stops offering most code actions in it, keeping organise imports. It doesn't refuse to let you, and its comment says why: "there are often good reasons to do so, such as adding temporary logging" ([`text_synchronization.go`](https://cs.opensource.google/go/x/tools/+/refs/tags/gopls/v0.24.0:gopls/internal/server/text_synchronization.go) and [`code_action.go`](https://cs.opensource.google/go/x/tools/+/refs/tags/gopls/v0.24.0:gopls/internal/server/code_action.go) at that tag; read, not run). Its `generate` code lens "annotates any //go:generate comments with commands to run go generate in this directory, on all directories recursively beneath this one" ([gopls code lenses](https://go.dev/gopls/codelenses)).
+
+If you write a generator of your own, emit the marker exactly, the way stringer (`// Code generated by "stringer -type=Color"; DO NOT EDIT.`) and mockgen do.
+
+## Generators people use
+
+**mockgen** writes a mock from an interface, so that you don't have to. With `-source` it reads a file. The directive sits next to the interface it mocks, and writing the mock into a `_test.go` file keeps it out of the package's build:
+
+<Files guide="tooling-generate" dir="mocks" files={['store.go', 'store_test.go', 'go.mod']} />
+
+<Session guide="tooling-generate" run="mockgen" />
+
+The generated file records the command that made it, under the marker. Before you reach for it, have a look at the [testing libraries page](/libraries/testing/#gouberorgmock-gomock-and-mockgen), which compares gomock with mockery and with handwritten fakes. Fakes often need no generator at all.
+
+**sqlc** generates typed Go from your SQL queries and a schema, so a query that doesn't match the schema fails at generate time. It runs through `go tool sqlc generate` in the same way. The [databases page](/libraries/databases/#sqlc-go-generated-from-your-sql) runs it for SQLite and PostgreSQL, and [the database workflow](/tooling/database-workflow/) puts it next to migrations. Its module brings a large dependency graph with it, which the [go tool page](/tooling/go-tool/) measures.
+
+**protoc-gen-go** generates message types from `.proto` files. It's a plugin for `protoc` or [buf](https://buf.build/docs/), which aren't Go modules, so a `tool` line pins the plugin and not the compiler. The [messaging and RPC page](/libraries/messaging-rpc/#protocol-buffers-the-schema-both-rpc-libraries-use) generates code with buf and the pinned plugins.
+
+## Commit generated code, or generate in CI?
+
+Both are common. Which one you want depends on who's going to build the code.
+
+- **If it's a library, you have to commit it.** Rob Pike's post announcing `go generate` says it "is intended to be used by the author of the Go package, not its clients", and "once the file is generated (and tested!) it must be checked into the source code repository to be available to clients" ([Generating code](https://go.dev/blog/generate), 22 December 2014). `go get` and `go install pkg@version` download your module's files and compile them. They never run your directives, so a missing generated file is a broken build for every user.
+- **If it's an application, you can go either way.** Committing keeps `go build` working from a plain clone, shows generated changes in code review, and lets `go install` work on it. You pay in noisy diffs and merge conflicts in generated files. Generating in CI keeps the repository small and makes staleness impossible in the build, but every developer, IDE and CI job needs the generators first. Pinning them in `go.mod` makes that one `go generate ./...` instead of an install script.
+- **Either way, check freshness in CI**: regenerate and fail on a diff, as above. That's the step that catches `Blue`.
+
+Well-known modules commit theirs: the golang.org/x/tools v0.53.0 module, as downloaded from the proxy, has 15 files that carry the marker, and google.golang.org/grpc v1.85.0 has 43, its `.pb.go` files among them. And if a generator needs something heavy (a database for schema introspection, `protoc`), committing also spares every contributor from installing it.
+
+## Embedding files: //go:embed
+
+You want to ship one binary, but your program needs its HTML. For that you don't need a generator at all. "A //go:embed directive above a variable declaration specifies which files to embed, using one or more path.Match patterns", and "The type of the variable must be a string type, or a slice of a byte type, or FS" ([package embed](https://pkg.go.dev/embed)). This program embeds a file as a `string`, another as `[]byte`, and a directory three ways:
+
+<Tree guide="tooling-generate" dir="site" name="site" notes={{ 'static/_draft.html': 'starts with _', 'version.txt': 'v1.4.0 and a newline' }} extra={['static/.htaccess']} />
+
+<Files guide="tooling-generate" dir="site" files={['main.go']} />
+
+To make it interesting, the session first creates `static/.htaccess`, a hidden file of the kind a web root often has. Which of those three patterns do you think picks it up?
+
+<Session guide="tooling-generate" run="embed" />
+
+- **`static` left out `.htaccess` and `_draft.html`.** "If a pattern names a directory, all files in the subtree rooted at that directory are embedded (recursively), except that files with names beginning with '.' or '_' are excluded."
+- **`static/*` took them.** One `/*` and the rule is off, because a glob names the files directly: "'image/*' embeds 'image/.tempfile' while 'image' does not. Neither embeds 'image/dir/.tempfile'." So a `.env` or `.htaccess` in the folder ends up inside your binary, where anyone can read it with `strings`. `all:static` includes them on purpose, and does so at every depth.
+- **`version` ends in `\n`.** The file has a trailing newline, as editors write it, and the string keeps it. `strings.TrimSpace` where you use it is the usual answer.
+- **The paths keep their directory.** `static.ReadFile("index.html")` fails, because the file is `static/index.html`. [`fs.Sub`](https://pkg.go.dev/io/fs#Sub) gives you a file system rooted at `static`, which is usually what you want to hand to `http.FileServerFS`.
+- `go list -f '{{.EmbedFiles}}'` lists every file the package embeds, so a CI check can fail when an unexpected one appears.
+
+And then there's this. You want an empty directory in git, so you do what everyone does and put a `.gitkeep` in it. That breaks the build, thanks to the `static/*` pattern:
+
+<Session guide="tooling-generate" run="gitkeep" />
+
+`static/*` matches the directory `static/uploads`. But inside a matched directory, hidden files are skipped again, so as far as embed is concerned there's nothing in there: "each pattern in a //go:embed line must match at least one file or non-empty directory." The plain `static` and `all:static` patterns in the same program were fine with it.
+
+### The mistakes the compiler catches
+
+The nice mistakes are the ones that don't build. Here are four, each with the message the build gave.
+
+A file that doesn't exist (here `VERSION.txt` for `version.txt`):
+
+<Session guide="tooling-generate" run="embed-missing" />
+
+A path that tries to climb out of the package directory: "Patterns may not contain '.' or '..' or empty path elements, nor may they begin or end with a slash":
+
+<Session guide="tooling-generate" run="embed-dotdot" />
+
+Forgetting `import "embed"`: "The //go:embed directive requires importing "embed", even when using a string or []byte":
+
+<Session guide="tooling-generate" run="embed-noimport" />
+
+Putting it on a local variable: "It can only be used with variables at package scope, not with local variables":
+
+<Session guide="tooling-generate" run="embed-local" />
+
+Embedded files can only come from the package's own directory and below, and "Patterns must not match files outside the package's module, such as '.git/*', symbolic links, 'vendor/', or any directories containing go.mod". If several packages need the same assets, give the assets a package of their own that embeds them and exports the variable.
+
+And there's no `go generate` step to forget. The files are read at build time: the last steps of that first embed session, further up, show a changed `index.html` picked up by the next `go run`, and the hidden file's text sitting in the binary. That makes `//go:embed` the better choice than a generator that turns files into Go byte slices, which was the usual way before Go 1.16 added the directive ([Go 1.16 notes](https://go.dev/doc/go1.16#embed)).
+
+## Where next
+
+- [go tool](/tooling/go-tool/): pinning stringer, mockgen and sqlc in `go.mod`, and what they add to your module graph.
+- [The go command in depth](/tooling/go-command/): build tags (`//go:build`), the build cache, and `go list`.
+- [Taskfile](/tooling/taskfile/): one `task generate` instead of remembering the commands.
+
+<Aside type="note" title="How this page was checked">
+Every session ran on 19 December 2026 in the site's runner image (linux/arm64) with Go 1.27.5, stringer from golang.org/x/tools v0.53.0, mockgen from go.uber.org/mock v0.6.0 and staticcheck v0.8.2, the newest releases on 28 November 2026, pinned in each folder's `go.mod` and `go.sum`. The stale `color_string.go` committed in `stale/` and `renumber/` is the file the `generate` session's stringer wrote for three colours. The site's extract doesn't copy dotfiles, so the sessions create `.htaccess` and `.gitkeep` themselves. Quotations are from `go help generate` and `go doc embed` in Go 1.27.4 (the same text as pkg.go.dev), the linked blog post, golangci-lint's configuration reference and gopls v0.24.0's source, read on 28–29 November 2026. We didn't run golangci-lint or gopls.
+</Aside>

@@ -1,0 +1,166 @@
+---
+title: "Call Claude in Go with the Anthropic SDK"
+description: "What the official Anthropic SDK adds to net/http in Go, a Claude call you can run without a key, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "Anthropic SDK"
+lib:
+  name: "Anthropic SDK"
+  job: "call-a-model"
+  facts:
+    what: 'The Anthropic SDK for Go "provides access to the Claude API from Go applications".'
+    source: "From its README. It needs a handful of modules beyond the standard library, such as gjson, sjson and the OpenTelemetry API (see the go.mod tab)."
+    repo: "https://github.com/anthropics/anthropic-sdk-go"
+    version: "v2.24.0"
+    released: "16 Dec 2026"
+    licence: "Apache-2.0 (versions before the change were MIT)"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You want steadier answers, so you set the temperature to 0.2. Most model clients have a field for that. In version 2 of Anthropic's Go SDK it's gone, and the first you hear about it is the compiler.
+
+</div>
+
+The [Anthropic SDK for Go](https://github.com/anthropics/anthropic-sdk-go) is the official client for the Claude API. You hand it a struct describing the conversation, it sends the HTTP request, and you get a struct back. It also does the dull parts that every program that calls a model ends up needing: retries, reading a streamed answer, and turning an error response into a Go error.
+
+## Why it makes sense
+
+Calling Claude is one POST with some JSON in it, so you don't *need* an SDK. [Your first model call dies mid-sentence](/ai/first-call/) builds the whole client on `net/http` alone, and it's a good way to learn what the SDK is doing for you. It also shows what you then write yourself: a timeout that doesn't kill a healthy answer, a retry loop that doesn't hammer the server, and a Ctrl-C that stops the call. If you make one call and you want no dependencies, that's a fair choice.
+
+Most programs grow past one call. Then you want the request types so the compiler catches a typo in `max_tokens`, you want streaming handled, and you want somebody else to keep up with the API as it changes.
+
+It's easy to keep at arm's length, too. Put the SDK behind one function that takes a prompt and returns text, and swapping it out later is a one-file change.
+
+One import trap: the module is `github.com/anthropics/anthropic-sdk-go/v2`, and the README tells you to use that path. The [bare path](https://proxy.golang.org/github.com/anthropics/anthropic-sdk-go/@latest) resolves to the old v1 line, which stops at v1.84.0.
+
+## Is anyone still looking after it?
+
+Very much so. We used v2.24.0, released on 16 December 2026, which is also the day of the last push. The [releases page](https://github.com/anthropics/anthropic-sdk-go/releases) shows v2.21.0 on 10 December, v2.22.0 on the 14th and v2.23.0 on the 16th, so a new version arrives every few days. It's Apache-2.0 (versions from before the licence change are MIT), not archived, with no known security advisories. The README asks for Go 1.25 or later. That's as of 18 December, and [the full check is at the bottom](#the-health-check-in-full). With releases that frequent, pin the version in `go.mod` and upgrade on purpose.
+
+## A quick example
+
+Here's one call to Claude. There's no account and no key in this run, so the program starts a small stand-in server of its own and points the client at it. No model sits behind it: it answers with a sentence I typed. The Go side is real, meaning the request the SDK builds and how it reads the reply. (Against the real API you'd drop the two `option.With...` lines and set `ANTHROPIC_API_KEY`. That part was not run here.)
+
+<Files guide="libraries-anthropic-sdk" dir="app" files={['main.go', 'standin/standin.go', 'go.mod']} />
+
+<Session guide="libraries-anthropic-sdk" run="run" />
+
+The API requires `max_tokens`, and it's a plain number you choose. `System` is a list of blocks, not a string. And the SDK adds an `anthropic-version` header by itself. The date in it is [written into the SDK's source](https://github.com/anthropics/anthropic-sdk-go/blob/v2.24.0/internal/requestconfig/requestconfig.go#L174), so each release of the SDK speaks one version of the API.
+
+## What's unusual about it
+
+**It retries by itself.** [The default is two retries](https://github.com/anthropics/anthropic-sdk-go/blob/v2.24.0/internal/requestconfig/requestconfig.go#L179), with a growing pause between them. It [retries](https://github.com/anthropics/anthropic-sdk-go/blob/v2.24.0/internal/requestconfig/requestconfig.go#L273-L295) a dropped connection, a 408, a 409, a 429 and any 5xx, and it honours a `retry-after` header when the server sends one. Here's the stand-in misbehaving in five ways. Guess how many requests it sees for the 500 that never gets better.
+
+<Session guide="libraries-anthropic-sdk" run="retry" />
+
+Three: one call in your code, three requests at the server. That's good when the server blinked and bad when it's already struggling. The 400 was sent once, because a mistake in your request won't fix itself. If you have your own retry loop around the SDK, you now have two of them multiplied together: set `option.WithMaxRetries(0)` on one of them.
+
+**One struct stands for every kind of content block.** A reply's `Content` is a list, and each block can be text, a tool call, a thinking block and a dozen other things. The SDK models that as one `ContentBlockUnion` with every field any kind of block might have. The `Text` field is only filled in on a text block, and the `Name` field only on a tool call. To know what you've got, call [`AsAny()`](https://github.com/anthropics/anthropic-sdk-go/blob/v2.24.0/message.go#L6851) and use a type switch.
+
+**The client reads the environment.** It looks for [`ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`](https://github.com/anthropics/anthropic-sdk-go/blob/v2.24.0/client.go#L59), so `anthropic.NewClient()` with no arguments works on a machine that's set up.
+
+## Where it bites
+
+<details>
+<summary>Temperature, top_p and top_k are gone</summary>
+
+Version 1 of this SDK had a `Temperature` field (v1.84.0 does), so older code and tutorials set it, and an assistant copying them will too. Here's a call with it:
+
+<Session guide="libraries-anthropic-sdk" run="temp" />
+
+That's a compile error, which is the kind of problem you'd rather have than a runtime one. It's deliberate, too. [The migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21) says the API version this SDK uses returns a 400 for a request that sends `temperature`, `top_p` or `top_k`, even at the default value, and that the latest SDK majors don't have the fields. It also says that on models which accept other values, a request that lowered the temperature for steadier output loses that effect, and that no other setting replaces it. We didn't run that part: it describes the API, which we can't call from here.
+
+The fix is to delete the line, and to think about whether your program was relying on it.
+
+<Files guide="libraries-anthropic-sdk" dir="app" files={['temp/main.go']} />
+
+</details>
+
+<details>
+<summary>The stream stopped, and nothing said why</summary>
+
+When Claude answers in a stream, the loop is `for stream.Next()`. The doc comment on `Next` shows an `Err()` check after the loop, and it's easy to leave that off. Now suppose the API has a bad moment after it's sent half an answer. It reports that with an `error` event in the stream, and here's what the loop does with it:
+
+<Session guide="libraries-anthropic-sdk" run="stream" />
+
+The first loop printed half a sentence and said "done, no error", which is the reasonable thing for it to say, because `Next` simply returned false. The reason is kept on the stream, in [`stream.Err()`](https://github.com/anthropics/anthropic-sdk-go/blob/v2.24.0/packages/ssestream/ssestream.go#L247-L254), and only the second loop asked. A half-answer saved to a database or sent to a user as if it were finished is a nasty bug to find later.
+
+Always check `stream.Err()` after the loop. (The stand-in sent the error event on purpose. Whether the real API does this, and how often, is something we can't test from here.)
+
+<Files guide="libraries-anthropic-sdk" dir="app" files={['stream/main.go']} />
+
+</details>
+
+<details>
+<summary>A tool call has no Text, and nothing tells you</summary>
+
+You ask Claude something with tools switched on. The reply is some text followed by a tool call, and your code prints the `Text` of each block:
+
+<Session guide="libraries-anthropic-sdk" run="content" />
+
+The tool call gave an empty string, with no error and no panic. It's the flat struct from earlier: `Text` is just a field, and on a tool call it's empty. Here the text block happened to be first, so `Content[0]` looked fine. Which blocks come back, and in what order, isn't something your code controls, so a `Content[0].Text` that works today can be empty tomorrow. Walk the list, switch on the type, and decide what to do with each kind.
+
+<Files guide="libraries-anthropic-sdk" dir="app" files={['content/main.go']} />
+
+</details>
+
+<details>
+<summary>A big MaxTokens makes New refuse before it sends anything</summary>
+
+You want a long answer, so you give it a big budget. Let's try three sizes, then the two ways round:
+
+<Session guide="libraries-anthropic-sdk" run="longout" />
+
+`Messages.New` works out how long the call might take from `MaxTokens`, and [refuses](https://github.com/anthropics/anthropic-sdk-go/blob/v2.24.0/client.go#L339-L362) if that's over 10 minutes. The boundary is 21,333 tokens: one more and nothing is sent at all, which is why the request count doesn't move. The two ways out are `NewStreaming`, which is what the message suggests, or setting your own timeout with `option.WithRequestTimeout`. The function's own comment says that if you've set a specific timeout, it uses that.
+
+<Files guide="libraries-anthropic-sdk" dir="app" files={['longout/main.go']} />
+
+</details>
+
+## What else is out there
+
+There are three other clients for a model API. Which one fits mostly follows from which model you want, and all of them are alive.
+
+**[OpenAI SDK](/libraries/openai-sdk/)** is OpenAI's own client. Its README says the main API is the Responses API, and that it needs Go 1.26 or later. The module is currently `github.com/openai/openai-go/v4` (v4.13.0, released 18 December 2026), and the same bare-path trap applies: the path without a version [resolves to v1.12.0](https://proxy.golang.org/github.com/openai/openai-go/@latest), from July 2025. Pick it when you're calling OpenAI's models.
+
+**[Google Gen AI SDK](/libraries/google-gen-ai-sdk/)** is Google's client for Gemini. Its module is `google.golang.org/genai` (v1.84.0, 16 December 2026), and you choose between the Gemini Developer API and Google's Gemini platform when you create the client, per its README. Pick it for Gemini.
+
+**[go-openai](/libraries/go-openai/)** is a community client for the OpenAI API, and its README calls it unofficial. It lets you set the base URL, which is how people point it at servers that copy OpenAI's API. Its newest release is v1.44.0 from 23 November 2026. Pick it when you're talking to one of those servers and want a small, long-standing client. (If you want one API in front of several providers, [Bifrost](/libraries/bifrost/) is a gateway you run, and it has its own page.)
+
+## If an AI writes your Anthropic SDK code
+
+Plenty of older code uses v1 of this SDK, and an assistant may copy it. These lines come from the findings above, and they're worth having in your `AGENTS.md` or `CLAUDE.md`:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/anthropics/anthropic-sdk-go/v2, never the path without /v2 (it resolves to the old v1 line). Pin the version in go.mod.
+- MessageNewParams has no Temperature, TopP or TopK in v2. Do not add them.
+- After any for stream.Next() loop, check stream.Err(). Next() returning false does not mean the answer is complete.
+- Never read message.Content[0].Text directly. Loop over Content and switch on block.AsAny().
+- Messages.New returns an error without sending anything when MaxTokens is above 21333. Use NewStreaming for long answers.
+- The client retries twice by default. If you wrap it in your own retry loop, set option.WithMaxRetries(0) on one of them.
+```
+
+## The health check, in full
+
+The Anthropic SDK, with the three clients above for comparison:
+
+<Session guide="libraries-anthropic-sdk" run="health" />
+
+## Related on this site
+
+- [Your first model call dies mid-sentence](/ai/first-call/), the same call on `net/http` alone
+- [HTTP clients and resilience](/libraries/http-clients/), for timeouts, retries and backoff in general
+- [Bifrost](/libraries/bifrost/), a gateway in front of several model providers
+- [Errors](/learn/errors/), for `errors.As` and the `*anthropic.Error` it finds
+- [Type switches](/learn/type-switches/), for the `AsAny()` switch
+- [Context](/learn/context/), for cancelling a call that's taking too long
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Anthropic SDK v2.24.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. Every run talks to a stand-in server that is part of the program, not to the Claude API: no account, no key and no model were involved, so what the real API answers, and how fast, was not run here. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

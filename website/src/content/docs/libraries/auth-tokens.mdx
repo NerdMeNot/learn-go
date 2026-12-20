@@ -1,0 +1,150 @@
+---
+title: "Go JWT and OAuth2 libraries: golang-jwt, jwx and x/oauth2"
+description: "Go JWTs and OAuth2 by running them: golang-jwt v5 and jwx v4 against forged tokens, x/oauth2 client credentials and PKCE, and the jwt-go history."
+sidebar:
+  label: "JWTs and OAuth2"
+library:
+  order: 4
+  group: "Build a service"
+  need: "Verify a JWT or add OAuth2"
+  libs:
+    - { name: "golang-jwt", at: "jwts-the-pick-is-golang-jwt-v5", about: "Signing and verifying JWTs, and not much else." }
+    - { name: "jwx", at: "the-alternative-lestrrat-gojwx-v4", about: "JWTs plus the rest of the family: JWK, JWS, JWE." }
+    - { name: "x/oauth2", at: "oauth2-clients-golangorgxoauth2", about: "OAuth2 clients, from the Go team: client credentials, auth code, PKCE." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+A JWT library's default settings decide which forged tokens get into your service. Here two Go JWT libraries get the same six tokens, five of them forged or invalid, so you can see which ones a default setup lets through and which settings close the gap. Then golang.org/x/oauth2 runs both OAuth2 flows a Go service meets, against a small authorization server in the same program. The standard library has no JWT or OAuth2 package, so both need a library. What it does give you (random secrets, TLS, HMAC) is on the [security page](/libraries/security/), with password hashing and govulncheck.
+
+The short answer: golang-jwt v5 with a strict parser, jwx when you verify against a provider's key set, and x/oauth2 with PKCE. The versions are **golang-jwt/jwt v5.3.1**, **lestrrat-go/jwx v4.7.0** and **golang.org/x/oauth2 v0.38.0**.
+
+<Remember>Verify JWTs with golang-jwt v5 and a parser that names the algorithm, issuer and audience and requires `exp`. Use PKCE for every authorization-code flow, and build OAuth2 clients once, at start-up. Never design a token format of your own ([why](/libraries/security/#never-roll-your-own-crypto)).</Remember>
+
+## JWTs: the pick is golang-jwt v5
+
+A JWT is a signed JSON object: `header.claims.signature`, each part base64url-encoded. The header's `alg` says how it was signed. A verifier must check the signature with the right key and algorithm, then the claims: who issued it (`iss`), who it is for (`aud`) and when it expires (`exp`). Most JWT vulnerabilities come from a verifier that trusts the header's `alg` or skips a claim.
+
+[golang-jwt/jwt](/libraries/golang-jwt/) is the community fork of the original `dgrijalva/jwt-go` and the most used Go JWT library, with 19,155 known modules importing v5 on pkg.go.dev on 28 November 2026. That, its small API and its zero dependencies make it the pick. Its README carries a warning in bold, "**SECURITY NOTICE:** It's important that you validate the `alg` presented is what you expect", and adds "This library attempts to make it easy to do the right thing by requiring key types to match the expected alg, but you should take the extra step to verify it in your usage" ([README, v5.3.1](https://github.com/golang-jwt/jwt/blob/v5.3.1/README.md)).
+
+This program issues an RS256 token and five bad ones: `alg: none`, an HS256 token whose HMAC key is the issuer's **public** key, an expired token, one with no `exp`, and one for another audience. It checks all six with the default parser, then with the strict configuration this page recommends:
+
+<Files guide="libraries-auth-tokens" dir="jwt" files={['main.go']} />
+<Session guide="libraries-auth-tokens" run="jwt" only={[0]} />
+
+The default parser already refused the two classic forgeries. `alg: none` "will only be accepted if the constant `jwt.UnsafeAllowNoneSignatureType` is provided as the key", in the README's words. The HS256 forgery failed because the key function returned an `*rsa.PublicKey` and HMAC "expects []byte". The type check is what saves you here.
+
+### Gotcha: a token without exp, or for someone else, passes by default
+
+`no exp` and `other audience` were **accepted** by the default parser. The [doc of `WithExpirationRequired`](https://pkg.go.dev/github.com/golang-jwt/jwt/v5#WithExpirationRequired) says why: "By default exp claim is optional." A token with no expiry is valid forever, and a token your identity provider issued for the billing service works on yours. The strict parser refused both, with `exp claim is required` and `token has invalid audience`. Always pass `WithValidMethods`, `WithIssuer`, `WithAudience` and `WithExpirationRequired`, plus a small `WithLeeway` for clock skew.
+
+### Gotcha: algorithm confusion is a key-function bug
+
+The type check stops the HS256 forgery only while the key function returns a typed RSA key. A key function that lets the token's `alg` decide how to use the configured key removes that protection. Here one setting holds "the verification key", an HMAC secret in tests and a PEM public key in production:
+
+<Files guide="libraries-auth-tokens" dir="snippet-jwt-confusion" files={['main.go']} run="jwt-confusion" />
+
+The default parser **accepted** a token for `sub = admin` that the attacker signed with nothing but the public key. This is the attack [Auth0's 2015 write-up](https://auth0.com/blog/critical-vulnerabilities-in-json-web-token-libraries/) describes, and the one the `WithValidMethods` doc names: "It is heavily encouraged to use this option in order to prevent attacks such as" that one. With `WithValidMethods([]string{"RS256"})` the parser refused it before calling the key function. Name the algorithm in the parser, every time, whatever the key function does.
+
+## The alternative: lestrrat-go/jwx v4
+
+[jwx](/libraries/jwx/) is a "Go module implementing various JWx (JWA/JWE/JWK/JWS/JWT, otherwise known as JOSE) technologies" ([README, v4.7.0](https://github.com/lestrrat-go/jwx/blob/v4.7.0/README.md)). golang-jwt does JWTs; jwx also does JSON Web Keys and key sets (JWKS, the `/.well-known/jwks.json` an identity provider publishes), encrypted tokens (JWE) and post-quantum algorithms. Choose it when you verify tokens from an OpenID Connect provider against its key set, or need JWE.
+
+Mind the version. v4.0.0 was released on 19 April 2026 and requires Go 1.26 (with `GOEXPERIMENT=jsonv2` on 1.26 only, since it uses `encoding/json/v2`). v3 is still released: v3.5.0 and v4.7.0 came out on the same day, 27 November 2026. Code and answers written before 2026 use v2 or v3. And v4 moved JWKS fetching out of the core module into `github.com/jwx-go/jwkfetch/v4`. On pkg.go.dev on 28 November 2026, 213 known modules imported `jwx/v3/jwt` and 51 `jwx/v4/jwt`.
+
+This program publishes the issuer's key set from an `httptest` server, fetches it as a verifier would, and checks the same six tokens. The forged ones are built by hand (base64url and an HMAC, a few lines of `crypto/hmac`) to show how little an attacker needs, and so the program depends on jwx alone:
+
+<Files guide="libraries-auth-tokens" dir="jwx" files={['main.go']} />
+<Session guide="libraries-auth-tokens" run="jwx" only={[0]} />
+
+jwx refused both forgeries with a clearer reason: `protected header "alg" "HS256" does not match verification algorithm "RS256"`. With a key set, the algorithm comes from the key's `alg` member, never from the token. Its [`WithKeySet` doc](https://pkg.go.dev/github.com/lestrrat-go/jwx/v4/jwt#WithKeySet) says: "We do NOT trust the token's headers, because they can easily be tampered with." It also matches the token's `kid` to the key's.
+
+The claims are the same story as golang-jwt's, though. `Parse`'s doc says "Issuer (`iss`), audience (`aud`), subject (`sub`), and any other claim are NOT validated unless the caller explicitly requests it", and `no exp` and `other audience` were accepted until the second parser added `WithIssuer`, `WithAudience` and `WithRequiredClaim(jwxjwt.ExpirationKey)`. The error messages are long joined errors, printed here as they came.
+
+### Gotcha: a key set without "alg" rejects every token
+
+Some providers publish keys without an `alg` member. jwx then has no algorithm to verify with, and the run rejected a valid token:
+
+<Files guide="libraries-auth-tokens" dir="snippet-jwx-noalg" files={['main.go']} run="jwx-noalg" />
+
+`jws.WithInferAlgorithmFromKey(true)` made the valid RS256 token pass, and the HS256 forgery was still refused (`algorithm in the message does not match any of the inferred algorithms`), because only algorithms that fit an RSA key are tried. The option's doc still advises against it: "It is highly recommended that you fix your key to contain a proper `alg` header field instead of resorting to using this option". If the key set is someone else's and you can't fix it, set the option and keep the claim checks.
+
+One more jwx v4 point, from its [MIGRATION.md](https://github.com/lestrrat-go/jwx/blob/v4.7.0/MIGRATION.md) rather than a run: `jwkfetch.NewClient()` "with no `WithWhitelist` **permits every URL**". Combined with `jwt.WithVerifyAuto`, which fetches keys from the token's own `jku` header, a missing whitelist "silently turns the verifier into an SSRF primitive". Fetch key sets only from URLs you configured.
+
+## OAuth2 clients: golang.org/x/oauth2
+
+[golang.org/x/oauth2](https://pkg.go.dev/golang.org/x/oauth2) is the Go team's OAuth2 client, and the only one this page considers (28,557 known importing modules on pkg.go.dev on 28 November 2026). The program runs a small authorization server with `httptest`, then uses both flows a Go service meets. **Client credentials** is a service calling an API as itself. **Authorization code with PKCE** is a user signing in through a browser:
+
+<Files guide="libraries-auth-tokens" dir="oauth2" files={['main.go']} />
+<Session guide="libraries-auth-tokens" run="oauth2" only={[0]} />
+
+- **`clientcredentials.Config.Client(ctx)` returned an `*http.Client`** that fetched a token once and reused it for all three API calls (`token requests: 1`). The server's refusal of a wrong secret came back as a `*oauth2.RetrieveError` that prints the OAuth2 error code and description.
+- **PKCE** ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636)) protects the code on its way through the browser. `oauth2.GenerateVerifier` makes a secret the app keeps, `S256ChallengeOption` sends its SHA-256 to `/authorize` (the `code_challenge` parameter above), and `VerifierOption` proves it at `/token`. The verifier's doc: "A fresh verifier should be generated for each authorization." A stolen code with any other verifier got `invalid_grant`. Use PKCE even for server-side apps. The [OAuth 2.0 Security Best Current Practice](https://www.rfc-editor.org/rfc/rfc9700#section-2.1.1) (RFC 9700) says "Public clients MUST use PKCE", "For confidential clients, the use of PKCE is RECOMMENDED", and that "this advice applies to all kinds of OAuth clients, including web applications."
+- **The state value** was checked when the browser came back, which is what stops a forged callback (CSRF). x/oauth2 puts it in the URL but doesn't check it for you.
+
+### Gotcha: the context given to Client is kept for every refresh
+
+`Config.Client(ctx)` keeps `ctx` and uses it for every later token request. Build the client inside an HTTP handler with `r.Context()`, keep it, and it breaks after the first request ends:
+
+<Files guide="libraries-auth-tokens" dir="snippet-oauth2-ctx" files={['main.go']} run="oauth2-ctx" />
+
+The run shows a second surprise first. This server issued 5-second tokens, and the client fetched a new token for **every** call (`token requests: 3`). x/oauth2 treats a token as expired 10 seconds early (`defaultExpiryDelta = 10 * time.Second` in its `token.go`), so a token that lives less than that is never reused.
+
+After the context was cancelled, the next call failed with `context canceled` while refreshing the token. Create OAuth2 clients once, at start-up, from a long-lived context. Pass the request's context to each request (`http.NewRequestWithContext`), not to `Client`.
+
+
+## Dependencies side by side
+
+Each session ended with the same four commands as the other Libraries pages: the size of the built program in bytes, `go mod graph | wc -l`, `go list -m all | wc -l` and the number of modules that provide a package compiled into the program. For golang-jwt:
+
+<Session guide="libraries-auth-tokens" run="jwt" only={[1, 2, 3, 4]} />
+
+For jwx, with the modules compiled in:
+
+<Session guide="libraries-auth-tokens" run="jwx" only={[1, 2, 3, 4, 5]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| golang-jwt v5.3.1 | 5,774,218 | 4 | 2 | 2 |
+| jwx v4.7.0 | 12,555,602 | 21 | 12 | 4 |
+| x/oauth2 v0.38.0 | 9,861,346 | 5 | 3 | 2 |
+
+<Session guide="libraries-auth-tokens" run="oauth2" only={[1, 2, 3, 4]} title="x/oauth2" />
+
+The sizes follow what each program does more than the library. The jwx and OAuth2 programs run an HTTP server and client, so `net/http` is most of their size; the golang-jwt program doesn't. The [security page](/libraries/security/#dependencies-side-by-side) has the standard-library TLS program for comparison.
+
+jwx compiles itself, `lestrrat-go/dsig` (the signing code, split out of jwx) and `lestrrat-go/option/v3`, whose only version on the proxy is **v3.0.0-alpha1**. Know that before you adopt it: a v4 library rests on an alpha module from the same author.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for the modules this page recommends, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-auth-tokens" run="health" />
+
+All are permissively licensed (BSD-3-Clause for x/oauth2, MIT for the others), with no advisories on the versions used, and all released in 2026. x/oauth2 is v0, as most golang.org/x modules are. It's maintained by the Go team, but v0 means an upgrade can change an API, so read the release notes before moving. The golang.org/x repositories aren't on GitHub, so it shows `n/a` for Scorecard, archived and last push.
+
+The modules this page names only to warn against, without `-strict`:
+
+<Session guide="libraries-auth-tokens" run="health-old" />
+
+`github.com/dgrijalva/jwt-go`, the original library that golang-jwt forked, has had no release since 2018 and has two advisories ([GO-2020-0017](https://pkg.go.dev/vuln/GO-2020-0017) among them). If `go list -m all` shows it in your build, replace it with `github.com/golang-jwt/jwt/v5`. jwx v3 is maintained, with v4 the newer major version. An old golang-jwt v4 has an advisory of its own; the [security page's govulncheck run](/libraries/govulncheck/) finds it.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| Verify JWTs from your own issuer | golang-jwt v5 with `WithValidMethods`, `WithIssuer`, `WithAudience`, `WithExpirationRequired` |
+| Verify against a provider's JWKS, or JWE | jwx v4 (or v3), with issuer, audience and `exp` required |
+| OAuth2 client flows | golang.org/x/oauth2, PKCE for every authorization-code flow, clients built once |
+| Random secrets, TLS, password hashes, govulncheck | the [security page](/libraries/security/#which-one-to-use) |
+
+## Read more
+
+- [golang-jwt v5](https://pkg.go.dev/github.com/golang-jwt/jwt/v5), [jwx v4](https://pkg.go.dev/github.com/lestrrat-go/jwx/v4), [x/oauth2](https://pkg.go.dev/golang.org/x/oauth2), and the Go team's [security best practices](https://go.dev/doc/security/best-practices).
+- The [security page](/libraries/security/) for `crypto/rand`, TLS, password hashing and govulncheck, and the [net/http lesson](/learn/net-http/) for clients, servers and timeouts.
+- [How this section picks libraries](/libraries/how-we-pick/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 in the site's runner image with Go 1.27.5, against the newest releases on proxy.golang.org on 29 November 2026: golang-jwt/jwt v5.3.1, lestrrat-go/jwx v4.7.0 and golang.org/x/oauth2 v0.38.0. The versions are pinned in each folder's `go.mod` and `go.sum`, and every output is from those runs. The health tables change between runs and are one run each. Quotations are from each project's README and docs at the pinned versions, opened on 28 November 2026. The "Imported by" counts are from pkg.go.dev on the same day. The health tables are re-run weekly. A newer release may change a detail here; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

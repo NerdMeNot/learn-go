@@ -1,0 +1,607 @@
+---
+title: "You kill -9 the worker mid-email. Did it go out twice, or never?"
+description: "Build a Go job queue on SQLite and kill it for real: lost jobs, double sends, kill -9 mid-job, leases, idempotency keys, retries and graceful shutdown."
+sidebar:
+  label: "A job queue that survives kill -9"
+read:
+  order: 2
+  shelf: "Build the real thing"
+  dek: "A worker dies halfway through sending an email. Did it go out, or not? We'll build a job queue and keep murdering it until the answer stops mattering."
+  cover: "A: job 1: sending to ada@example.com, attempt 1\nworker A exited with status 137\nB: job 1: sending to ada@example.com, attempt 2\nada@example.com has 2 email(s)"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+import Deaths from '../../../components/read/job-queue-kill-9/Deaths.astro'
+import Deploy from '../../../components/read/job-queue-kill-9/Deploy.astro'
+import Key from '../../../components/read/job-queue-kill-9/Key.astro'
+import Lease from '../../../components/read/job-queue-kill-9/Lease.astro'
+import Locked from '../../../components/read/job-queue-kill-9/Locked.astro'
+import TwoWorkers from '../../../components/read/job-queue-kill-9/TwoWorkers.astro'
+import Zombie from '../../../components/read/job-queue-kill-9/Zombie.astro'
+
+I'd like you to help me solve a small murder.
+
+The victim is a Go program called worker A. It had one job, which was to send a welcome email to somebody called Ada, and at some point in the middle of doing that, it was killed. We don't know exactly when.
+
+These are its last words:
+
+```text
+A: job 1: sending to ada@example.com, attempt 1
+```
+
+And this is what it left behind in the database:
+
+```text
+1|ada@example.com|running|1|A
+```
+
+Job 1, for Ada, running, first attempt, worker A. That's all the evidence there is. Now Ada has written in to support to ask where her welcome email is, support has asked you, and you have to type one of two replies: "we sent it, check your spam folder" or "sorry, sending it now".
+
+So. Did the email go out?
+
+Take a second with it. Read the two lines again. I promise they're both real, from a program we're going to write and then kill, on purpose, a slightly unreasonable number of times. By the end you'll know why the best detective in the world couldn't answer that question, and you'll have built a job queue where it doesn't matter.
+
+If you can read a Go function and you know a database has rows in it, you know enough. Goroutines, transactions, leases and the rest I'll explain when we trip over them.
+
+## Why is there even a worker?
+
+Because somebody wrote this first, and it was completely reasonable:
+
+```go
+http.HandleFunc("POST /signup", func(w http.ResponseWriter, r *http.Request) {
+	email := r.FormValue("email")
+	// send the welcome email, and wait until it's gone
+	err := mailer.Send(r.Context(), mail.Message{To: email, Subject: "Welcome!"})
+	if err != nil {
+		http.Error(w, "could not send your welcome email", http.StatusBadGateway)
+		return
+	}
+	fmt.Fprintln(w, "welcome,", email)
+})
+```
+
+Somebody signs up, we email them, we say welcome. `mailer.Send` is an HTTP call to a company whose business is sending email. For this article that company is a hundred lines of Go running on our own machine, because it needs to be slow when we tell it to be slow, and it needs to be able to tell us exactly how many emails landed in Ada's inbox.
+
+Let's sign two people up. Ada while the mail provider is down, and Grace once it's back up but having a bad day and taking two seconds to answer:
+
+<Session guide="articles-job-queue-kill-9" run="inline" />
+
+Ada couldn't create an account *because we couldn't send her an email about having created an account*. And Grace sat looking at a spinner for two seconds. We've tied our signup page to the mood of a server we don't own.
+
+So the email has to happen later, after we've answered. Something else has to do it. That something else is a worker, and the list of things it still has to do is a job queue, and that's the whole idea. The rest of this article is about the word "later" being much more dangerous than it looks.
+
+## Attempt 1: I'll remember to do it
+
+Go makes "do this later" almost offensively easy. You put `go` in front of a function and it runs alongside the rest of your program, like a second pair of hands. That's a goroutine. And to pass it work you use a channel, which you can think of as a to-do list that one goroutine writes on and another crosses things off.
+
+```go
+welcome := make(chan string, 1000) // a to-do list with room for 1,000 addresses
+
+go func() { // the second pair of hands
+	for email := range welcome { // take the next address, or wait for one
+		mailer.Send(ctx, mail.Message{To: email, Subject: "Welcome!"})
+	}
+}()
+
+http.HandleFunc("POST /signup", func(w http.ResponseWriter, r *http.Request) {
+	welcome <- r.FormValue("email") // add it to the list, and answer straight away
+	w.WriteHeader(http.StatusAccepted)
+})
+```
+
+This is lovely. Signups are instant. You ship it, and it works, and an hour later you fix a typo on the homepage and deploy.
+
+A deploy stops your old program and starts a new one. It does the stopping by sending it a signal called `SIGTERM`, which is the operating system's way of saying "would you mind dying now". And if you haven't told a Go program otherwise, [it doesn't mind at all](https://pkg.go.dev/os/signal).
+
+So here's the experiment. Ten people sign up. The provider takes a second per email. As soon as three emails have been delivered, we deploy. Then we start the app again and give it five seconds to catch up.
+
+Have a guess before you open it: how many of the ten ever get their email?
+
+<details>
+<summary>Got a number? Open this to run it</summary>
+
+<Session guide="articles-job-queue-kill-9" run="channel" only={[1, 2, 3]} />
+
+</details>
+
+Three. The last output is the one to look at: five seconds after the restart, the provider has still only ever seen 3 requests. Seven people were told their email was on its way, and then the only place in the universe where that was written down was switched off.
+
+The to-do list was in the program's memory. When the program went, the list went with it. No error, no log line, nothing to retry, no way to even find out who the seven were.
+
+<Deploy
+  title="Ten people were promised an email. Then we fixed a typo."
+  caption="From the run above. The app logged two emails as sent, the provider had delivered three, and after the restart nobody was sending anything."
+/>
+
+Look at user 3, by the way, the dashed one. The email *arrived*. The app was killed before the provider's "got it" made it back, so as far as the app's log is concerned it never happened. Keep half an eye on user 3. That's our murder, making a cameo.
+
+## Attempt 2: write it down
+
+If the problem is that we only remembered it, the fix is to write it down somewhere that survives. We already have such a place. It's the database we're putting the user in.
+
+So we add a table called `jobs`. A row in it means "somebody owes this person an email", and it has a `status` that starts out as `queued`, becomes `running` when a worker picks it up, and ends up `done`.
+
+There's one detail here that matters a lot. A signup now writes two rows, the user and the job, and there's a moment between the two writes where the program could die. Then you'd have a user who's owed nothing, forever. So we staple them together:
+
+```go
+tx, err := db.BeginTx(ctx, nil) // start stapling
+if err != nil {
+	return err
+}
+defer tx.Rollback() // if we leave before Commit, none of it happened
+
+// insert into users (...)
+// insert into jobs  (...)
+
+return tx.Commit() // now both rows exist, at the same instant
+```
+
+That's a **transaction**. Everything between `BeginTx` and `Commit` happens completely or not at all. There is no version of events with half of it. (If you want to sound good in a meeting, writing the message into the same transaction as the data is called the *transactional outbox*.)
+
+The worker is a second program, and it's about as dull as you'd hope:
+
+```go
+for {
+	job, err := queue.Claim(ctx, db, id) // find a queued job, mark it running
+	// ...nothing to do? sleep a bit and ask again
+	sendWelcome(ctx, mailer, job)        // send the email
+	queue.Complete(ctx, db, job)         // mark it done
+}
+```
+
+Claim, send, mark it done. Those three lines are the entire article, so it's worth getting them into your head now.
+
+Same ten signups. This time I don't want to be polite about stopping the app, so it gets `kill -9`. That's the other signal. `SIGTERM` asks, and `SIGKILL`, number 9, doesn't: a program [can't catch it, block it or ignore it](https://man7.org/linux/man-pages/man7/signal.7.html). It's gone between one instruction and the next. Then we start a worker, one job at a time:
+
+<Session guide="articles-job-queue-kill-9" run="table" only={[2, 3, 4, 5]} />
+
+`app exited with status 137` is how a shell says "killed by signal 9" (it's 128 + 9, and you'll see that number a lot today). And then `queued|10`. All ten promises, sitting there on disk, completely unbothered by the death of the program that made them. The worker turns up and sends every one.
+
+I find this very satisfying. Let's ruin it.
+
+<details>
+<summary>The whole first version of the worker and its queue</summary>
+
+<Files guide="articles-job-queue-kill-9" dir="v2-table" files={['queue/schema.sql', 'queue/claim.go', 'queue/finish.go', 'cmd/worker/main.go', 'cmd/worker/run.go', 'cmd/worker/send.go']} />
+
+<Files guide="articles-job-queue-kill-9" dir="welcome" files={['queue/signup.go']} />
+
+</details>
+
+## Attempt 3: go faster
+
+One job at a time is a bit sad. The worker spends nearly all its life waiting for the provider to answer, so let's have it do four at once. That's four goroutines running the same loop. It already takes a mutex around `Claim`, which is a lock that only one goroutine can hold at a time, so two of them can't grab the same job. We've been responsible.
+
+A hundred signups, four goroutines. (The `timeout 20` is there because, spoiler, this doesn't end.)
+
+<Session guide="articles-job-queue-kill-9" run="locked" only={[2, 3, 4, 5, 6, 7]} />
+
+`database is locked`, 104 times. One program, nobody else anywhere near the file.
+
+But skip the error for a moment and read the last two outputs against each other, because this is the properly scary bit. The provider delivered all 100 emails. The jobs table says five are done and 95 are still running.
+
+<Locked
+  title="Everybody got their email. The database thinks five people did."
+  caption="From the run above, stopped after 20 seconds. The numbers move from run to run."
+/>
+
+The sends worked. It was the little `UPDATE` *after* each send, the one that writes "done", that failed. You can see it in the log: `sent, but database is locked`. We now have 95 people who have been emailed and a database that will swear they haven't.
+
+So why is it locked?
+
+SQLite is a whiteboard with one marker. Any number of people can read the board, but only one can write on it at a time. And when you reach for the marker and somebody else has it, SQLite's default behaviour is to not wait, at all, not even for a millisecond. It hands you an error: `SQLITE_BUSY`.
+
+Our four goroutines each get their own connection to the database (a `*sql.DB` isn't one connection, [it's a pool of them](https://pkg.go.dev/database/sql#DB)), so to SQLite they're four different people lunging for one marker. The mutex made them take turns claiming. It never said anything about marking jobs done.
+
+The fix is two settings in the connection string:
+
+```go
+sql.Open("sqlite", path+
+	"?_pragma=busy_timeout(5000)"+ // marker's taken? wait for it, up to 5 seconds
+	"&_pragma=journal_mode(WAL)")  // and don't let people reading hold up people writing
+```
+
+[`busy_timeout`](https://sqlite.org/c3ref/busy_timeout.html) is the important one. It teaches SQLite to queue. [WAL](https://sqlite.org/wal.html) is the write-ahead log, which lets reads and a write happen at the same time (there's still only one marker). They go in the connection string so that every connection in the pool gets them. If you run `PRAGMA` with `db.Exec`, you configure whichever single connection happened to take the call.
+
+Two hundred signups, same four goroutines:
+
+<Session guide="articles-job-queue-kill-9" run="wal" only={[2, 3, 4, 5]} />
+
+Zero errors, 200 emails, nobody emailed twice. It's correct, and it works on your laptop.
+
+## Attempt 4: hire a second worker
+
+It's Monday morning, the emails are piling up, and you do the obvious thing, which is to start another worker. That's half the reason for putting jobs in a database in the first place. Any number of programs can share a table.
+
+We change nothing in the code. We just run it twice, as A and B, on the same 200 jobs.
+
+What do you think happens? We have a mutex. We have transactions on the signups. We fixed the locking. Have a real guess.
+
+<details>
+<summary>Open this to find out</summary>
+
+<Session guide="articles-job-queue-kill-9" run="two" only={[3, 4, 5, 6]} />
+
+</details>
+
+The jobs table is delighted with itself: 200 jobs, all done. The provider delivered 203 emails. Three people got welcomed twice, and the last four lines show you one of them: A took job 1, B also took job 1, both on attempt 1, and both sent it.
+
+(It's a different number of people every run.)
+
+The mutex is what makes this one so easy to miss. A `sync.Mutex` is a few bytes in one program's memory. It can make A's goroutines take turns with each other. It has no idea that B *exists*.
+
+And look at what claiming a job actually was:
+
+```sql
+-- step 1: find a free job
+SELECT id FROM jobs WHERE status = 'queued' LIMIT 1
+
+-- step 2: put our name on it
+UPDATE jobs SET status = 'running', worker = ? WHERE id = ?
+```
+
+Two statements. It's two people booking the last seat on a train. You look, it's free, you reach for your card. In the time it takes you to reach for your card, they look. It's free.
+
+The fix is to make looking and taking the same act. One statement, which finds a job, marks it, and hands it back to you:
+
+```sql
+UPDATE jobs
+SET status = 'running', worker = ?, attempts = attempts + 1
+WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+RETURNING id, user_id, email, attempts
+```
+
+Only one writer can hold the marker, and this whole thing is one write. B's copy can't start until A's has completely finished, and by then job 1 isn't `queued` any more, so B's `SELECT` walks straight past it. ([`RETURNING`](https://sqlite.org/lang_returning.html) is the part that gives you back the row you just changed.)
+
+<TwoWorkers
+  title="The same two workers, at the same instant"
+  caption="A drawing of the race in the run above, slowed right down, and then of the fix."
+/>
+
+The mutex gets deleted entirely. Same two workers, same 200 jobs:
+
+<Session guide="articles-job-queue-kill-9" run="returning" only={[3, 4, 5, 6]} />
+
+200 deliveries, 200 inboxes, no locked errors. (That last command asks the program which SQLite is compiled into it, because `RETURNING` needs 3.35 or newer. We're fine.)
+
+<details>
+<summary>"Couldn't you just put the SELECT and the UPDATE in a transaction?" I tried that first.</summary>
+
+It's a good thought, and here's the run:
+
+<Session guide="articles-job-queue-kill-9" run="tx" only={[3, 4, 5, 6]} />
+
+No double emails, but "database is locked" is back, 61 times, *with* `busy_timeout` set.
+
+A plain `BEGIN` in SQLite is [deferred](https://sqlite.org/lang_transaction.html): your transaction starts life as a reader, and only asks for the marker when it reaches its first write. So two workers can both be halfway through, both having read, both now wanting to write. If SQLite made them wait for each other they'd wait forever, so in this situation it [refuses to call the busy handler](https://sqlite.org/c3ref/busy_handler.html) and fails one of them on the spot.
+
+You can fix that by taking the marker at the start, with `_txlock=immediate` in the connection string:
+
+<Session guide="articles-job-queue-kill-9" run="immediate" only={[3, 4, 5]} />
+
+That's correct too. The single `UPDATE` is shorter and holds the lock for less time, so it's the one we'll keep.
+
+</details>
+
+## Okay. Let's kill it.
+
+We have a queue that doesn't lose jobs, doesn't lock up and doesn't hand one job to two workers. Time to commit the crime.
+
+One signup: Ada. The provider takes two seconds to answer. We start worker A, and at some point while it's dealing with her job, `kill -9`. Then we start worker B and give it ten seconds to notice there's a mess to clean up.
+
+<Session guide="articles-job-queue-kill-9" run="stuck" only={[2, 3, 4, 5, 6]} />
+
+There are our two lines of evidence, from the top of the page. (You might have spotted `delivered: 1` up there and think you've solved it. That's our fake provider being indiscreet. Cover it with your thumb for a minute, because a real one won't print that for you.)
+
+And then there's worker B, which looked at the table for ten seconds and did absolutely nothing.
+
+You can't really blame it. B only takes jobs that are `queued`. Ada's job is `running`. It says so right there. It will still say `running` next week, and next year, and when the sun expands and swallows the Earth, somewhere in the ashes there will be a row insisting that worker A is just about to finish this email.
+
+A is dead, and **nothing in that table can tell the difference between a worker that's dead and a worker that's slow.**
+
+## Four ways to die
+
+Before we fix that, back to the murder. Because we control the victim, we can do something most detectives can't, which is commit it again.
+
+A worker's life after it claims a job is four lines long: call the provider, wait for the answer, write `done`, log `sent`. So let's run it four times, each time from a clean database and an empty inbox, and kill it in a different place every time. (We add a way to ask the worker to hold still on a given line, a script waits until it gets there, and then it's a real `kill -9` from outside.)
+
+After each death we collect the same three things: its last words, the row in the table, and then the thing support would love to know, which is what's in Ada's inbox.
+
+<Deaths
+  mode="before"
+  title="The same job, killed at four different moments"
+  caption="A drawing of the run below, slowed right down. Every verdict in it is what that run printed."
+/>
+
+And here it is for real:
+
+<Session guide="articles-job-queue-kill-9" run="moments" />
+
+Read deaths 1, 2 and 3 again, slowly. Compare the last words. Compare the rows.
+
+They're identical. To the character. The same log line, the same row in the same table, three times. In one of them Ada has nothing, and in the other two she has her email.
+
+**That's why you can't solve the murder.** Better logging wouldn't have helped, and neither would tracing. All three deaths produce the same evidence, so no amount of staring at it will tell them apart.
+
+Death 3 is the one that gets me. That worker *knew*. The provider had said "sent", the answer was sitting in a variable, and it was one line of code away from writing it down. You can move that line wherever you like. There will always be a moment after the email has left and before you've recorded that it left, because they're two separate things happening to two separate computers.
+
+<Remember>If a worker dies without hearing back, "did it happen?" has no answer. Design for not knowing.</Remember>
+
+<details>
+<summary>How we killed it on the right line</summary>
+
+The worker is the one from before with three calls to `freezeAt` in it. Death 2 doesn't need one: the script waits until the provider says it has delivered, during the two seconds it sits on its answer.
+
+<Files guide="articles-job-queue-kill-9" dir="v4-moments" files={['moments.sh', 'cmd/worker/run.go']} />
+
+</details>
+
+## Attempt 5: give the job a due date
+
+First problem first. Ada's job is stuck as `running` forever, and for all we know she's death 1 and has nothing.
+
+Think about a library book. The library doesn't know whether you're still reading it, or moved to Peru, or were eaten by a bear. It doesn't need to know. It stamped a date inside the cover, and when the date passes, the book is due back and somebody else can have it.
+
+We can do exactly that. When a worker claims a job, the claim also writes down a time: yours until three seconds from now. And the query for a free job learns one more way for a job to be free:
+
+```sql
+UPDATE jobs
+SET status = 'running', worker = ?, attempts = attempts + 1,
+    locked_until = ?                                   -- now + 3 seconds
+WHERE id = (
+	SELECT id FROM jobs
+	WHERE status = 'queued'
+	   OR (status = 'running' AND locked_until < ?)    -- or: somebody had it, and their time is up
+	ORDER BY id LIMIT 1
+)
+RETURNING id, user_id, email, attempts
+```
+
+This is called a **lease**. (Three seconds is silly short, so that you don't have to sit here. In real life it'd be comfortably longer than your slowest job.)
+
+Same Ada, same kill as last time: the email has landed, A is waiting for the answer, `kill -9`. Then B. What does Ada's inbox say at the end?
+
+<details>
+<summary>I think you might already know</summary>
+
+<Session guide="articles-job-queue-kill-9" run="lease" only={[3, 4, 5, 6, 7]} />
+
+</details>
+
+It worked. B waited out the lease, took the job as attempt 2, sent the email and marked it done, with no human involved.
+
+And Ada has two welcome emails.
+
+<Lease
+  title="The lease did its job, which is the problem"
+  caption="A drawing of the run above. The three seconds of the lease are stretched out so you can watch them go."
+/>
+
+We didn't write a bug. B found a job that might or might not have been done, and it did the job. What else was it going to do?
+
+<details>
+<summary>The claim and the finish, with leases</summary>
+
+<Files guide="articles-job-queue-kill-9" dir="v5-lease" files={['queue/claim.go', 'queue/finish.go', 'queue/schema.sql']} />
+
+</details>
+
+## Surely we can just be cleverer about the order
+
+This is the point where everybody, me included, starts rearranging lines. So let's get it out of our systems.
+
+What if we write `done` *before* we send? Then a crash can never cause a second email. True! But now think about dying right after you've written `done` and before you've called the provider. The table says done, nobody will ever look at this job again, and Ada gets nothing, forever, silently.
+
+So you get to pick:
+
+- **Write it down, then send.** A crash can lose the email. This is called *at most once*.
+- **Send, then write it down.** A crash can send it twice. This is called *at least once*.
+
+That's the whole menu. You're choosing which way you'd like to be wrong. Our channel from attempt 1 was at most once, by accident. The queue we have now is at least once, on purpose, and for almost everything that's the right pick, because a duplicate is embarrassing and a password reset that never arrives is a support ticket.
+
+The thing everybody actually wants, *exactly once*, isn't on the menu. You can't build it out of a database write and an HTTP call, because there's no transaction that covers both.
+
+## Make the second one not count
+
+But look at a pedestrian crossing for a second. You walk up and press the button. You're not sure it registered, so you press it again. A man arrives and presses it four more times with real venom. The light changes once.
+
+Nobody solved "make sure the button is pressed exactly once". They made pressing it twice do nothing. The word for that is **idempotent**, and we can have it, as long as the thing at the other end helps.
+
+The worker can never know whether the email went. The provider knows perfectly well, it's the one that sent it. So we give the email a name, and send the name along with it:
+
+```go
+return mailer.Send(ctx, mail.Message{
+	To:      job.Email,
+	Subject: "Welcome!",
+	// this becomes the Idempotency-Key header
+	IdempotencyKey: fmt.Sprintf("welcome-%d", job.UserID),
+})
+```
+
+Ada is user 1, so her email is called `welcome-1`, today, tomorrow, on attempt 1 and on attempt 40. The provider keeps a list of the names it has already delivered. If a name comes in that's on the list, it answers "200, all good" and delivers nothing.
+
+<Key
+  title="Asking twice is fine if you ask for the same thing by name"
+  caption="What the two workers send in the next run, and what the fake provider does with it."
+/>
+
+This isn't something I made up for the demo. It's how [Stripe's API](https://docs.stripe.com/api/idempotent_requests) stops you charging a card twice, some email APIs take the same header ([Resend's does](https://resend.com/docs/dashboard/emails/idempotency-keys)), and there's an [IETF draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) to standardise the header. Check whether your provider does before you need it.
+
+That field is the entire change. Same kill, once more:
+
+<Session guide="articles-job-queue-kill-9" run="idempotent" only={[3, 4, 5, 6, 7]} />
+
+Look at the bottom: two requests, one delivered, one deduplicated. `ada@example.com has 1 email(s)`.
+
+B doesn't know it was deduplicated. B thinks it sent an email and is feeling great about itself. Let it have this.
+
+(Notice what the name is made from. It's the user, because "Ada's welcome email" is the thing that should happen once. If you put the attempt number in it, every retry would have a fresh name and you'd have built nothing at all.)
+
+## The worker that wasn't dead
+
+I'd love to stop here. But the lease has let something new into the house.
+
+A lease assumes that if your time ran out, you're dead. What if you were just... slow? A very long pause, an overloaded machine, a VM that got frozen for a bit. Your date passes, somebody else takes your book, and then you wake up, with no idea any time has gone by, and carry on reading.
+
+We can do this to a process on purpose. `kill -STOP` freezes it mid-thought, and `kill -CONT` lets it go again. So: freeze A while it's waiting for the provider, let B do the whole job, and then wake A up.
+
+<Session guide="articles-job-queue-kill-9" run="zombie" only={[3]} />
+
+Read A's first line after it wakes up: `sent, but lease lost to another worker`.
+
+A came back from the dead, got its answer from the provider, went to write `done` on a job that was no longer its job, and was turned away. That's one extra condition on the end of `Complete`:
+
+```sql
+UPDATE jobs SET status = 'done'
+WHERE id = ? AND attempts = ? AND status = 'running'
+--               ^ only if this is still the attempt I claimed
+```
+
+Every claim bumps `attempts`, so the number works like the keycard at a hotel. When the room is given to the next guest the door is re-coded, and the old card stops opening it. A is holding a card for attempt 1. If it updates zero rows, it knows it's been replaced, and it keeps its hands to itself. The name for this is a **fencing token**.
+
+<Zombie
+  title="A wakes up holding an old keycard"
+  caption="The run above, in three frames."
+/>
+
+This time A was only trying to write the same word B had already written. It could just as easily have come back with a timeout, recorded a failure, and put B's finished job back in the queue to be done again.
+
+## Two sorts of manners
+
+We could let it loose now. There are two things I want it to know first, and they're quick.
+
+**The provider will sometimes say no.** A job that fails should be tried again, but later, and later still each time: within 100ms, then 200, then 400, then 800. That's exponential backoff. The exact wait is a random amount under that ceiling, which is called jitter, and it's there so that a thousand jobs which failed in the same second don't all come back in the same second and knock the provider over again.
+
+And it should give up eventually. Here are three signups, where the one in the middle is an address that will bounce every single time:
+
+<Session guide="articles-job-queue-kill-9" run="retry" only={[2, 3, 4]} />
+
+Follow job 2 down the log. Five tries, and then it's `dead`, with the reason written next to it for a human to read. That pile is called the dead letters. And notice Grace, job 3, who got her email while job 2 was still failing. The retry waits in the table, so it doesn't hold up the worker.
+
+**And sometimes it's us saying stop.** Deploys send `SIGTERM`, remember, the signal that asks. So the worker should listen: take no new jobs, give the ones in hand a couple of seconds to finish, and anything that doesn't make it gets put back as `queued` straight away, so the next worker doesn't have to wait out the lease.
+
+Here the provider takes ten seconds to answer and we give the worker two:
+
+<Session guide="articles-job-queue-kill-9" run="release" only={[3, 4, 5, 6]} />
+
+All three released, B picks them up, and look at the stats at the end. Three of the six requests were deduplicated. "I gave up waiting for the answer" is another way of not knowing whether it was sent, and the key covered that too without us thinking about it.
+
+There's a trap in writing this, and I'd like you to fall into it here instead of at work. When the two seconds are up, we cancel the jobs' context, which is how Go tells code that's waiting to stop waiting. Then, since we've been cancelled, we release the job in the database. The natural way to write that:
+
+```go
+dbctx, cancel := context.WithTimeout(ctx, 5*time.Second) // ctx: the one we just cancelled
+```
+
+<Session guide="articles-job-queue-kill-9" run="canceled" only={[3, 4]} />
+
+`release: context canceled`. The code whose entire job is to clean up after a cancellation was itself cancelled, before it ran, because it was holding the same context. All three jobs are still `running`. We cancelled our own clean-up crew.
+
+The fix is [`context.WithoutCancel`](https://pkg.go.dev/context#WithoutCancel), which keeps everything about a context except its ability to be cancelled:
+
+```go
+dbctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+```
+
+<details>
+<summary>The finished worker, with both kinds of manners</summary>
+
+<Files guide="articles-job-queue-kill-9" dir="welcome" files={['cmd/worker/main.go', 'cmd/worker/run.go', 'cmd/worker/send.go', 'queue/claim.go', 'queue/finish.go', 'queue/db.go', 'queue/schema.sql']} />
+
+</details>
+
+## Let's be horrible to it
+
+That's everything. So now:
+
+- A thousand people sign up.
+- The provider randomly refuses 5% of requests.
+- Three workers, four goroutines each, start sending.
+- And every half second, a script picks one of the workers at random, kills it with `kill -9`, and starts it again. It doesn't stop until there are no jobs left.
+
+No waiting for a convenient line this time. They die wherever they happen to be: mid-claim, mid-send, mid-`UPDATE`, mid-backoff.
+
+How many of the thousand people do you think end up with exactly one email?
+
+<details>
+<summary>Place your bets, then open this</summary>
+
+<Session guide="articles-job-queue-kill-9" run="chaos" only={[1, 2, 3, 4, 5, 6, 7]} />
+
+</details>
+
+All of them.
+
+Twenty murders in this run. The provider was asked 1,102 times. It delivered 1,000, turned 55 away with a 503, and recognised 47 as something it had already sent. Those 47 are the interesting ones. Each is a little Ada: an email that had gone out, whose worker died before it could write that down, and which was then sent again. Without the key, that's 47 people writing to support to ask why we're so excited to have them.
+
+How many kills and retries you get is different every run. The last line isn't. A thousand inboxes, none with more than one.
+
+## So, did Ada get her email?
+
+One last thing. Let's go back to the crime scene.
+
+Same four deaths, on the same four lines. The only differences are that this is the finished worker, and that after each murder we send in worker B.
+
+<Deaths
+  mode="after"
+  title="The same four deaths, with a different ending"
+  caption="A drawing of the run below. How many times the provider was asked, and what Ada ended up with, are what it printed."
+/>
+
+<Session guide="articles-job-queue-kill-9" run="moments-fixed" />
+
+Run your finger down the last line of each one. 1 email. 1 email. 1 email. 1 email.
+
+In death 1, B sent it for the first time. In deaths 2 and 3, B sent it again and the provider shrugged it off. In death 4, B turned up, found nothing to do and went home. Four completely different things happened, the code that handled them was the same, and at no point did anybody, including the code, figure out which death it was looking at.
+
+So when support asks you whether Ada's email went out, and all you have is those two lines from the top of the page, the honest answer is still *I have no idea*. You just get to follow it with *but give it three seconds and she'll have exactly one*.
+
+<Remember>Retry until it's done, and give the thing you're retrying a name so that doing it twice is the same as doing it once.</Remember>
+
+## If you keep three things
+
+**Anything two programs have to agree on belongs in the thing they share.** Our mutex was perfect right up until there was a second process. One `UPDATE` in the database did what it couldn't.
+
+**Lend jobs out, with a due date.** A worker that dies can't give anything back, so the job has to come back by itself. And since the worker might not really be dead, check it's still your turn before you write anything down.
+
+**When you didn't hear back, you don't know.** A timeout, a crash, a dropped connection, a deploy: every one of them might have happened after the email left. Retry, with an idempotency key.
+
+## What this still doesn't do
+
+The lease is a guess. If a job can honestly take longer than the lease, the worker needs to keep extending it while it works, and if your workers are on different machines you'll want the database's clock deciding what "expired" means.
+
+Idempotency keys don't last forever. Stripe [may forget one after 24 hours](https://docs.stripe.com/api/idempotent_requests), and a retry that arrives after the provider has forgotten the name is a new email.
+
+It's one SQLite file, so it's one machine. SQLite's WAL mode [doesn't work over a network filesystem](https://sqlite.org/wal.html). The same design moves to Postgres nicely, with `FOR UPDATE SKIP LOCKED` in the claim. And nothing here does priorities, or ever deletes the finished rows.
+
+If you'd like all of this without maintaining it yourself, [River](/libraries/river/) is a very good job queue for Go and Postgres, and you'll now recognise most of what it's doing. To go deeper on the pieces, we have lessons on [context](/learn/context/), [worker pools](/learn/worker-pools-pipelines/) and [shutting down properly](/learn/shutdown-structured/), and pages on [databases in Go](/libraries/databases/) and [retrying HTTP calls](/libraries/http-clients/).
+
+As for the murder, I'm closing the file. Time of death: unknown. Line of death: unknown. Suspects: me.
+
+Emails received: one.
+
+## Run it yourself
+
+<details>
+<summary>The whole project, fake mail provider included</summary>
+
+<Tree guide="articles-job-queue-kill-9" dir="welcome" name="welcome" hide={['go.sum']} notes={{ 'cmd/mailserver/main.go': 'the fake mail provider', 'cmd/signup/main.go': 'signs people up from the command line', 'cmd/sqlversion/main.go': 'prints the SQLite compiled in', 'chaos.sh': 'the thousand-job run' }} />
+
+<Files guide="articles-job-queue-kill-9" dir="welcome" files={['cmd/mailserver/main.go', 'mail/mail.go', 'cmd/signup/main.go', 'cmd/app/main.go', 'chaos.sh', 'go.mod']} />
+
+</details>
+
+<details>
+<summary>The scripts for the murders and the zombie</summary>
+
+The second `moments.sh` comes with the finished worker plus the same three `freezeAt` calls.
+
+<Files guide="articles-job-queue-kill-9" dir="v9-moments" files={['moments.sh', 'cmd/worker/run.go']} />
+
+<Files guide="articles-job-queue-kill-9" dir="v6-zombie" files={['zombie.sh']} lang="sh" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs) and [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) v1.63.0, on 19 December 2026. Processes were really started, frozen and killed with `kill -9`. The mail provider is a fake HTTP server in the same project, which delivers to a counter in memory: it shows what the queue does when a provider honours an idempotency key, and it's no evidence that yours does. For the four deaths, the worker has three extra lines that let a script stop it at a known place before killing it. How many duplicates, locked errors, kills and retries you get changes between runs, and those outputs each show one run. Some code in the prose is shortened or has comments added, and the SQL snippets are shown without the Go around them. The animations and diagrams are drawings of what the runs did, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,153 @@
+---
+title: "Reload your Go server when you save with Air"
+description: "How Air rebuilds and restarts a Go server when you save, with real runs, three places it bites, and the other tools that keep your code healthy."
+sidebar:
+  label: "Air"
+lib:
+  name: "Air"
+  job: "keep-the-code-healthy"
+  facts:
+    what: 'Air is "a live-reloading command line utility for developing Go applications".'
+    source: "From its README, which also says: this tool has nothing to do with hot-deploy for production."
+    repo: "https://github.com/air-verse/air"
+    version: "v1.68.0"
+    released: "18 Dec 2026"
+    licence: "GPL-3.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You make a typo, save the file, reload the browser, and the page works perfectly. Lovely. Except the page you're looking at was served by the version of your program from *before* the typo, and nothing on screen tells you so. The tool that restarts your server on every save is also the thing that can hide your mistakes from you, and it's worth knowing how before you lean on it.
+
+</div>
+
+[Air](https://github.com/air-verse/air) is that tool. You run `air` in your project folder instead of `go run .`. It watches your files, and when one changes it builds your program again, stops the old copy and starts the new one. It's a command you install, not a package you import, so nothing about it ends up in your `go.mod`.
+
+## Why it makes sense
+
+Without it, the loop is: edit, save, switch to the terminal, press Ctrl-C, press the up arrow, press Enter, switch to the browser, reload. It's fine the first ten times. If your program is a web server or anything that stays running, you'll do it many times a day, and Air removes everything between "save" and "reload".
+
+You might not need it. If you work in short bursts, or you mostly run tests instead of a running server, `go run .` and your own fingers are enough. Air also doesn't belong near production: its README says outright that the tool has nothing to do with hot-deploy. It's for your laptop.
+
+One thing to check first: Air is licensed GPL-3.0. You run it as a tool and it isn't linked into your program, but if your company keeps a list of allowed licences, put it on the list before you put it in a Dockerfile.
+
+## Is anyone still looking after it?
+
+Yes. v1.68.0 came out on 18 December 2026 and there was a push to the repository the same day. It isn't archived, and deps.dev lists no known security advisories for it. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+A web server that says hello, and nothing else. Here's the whole program:
+
+<Files guide="libraries-air" dir="ws" files={['app/main.go', 'go.mod']} />
+
+The session below installs Air at an exact version, writes its config file with `air init`, and prints the lines of that file that matter most. Then it starts `air`, asks the server what it says, edits `main.go` with `sed` and asks again.
+
+<Session guide="libraries-air" run="run" />
+
+Look at the config lines first. The `cmd` is a plain `go build` that writes a binary into `./tmp`, and `bin` is the file Air then runs. `include_ext` is the list of file types that count as a change. After the edit, the log says `main.go has changed`, then `building...`, `running...`, and the same address again. We didn't touch the server and it's now saying version 2.
+
+## What's unusual about it
+
+**It can reload the browser too.** Turn on the [`[proxy]` section](https://github.com/air-verse/air#proxy-reload-the-browser-automatically) and Air puts a small proxy in front of your app. It adds a script to your HTML pages that reloads them after every good rebuild, so you open the proxy's port and stop pressing the reload button. The README says your page needs a `</body>` tag for this, since that's where the script goes.
+
+**A change in the middle of a build restarts the build.** The README lists it as a feature: save twice quickly and Air cancels the first build instead of finishing it.
+
+**You can install it per project.** With Go 1.25 or later, the README suggests `go get -tool github.com/air-verse/air@latest` and then `go tool air`. That pins Air in your `go.mod` like any other tool, and the [go tool page](/tooling/go-tool/) explains how that works.
+
+## Where it bites
+
+Three things that will get you. All three are ordinary Air behaviour, and none of them is a bug.
+
+<details>
+<summary>Edit a file that isn't a Go file and nothing happens</summary>
+
+Your program reads a text file, a template, a SQL file or a JSON config. Here it's a `greeting.txt` that's embedded with `//go:embed`. The step below runs Air for twelve seconds and, five seconds in, changes the text file, waits, and asks the server what it says. Then it adds `"txt"` to `include_ext` and does the same again with the text "version 3":
+
+<Session guide="libraries-air" run="bite1" only={[2, 3, 4]} />
+
+The first run printed no `has changed` line at all. Air watches `.go`, `.tpl`, `.tmpl` and `.html` unless you tell it otherwise, so the edit was invisible and the server kept saying version 1. After the config change, the same kind of edit rebuilt the program. (Air's README warns about this for static files, in its proxy section. Nothing complains when it happens, which is what makes it annoying.)
+
+<Files guide="libraries-air" dir="ws" files={['bite1/main.go', 'bite1/greeting.txt']} />
+
+</details>
+
+<details>
+<summary>A broken build leaves the old program running</summary>
+
+This is the typo from the top of the page. The session starts the app under Air, then replaces the greeting with a name that doesn't exist, which won't compile:
+
+<Session guide="libraries-air" run="bite3" only={[2, 3, 4, 5]} />
+
+Air printed the compiler error, which is good, and then it printed `running...` and started the previous binary again. The `curl` got a perfectly happy "version 1". If your terminal is off screen, you've got no sign anything is wrong.
+
+The setting that decides this is `stop_on_error`. The file `air init` wrote has it `false`, which is what we saw. The [`air_example.toml` in the repository](https://github.com/air-verse/air/blob/v1.68.0/air_example.toml) shows `true`, so check what your own `.air.toml` says. Here is [the branch in the source](https://github.com/air-verse/air/blob/v1.68.0/runner/engine.go#L675) that reads it.
+
+<Files guide="libraries-air" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>Your shutdown code never runs on a reload</summary>
+
+You wrote graceful shutdown: on Ctrl-C the server stops taking requests, finishes the open ones and says so. That's the right thing for production. In development, Air stops your program by sending `SIGKILL`, which a program can't catch, so none of that code runs ([the line is here](https://github.com/air-verse/air/blob/v1.68.0/runner/util_linux.go#L27-L30)). The session runs Air twice on a server with a shutdown handler, changing a file in the middle of each run. The second time, `send_interrupt` is on and `kill_delay` gives the program half a second to finish:
+
+<Session guide="libraries-air" run="bite2" only={[2, 3, 4]} />
+
+In the first run there's no `shutting down` line anywhere, not on the reload and not when Air itself quit. In the second run both appear, so you can finally see your own shutdown code run. If you rely on it for something that matters, like flushing a buffer, that's the config to use while you develop.
+
+<Files guide="libraries-air" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+## What else is out there
+
+Air does one job, and the tools below are the neighbours on the same shelf. None of them replaces it, and it doesn't replace any of them.
+
+**[golangci-lint](/libraries/golangci-lint/)** runs dozens of linters behind one command. There's a [page for it on this site](/libraries/golangci-lint/).
+
+**[staticcheck](/libraries/staticcheck/)** is a linter on its own. Plenty of people add this one first if they're only adding one.
+
+**[gofumpt](/libraries/gofumpt/)** is a stricter `gofmt`.
+
+**[Delve](/libraries/delve/)** is the Go debugger, for when printing things isn't getting you anywhere.
+
+**[Task](/libraries/task/)** is a task runner with a YAML file where a Makefile would be. We have [a page on it](/tooling/taskfile/).
+
+**[gotestsum](/libraries/gotestsum/)** is `go test` with more readable output, and it can write JUnit files for CI.
+
+## If an AI writes your Air code
+
+An assistant will happily write you an `.air.toml`. Paste this into its instructions so the three bites above don't end up in your repo:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Air only rebuilds when a file with an extension in include_ext changes (go, tpl, tmpl, html by default). If the program embeds or reads .txt, .json, .sql, .css or similar files, add those extensions.
+- After saving, read Air's terminal output for "failed to build" before trusting what the browser shows. With stop_on_error = false, Air restarts the previous binary.
+- Air stops the program with SIGKILL by default. To test graceful shutdown under Air, set send_interrupt = true and a kill_delay.
+- Use Air for local development only, never in a production image.
+```
+
+## The health check, in full
+
+Air, with the other tools named above:
+
+<Session guide="libraries-air" run="health" />
+
+GitHub's limit for anonymous requests was used up when this ran, so the archived and last push columns say `unknown` on every row. For Air we asked the GitHub API directly instead: not archived, last push 18 December 2026.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the kind of server we ran under Air
+- [Shutdown and structured concurrency](/learn/shutdown-structured/), for the shutdown code the third bite is about
+- [The go tool](/tooling/go-tool/), for installing Air per project
+- [Taskfile](/tooling/taskfile/), for putting `air` behind a short command
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Air v1.68.0 on Linux (arm64). Air was installed with `go install` inside the runner and every output is from a real run. The browser proxy was not run here. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

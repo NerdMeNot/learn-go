@@ -1,0 +1,687 @@
+---
+title: "I only use 10% of kubectl, so let's build that"
+description: "Build a small kubectl in Go and learn what makes a command line tool good: flags, stdout vs stderr, exit codes, config, Ctrl-C, tests."
+sidebar:
+  label: "I only use 10% of kubectl"
+read:
+  order: 3
+  shelf: "Build the real thing"
+  dek: "We write a tiny kubectl in Go, and each time it misbehaves we learn what a good command line tool does: reads its arguments, keeps results apart from chatter, picks its exit codes, handles Ctrl-C, and gets tested."
+  cover: "$ kubectl logs -f api-7598f8cf97-99vz4\nerror: error from server (NotFound):\npods \"api-7598f8cf97-99vz4\" not found\nin namespace \"default\""
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Deploy from '../../../components/read/ten-percent-of-kubectl/Deploy.astro'
+import Keys from '../../../components/read/ten-percent-of-kubectl/Keys.astro'
+import Ladder from '../../../components/read/ten-percent-of-kubectl/Ladder.astro'
+import Meter from '../../../components/read/ten-percent-of-kubectl/Meter.astro'
+import Streams from '../../../components/read/ten-percent-of-kubectl/Streams.astro'
+import TwoFields from '../../../components/read/ten-percent-of-kubectl/TwoFields.astro'
+
+It's a normal afternoon. A deploy is going out, and you want to watch the logs. So you do what you've done a hundred times:
+
+1. List the pods.
+2. Select a pod's name with your mouse, and copy it.
+3. Type `kubectl logs -f` and paste.
+
+Except somebody says hi on Slack in the middle of step 2, and you say hi back, and meanwhile a colleague three desks away merges a pull request.
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[1]} />
+
+`not found`. You were looking right at it! It was *there*, you copied its name, and now it doesn't exist. (The lines starting with `#` are me, narrating. Everything else is what the terminal printed.)
+
+I love this one because nothing is broken. The pod you copied really was deleted, on purpose, by a deploy that did exactly what it should. The problem is on our side: we asked for something by a name that was only ever going to last a few minutes.
+
+So let's write our own tiny `kubectl`, call it `k`, with the handful of commands I type all day: list the pods, follow some logs, restart something. By the end, `k logs -f api` keeps printing straight through that deploy without being told.
+
+What I really want to show you is everything around the commands: how a tool reads its arguments, what goes to which output, what its exit code means, where its settings come from, what it does on Ctrl-C, how it explains itself, and how you test it. We'll meet each one by running something, watching it go wrong, and fixing that.
+
+If you can read a Go struct and you've seen an HTTP request, you know enough. If "pod" is a word you only nod at: it's one running copy of your app. A *Deployment* is the thing that says "I'd like two copies of this running, always, please", and goes off to make that true.
+
+## A cluster to point it at
+
+We need a real Kubernetes to talk to, and I'd rather not aim an experiment at your work cluster. So everything here ran against [k3s](https://docs.k3s.io/), a Kubernetes you can run as one program, with a real `kubectl` (v1.36.0) to use as the answer key.
+
+The requests, errors and deploys are real. One part is fake. A *kubelet* is the program on each machine that starts your containers and reports back, and without special privileges we can't run containers. So ours is about 250 lines of Go that registers a pretend machine, tells the cluster "yes, that pod is running" a couple of seconds after it's created, makes up a log line every three seconds, and reports one pod, `emails`, as crash-looping. No container ever starts, so the log lines and "running" are pretend.
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[2]} />
+
+Two copies of `api`, two of `web`, and `emails`, which is not having a good time.
+
+## What does kubectl actually do?
+
+Ask it to tell you. Add `-v=6`:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[3]} />
+
+The second line is `verb="GET" url="https://127.0.0.1:6443/api/v1/namespaces/default/pods?limit=500" status="200 OK"`. `kubectl get pods` is a GET to a URL, and the table is that answer made pretty. So **Kubernetes is an HTTP API with a lot of YAML in front of it**, and `kubectl` is one client for it. A client is something we know how to write.
+
+To do that we need what kubectl uses to prove who it is, which lives in a file you've had for ages and probably never opened:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[4]} />
+
+I trimmed the long values. Four things matter in there, and each one answers a question the API server is going to ask:
+
+<Keys
+  title="A kubeconfig is four answers to four questions"
+  caption="From the file above. The three long values are base64, which is why they look like noise."
+/>
+
+Decode the three long ones into files, hand them to curl, and we get a page of JSON straight from the server:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[5, 6]} />
+
+(Curl without those files gets refused: the server doesn't trust us until we say who we are.) Go has `net/http` and `encoding/json`, and that's all `k` needs, plus one small package to read the YAML. The kubeconfig reader is 111 lines, mostly base64, and it's in the box at the end.
+
+### The first command: ls
+
+The first version of `ls` decodes just the name and `status.phase` out of that JSON:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[7]} />
+
+`Running`. All of them, including `emails`, which `kubectl` called `CrashLoopBackOff`. Let's look at that one pod:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[8]} />
+
+Both are true. The pod's `phase` is `Running`, and the container inside it is `CrashLoopBackOff`, seven restarts in.
+
+<TwoFields
+  title="One pod, two answers to 'how's it going?'"
+  caption="The fields are from the run above. We read the outer one; kubectl shows the inner one."
+/>
+
+The [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-phase) define `Running` as "At least one container is still running, or is in the process of starting or restarting". Restarting counts. The word kubectl prints is worked out by a function called [`printPod`](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/printers/internalversion/printers.go#L924), and we don't have to copy it, because kubectl doesn't do the work either. It asks the server for the pods *as a table*, with this header:
+
+```go
+req.Header.Set("Accept", "application/json;as=Table;g=meta.k8s.io;v=v1")
+```
+
+The [API docs](https://kubernetes.io/docs/reference/using-api/api-concepts/#table-fetches) say why: "In the past, clients were required to reproduce the tabular and describe output implemented in kubectl". Now the server does the drawing. From curl, the row for `emails` arrives already worked out:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[9]} />
+
+Read `columnDefinitions` and `rows`, print the columns kubectl shows by default, and:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[10]} />
+
+Same five rows as `kubectl get pods`. That's `ls`. We deleted the problem instead of solving it, which is my favourite kind of fix.
+
+## Arguments, by hand
+
+Now the second command, `logs`. Pod names change, but every pod made by the `api` Deployment wears a *label*, `app=api`. Names are like the temp staff who happen to be on shift today. The label is the job title on the badge, and it's the same tomorrow. So `k logs api` asks for the pods wearing the `api` badge, picks one, and asks for its logs. (`k logs -f api` adds `follow=true` to that last request, and the server keeps the connection open and sends a line whenever there's one.)
+
+What does the program do with what you typed? The simplest thing that could work is to look at `os.Args`:
+
+```go
+case "logs":
+	follow := os.Args[2] == "-f"
+	app := os.Args[len(os.Args)-1]
+	err = logs(client, cluster.Server, app, follow)
+```
+
+The flag is the third word, and the app is the last one. Try it, three ways you might plausibly type it:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[12, 13, 14]} />
+
+Plain `k logs api` works. `k logs api -f` thinks the app is called `-f`. And `k logs --follow api` prints one line and exits with status 0: our code only knows the spelling `-f`, so it quietly didn't follow, and told no one. Two of the three ways to ask for the same thing went wrong, and one of those went wrong *politely*. That's the first thing a hand-rolled `os.Args` costs you: every spelling is a case you have to remember.
+
+And when we do spell it the way the code expects:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[15]} />
+
+Look at `real` at the bottom. It followed the logs for exactly ten seconds, then fell over, with an error that talks about "reading body". That's a second bug, and it deserves its own look.
+
+### The parking meter
+
+Our client was created with a `Timeout` of ten seconds, because we're responsible adults. (If you've read [the crawler article](/articles/crawler-that-wouldnt-stop/), you know why: `http.Get` has no timeout of its own.) The [docs for it](https://pkg.go.dev/net/http#Client) say: "The timeout includes connection time, any redirects, and reading the response body."
+
+It's a parking meter. It doesn't care that you found a space quickly. It runs for the whole stay, and a log stream is a stay with no end.
+
+What we meant was "if the server doesn't *start* answering within ten seconds, give up". That's a different clock, and `Transport` has it. [`ResponseHeaderTimeout`](https://pkg.go.dev/net/http#Transport) is "the amount of time to wait for a server's response headers", and "does not include the time to read the response body."
+
+<Meter
+  title="Same request, two clocks"
+  caption="A drawing of the run above, not to scale. The first row is the Timeout we had; the second is the one we wanted."
+/>
+
+We'll come back to timeouts, because there's a second question hiding in here: whose job is it to decide how long a command may take? For now, swap the clock.
+
+### One FlagSet per command
+
+Go's standard library already has a flag parser, and `flag.NewFlagSet` gives each subcommand its own set of flags, so `logs` can have `-f` and `ls` can have something else:
+
+```go
+fs := flag.NewFlagSet("logs", flag.ExitOnError)
+follow := fs.Bool("f", false, "keep following the logs")
+fs.BoolVar(follow, "follow", false, "keep following the logs")
+fs.Parse(args)
+if fs.NArg() != 1 {
+	log.Fatal("usage: k logs [-f] <app>")
+}
+err = logs(client, cluster.Server, fs.Arg(0), *follow)
+```
+
+Both spellings go to the same variable. With that and the new timeout in place:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[17, 18]} />
+
+`-h` prints a help text we got for free, and it knows both spellings. (They show up as two flags, and the long one has a single dash. That's `flag` being faithful to its original design.) But `k logs api -f` still fails, and the reason is in the [`flag` docs](https://pkg.go.dev/flag): "Flag parsing stops just before the first non-flag argument". Once the parser sees `api`, everything after it is an argument, `-f` included. It's a rule, not a bug, and Unix tools followed it for decades. But kubectl lets you put flags anywhere, and so do most tools people use today, so people will type it that way.
+
+## Do I need a library for this?
+
+This is the point where most people reach for one. The question is what each one does for you, so here are the same two commands, `ls -o text|json` and `logs [-f] <app>`, written four ways: the standard library, [Cobra](/libraries/cobra/), Kong, and urfave/cli. (The [CLI libraries page](/libraries/cli-config/) compares them on a bigger program, with config files too. This is just the four things that went wrong above.)
+
+I ran the same four commands against each one. Open any of them to see what it printed:
+
+<details>
+<summary>The standard library's <code>flag</code></summary>
+
+<Session guide="articles-ten-percent-of-kubectl" run="libs" only={[1]} />
+
+</details>
+
+<details>
+<summary>Cobra v1.10.2</summary>
+
+<Session guide="articles-ten-percent-of-kubectl" run="libs" only={[2]} />
+
+</details>
+
+<details>
+<summary>Kong v1.17.0</summary>
+
+<Session guide="articles-ten-percent-of-kubectl" run="libs" only={[3]} />
+
+</details>
+
+<details>
+<summary>urfave/cli v3.14.0</summary>
+
+<Session guide="articles-ten-percent-of-kubectl" run="libs" only={[4]} />
+
+</details>
+
+Here it is side by side, all from those runs:
+
+| | `flag` | Cobra | Kong | urfave/cli |
+|---|---|---|---|---|
+| `logs api -f` | `-f` is left over as an argument | works | works | works |
+| Unknown flag | usage, exit status 2 | error and usage, 1 | one line, **80** | error, help, then the error again, 1 |
+| Typo like `lgos` | whatever your `switch` does | "Did you mean this?" | "did you mean one of..." | "No help topic", **3** |
+| `completion` command | none | yes, for four shells | none in v1.17.0 | none until you turn it on |
+| Binary size | 2.4 MB | 3.7 MB | 6.0 MB | 5.4 MB |
+
+(The second line of the urfave error is my own `main` printing the error that `Run` returned, after the library had already printed it. The sizes are plain `go build` for Linux arm64, nothing stripped. The two "none until..." cells come from the libraries' source, not from running it: Kong has no mention of completion in its Go files, and urfave has an `EnableShellCompletion` field on its command that defaults to off. I didn't turn it on.)
+
+Nobody wins this table, because the rows weigh differently depending on what you're building. A tool with three flags has little to gain from any of them. A tool with thirty subcommands and a completion script is what Cobra is organised around. Kong declares the command line as a struct, so it's a type you can read. urfave describes commands as values. They parse the same command line and disagree about almost everything else.
+
+For `k` I'll stay with the standard library, because it lets us see every piece in the open. If you'd rather not write the pieces, [the other three](/libraries/cli-config/) write many of them for you. Either way, the rest of this page is the checklist.
+
+## Results on stdout, chatter on stderr
+
+Here's something I did without noticing. `k logs` prints `following <pod name>` before the logs start, which is friendly. Now send the logs to a file:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[19, 20]} />
+
+The first command printed nothing. The second shows the file, and the file has `following api-...` as its first line. Our friendly message is now mixed into the data. Pipe it to `grep` or `jq` and the same thing happens.
+
+A program has two output streams, and they're for different readers. **stdout** is the result, the thing someone might pipe, save or parse. **stderr** is for messages to the *person* running it: progress, warnings, errors. The terminal shows both, so you can't tell them apart by looking. You can tell them apart by redirecting one.
+
+<Streams
+  title="Two streams, and where each one ends up"
+  caption="The lines in the boxes are real output from the runs on this page. Where each stream goes is the shell's decision, and the rule is the same for all three."
+/>
+
+The fix is one word, `Fprintln(stderr, ...)` instead of `Println(...)`. Here is the same command in the next version of `k`, with the file redirect:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[23, 24]} />
+
+The `following` line still shows up on the screen, because stderr goes there. The file has only the log line.
+
+### Tables, JSON and colour
+
+Results should be pleasant for a person and usable by a program. Three small things get most of the way there.
+
+**Align columns with `text/tabwriter`.** It pads cells with spaces so columns line up, and it's in the standard library. The result is plain lines of text, so it survives a pipe:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[25]} />
+
+**Offer `-o json`.** A person wants a table. A script wants something it doesn't have to cut up with `awk`.
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[26]} />
+
+(`restarts` is a string because the server renders each table cell as text.)
+
+**Colour, but only for people.** I colour any status that isn't `Running` red. Escape codes in a file or a pipe are garbage, so `k` colours only when `--color` is `always`, or when it's `auto` (the default) and stdout is a terminal. It also honours [`NO_COLOR`](https://no-color.org/), which says that software which adds colour by default "should check for a NO_COLOR environment variable that, when present and not an empty string (regardless of its value), prevents the addition of ANSI color." Here it is with colour forced on, with `cat -v` showing the escape characters:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[27]} />
+
+`^[[31m` is red and `^[[0m` is "back to normal". Colour is applied after the table is laid out, because those invisible characters would otherwise count as width and push the columns out of line.
+
+## Exit codes are a return value
+
+Every program ends with a number, and shells and scripts read it. Zero means it worked, anything else means it didn't. A tool you write today will end up inside `if` and `set -e` and CI jobs, whether you planned for it or not.
+
+Look at how `main` is written now:
+
+```go
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	err := dispatch(args, stdout, stderr)
+	var usage usageError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &usage):
+		fmt.Fprintf(stderr, "k: %v\nusage: %s\n", usage.msg, usage.usage)
+		return 2
+	default:
+		fmt.Fprintln(stderr, "k:", err)
+		return 1
+	}
+}
+```
+
+`main` does one thing: exit with whatever `run` returns. Everything else is a function with no `os.Exit` inside it. We'll see why that matters when we get to tests. The numbers follow a convention: **0** worked, **1** something went wrong while doing the job, **2** you typed the command wrong. The difference between 1 and 2 is useful, because a script can retry the first and should never retry the second. Let's see what each looks like:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[28, 30, 31]} />
+
+A restart that works, a restart of something that doesn't exist, and a restart with no name at all. Three situations, three different messages, and the status after each: 0, 1 and 2. Here is what a script does with that:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[32, 33]} />
+
+The first is an `if`, which runs the `else` branch because `k` said no. The second is `set -e`, which stops a script at the first failing command. It stopped, with status 1, before it could print "deploying anyway". If `k` had printed an error and exited with 0, both scripts would have carried on.
+
+That makes our earlier bug worse than I let on. Remember the deploy script that plays "a colleague"? Here is the version of `k logs -f` from before this section:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[21]} />
+
+`it quit, all by itself, with exit status 0`. The program finished, successfully, the moment the pod it was reading was deleted. Compare with where we started: kubectl at least *told* us the pod was not found. Ours says nothing, and tells every script the job is done.
+
+<Deploy
+  scene="pinned"
+  title="k stops when its one pod does"
+  caption="A drawing of the run above. The pod names are shortened."
+/>
+
+We asked "which pods are there?" exactly once, at the start, picked the first, and have been reading it ever since. When Kubernetes deletes that pod the stream ends, `io.Copy` returns, and from our program's point of view the logs are finished. There are two perfectly good new pods, and we never find out.
+
+The first fix is to be honest. We asked it to follow and the stream ended, so that isn't success:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[34]} />
+
+Same deploy, but now `k` says why it stopped, and exits with 1.
+
+<Remember>A command line tool has two audiences: a person who reads the text, and a program that reads the stdout and the exit status. Keep results on stdout, talk to the person on stderr, and make the exit status tell the truth.</Remember>
+
+## Staying with the deploy
+
+That tells the truth. It doesn't give us what we wanted, which is to keep following through the deploy. We can't ask for the list once. Instead we can ask to be *told* when the list changes. Add `watch=true` to the same URL and the server holds the connection open and sends a line of JSON for everything that happens to those pods. It's a baby monitor, as opposed to walking in every five seconds.
+
+The plan: every time we hear about a pod, start following its logs, in its own goroutine, with a short prefix on every line. Before you run it, what might go wrong?
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[36]} />
+
+Two new pods appear after the deploy starts, and they get an error line each, `204 No Content` and a `400 Bad Request` saying `ContainerCreating`. We heard about them too early. A watch announces a pod when it *exists*, and a pod exists before it has anywhere to run. If you ask a pod with no machine for its logs, the API server has nobody to ask, so it returns an empty answer (it's [right there in Kubernetes' source](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/registry/core/pod/strategy.go#L627): "If pod has not been assigned a host, return an empty location"). Then we wrote the name into our `following` map, so we never tried again.
+
+The fix is to wait until the pod is up, using that same coarse `phase` we told off earlier. It's the right tool for "is it up yet":
+
+```go
+if following[name] || ev.Object.Status.Phase != "Running" {
+	continue
+}
+```
+
+That works, and it would pass any test I'd think to write in a few minutes. It's still wrong.
+
+### The bug that waits
+
+A baby monitor with a dead battery sounds exactly like a baby who's asleep.
+
+The API server doesn't keep a watch open forever. It closes them, on a timer, quietly, as an ordinary part of how it works. The [docs for the setting](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/) say `--min-request-timeout` defaults to 1800 seconds, and that it "picks a randomized value above this number as the connection timeout". On a normal cluster that's a good half hour or more, far longer than anyone sits in front of a demo.
+
+I don't want to wait half an hour either. I restarted this cluster's API server with that setting at 15 seconds, then used curl to open a watch and do nothing at all:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[38, 39]} />
+
+It hung up after a random number of seconds above 15, and curl didn't complain: exit status 0. As far as the protocol is concerned, nothing went wrong. Now our logs command, left alone for 40 seconds before the deploy:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[40]} />
+
+It's long, because it printed for 40 seconds first. Look after `a colleague deploys`. Nothing from the new pods. The old ones say `got SIGTERM`, and then the program ends, with exit status 0 again. The server had closed the watch in the quiet, and nobody told us. The old pods kept printing because each of those is its own connection, so everything *looked* healthy. Then the last old one went away and took the program with it.
+
+<Deploy
+  scene="hangup"
+  title="A watch can end without a sound"
+  caption="A drawing of the run above, sped up and not to scale."
+/>
+
+<Remember>Every stream ends eventually, and the end looks like success. Whatever is reading one needs a loop around it.</Remember>
+
+The fix is a `for` loop around the whole watch. When the server hangs up, we say "oh, okay" and open another one:
+
+```go
+for {
+	err := a.watch(app, func(name string) {
+		if following[name] {
+			return
+		}
+		following[name] = true
+		wg.Go(func() { a.follow(stdout, stderr, name) })
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "k: %v (trying again)\n", err)
+	}
+	time.Sleep(time.Second)
+}
+```
+
+`following` lives *outside* the loop. A watch starts by announcing every pod that already exists, which happens on every reconnect too, and without the map we'd start a second copy of every log stream. Same 40 seconds, same deploy:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[42]} />
+
+`it's still going`. At some point in the quiet the server hung up on us, we opened another watch, and when the deploy came both new pods got picked up as they became ready.
+
+<Deploy
+  scene="reconnect"
+  title="The same hang-up, and k just asks again"
+  caption="A drawing of the same events as before, with the loop. The new pods are picked up as the old ones leave."
+/>
+
+## Ctrl-C, and whose clock is it?
+
+The loop we just wrote never ends on its own. That's right for `logs -f`, and it means the way out is Ctrl-C. By default Go's answer to Ctrl-C is to die on the spot, with no chance to clean up. A better answer is to turn the signal into a [`context.Context`](/learn/context/) being cancelled, and let everything that's running notice:
+
+```go
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop() // from now on, a second Ctrl-C kills us the normal way
+	}()
+	code := run(ctx, os.Args[1:], env{os.Stdin, os.Stdout, os.Stderr, os.Getenv})
+	stop()
+	os.Exit(code)
+}
+```
+
+The [docs](https://pkg.go.dev/os/signal#NotifyContext) explain that `stop` "unregisters the signal behavior", so after the first Ctrl-C, calling it means the next one does what it normally would. That's the escape hatch for the day our cleanup hangs. (It's the same trick as in [the crawler article](/articles/crawler-that-wouldnt-stop/).) Every request now carries `ctx`, so when it's cancelled the streams close, the goroutines return, and `run` says so. The same deploy script, with a Ctrl-C at the end:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[44]} />
+
+`k: interrupted`, and `exit status 130`. That number is a convention: when a program is killed by a signal, [Bash](https://www.gnu.org/software/bash/manual/html_node/Exit-Status.html) uses "128+N" as the status, and Ctrl-C is signal 2. We choose 130 to match what a shell would have reported if we'd done nothing, and a script that checks for it still works.
+
+### Who decides how long?
+
+Back to the parking meter. There are two different clocks, and they belong to different people.
+
+The first is *how long the server may take to start answering*. That's about one request, and `ResponseHeaderTimeout` handles it, but the value shouldn't be hard-coded as 10 seconds. It's a `--timeout` flag.
+
+The second is *how long a whole command may take*. For `ls` and `restart` the answer is "a few seconds, and then something is wrong". Those commands put a deadline on the context for the whole thing, and every request they make inherits it. `logs -f` gets no deadline at all, because ending it is the user's job.
+
+```go
+ctx, cancel := timeoutCtx(ctx, o.settings.timeout) // one deadline for the whole command
+defer cancel()
+```
+
+A deadline small enough to fail on purpose:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[45]} />
+
+(My first version of this printed `use of closed network connection` instead. When a context is cancelled, `net/http` fails whatever it was in the middle of, and that error is a symptom, not the reason. The fix is a helper called `orCtx`: if the context is done, report *its* reason.)
+
+## Where do settings come from?
+
+`k` has a few things you might want to change: the namespace, how long to wait, which kubeconfig to read. Typing `-n staging` every time gets old, and people will want to set it once. But a setting can come from four places, and they'll disagree, so you have to decide who wins. The usual order is **the flag, then an environment variable, then a config file, then the default**. The closer to the moment of typing, the more it counts, and kubectl's own rules for finding a kubeconfig have the same shape.
+
+For the kubeconfig itself, the [kubeconfig docs](https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/) say: "If the `--kubeconfig` flag is set, use only the specified file", otherwise "if the `KUBECONFIG` environment variable is set, use it as a list of files that should be merged", and failing that, `$HOME/.kube/config`. (`k` takes one file, so it doesn't do the merging. It's in the list below.)
+
+I wanted to see each layer win once, so `k` has a `config` command that prints every setting, its value and where the value came from:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[46]} />
+
+Everything is `default`. Now put a config file where such files go. The convention is [`$XDG_CONFIG_HOME`](https://specifications.freedesktop.org/basedir/latest/), where "either not set or empty, a default equal to $HOME/.config should be used", so ours is `~/.config/k/config.yaml`:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[47, 48, 49]} />
+
+The namespace and timeout now come from the config file, and `k ls` lists a different namespace to before. Next an environment variable, which should beat the file:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[50, 51]} />
+
+And last a flag, which should beat both:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[52, 53]} />
+
+<Ladder
+  title="Four runs, and which layer won each time"
+  caption="The values and the winners are from the runs above. Struck-through values were set but lost."
+/>
+
+The code that picks is a short loop. For each setting, take the first layer that has a value, and remember which layer it was:
+
+```go
+switch {
+case typed[n.name] != "":
+	values[n.name], s.source[n.name] = typed[n.name], "flag --"+n.name
+case getenv(n.env) != "":
+	values[n.name], s.source[n.name] = getenv(n.env), "environment "+n.env
+case fromFile[n.name] != "":
+	values[n.name], s.source[n.name] = fromFile[n.name], "config file"
+default:
+	values[n.name], s.source[n.name] = defaults[n.name], "default"
+}
+```
+
+Two details that earn their place. `typed` comes from `fs.Visit`, which only visits flags that were set, so the flag layer doesn't mistake a default for something you typed. And the config file is decoded with `KnownFields(true)`, so a typo is an error instead of a setting that silently does nothing:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[54]} />
+
+Exit status 2, because a broken config file is a mistake in what you wrote, and the message names the file and the field.
+
+The `config` command is the other half of this. A layered system is hard to debug, and "why is it talking to prod?" has an answer you can print.
+
+## Help that helps
+
+You've seen most of this already, because it's built into the checks above. A few small rules, each of which cost me nothing once I'd decided them:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[1, 2]} />
+
+`k help` lists the commands with examples. `k logs -h` lists that command's flags, their short and long names, and what each does. Both are generated from one table, the same one that registers the flags, so the help can't drift away from what the flags really are. And they print on **stdout** with exit status 0, because you asked for them. Help is a result.
+
+Errors are different. They go to stderr, exit 2, and say what to do next:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[3, 4, 5, 6]} />
+
+Each one names the mistake and the way out: a close command name (a small edit-distance function does that), the flag that's in the wrong place and a command that would work, what's missing, and which setting to change when the kubeconfig can't be read. Compare with `flag provided but not defined: -nope` and a stack of usage text.
+
+### Completion
+
+Pressing Tab is the part of help people notice most, and it's less work than it sounds. For Bash, a completion script is a function that Bash calls with the words typed so far (`COMP_WORDS`) and the position of the cursor (`COMP_CWORD`), which fills in `COMPREPLY` with the options. `k completion bash` prints one, generated from the same table as the help:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[7]} />
+
+Whether this works is easy to check, because the shell only calls that function. A short script plays the part of Bash pressing Tab:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[8]} />
+
+That's all static, though. It can complete a flag, but not an app name, because that would need to ask the cluster. Which is why Cobra's generated script calls back into your program (it runs `k __complete ...`, a hidden command), and why urfave's uses a `--generate-shell-completion` flag. The shell script stays small, and your Go code answers. The table above says what each of the four ships with.
+
+## Testing it without a subprocess
+
+Remember `func run(args, stdout, stderr) int`? That shape is what makes a command line tool pleasant to test. Nothing in it touches the real process. There's no `os.Exit` to kill the test, and it doesn't print to the real terminal. Everything it uses comes in as an argument, and the result is what a user would see: stdout, stderr and an exit code.
+
+The final `k` takes a `context` first and a small `env` (stdin, stdout, stderr and a way to read environment variables), but the idea is the same. A test calls it like any function:
+
+```go
+func do(ctx context.Context, env map[string]string, args ...string) result {
+	var out, errs bytes.Buffer
+	code := run(ctx, args, envFor(&out, &errs, env))
+	return result{out.String(), errs.String(), code}
+}
+```
+
+For the server, the test starts an ordinary HTTP server that answers like the API for just the requests `k` makes. That's another simulated piece, and it's named in the file: a [fake API](/learn/net-http/) of about 100 lines, with a made-up kubeconfig pointing at it. Then the tests are short, and they read like the rules above:
+
+```go
+func TestFollowKeepsStdoutForResults(t *testing.T) {
+	cfg := newFakeCluster(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(500*time.Millisecond, cancel) // the user presses Ctrl-C
+	r := do(ctx, nil, "logs", "-f", "--kubeconfig", cfg, "api")
+
+	if r.code != 130 {
+		t.Errorf("exit %d, want 130 after Ctrl-C", r.code)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(r.stdout), "\n") {
+		if !strings.Contains(line, " | ") {
+			t.Errorf("stdout has a line that isn't a log line: %q", line)
+		}
+	}
+	if !strings.Contains(r.stderr, "following api-7598f8cf97-bw9jt") {
+		t.Errorf("stderr should say which pod we're following, got %q", r.stderr)
+	}
+}
+```
+
+That's the stdout/stderr rule, the Ctrl-C rule and the exit code, in one test. There are also tests for the exit codes (each mistake, its status and what it says), for the four layers of settings, and for the timeout. And **golden files** for the output of `ls`: the test compares stdout with a file in `testdata/`, and `go test -update` rewrites the file when a change is intended. Here's one:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[10]} />
+
+Run all of it:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[9]} />
+
+(The `TestScripts` ones come from the next section.) Now let's break `k` on purpose, the way a real change would: someone puts the friendly `following` message back on stdout.
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[11]} />
+
+One test fails, and it names the offending line: `stdout has a line that isn't a log line: "following api-7598f8cf97-bw9jt"`. The regression we found by hand earlier can't come back without somebody noticing.
+
+### Scripts, for the shell-shaped tests
+
+Some tests are really shell sessions: run this command, expect that output, that it fails, that nothing was printed on stdout. For those, [`testscript`](https://pkg.go.dev/github.com/rogpeppe/go-internal/testscript) (from `github.com/rogpeppe/go-internal`, v1.16.0 here) lets you write them as text files. Its `TestMain` makes the test binary *be* `k` whenever a script says `exec k`:
+
+```
+# mistakes in the command line exit 2 and write nothing to stdout
+! exec k restart
+stderr 'restart needs <app>'
+! stdout .
+
+# a flag after the argument is a mistake we explain
+! exec k logs api -f
+stderr 'flag -f has to come before the arguments'
+```
+
+A `!` in front of a command says it must fail, so `! exec k restart` expects a failure and `! stdout .` expects nothing on stdout. It reads like a terminal session, which makes it good for rules like "usage mistakes print nothing on stdout", and I also used it for the colour rule (no escape characters in a pipe). The Go tests are better when you need to pass values in or compare them. Use both.
+
+## Shipping it
+
+Last, how someone else gets it, and how they know what they have. `k version` reads a variable set at build time, and falls back to what the Go toolchain recorded in the binary:
+
+```go
+var version = "" // set by the build: go build -ldflags "-X main.version=v0.3.0"
+
+func runVersion(ctx context.Context, e env, o *options, _ []string) error {
+	v := version
+	info, ok := debug.ReadBuildInfo()
+	if v == "" && ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		v = info.Main.Version
+	}
+	if v == "" {
+		v = "dev"
+	}
+	// ...
+}
+```
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[12, 13]} />
+
+A plain build says `dev`, and a build with `-ldflags "-X main.version=v0.3.0"` says what you told it. [`debug.ReadBuildInfo`](https://pkg.go.dev/runtime/debug#ReadBuildInfo) is how a binary reads the module versions that were baked into it, and `go version -m` shows the same thing from outside:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[14]} />
+
+`go install` puts the binary in `GOBIN`. The main module is `(devel)` here, because this is a local directory and not a published module. When you publish a module and someone runs `go install example.com/you/k@v0.3.0`, `ReadBuildInfo` has a real version to report and `k version` falls back to it. (I haven't published one, so I can't show you that run.) And since Go cross-compiles by default, one machine can build for another:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[15]} />
+
+For releases to many platforms, with archives, checksums and a Homebrew formula, people use [GoReleaser](https://goreleaser.com/). I haven't run it for this page, so that's a pointer, not a recommendation.
+
+## Okay, what do I remember from all this?
+
+If it's next week and you've forgotten everything else, keep these three.
+
+**A command line tool has two audiences.** A person reads the text, and a program reads stdout and the exit status. Results to stdout, talk to the person on stderr, 0 for "it worked", 1 for "it failed", 2 for "you typed it wrong".
+
+**Put everything in `run(ctx, args, env) int`.** `main` is one line, `os.Exit(run(...))`. Then the context carries Ctrl-C and timeouts, the settings can be layered, and a test is a function call.
+
+**Kubernetes is an HTTP API, and a watch ends.** Most of what kubectl does is one request, and a stream that ends quietly needs a loop around it.
+
+## What this still doesn't do
+
+The program is about 970 lines of Go and about 280 of tests:
+
+<Session guide="articles-ten-percent-of-kubectl" run="craft" only={[16]} />
+
+It's missing nearly everything you'd want in a real one:
+
+- **It only knows kubeconfigs that log in with a client certificate, and one file at a time.** Some clusters use tokens or helper programs, and `KUBECONFIG` can list several files that kubectl merges. `k` handles neither.
+- **It assumes the label is `app=<name>`, and that pods have one container.** No `exec` or `port-forward` either.
+- **Completion is for Bash, and static.** No Zsh, no Fish, and it can't complete an app name.
+- **It doesn't tell you which cluster it's pointed at** before it restarts something. Neither does kubectl's `restart`.
+
+It's the kind of thing that already exists, in far better shape. [stern](https://github.com/stern/stern) tails logs from many pods at once. If you outgrow `net/http`, [client-go](https://pkg.go.dev/k8s.io/client-go) is the official Go client, and its [informers](https://pkg.go.dev/k8s.io/client-go/tools/cache) are built on the same idea as our watch loop: the package docs describe a Reflector that "watches a server and updates a Store". I didn't compile client-go for this page, so I can't tell you what it weighs.
+
+If you want the Go side in more depth, we have lessons on [net/http](/learn/net-http/), [JSON](/learn/encoding-json/), [os and I/O](/learn/os-io/), [errors](/learn/errors/), [goroutines](/learn/goroutines/) and [context](/learn/context/). For the libraries, start with [Cobra](/libraries/cobra/) or the [side-by-side](/libraries/cli-config/).
+
+Your colleague can deploy as often as they like now, and `k` will keep up, and tell the shell what happened.
+
+## Run it yourself
+
+<details>
+<summary>The finished tool</summary>
+
+<Files guide="articles-ten-percent-of-kubectl" dir="k" files={['cmd/k/main.go', 'cmd/k/run.go', 'cmd/k/settings.go', 'cmd/k/api.go', 'cmd/k/extras.go', 'kube/config.go']} />
+
+</details>
+
+<details>
+<summary>The tests</summary>
+
+<Files guide="articles-ten-percent-of-kubectl" dir="k" files={['cmd/k/run_test.go', 'cmd/k/fakeapi_test.go', 'cmd/k/script_test.go', 'cmd/k/testdata/script/usage.txtar', 'cmd/k/testdata/script/ls.txtar']} />
+
+</details>
+
+<details>
+<summary>The two commands in four libraries</summary>
+
+<Files guide="articles-ten-percent-of-kubectl" dir="libs" files={['flag/main.go', 'cobra/main.go', 'kong/main.go', 'urfave/main.go', 'try.sh']} />
+
+</details>
+
+<details>
+<summary>The earlier attempts, in order</summary>
+
+<Files guide="articles-ten-percent-of-kubectl" dir="k" files={['v1/main.go', 'v2/main.go', 'v3/main.go', 'v4/main.go', 'v5/main.go', 'v6/main.go', 'v7/main.go', 'v8/main.go']} />
+
+</details>
+
+<details>
+<summary>The cluster, the pretend kubelet, and the scripts that play "a colleague"</summary>
+
+<Files guide="articles-ten-percent-of-kubectl" dir="k" files={['cluster/up.sh', 'cluster/apiserver.sh', 'cluster/apps.yaml', 'cluster/kubelet/main.go', 'demo/tuesday.sh', 'demo/deploy.sh', 'demo/hangup.sh', 'demo/complete.sh']} />
+
+Setting the cluster up from nothing takes about a minute, most of it downloading k3s:
+
+<Session guide="articles-ten-percent-of-kubectl" run="tour" only={[0, 55]} />
+
+`up.sh` downloads the Linux arm64 build of k3s and expects to run as root, inside an ordinary (unprivileged) Linux container. That's the only way I've run it.
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from one real run of the code in the box, on 19 December 2026, in a Linux (64-bit ARM) container with Go 1.27.5. The cluster parts ran against k3s v1.36.0+k3s1 and its real `kubectl`: the API server, scheduler, controller manager and `kubectl` are real, but the kubelet is a stand-in. No container ever ran, the log lines are made up, and "running" and `CrashLoopBackOff` are what the stand-in reported. The tests use a second stand-in, a small fake of the API in `fakeapi_test.go`, with made-up pods. The comparison of the four libraries ran without a cluster, with Cobra v1.10.2, Kong v1.17.0, urfave/cli v3.14.0 and Go's `flag`, and the testscript run used go-internal v1.16.0. Pod names, ages, timestamps and how long the server waited before hanging up change on every run, and each output shows one run. The cluster's API server was restarted with `--min-request-timeout=15` for the hang-up so it fits in a demo. The animations are drawings of what the runs show, slowed down so you can follow them. The claims about Kubernetes, Go's `flag`, `NotifyContext`, `NO_COLOR`, XDG and Bash's exit statuses link to the docs or source I opened to check them. I didn't run GoReleaser, `go install` from a published module, or urfave's completion. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

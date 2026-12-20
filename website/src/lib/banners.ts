@@ -1,0 +1,27 @@
+// The long reads that have a banner, with what each picture shows for someone who can't see
+// it. The files are in public/banners/, made by design/banners.sh: <article>.webp (1600 wide),
+// <article>-800.webp and <article>-card.jpg (1200x630, for shared links).
+export const BANNERS: Record<string, string> = {
+  'ai-write-better-go': 'A gopher teacher sticks a gold star on a robot\'s A+ paper while the ticks on the blackboard behind them crumble away. "Full marks. Still broken."',
+  'append-is-lying-to-you': 'A gopher waiter stares in horror at the roast chicken it has just served to a diner wearing a leaf badge. "Who ordered chicken?"',
+  'coding-agent-is-a-for-loop': 'A gopher with a headset sits inside a looping arrow, reading a diary with a broken padlock by torchlight. "It read my diary."',
+  'crawler-that-wouldnt-stop': 'A gopher smashes a Ctrl-C key with a hammer while a giant mechanical spider walks away trailing web pages. "Ctrl-C. It said no."',
+  'deploy-without-dropping-a-request': 'Two gophers leap over a conveyor of parcels, passing a glowing power plug between them. "Swap it. Drop nothing."',
+  'finding-the-slow-line': 'Three CPUs, asleep. One gopher rings up a long queue while three others doze at their tills.',
+  'four-doors-one-house': 'A gopher padlocks the front door of a house while banknotes pour out of its three other doors. "You locked one door."',
+  'job-queue-kill-9': 'A gopher detective in the rain holds up an envelope next to its ghostly twin, beside a cut cable and a spilled mailbag. "Sent twice, or never?"',
+  'life-of-an-http-request': 'A gopher drums on a diner counter while the cook sleeps in a hammock, hugging the envelope meant for them. "Where\'s my hello?"',
+  'one-handler-three-protocols': 'A typewriter, a robot and a walking browser window queue at a gopher\'s service window, each holding the same card. "One function, three callers."',
+  'oomkilled-at-40-percent': 'A gopher detective examines the chalk outline of a shipping container while a memory gauge on the wall reads 40%. "Killed at 40%."',
+  'raft-by-killing-things': 'Five gophers on floating islands vote with raised hands, except one, cut off by a broken bridge and still waving an old flag. "It said OK. It lied."',
+  'redis-in-a-weekend': 'A gopher in a paper mask and fake moustache answers three red telephones at once. "That isn\'t Redis."',
+  'same-api-six-http-libraries': 'Six gophers at six market stalls each react differently to a giant slash in the sky. "One slash. Six answers."',
+  'stop-making-interfaces': 'A gopher is wrapped in a tangle of adapters showing green ticks, with a telephone at the end of the cable that is only an empty outline. "All green. Still broken."',
+  'ten-percent-of-kubectl': 'A gopher in a cockpit tapes over a wall of switches, leaving only a few glowing ones uncovered. "Just the 10%."',
+  'the-300ms-after-go-run': 'A gopher waits at a microphone while, behind the curtain, a crew of gophers hurries to build the stage against a stopwatch. "Before hello."',
+  'the-nil-that-wasnt': 'Alarms flash as a gopher opens a box marked ERROR and finds it empty. "Error: nil."',
+  'thirty-day-test-in-3ms': 'A gopher in a brass time machine eats a sandwich as calendar pages fly past. "30 days before lunch."',
+  'thundering-herd': 'At 10:00 a stampede of gophers runs at a cracking database while one gopher holds up a crumbling key. "One key. 900 errors."',
+  'voice-agent-in-go': 'A gopher squeezes its eyes shut and holds a telephone at arm\'s length as speech bubbles pour out of it. "It will not shut up."',
+  'you-probably-dont-need-kafka': 'A gopher wrestles a firehose blasting envelopes into the sky, next to one small potted flower. "Put down the firehose."',
+}

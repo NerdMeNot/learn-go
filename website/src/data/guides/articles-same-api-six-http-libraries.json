@@ -1,0 +1,469 @@
+{
+ "id": "articles-same-api-six-http-libraries",
+ "files": {
+  "six": {
+   "ask": "#!/usr/bin/env bash\n# Send the same request to all six servers, one after another.\n#\n#   ./ask /books/Dune              a GET\n#   ./ask -X DELETE /books/Dune    anything curl understands, then the path\n#\n# For each answer it prints the status, the Allow or Location header if there\n# is one, and the body (cut short if it's huge).\npath=${@: -1}\nopts=(\"${@:1:$#-1}\")\ntmp=$(mktemp -d)\nport=8001\nfor name in net/http chi gin echo fiber huma; do\n  : > \"$tmp/head\"; : > \"$tmp/body\"\n  if code=$(curl -sS -m 20 -D \"$tmp/head\" -o \"$tmp/body\" -w '%{http_code}' \\\n      \"${opts[@]}\" \"localhost:$port$path\" 2>\"$tmp/err\"); then\n    case \" ${opts[*]} \" in *\" -I \"*) : > \"$tmp/body\" ;; esac # with -I, curl puts the headers in the body\n    extra=$(tr -d '\\r' < \"$tmp/head\" | grep -iE '^(allow|location):' | paste -sd ' ' -)\n    size=$(wc -c < \"$tmp/body\")\n    if [ \"$size\" -gt 120 ]; then\n      body=\"$(head -c 48 \"$tmp/body\")...   ($size bytes)\"\n    else\n      body=$(tr '\\n' ' ' < \"$tmp/body\" | sed 's/ *$//')\n    fi\n    line=\"$code\"\n    [ -n \"$extra\" ] && line=\"$line   $extra\"\n    [ -n \"$body\" ] && line=\"$line   $body\"\n    [ -z \"$extra$body\" ] && line=\"$line   (empty body)\"\n  else\n    line=\"---   $(sed -E 's/ after [0-9]+ ms:/:/' \"$tmp/err\" | tail -1)\"\n  fi\n  printf '%-10s %s\\n' \"$name\" \"$line\"\n  port=$((port + 1))\ndone\nrm -r \"$tmp\"\n",
+   "books/books.go": "// Package books is the part of the API that is the same in all six servers.\npackage books\n\nimport \"time\"\n\ntype Book struct {\n\tTitle  string `json:\"title\"`\n\tAuthor string `json:\"author\"`\n}\n\nvar shelf = map[string]*Book{\n\t\"Dune\":         {\"Dune\", \"Frank Herbert\"},\n\t\"Either/Or\":    {\"Either/Or\", \"Søren Kierkegaard\"},\n\t\"Ulysses\":      {\"Ulysses\", \"James Joyce\"},\n\t\"Necronomicon\": nil, // it's in the catalogue. nobody was willing to type in the details\n}\n\n// Find looks a book up by its exact title.\nfunc Find(title string) (*Book, bool) {\n\tif title == \"Ulysses\" {\n\t\ttime.Sleep(3 * time.Second) // it's a long book\n\t}\n\tb, ok := shelf[title]\n\treturn b, ok\n}\n",
+   "cmd/chi/main.go": "// The books API on chi. The handlers are net/http handlers.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"github.com/go-chi/chi/v5\"\n\t\"github.com/go-chi/chi/v5/middleware\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(w http.ResponseWriter, r *http.Request) {\n\ttitle := chi.URLParam(r, \"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\thttp.Error(w, \"no book called '\"+title+\"'\", http.StatusNotFound)\n\t\treturn\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(w http.ResponseWriter, r *http.Request) {\n\tvar in books.Book\n\tif err := json.NewDecoder(r.Body).Decode(&in); err != nil {\n\t\thttp.Error(w, err.Error(), http.StatusBadRequest)\n\t\treturn\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tw.WriteHeader(http.StatusCreated)\n\tjson.NewEncoder(w).Encode(map[string]string{\"saved\": in.Title})\n}\n\nfunc main() {\n\tr := chi.NewRouter()\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\tr.Use(mw.Log)\n\t}\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\tr.Use(middleware.Recoverer)\n\t}\n\n\tr.Get(\"/books/{title}\", getBook)\n\tr.Post(\"/books\", addBook)\n\n\tlog.Fatal(http.ListenAndServe(\":8002\", r))\n}\n",
+   "cmd/echo/main.go": "// The books API on Echo v5.\npackage main\n\nimport (\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"github.com/labstack/echo/v5\"\n\t\"github.com/labstack/echo/v5/middleware\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(c *echo.Context) error {\n\ttitle := c.Param(\"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\treturn echo.NewHTTPError(http.StatusNotFound, \"no book called '\"+title+\"'\")\n\t}\n\treturn c.JSON(http.StatusOK, books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(c *echo.Context) error {\n\tvar in books.Book\n\tif err := c.Bind(&in); err != nil {\n\t\treturn err\n\t}\n\treturn c.JSON(http.StatusCreated, map[string]string{\"saved\": in.Title})\n}\n\nfunc main() {\n\te := echo.New()\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\te.Use(echo.WrapMiddleware(mw.Log))\n\t}\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\te.Use(middleware.Recover())\n\t}\n\n\te.GET(\"/books/:title\", getBook)\n\te.POST(\"/books\", addBook)\n\n\tlog.Fatal(e.Start(\":8004\"))\n}\n",
+   "cmd/fiber/main.go": "// The books API on Fiber v3.\npackage main\n\nimport (\n\t\"log\"\n\t\"os\"\n\n\t\"github.com/gofiber/fiber/v3\"\n\t\"github.com/gofiber/fiber/v3/middleware/adaptor\"\n\t\"github.com/gofiber/fiber/v3/middleware/recover\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(c fiber.Ctx) error {\n\ttitle := c.Params(\"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\treturn fiber.NewError(fiber.StatusNotFound, \"no book called '\"+title+\"'\")\n\t}\n\treturn c.JSON(books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(c fiber.Ctx) error {\n\tvar in books.Book\n\tif err := c.Bind().Body(&in); err != nil {\n\t\treturn err\n\t}\n\treturn c.Status(fiber.StatusCreated).JSON(fiber.Map{\"saved\": in.Title})\n}\n\nfunc main() {\n\tapp := fiber.New()\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\tapp.Use(adaptor.HTTPMiddleware(mw.Log))\n\t}\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\tapp.Use(recover.New())\n\t}\n\n\tapp.Get(\"/books/:title\", getBook)\n\tapp.Post(\"/books\", addBook)\n\n\tlog.Fatal(app.Listen(\":8005\", fiber.ListenConfig{DisableStartupMessage: true}))\n}\n",
+   "cmd/gin/main.go": "// The books API on Gin.\npackage main\n\nimport (\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"github.com/gin-gonic/gin\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(c *gin.Context) {\n\ttitle := c.Param(\"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\tc.String(http.StatusNotFound, \"no book called '\"+title+\"'\")\n\t\treturn\n\t}\n\tc.JSON(http.StatusOK, books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(c *gin.Context) {\n\tvar in books.Book\n\tif err := c.ShouldBindJSON(&in); err != nil {\n\t\tc.String(http.StatusBadRequest, err.Error())\n\t\treturn\n\t}\n\tc.JSON(http.StatusCreated, gin.H{\"saved\": in.Title})\n}\n\n// wrap runs a net/http middleware as a Gin middleware.\nfunc wrap(m func(http.Handler) http.Handler) gin.HandlerFunc {\n\treturn func(c *gin.Context) {\n\t\tnext := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tc.Request = r\n\t\t\tc.Next()\n\t\t})\n\t\tm(next).ServeHTTP(c.Writer, c.Request)\n\t}\n}\n\nfunc main() {\n\tgin.SetMode(gin.ReleaseMode)\n\tr := gin.New()\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\tr.Use(wrap(mw.Log))\n\t}\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\tr.Use(gin.Recovery())\n\t}\n\n\tr.GET(\"/books/:title\", getBook)\n\tr.POST(\"/books\", addBook)\n\n\tlog.Fatal(r.Run(\":8003\"))\n}\n",
+   "cmd/huma/main.go": "// The books API on Huma v2, which sits on top of the standard library's router.\npackage main\n\nimport (\n\t\"context\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"github.com/danielgtaylor/huma/v2\"\n\t\"github.com/danielgtaylor/huma/v2/adapters/humago\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\ntype getInput struct {\n\tTitle string `path:\"title\"`\n}\n\ntype getOutput struct {\n\tBody books.Book\n}\n\nfunc getBook(ctx context.Context, in *getInput) (*getOutput, error) {\n\tb, ok := books.Find(in.Title)\n\tif !ok {\n\t\treturn nil, huma.Error404NotFound(\"no book called '\" + in.Title + \"'\")\n\t}\n\treturn &getOutput{Body: books.Book{Title: b.Title, Author: b.Author}}, nil\n}\n\ntype addInput struct {\n\tBody struct {\n\t\tTitle string `json:\"title\"`\n\t}\n}\n\ntype addOutput struct {\n\tBody struct {\n\t\tSaved string `json:\"saved\"`\n\t}\n}\n\nfunc addBook(ctx context.Context, in *addInput) (*addOutput, error) {\n\tout := &addOutput{}\n\tout.Body.Saved = in.Body.Title\n\treturn out, nil\n}\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tconfig := huma.DefaultConfig(\"Books\", \"1.0.0\")\n\tconfig.CreateHooks = nil // leave the \"$schema\" links out of responses\n\tapi := humago.New(mux, config)\n\n\thuma.Get(api, \"/books/{title}\", getBook)\n\thuma.Post(api, \"/books\", addBook, func(o *huma.Operation) { o.DefaultStatus = http.StatusCreated })\n\n\tvar h http.Handler = mux\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\th = mw.Recover(h) // same as net/http: it's a ServeMux underneath\n\t}\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\th = mw.Log(h)\n\t}\n\tlog.Fatal(http.ListenAndServe(\":8006\", h))\n}\n",
+   "cmd/loans/main.go": "// Who has the library's one copy of Dune? A Fiber app with a bug in it.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\n\t\"github.com/gofiber/fiber/v3\"\n)\n\nvar borrower = \"nobody\"\n\nfunc main() {\n\tapp := fiber.New()\n\tapp.Hooks().OnListen(func(fiber.ListenData) error {\n\t\tfmt.Println(\"listening on :3000\")\n\t\treturn nil\n\t})\n\n\tapp.Post(\"/borrow/:name\", func(c fiber.Ctx) error {\n\t\tborrower = c.Params(\"name\")\n\t\treturn c.SendString(\"Dune is yours, \" + borrower + \"\\n\")\n\t})\n\tapp.Get(\"/who\", func(c fiber.Ctx) error {\n\t\treturn c.SendString(\"Dune is with \" + borrower + \"\\n\")\n\t})\n\tapp.Get(\"/search/:words\", func(c fiber.Ctx) error {\n\t\treturn c.SendString(\"no books about \" + c.Params(\"words\") + \"\\n\")\n\t})\n\n\tlog.Fatal(app.Listen(\":3000\", fiber.ListenConfig{DisableStartupMessage: true}))\n}\n",
+   "cmd/nethttp/main.go": "// The books API on the standard library, nothing else.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(w http.ResponseWriter, r *http.Request) {\n\ttitle := r.PathValue(\"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\thttp.Error(w, \"no book called '\"+title+\"'\", http.StatusNotFound)\n\t\treturn\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(w http.ResponseWriter, r *http.Request) {\n\tvar in books.Book\n\tif err := json.NewDecoder(r.Body).Decode(&in); err != nil {\n\t\thttp.Error(w, err.Error(), http.StatusBadRequest)\n\t\treturn\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tw.WriteHeader(http.StatusCreated)\n\tjson.NewEncoder(w).Encode(map[string]string{\"saved\": in.Title})\n}\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /books/{title}\", getBook)\n\tmux.HandleFunc(\"POST /books\", addBook)\n\n\tvar h http.Handler = mux\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\th = mw.Recover(h) // there's no built-in one, so this is ours\n\t}\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\th = mw.Log(h)\n\t}\n\tlog.Fatal(http.ListenAndServe(\":8001\", h))\n}\n",
+   "go.mod": "module example.com/six\n\ngo 1.27.5\n\nrequire (\n\tgithub.com/danielgtaylor/huma/v2 v2.41.0\n\tgithub.com/gin-gonic/gin v1.12.0\n\tgithub.com/go-chi/chi/v5 v5.5.0\n\tgithub.com/gofiber/fiber/v3 v3.8.0\n\tgithub.com/labstack/echo/v5 v5.5.0\n)\n\nrequire (\n\tgithub.com/bytedance/gopkg v0.1.4 // indirect\n\tgithub.com/bytedance/sonic v1.15.5 // indirect\n\tgithub.com/bytedance/sonic/loader v0.5.3 // indirect\n\tgithub.com/cloudwego/base64x v0.1.7 // indirect\n\tgithub.com/gabriel-vasile/mimetype v1.4.16 // indirect\n\tgithub.com/gin-contrib/sse v1.2.1 // indirect\n\tgithub.com/go-playground/locales v0.14.2 // indirect\n\tgithub.com/go-playground/universal-translator v0.18.2 // indirect\n\tgithub.com/go-playground/validator/v10 v10.30.6 // indirect\n\tgithub.com/goccy/go-json v0.12.0 // indirect\n\tgithub.com/goccy/go-yaml v1.19.2 // indirect\n\tgithub.com/gofiber/schema v1.11.2 // indirect\n\tgithub.com/gofiber/utils/v2 v2.6.6 // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/json-iterator/go v1.1.12 // indirect\n\tgithub.com/klauspost/compress v1.20.5 // indirect\n\tgithub.com/klauspost/cpuid/v2 v2.4.2 // indirect\n\tgithub.com/leodido/go-urn v1.5.0 // indirect\n\tgithub.com/mattn/go-colorable v0.1.16 // indirect\n\tgithub.com/mattn/go-isatty v0.0.24 // indirect\n\tgithub.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect\n\tgithub.com/modern-go/reflect2 v1.0.2 // indirect\n\tgithub.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b // indirect\n\tgithub.com/pelletier/go-toml/v2 v2.4.3 // indirect\n\tgithub.com/philhofer/fwd v1.2.1 // indirect\n\tgithub.com/quic-go/qpack v0.6.0 // indirect\n\tgithub.com/quic-go/quic-go v0.65.0 // indirect\n\tgithub.com/tinylib/msgp v1.6.5 // indirect\n\tgithub.com/twitchyliquid64/golang-asm v0.15.1 // indirect\n\tgithub.com/ugorji/go/codec v1.3.2 // indirect\n\tgithub.com/valyala/bytebufferpool v1.0.0 // indirect\n\tgithub.com/valyala/fasthttp v1.83.0 // indirect\n\tgo.mongodb.org/mongo-driver/v2 v2.10.0 // indirect\n\tgolang.org/x/arch v0.33.0 // indirect\n\tgolang.org/x/crypto v0.61.0 // indirect\n\tgolang.org/x/net v0.65.0 // indirect\n\tgolang.org/x/sys v0.51.0 // indirect\n\tgolang.org/x/text v0.45.0 // indirect\n\tgolang.org/x/time v0.16.0 // indirect\n\tgoogle.golang.org/protobuf v1.36.12 // indirect\n)\n",
+   "go.sum": "github.com/bytedance/gopkg v0.1.4 h1:oZnQwnX82KAIWb7033bEwtxvTqXcYMxDBaQxo5JJHWM=\ngithub.com/bytedance/gopkg v0.1.4/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=\ngithub.com/bytedance/sonic v1.15.5 h1:gKWTBfYCIQpQHZ7LpwGf9Gj3N88ZN0G/GaB3EQhiGXE=\ngithub.com/bytedance/sonic v1.15.5/go.mod h1:nn7CoK5W+LKbl22XGJrXg6SwzaFAcVs89miqzkqDwOU=\ngithub.com/bytedance/sonic/loader v0.5.3 h1:ziVGAbXQtLoaot/M6YQxntGkekxz6B/DyuJVwnTbMAA=\ngithub.com/bytedance/sonic/loader v0.5.3/go.mod h1:AR4NYCk5DdzZizZ5djGqQ92eEhCCcdf5x77udYiSJRo=\ngithub.com/cloudwego/base64x v0.1.7 h1:NppS+Fgzg5ovhn4NkUXaDT3x9jldgH5ToMCqzBSi2zI=\ngithub.com/cloudwego/base64x v0.1.7/go.mod h1:Cu1PV9zfrSf7ET2tIbWbbEy7jO7HHJ13q4X2SQ8aWYg=\ngithub.com/danielgtaylor/huma/v2 v2.41.0 h1:LqEFny+YOmAsLMxXa5mfT9sHAjhOd65pihHU49NOgYU=\ngithub.com/danielgtaylor/huma/v2 v2.41.0/go.mod h1:qScIxkbYjBqNOg21sN4nhT69CC9X8ydMr+/OdJSWqW8=\ngithub.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6uWE=\ngithub.com/fxamacker/cbor/v2 v2.10.0/go.mod h1:uSwlToFuT9BZAKRxxVm3qQC8DR4tlWl7D6pf20iRYH4=\ngithub.com/gabriel-vasile/mimetype v1.4.16 h1:5izNFuvA37st1dDRAcA7TtmngBmRgiIPDmTtiEvjx1E=\ngithub.com/gabriel-vasile/mimetype v1.4.16/go.mod h1:3oFFwxX8kTklZwzIl2aQEDZT0lKY8xH92ST88bAwba4=\ngithub.com/gin-contrib/sse v1.2.1 h1:VAN6YEQlc6DbKmGYzSHZ72JWk5fp4gZaDwie4+bXx7s=\ngithub.com/gin-contrib/sse v1.2.1/go.mod h1:9ivB3pROCxcwnwHvAoYaHLwNQMGmzCjgriA04TuNIAc=\ngithub.com/gin-gonic/gin v1.12.0 h1:b3YAbrZtnf8N//yjKeU2+MQsh2mY5htkZidOM7O0wG8=\ngithub.com/gin-gonic/gin v1.12.0/go.mod h1:VxccKfsSllpKshkBWgVgRniFFAzFb9csfngsqANjnLc=\ngithub.com/go-chi/chi/v5 v5.5.0 h1:xdKQ1dJmVJsmgahrXSKhUx8NyVPzpwdlyrrQFpMPJgg=\ngithub.com/go-chi/chi/v5 v5.5.0/go.mod h1:d1IG7GtKPSjPyBP365PH8sAGVHk3qfB/IhjFNRH1wWM=\ngithub.com/go-playground/assert/v2 v2.2.0 h1:JvknZsQTYeFEAhQwI4qEt9cyV5ONwRHC+lYKSsYSR8s=\ngithub.com/go-playground/assert/v2 v2.2.0/go.mod h1:VDjEfimB/XKnb+ZQfWdccd7VUvScMdVu0Titje2rxJ4=\ngithub.com/go-playground/locales v0.14.2 h1:d8UmcrM6Nip0hfGZKLGpAvZH37XB4TS0xzK9B56YNCY=\ngithub.com/go-playground/locales v0.14.2/go.mod h1:hxrqLVvrK65+Rwrd5Fc6F2O76J/NuW9t0sjnWqG1slY=\ngithub.com/go-playground/universal-translator v0.18.2 h1:LCsMLC9RzmbUMNUPVYD15dmcjwYAJhmX8mPZRW4rAVU=\ngithub.com/go-playground/universal-translator v0.18.2/go.mod h1:67VZIMp5lQpDWlnStOct22q1bkdJGJqHghbOtmkawxk=\ngithub.com/go-playground/validator/v10 v10.30.6 h1:E+mymlPNRzAMNz1FShrRvLeGWcprF5w305eLLgWieuo=\ngithub.com/go-playground/validator/v10 v10.30.6/go.mod h1:jPLL8SKCXGe/g87QmEyNw3NO28nmGt5GCnZnufm7rj4=\ngithub.com/goccy/go-json v0.12.0 h1:pD+oWouAiz4yruwXIt/iT+lOMeyhr1aTtxzaMP/RgVI=\ngithub.com/goccy/go-json v0.12.0/go.mod h1:3NdmfEkZlB7YI5UFw/qdFKq8XN1aiWR0YyRPWZNQltY=\ngithub.com/goccy/go-yaml v1.19.2 h1:PmFC1S6h8ljIz6gMRBopkjP1TVT7xuwrButHID66PoM=\ngithub.com/goccy/go-yaml v1.19.2/go.mod h1:XBurs7gK8ATbW4ZPGKgcbrY1Br56PdM69F7LkFRi1kA=\ngithub.com/gofiber/fiber/v3 v3.8.0 h1:yzYnmhu7/aOzVTjFuVwd5F7zx8Wgbp5oI7iPEIRMq+M=\ngithub.com/gofiber/fiber/v3 v3.8.0/go.mod h1:JTJy+LkEI+vMWcys5zjLJPyfmgQ4ykVVcPpbMNIg+OY=\ngithub.com/gofiber/schema v1.11.2 h1:NkzTdyXzizYw4Mtn7mfccl6mDvXTgbyN8bA6CDCwsis=\ngithub.com/gofiber/schema v1.11.2/go.mod h1:I/XJCYksHGxe1zGTGH+v7EKyljGdahwQPlf1Cj0/Fqk=\ngithub.com/gofiber/utils/v2 v2.6.6 h1:sQh7xRZSzcq6WG/l311J4GTbeJy0AcSf+9MEo8t6350=\ngithub.com/gofiber/utils/v2 v2.6.6/go.mod h1:AcFb3ONJbN3XKoJbDGJ3+lpZ4TFku9GGehB7cWMeic4=\ngithub.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=\ngithub.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=\ngithub.com/google/gofuzz v1.0.0/go.mod h1:dBl0BpW6vV/+mYPU4Po3pmUjxk6FQPldtuIdl/M65Eg=\ngithub.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\ngithub.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=\ngithub.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=\ngithub.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=\ngithub.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=\ngithub.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=\ngithub.com/klauspost/cpuid/v2 v2.4.2 h1:xRw7IZEsAgVCp6trS/DgWbTAqpixhmywgVgBjYGg1bQ=\ngithub.com/klauspost/cpuid/v2 v2.4.2/go.mod h1:19jmZ9mjzoF//ddRSUsv0zfBTJWh3QJh9FNxZTMrGxU=\ngithub.com/labstack/echo/v5 v5.5.0 h1:3mlGw+kJEznZopzztRx+7nAQ/yuv/4IUxCgHyafDEjU=\ngithub.com/labstack/echo/v5 v5.5.0/go.mod h1:4iEGNQiPPZnkfYpNR/L6fINd3NLiGWUD5+eBotFALas=\ngithub.com/leodido/go-urn v1.5.0 h1:pLqT2kq1zpHW/1D18QMjMpdtX7cekxqtJJjg5ANyWw0=\ngithub.com/leodido/go-urn v1.5.0/go.mod h1:9BORnCDhdPBJNDEX+w1bJisa8yOKYi116VeO96s4ifE=\ngithub.com/mattn/go-colorable v0.1.16 h1:+2YjeAe7xP1OQbZW1jERPWWCDLlNqFNCvjiqGiAt84A=\ngithub.com/mattn/go-colorable v0.1.16/go.mod h1:6LmQG8QLFO4G5z1gPvYEzlUgJ2wF+stgPZH1UqBm1s8=\ngithub.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=\ngithub.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=\ngithub.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=\ngithub.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd h1:TRLaZ9cD/w8PVh93nsPXa1VrQ6jlwL5oN8l14QlcNfg=\ngithub.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=\ngithub.com/modern-go/reflect2 v1.0.2 h1:xBagoLtFs94CBntxluKeaWgTMpvLxC4ur3nMaC9Gz0M=\ngithub.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=\ngithub.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b h1:nmBjbiedGGlb7TMOlvbY3dQgPc0Zal4sN2stR3PgrSc=\ngithub.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b/go.mod h1:7ybW6/7gA3oKY45jOfVNjSJDtrr6ea4tzbsTkjmQDC4=\ngithub.com/pelletier/go-toml/v2 v2.4.3 h1:GTRvJQutkOSftxIFD5xw9aepkYNuPWmVJpffdDPYVpY=\ngithub.com/pelletier/go-toml/v2 v2.4.3/go.mod h1:2gIqNv+qfxSVS7cM2xJQKtLSTLUE9V8t9Stt+h56mCY=\ngithub.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=\ngithub.com/philhofer/fwd v1.2.1/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=\ngithub.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=\ngithub.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=\ngithub.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=\ngithub.com/quic-go/quic-go v0.65.0 h1:BJQSjdTvLPLmWtaCupUphRbgxgpZhdO/GMpr9Eoe3B4=\ngithub.com/quic-go/quic-go v0.65.0/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=\ngithub.com/shamaton/msgpack/v3 v3.3.0 h1:2DwmAIaapfeCSPOF0JKTK1BsUr0nsi4qT6y2zMU3gbg=\ngithub.com/shamaton/msgpack/v3 v3.3.0/go.mod h1:sgBYvEiyz8JR1NC3yGRoPVME9xXovpnh3l/plW1nfRo=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/objx v0.4.0/go.mod h1:YvHI0jy2hoMjB+UWwv71VJQ9isScKT/TqJzVSSt89Yw=\ngithub.com/stretchr/objx v0.5.0/go.mod h1:Yh+to48EsGEfYuaHDzXPcE3xhTkx73EhmCGUpEOglKo=\ngithub.com/stretchr/objx v0.5.2/go.mod h1:FRsXN1f5AsAjCGJKqEizvkpNtU+EGNCLh3NxZ/8L+MA=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.7.1/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngithub.com/stretchr/testify v1.8.0/go.mod h1:yNjHg4UonilssWZ8iaSj1OCr/vHnekPRkoO+kdMU+MU=\ngithub.com/stretchr/testify v1.8.4/go.mod h1:sz/lmYIOXD/1dqDmKjjqLyZ2RngseejIcXlSw2iwfAo=\ngithub.com/stretchr/testify v1.10.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=\ngithub.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=\ngithub.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=\ngithub.com/tinylib/msgp v1.6.5 h1:iAH6XTP7BpzErjBZlujJQXxA+GmRi2YWs6M4KdLtNbE=\ngithub.com/tinylib/msgp v1.6.5/go.mod h1:RSp0LW9oSxFut3KzESt5Voq4GVWyS+PSulT77roAqEA=\ngithub.com/twitchyliquid64/golang-asm v0.15.1 h1:SU5vSMR7hnwNxj24w34ZyCi/FmDZTkS4MhqMhdFk5YI=\ngithub.com/twitchyliquid64/golang-asm v0.15.1/go.mod h1:a1lVb/DtPvCB8fslRZhAngC2+aY1QWCk3Cedj/Gdt08=\ngithub.com/ugorji/go/codec v1.3.2 h1:zkEASHHyEClGeURfgNT9PJZVfAbs9oEX9QXggwWNJbc=\ngithub.com/ugorji/go/codec v1.3.2/go.mod h1:pRBVtBSKl77K30Bv8R2P+cLSGaTtex6fsA2Wjqmfxj4=\ngithub.com/valyala/bytebufferpool v1.0.0 h1:GqA5TC/0021Y/b9FG4Oi9Mr3q7XYx6KllzawFIhcdPw=\ngithub.com/valyala/bytebufferpool v1.0.0/go.mod h1:6bBcMArwyJ5K/AmCkWv1jt77kVWyCJ6HpOuEn7z0Csc=\ngithub.com/valyala/fasthttp v1.83.0 h1:ItCR+a6Ul1dmWRHUGK5qMREcYcndRc8lRZTy6ygwGug=\ngithub.com/valyala/fasthttp v1.83.0/go.mod h1:cETsIctHKkn3rHp09ALVAfIVRzwtygQG2PetssxPwOw=\ngithub.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=\ngithub.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=\ngo.mongodb.org/mongo-driver/v2 v2.10.0 h1:BYJLuVSu3/xDvToG+VQyoTPS+jxq9tuQDf+1nAlFKSE=\ngo.mongodb.org/mongo-driver/v2 v2.10.0/go.mod h1:PxPyIAlsI1jkYZvUNfTr++ggyBP+RSaxHYctt6TcZc4=\ngo.uber.org/mock v0.6.0 h1:hyF9dfmbgIX5EfOdasqLsWD6xqpNZlXblLB/Dbnwv3Y=\ngo.uber.org/mock v0.6.0/go.mod h1:KiVJ4BqZJaMj4svdfmHM0AUx4NJYO8ZNpPnZn1Z+BBU=\ngo.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=\ngo.yaml.in/yaml/v3 v3.0.6/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=\ngolang.org/x/arch v0.33.0 h1:Xhs4e8nHj/CU/eFFMok2wQG3amA8430Sjdobboa4NrM=\ngolang.org/x/arch v0.33.0/go.mod h1:yelN722/RE0EdL5KBgAqvVqP++p/dn8sL4UaLD8n8As=\ngolang.org/x/crypto v0.61.0 h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=\ngolang.org/x/crypto v0.61.0/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=\ngolang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=\ngolang.org/x/net v0.65.0/go.mod h1:ZX1VKpGHFtZWlJzoohc4zR6CQMLvEsAdDFWxAOLWRwQ=\ngolang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=\ngolang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=\ngolang.org/x/text v0.45.0 h1:cld7bVBlRl50y3P0xk8sJHwwJGrV9w1Nl2dBJV9SHvs=\ngolang.org/x/text v0.45.0/go.mod h1:HyjXI45nxFL2/k49Jgo8aVuS9htpab6JRFtRaNntmaU=\ngolang.org/x/time v0.16.0 h1:vMb6ptszcQMkcwiRTAuNNU50gom6++Q/6gY2hDM6VDE=\ngolang.org/x/time v0.16.0/go.mod h1:rVKOqvZeKvrDKTQiAHJ7wmwP0RzleSphoEA9RcdLA0s=\ngolang.org/x/tools v0.53.0 h1:T3bIVp3zjHG9/aEiFk6BXxFh5/Vcbk7JA5hRq1cG8IU=\ngolang.org/x/tools v0.53.0/go.mod h1:vg+Vrb7y5mTTtxZLTdbTK8G745wcaLcsCtgCWgQONCI=\ngoogle.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=\ngoogle.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "meanwhile": "#!/usr/bin/env bash\n# Two people, one server. Ada asks for Ulysses, which takes three seconds.\n# One second later, Bob asks the same server for the Necronomicon.\n# Then the same thing again with the next server.\nget() {\n  local out\n  if out=$(curl -sS -m 20 -w ' %{http_code}' \"localhost:$1/books/$2\" 2>&1); then\n    echo \"${out: -3}   $(echo \"${out% *}\" | tr -d '\\n')\"\n  else\n    echo \"---   $(echo \"$out\" | grep -o 'curl: .*' | sed -E 's/ after [0-9]+ ms:/:/')\"\n  fi\n}\nport=8001\nfor name in net/http chi gin echo fiber huma; do\n  get $port Ulysses > ada.txt &\n  sleep 1\n  bob=$(get $port Necronomicon)\n  wait $!\n  printf '%s\\n  Bob  %s\\n  Ada  %s\\n' \"$name\" \"$bob\" \"$(cat ada.txt)\"\n  port=$((port + 1))\ndone\nrm ada.txt\n",
+   "mw/mw.go": "// Package mw is ordinary net/http middleware. It has never heard of any framework.\npackage mw\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n\n// recorder remembers the status code on its way past.\ntype recorder struct {\n\thttp.ResponseWriter\n\tstatus int\n}\n\nfunc (r *recorder) WriteHeader(code int) {\n\tr.status = code\n\tr.ResponseWriter.WriteHeader(code)\n}\n\n// Log prints one line per request, with the status the client was sent.\nfunc Log(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\trec := &recorder{ResponseWriter: w, status: http.StatusOK}\n\t\tnext.ServeHTTP(rec, r)\n\t\tfmt.Printf(\"%s %s -> %d\\n\", r.Method, r.URL.Path, rec.status)\n\t})\n}\n\n// Recover turns a panic into a 500.\nfunc Recover(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tdefer func() {\n\t\t\tif v := recover(); v != nil {\n\t\t\t\tfmt.Println(\"panic:\", v)\n\t\t\t\thttp.Error(w, \"Internal Server Error\", http.StatusInternalServerError)\n\t\t\t}\n\t\t}()\n\t\tnext.ServeHTTP(w, r)\n\t})\n}\n",
+   "start": "#!/usr/bin/env bash\n# Build the six servers and run them until you press Ctrl-C.\n# Each one's output goes to logs/<name>.log.\nset -e\ngo build -o bin/ ./cmd/...\nmkdir -p logs\ntrap 'kill $(jobs -p) 2>/dev/null' EXIT\nport=8001\nfor name in nethttp chi gin echo fiber huma; do\n  \"./bin/$name\" > \"logs/$name.log\" 2>&1 &\n  until (exec 3<>\"/dev/tcp/127.0.0.1/$port\") 2>/dev/null; do sleep 0.1; done\n  port=$((port + 1))\ndone\necho \"six servers up, on ports 8001 to 8006\"\nwait || true\nwhile true; do sleep 1; done\n"
+  },
+  "snippet-clone": {
+   "main.go": "// Who has the library's one copy of Dune? A Fiber app with a bug in it.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"strings\"\n\n\t\"github.com/gofiber/fiber/v3\"\n)\n\nvar borrower = \"nobody\"\n\nfunc main() {\n\tapp := fiber.New()\n\tapp.Hooks().OnListen(func(fiber.ListenData) error {\n\t\tfmt.Println(\"listening on :3000\")\n\t\treturn nil\n\t})\n\n\tapp.Post(\"/borrow/:name\", func(c fiber.Ctx) error {\n\t\tborrower = strings.Clone(c.Params(\"name\"))\n\t\treturn c.SendString(\"Dune is yours, \" + borrower + \"\\n\")\n\t})\n\tapp.Get(\"/who\", func(c fiber.Ctx) error {\n\t\treturn c.SendString(\"Dune is with \" + borrower + \"\\n\")\n\t})\n\tapp.Get(\"/search/:words\", func(c fiber.Ctx) error {\n\t\treturn c.SendString(\"no books about \" + c.Params(\"words\") + \"\\n\")\n\t})\n\n\tlog.Fatal(app.Listen(\":3000\", fiber.ListenConfig{DisableStartupMessage: true}))\n}\n"
+  },
+  "snippet-one-value": {
+   "main.go": "// The books API on the standard library, nothing else.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(w http.ResponseWriter, r *http.Request) {\n\ttitle := r.PathValue(\"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\thttp.Error(w, \"no book called '\"+title+\"'\", http.StatusNotFound)\n\t\treturn\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tjson.NewEncoder(w).Encode(books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(w http.ResponseWriter, r *http.Request) {\n\tvar in books.Book\n\tdec := json.NewDecoder(r.Body)\n\tif err := dec.Decode(&in); err != nil {\n\t\thttp.Error(w, err.Error(), http.StatusBadRequest)\n\t\treturn\n\t}\n\tif _, err := dec.Token(); err != io.EOF {\n\t\thttp.Error(w, \"one book at a time, please\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tw.Header().Set(\"Content-Type\", \"application/json\")\n\tw.WriteHeader(http.StatusCreated)\n\tjson.NewEncoder(w).Encode(map[string]string{\"saved\": in.Title})\n}\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /books/{title}\", getBook)\n\tmux.HandleFunc(\"POST /books\", addBook)\n\n\tvar h http.Handler = mux\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\th = mw.Recover(h) // there's no built-in one, so this is ours\n\t}\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\th = mw.Log(h)\n\t}\n\tlog.Fatal(http.ListenAndServe(\":8001\", h))\n}\n"
+  },
+  "snippet-outside-echo": {
+   "main.go": "// The books API on Echo v5.\npackage main\n\nimport (\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"github.com/labstack/echo/v5\"\n\t\"github.com/labstack/echo/v5/middleware\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(c *echo.Context) error {\n\ttitle := c.Param(\"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\treturn echo.NewHTTPError(http.StatusNotFound, \"no book called '\"+title+\"'\")\n\t}\n\treturn c.JSON(http.StatusOK, books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(c *echo.Context) error {\n\tvar in books.Book\n\tif err := c.Bind(&in); err != nil {\n\t\treturn err\n\t}\n\treturn c.JSON(http.StatusCreated, map[string]string{\"saved\": in.Title})\n}\n\nfunc main() {\n\te := echo.New()\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\te.Use(middleware.Recover())\n\t}\n\n\te.GET(\"/books/:title\", getBook)\n\te.POST(\"/books\", addBook)\n\n\tvar h http.Handler = e\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\th = mw.Log(h) // around the outside of Echo\n\t}\n\tlog.Fatal(http.ListenAndServe(\":8004\", h))\n}\n"
+  },
+  "snippet-outside-gin": {
+   "main.go": "// The books API on Gin.\npackage main\n\nimport (\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t\"github.com/gin-gonic/gin\"\n\n\t\"example.com/six/books\"\n\t\"example.com/six/mw\"\n)\n\nfunc getBook(c *gin.Context) {\n\ttitle := c.Param(\"title\")\n\tb, ok := books.Find(title)\n\tif !ok {\n\t\tc.String(http.StatusNotFound, \"no book called '\"+title+\"'\")\n\t\treturn\n\t}\n\tc.JSON(http.StatusOK, books.Book{Title: b.Title, Author: b.Author})\n}\n\nfunc addBook(c *gin.Context) {\n\tvar in books.Book\n\tif err := c.ShouldBindJSON(&in); err != nil {\n\t\tc.String(http.StatusBadRequest, err.Error())\n\t\treturn\n\t}\n\tc.JSON(http.StatusCreated, gin.H{\"saved\": in.Title})\n}\n\nfunc main() {\n\tgin.SetMode(gin.ReleaseMode)\n\tr := gin.New()\n\tif os.Getenv(\"RECOVER\") != \"\" {\n\t\tr.Use(gin.Recovery())\n\t}\n\n\tr.GET(\"/books/:title\", getBook)\n\tr.POST(\"/books\", addBook)\n\n\tvar h http.Handler = r\n\tif os.Getenv(\"LOG\") != \"\" {\n\t\th = mw.Log(h) // around the outside of Gin\n\t}\n\tlog.Fatal(http.ListenAndServe(\":8003\", h))\n}\n"
+  },
+  "snippet-room": {
+   "main.go": "// How much room Fiber's path buffer has after \"/borrow/alice\": it grows with slices.Grow.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"slices\"\n)\n\nfunc main() {\n\tfor _, path := range []string{\"/borrow/alice\", \"/search/pasta\", \"/search/frankenstein\"} {\n\t\tfmt.Printf(\"%-21s %d bytes\\n\", path, len(path))\n\t}\n\tbuf := slices.Grow([]byte(nil), len(\"/borrow/alice\"))\n\tfmt.Println(\"a new buffer for /borrow/alice has room for\", cap(buf))\n}\n"
+  }
+ },
+ "sessions": {
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "slash": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask /books/Dune",
+    "cmd": "./ask /books/Dune",
+    "out": "net/http   200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\nchi        200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\ngin        200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\necho       200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\nfiber      200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\nhuma       200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ask /books/Dune/",
+    "cmd": "./ask /books/Dune/",
+    "out": "net/http   404   404 page not found\nchi        404   404 page not found\ngin        301   Location: /books/Dune   <a href=\"/books/Dune\">Moved Permanently</a>.\necho       404   {\"message\":\"no book called 'Dune/'\"}\nfiber      200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\nhuma       404   404 page not found\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl localhost:8080/books/Dune",
+    "cmd": "curl localhost:8001/books/Dune",
+    "out": "{\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\n",
+    "exit": 0
+   }
+  ],
+  "method": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask -X DELETE /books/Dune",
+    "cmd": "./ask -X DELETE /books/Dune",
+    "out": "net/http   405   Allow: GET, HEAD   Method Not Allowed\nchi        405   Allow: GET\ngin        404   404 page not found\necho       405   Allow: OPTIONS, GET   {\"message\":\"Method Not Allowed\"}\nfiber      405   Allow: GET, HEAD   Method Not Allowed\nhuma       405   Allow: GET, HEAD   Method Not Allowed\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ask -I /books/Dune",
+    "cmd": "./ask -I /books/Dune",
+    "out": "net/http   200   (empty body)\nchi        405   Allow: GET\ngin        404   (empty body)\necho       405   Allow: OPTIONS, GET\nfiber      200   (empty body)\nhuma       200   (empty body)\n",
+    "exit": 0
+   }
+  ],
+  "either": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask /books/Either%2FOr",
+    "cmd": "./ask /books/Either%2FOr",
+    "out": "net/http   200   {\"title\":\"Either/Or\",\"author\":\"Søren Kierkegaard\"}\nchi        404   no book called 'Either%2FOr'\ngin        404   404 page not found\necho       404   {\"message\":\"no book called 'Either%2FOr'\"}\nfiber      404   no book called 'Either%2FOr'\nhuma       200   {\"title\":\"Either/Or\",\"author\":\"Søren Kierkegaard\"}\n",
+    "exit": 0
+   }
+  ],
+  "json": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask --json '{\"title\":\"Dune\"}{\"title\":\"Emma\"}' /books",
+    "cmd": "./ask --json '{\"title\":\"Dune\"}{\"title\":\"Emma\"}' /books",
+    "out": "net/http   201   {\"saved\":\"Dune\"}\nchi        201   {\"saved\":\"Dune\"}\ngin        201   {\"saved\":\"Dune\"}\necho       400   {\"message\":\"Bad Request\"}\nfiber      500   bind from body: invalid character '{' after top-level value\nhuma       400   {\"title\":\"Bad Request\",\"status\":400,\"detail\":\"va...   (204 bytes)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ask --json '{\"title\":\"Dune\",' /books",
+    "cmd": "./ask --json '{\"title\":\"Dune\",' /books",
+    "out": "net/http   400   unexpected EOF\nchi        400   unexpected EOF\ngin        400   unexpected EOF\necho       400   {\"message\":\"Bad Request\"}\nfiber      500   bind from body: unexpected end of JSON input\nhuma       400   {\"title\":\"Bad Request\",\"status\":400,\"detail\":\"va...   (169 bytes)\n",
+    "exit": 0
+   }
+  ],
+  "one-value": [
+   {
+    "show": "$ chmod +x start",
+    "cmd": "chmod +x start",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ curl -w '%{http_code}\\n' --json '{\"title\":\"Dune\"}{\"title\":\"Emma\"}' localhost:8001/books",
+    "cmd": "curl -w '%{http_code}\\n' --json '{\"title\":\"Dune\"}{\"title\":\"Emma\"}' localhost:8001/books",
+    "out": "one book at a time, please\n400\n",
+    "exit": 0
+   }
+  ],
+  "big": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ (printf '{\"title\":\"'; head -c 10000000 /dev/zero | tr '\\0' a; printf '\"}') > long.json",
+    "cmd": "(printf '{\"title\":\"'; head -c 10000000 /dev/zero | tr '\\0' a; printf '\"}') > long.json",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ask --json @long.json /books",
+    "cmd": "./ask --json @long.json /books",
+    "out": "net/http   201   {\"saved\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...   (10000013 bytes)\nchi        201   {\"saved\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...   (10000013 bytes)\ngin        201   {\"saved\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...   (10000012 bytes)\necho       201   {\"saved\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...   (10000013 bytes)\nfiber      413   Request Entity Too Large\nhuma       413   {\"title\":\"Request Entity Too Large\",\"status\":413,\"detail\":\"request body is too large limit=1048576 bytes\"}\n",
+    "exit": 0
+   }
+  ],
+  "typo": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask --json '{\"titel\":\"Dune\"}' /books",
+    "cmd": "./ask --json '{\"titel\":\"Dune\"}' /books",
+    "out": "net/http   201   {\"saved\":\"\"}\nchi        201   {\"saved\":\"\"}\ngin        201   {\"saved\":\"\"}\necho       201   {\"saved\":\"\"}\nfiber      201   {\"saved\":\"\"}\nhuma       422   {\"title\":\"Unprocessable Entity\",\"status\":422,\"de...   (273 bytes)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s --json '{\"titel\":\"Dune\"}' localhost:8006/books | python3 -m json.tool",
+    "cmd": "curl -s --json '{\"titel\":\"Dune\"}' localhost:8006/books | python3 -m json.tool",
+    "out": "{\n    \"title\": \"Unprocessable Entity\",\n    \"status\": 422,\n    \"detail\": \"validation failed\",\n    \"errors\": [\n        {\n            \"message\": \"expected required property title to be present\",\n            \"location\": \"body\",\n            \"value\": {\n                \"titel\": \"Dune\"\n            }\n        },\n        {\n            \"message\": \"unexpected property\",\n            \"location\": \"body.titel\",\n            \"value\": {\n                \"titel\": \"Dune\"\n            }\n        }\n    ]\n}\n",
+    "exit": 0
+   }
+  ],
+  "openapi": [
+   {
+    "show": "$ chmod +x start",
+    "cmd": "chmod +x start",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ curl -s localhost:8006/openapi.yaml | grep -A 24 '^  /books/{title}:'",
+    "cmd": "curl -s localhost:8006/openapi.yaml | grep -A 24 '^  /books/{title}:'",
+    "out": "  /books/{title}:\n    get:\n      operationId: get-books-by-title\n      parameters:\n        - in: path\n          name: title\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          content:\n            application/json:\n              schema:\n                $ref: \"#/components/schemas/Book\"\n          description: OK\n        default:\n          content:\n            application/problem+json:\n              schema:\n                $ref: \"#/components/schemas/ErrorModel\"\n          description: Error\n      summary: Get books by title\n",
+    "exit": 0
+   }
+  ],
+  "panic": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask /books/Necronomicon",
+    "cmd": "./ask /books/Necronomicon",
+    "out": "net/http   ---   curl: (52) Empty reply from server\nchi        ---   curl: (52) Empty reply from server\ngin        ---   curl: (52) Empty reply from server\necho       ---   curl: (52) Empty reply from server\nfiber      ---   curl: (52) Empty reply from server\nhuma       ---   curl: (52) Empty reply from server\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./ask /books/Dune",
+    "cmd": "./ask /books/Dune",
+    "out": "net/http   200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\nchi        200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\ngin        200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\necho       200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\nfiber      ---   curl: (7) Failed to connect to localhost port 8005: Could not connect to server\nhuma       200   {\"title\":\"Dune\",\"author\":\"Frank Herbert\"}\n",
+    "exit": 0
+   },
+   {
+    "show": "$ head -n 6 logs/fiber.log",
+    "cmd": "head -n 6 logs/fiber.log",
+    "out": "panic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x············]\n\ngoroutine 9 [running]:\nmain.getBook({0x············, 0x············})\n\t/home/you/six/cmd/fiber/main.go:22 +0x1a8\n",
+    "exit": 0
+   }
+  ],
+  "meanwhile": [
+   {
+    "show": "$ chmod +x start meanwhile",
+    "cmd": "chmod +x start meanwhile",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./start",
+    "cmd": "./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./meanwhile",
+    "cmd": "./meanwhile",
+    "out": "net/http\n  Bob  ---   curl: (52) Empty reply from server\n  Ada  200   {\"title\":\"Ulysses\",\"author\":\"James Joyce\"}\nchi\n  Bob  ---   curl: (52) Empty reply from server\n  Ada  200   {\"title\":\"Ulysses\",\"author\":\"James Joyce\"}\ngin\n  Bob  ---   curl: (52) Empty reply from server\n  Ada  200   {\"title\":\"Ulysses\",\"author\":\"James Joyce\"}\necho\n  Bob  ---   curl: (52) Empty reply from server\n  Ada  200   {\"title\":\"Ulysses\",\"author\":\"James Joyce\"}\nfiber\n  Bob  ---   curl: (52) Empty reply from server\n  Ada  ---   curl: (52) Empty reply from server\nhuma\n  Bob  ---   curl: (52) Empty reply from server\n  Ada  200   {\"title\":\"Ulysses\",\"author\":\"James Joyce\"}\n",
+    "exit": 0
+   }
+  ],
+  "recover": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ RECOVER=1 ./start",
+    "cmd": "RECOVER=1 ./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask /books/Necronomicon",
+    "cmd": "./ask /books/Necronomicon",
+    "out": "net/http   500   Internal Server Error\nchi        500   (empty body)\ngin        500   (empty body)\necho       500   {\"message\":\"Internal Server Error\"}\nfiber      500   runtime error: invalid memory address or nil pointer dereference\nhuma       500   Internal Server Error\n",
+    "exit": 0
+   }
+  ],
+  "log": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ LOG=1 ./start",
+    "cmd": "LOG=1 ./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask /books/Moby-Dick",
+    "cmd": "./ask /books/Moby-Dick",
+    "out": "net/http   404   no book called 'Moby-Dick'\nchi        404   no book called 'Moby-Dick'\ngin        404   no book called 'Moby-Dick'\necho       404   {\"message\":\"no book called 'Moby-Dick'\"}\nfiber      404   no book called 'Moby-Dick'\nhuma       404   {\"title\":\"Not Found\",\"status\":404,\"detail\":\"no book called 'Moby-Dick'\"}\n",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -- '->' logs/*.log",
+    "cmd": "sleep 1; grep -- '->' logs/*.log",
+    "out": "logs/chi.log:GET /books/Moby-Dick -> 404\nlogs/echo.log:GET /books/Moby-Dick -> 200\nlogs/fiber.log:GET /books/Moby-Dick -> 200\nlogs/gin.log:GET /books/Moby-Dick -> 200\nlogs/huma.log:GET /books/Moby-Dick -> 404\nlogs/nethttp.log:GET /books/Moby-Dick -> 404\n",
+    "exit": 0
+   }
+  ],
+  "log-outside": [
+   {
+    "show": "$ chmod +x start ask",
+    "cmd": "chmod +x start ask",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ LOG=1 ./start",
+    "cmd": "LOG=1 ./start",
+    "out": "six servers up, on ports 8001 to 8006\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./ask /books/Moby-Dick",
+    "cmd": "./ask /books/Moby-Dick",
+    "out": "net/http   404   no book called 'Moby-Dick'\nchi        404   no book called 'Moby-Dick'\ngin        404   no book called 'Moby-Dick'\necho       404   {\"message\":\"no book called 'Moby-Dick'\"}\nfiber      404   no book called 'Moby-Dick'\nhuma       404   {\"title\":\"Not Found\",\"status\":404,\"detail\":\"no book called 'Moby-Dick'\"}\n",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -- '->' logs/*.log",
+    "cmd": "sleep 1; grep -- '->' logs/*.log",
+    "out": "logs/chi.log:GET /books/Moby-Dick -> 404\nlogs/echo.log:GET /books/Moby-Dick -> 404\nlogs/fiber.log:GET /books/Moby-Dick -> 200\nlogs/gin.log:GET /books/Moby-Dick -> 404\nlogs/huma.log:GET /books/Moby-Dick -> 404\nlogs/nethttp.log:GET /books/Moby-Dick -> 404\n",
+    "exit": 0
+   }
+  ],
+  "loans": [
+   {
+    "show": "$ go build -o bin/loans ./cmd/loans",
+    "cmd": "go build -o bin/loans ./cmd/loans",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ GOMAXPROCS=1 go run ./cmd/loans",
+    "cmd": "GOMAXPROCS=1 ./bin/loans",
+    "out": "listening on :3000\n",
+    "exit": null
+   },
+   {
+    "show": "$ curl -X POST localhost:3000/borrow/alice \\\n  --next localhost:3000/who \\\n  --next localhost:3000/search/frankenstein \\\n  --next localhost:3000/who",
+    "cmd": "curl -X POST localhost:3000/borrow/alice \\\n  --next localhost:3000/who \\\n  --next localhost:3000/search/frankenstein \\\n  --next localhost:3000/who",
+    "out": "Dune is yours, alice\nDune is with alice\nno books about frankenstein\nDune is with alice\n",
+    "exit": 0
+   }
+  ],
+  "loans-pasta": [
+   {
+    "show": "$ go build -o bin/loans ./cmd/loans",
+    "cmd": "go build -o bin/loans ./cmd/loans",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ GOMAXPROCS=1 go run ./cmd/loans",
+    "cmd": "GOMAXPROCS=1 ./bin/loans",
+    "out": "listening on :3000\n",
+    "exit": null
+   },
+   {
+    "show": "$ curl -X POST localhost:3000/borrow/alice \\\n  --next localhost:3000/who \\\n  --next localhost:3000/search/pasta \\\n  --next localhost:3000/who",
+    "cmd": "curl -X POST localhost:3000/borrow/alice \\\n  --next localhost:3000/who \\\n  --next localhost:3000/search/pasta \\\n  --next localhost:3000/who",
+    "out": "Dune is yours, alice\nDune is with alice\nno books about pasta\nDune is with pasta\n",
+    "exit": 0
+   }
+  ],
+  "loans-clone": [
+   {
+    "show": "$ go build -o bin/loans ./cmd/loans",
+    "cmd": "go build -o bin/loans ./cmd/loans",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ GOMAXPROCS=1 go run ./cmd/loans",
+    "cmd": "GOMAXPROCS=1 ./bin/loans",
+    "out": "listening on :3000\n",
+    "exit": null
+   },
+   {
+    "show": "$ curl -X POST localhost:3000/borrow/alice \\\n  --next localhost:3000/who \\\n  --next localhost:3000/search/pasta \\\n  --next localhost:3000/who",
+    "cmd": "curl -X POST localhost:3000/borrow/alice \\\n  --next localhost:3000/who \\\n  --next localhost:3000/search/pasta \\\n  --next localhost:3000/who",
+    "out": "Dune is yours, alice\nDune is with alice\nno books about pasta\nDune is with alice\n",
+    "exit": 0
+   }
+  ],
+  "cores": [
+   {
+    "show": "$ go build -o bin/loans ./cmd/loans",
+    "cmd": "go build -o bin/loans ./cmd/loans",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/loans",
+    "cmd": "./bin/loans",
+    "out": "listening on :3000\n",
+    "exit": null
+   },
+   {
+    "show": "$ for i in $(seq 300); do\n  curl -s -X POST localhost:3000/borrow/alice \\\n    --next -s localhost:3000/who \\\n    --next -s localhost:3000/search/pasta \\\n    --next -s localhost:3000/who | tail -n 1\ndone | sort | uniq -c",
+    "cmd": "for i in $(seq 300); do\n  curl -s -X POST localhost:3000/borrow/alice \\\n    --next -s localhost:3000/who \\\n    --next -s localhost:3000/search/pasta \\\n    --next -s localhost:3000/who | tail -n 1\ndone | sort | uniq -c",
+    "out": "     10 Dune is with alice\n    290 Dune is with pasta\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "room": [
+   {
+    "show": "$ go run ./cmd/loans",
+    "cmd": "go run ./cmd/loans",
+    "out": "/borrow/alice         13 bytes\n/search/pasta         13 bytes\n/search/frankenstein  20 bytes\na new buffer for /borrow/alice has room for 16\n",
+    "exit": 0
+   }
+  ],
+  "versions": [
+   {
+    "show": "$ go version",
+    "cmd": "go version",
+    "out": "go version go1.27.5 linux/arm64\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go list -m github.com/go-chi/chi/v5 github.com/gin-gonic/gin github.com/labstack/echo/v5 github.com/gofiber/fiber/v3 github.com/valyala/fasthttp github.com/danielgtaylor/huma/v2",
+    "cmd": "go list -m github.com/go-chi/chi/v5 github.com/gin-gonic/gin github.com/labstack/echo/v5 github.com/gofiber/fiber/v3 github.com/valyala/fasthttp github.com/danielgtaylor/huma/v2",
+    "out": "github.com/go-chi/chi/v5 v5.5.0\ngithub.com/gin-gonic/gin v1.12.0\ngithub.com/labstack/echo/v5 v5.5.0\ngithub.com/gofiber/fiber/v3 v3.8.0\ngithub.com/valyala/fasthttp v1.83.0\ngithub.com/danielgtaylor/huma/v2 v2.41.0\n",
+    "exit": 0
+   }
+  ]
+ }
+}

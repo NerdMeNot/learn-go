@@ -1,0 +1,137 @@
+---
+title: "Catch goroutine leaks in Go tests with goleak"
+description: "How goleak fails a Go test that leaves goroutines running, a quick example, two ways it bites with real runs, and the Go 1.27 goroutineleak profile."
+sidebar:
+  label: "goleak"
+lib:
+  name: "goleak"
+  job: "testing"
+  facts:
+    what: 'goleak is a "Goroutine leak detector to help avoid Goroutine leaks".'
+    source: "From its README. It is maintained under the uber-go organisation."
+    repo: "https://github.com/uber-go/goleak"
+    version: "v1.3.0"
+    released: "24 Oct 2023"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "15 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A test can be green and still leave work behind. Say you ask three price sources for a quote and take the first answer. Your function returns the right number every single time. It also leaves two goroutines parked for ever, each one waiting for a reader who has already gone home, and `go test` has no opinion about that. goleak is the thing that has an opinion.
+
+</div>
+
+[goleak](https://github.com/uber-go/goleak) checks, at the end of a test, whether any goroutines are still running that shouldn't be. If there are, the test fails and prints where each one is stuck. You add one line, `defer goleak.VerifyNone(t)`, and you keep using `go test` exactly as before.
+
+## Why it makes sense
+
+A goroutine that never finishes is a slow leak. Each one holds its stack and whatever it points at, and nothing in the language will tell you. Production code that starts goroutines per request can pile them up for days before anyone notices. A test is a cheap place to notice, because the test knows when it's over.
+
+When wouldn't you need it? If your code never starts a goroutine, you have nothing to leak, so skip it. And on Go 1.27 the standard library has its own answer, the `goroutineleak` profile, which needs no dependency. The [Testing concurrent code lesson](/learn/testing-concurrency/#checking-for-leaks-in-tests) turns it into a small test helper. The two disagree in interesting ways, and the [comparison page](/libraries/testing/#leak-checks-goleak-or-the-goroutineleak-profile) puts them side by side. The short version: goleak looks at every goroutine in the process, and the profile reports only the ones it can prove are stuck.
+
+## Is anyone still looking after it?
+
+It's finished, more than busy. The latest release is v1.3.0 from 24 October 2023, and the proxy lists nothing newer. The repository had a push on 15 September 2026, but the recent commits are a CI change to test on Go 1.27 and some extra tests. It's MIT licensed, not archived and has no known security advisories, and 26 issues and pull requests are open. (All of that is as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+The README says it "supports the two most recent minor versions of Go", so a very old toolchain is your problem, not theirs.
+
+## A quick example
+
+`FirstQuote` starts one goroutine per source and returns whichever answers first. The channel is unbuffered, so the goroutines that answer later get stuck on the send. `FirstQuoteFixed` gives the channel room for every answer. Here's the code, with a test for each:
+
+<Files guide="libraries-testing" dir="goleak" files={['quote.go', 'quote_test.go']} />
+
+Run the broken one, then the fixed one:
+
+<Session guide="libraries-testing" run="goleak" only={[0, 1]} />
+
+The assertion on the number passed in both. What failed was the leak check, and it points at `quote.go:8`, the line that starts the goroutine, and says both were in state `chan send`. You don't have to guess which line to look at. (The goroutine numbers change from run to run.)
+
+## What's unusual about it
+
+**It waits before it complains.** A goroutine that is about to finish isn't a leak, so [`Find` checks, sleeps and checks again](https://github.com/uber-go/goleak/blob/v1.3.0/leaks.go#L55-L74). The sleeps start at a microsecond, double each time, stop growing at 100 ms, and it gives up after [20 tries](https://github.com/uber-go/goleak/blob/v1.3.0/options.go#L148-L158). That adds up to roughly 0.43 seconds, which is why the failing test above took 0.44s and the passing one 0.01s. A real leak costs you about half a second per test.
+
+**It ignores the usual suspects.** The test runner's own goroutines, system calls, the standard library's background work and the tracer are filtered out for you. For your own long-lived goroutines, there are options: [`IgnoreTopFunction`, `IgnoreAnyFunction` and `IgnoreCurrent`](https://github.com/uber-go/goleak/blob/v1.3.0/options.go#L60-L108) (the last ignores everything running when you created it).
+
+**You can check once per package.** `goleak.VerifyTestMain(m)` in a `TestMain` runs the check after all the tests. It's less to write, but when it fails, the README says "it's hard to determine which test is causing them", and gives a shell loop that runs each test alone.
+
+## Where it bites
+
+Two things, both recorded here. Neither is a bug in your code.
+
+<details>
+<summary>A deferred check runs before t.Cleanup, so it sees a server that's about to be closed</summary>
+
+`TestServerCleanup` starts an `httptest` server, closes it with `t.Cleanup(srv.Close)`, and checks with `defer goleak.VerifyNone(t)`. The server is closed properly. Here it is, next to `TestServerCleanupFixed`:
+
+<Session guide="libraries-testing" run="goleak" only={[2, 3]} />
+
+The first one fails, listing the server's goroutines and the client's connection goroutines. Nothing leaked. A `defer` runs when the test function returns, and cleanup functions run after that, so goleak looked while the server was still up. `TestServerCleanupFixed` registers the check with `t.Cleanup` *before* the server's `Close`. Cleanups run last-registered first, so the check goes last, after the server is gone ([T.Cleanup](https://pkg.go.dev/testing#T.Cleanup)).
+
+If a test closes anything in a cleanup, use `t.Cleanup(func() { goleak.VerifyNone(t) })` as the first line.
+
+<Files guide="libraries-testing" dir="goleak" files={['quote_test.go']} />
+
+</details>
+
+<details>
+<summary>One test's leak fails the next test</summary>
+
+goleak looks at the whole process, not at the goroutines one test started. So here are the leaky test and the fixed one, run together:
+
+<Session guide="libraries-testing" run="goleak" only={[6]} />
+
+`TestFirstQuoteFixed` leaks nothing and still failed, because `TestFirstQuote` had left its two goroutines behind. If a test fails with goroutines you don't recognise, run it alone with `-run` before you go hunting in its code.
+
+The same limit is why the [doc comment on `VerifyNone`](https://github.com/uber-go/goleak/blob/v1.3.0/leaks.go#L86-L90) says it's "currently incompatible with t.Parallel": goroutines from tests running at the same time would fail each other. That one I read in the source and didn't run, so take it as documented rather than shown.
+
+</details>
+
+## What else is out there
+
+**[The `goroutineleak` profile](/libraries/testing/#leak-checks-goleak-or-the-goroutineleak-profile)** is built into Go 1.27, so there's nothing to add to `go.mod`. It reports only goroutines the garbage collector can prove will never wake up, so it has fewer false alarms and misses goroutines that are merely waiting on something outside the program. On the same code in the recorded runs, it found the same two goroutines and stayed quiet about the open server.
+
+**[testing](/libraries/go-testing/)** on its own has `t.Cleanup` and `-race`, but nothing that counts goroutines.
+
+**[go-cmp](/libraries/go-cmp/)** compares two values and shows a diff, **[testify](/libraries/testify/)** and **[is](/libraries/is/)** are assertion helpers, and **[gotest.tools](/libraries/gotest-tools/)** adds helpers for temp files and golden files. None of them look at goroutines, so they sit beside goleak rather than against it. **[gomock](/libraries/gomock/)** and **[mockery](/libraries/mockery/)** generate mocks, and **[testcontainers-go](/libraries/testcontainers-go/)** starts a real Postgres, Redis or Kafka in Docker. Those are different jobs, and the [comparison page](/libraries/testing/) runs all of them.
+
+## If an AI writes your goleak code
+
+An assistant will write `defer goleak.VerifyNone(t)` on the first line of every test, and that's exactly the version that fails around a test server. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In a test that closes anything with t.Cleanup (an httptest server, a client), register the check as t.Cleanup(func() { goleak.VerifyNone(t) }) before the other cleanups. Do not use defer goleak.VerifyNone(t) there.
+- Do not call goleak.VerifyNone in a test that uses t.Parallel. Use goleak.VerifyTestMain in a TestMain instead.
+- When goleak fails in a test that starts no goroutines, run that test alone with -run. An earlier test in the same package probably left the goroutines behind.
+- A goroutine stuck on a channel send after the receiver has returned: give the channel room for every sender.
+```
+
+## The health check, in full
+
+The recorded health check for goleak and the other modules on the comparison page. It ran on 28 November 2026, and the goleak row is the one to read:
+
+<Session guide="libraries-testing" run="health" />
+
+I checked the same facts again on 18 December: the proxy's newest version is still v1.3.0, the repository isn't archived, its last push was 15 September 2026, and deps.dev lists no advisories for v1.3.0. The scorecard column is a rough measure of repository habits, and 5.6 for goleak is middling.
+
+Dependencies, for the test binary on this page's code. The build list has 8 modules because goleak's own tests need some (testify v1.8.0 among them), but only 2 are compiled in. Most of the binary's size is `net/http` and `httptest` from the server test.
+
+<Session guide="libraries-testing" run="goleak" only={[7, 8, 9, 10]} title="Sizes and module counts" />
+
+## Related on this site
+
+- [Testing concurrent code](/learn/testing-concurrency/), for `-race`, `synctest` and the standard library's leak check
+- [Goroutines](/learn/goroutines/), for what is running when a test ends
+- [Channels](/learn/channels/), for why an unbuffered send can wait for ever
+- [Testing](/learn/testing/), for `t.Cleanup` and subtests before any library
+- [Go testing libraries compared](/libraries/testing/), for goleak next to the others
+
+<Aside type="note" title="How this page was checked">
+The runs are the recorded ones from the testing comparison page, made on 19 December 2026 with Go 1.27.5 and goleak v1.3.0 on Linux (arm64). The code in `FirstQuote` and the tests is complete, and every output is from a real run. goleak's goroutine numbers and the health table change between runs. Version, dates, licence and push date were re-read from the Go proxy, GitHub and deps.dev on 18 December 2026. The `t.Parallel` limit comes from the source and wasn't run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

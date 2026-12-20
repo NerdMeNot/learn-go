@@ -1,0 +1,132 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "Deadlocks and goroutine leaks"
+seo_title: "Go deadlocks and goroutine leaks: all goroutines are asleep, and how to find leaks"
+part: "concurrency"
+description: "Go deadlocks and goroutine leaks: fatal error all goroutines are asleep, WaitGroup and mutex traps, hangs Go cannot detect, and leaks counted for real."
+layout: steps
+intro: >-
+  Sometimes a program doesn't crash and doesn't do anything either: it just sits there, because
+  one part is waiting for another that will never answer. This lesson makes that happen on
+  purpose, one way at a time, so that you can recognise it, find it and fix it.
+coming_from:
+  python: >-
+    You're used to a `ThreadPoolExecutor` in a `with` block waiting for its workers. In Go
+    you say how each goroutine ends yourself: `close` the channel it ranges over, and wait
+    with a `WaitGroup`. A goroutine left blocked is never collected, and `main` returning
+    drops it silently.
+  typescript: >-
+    A promise that never settles just gets garbage collected once nothing refers to it, so
+    you've probably never worried about one. A goroutine blocked on a channel doesn't: it
+    keeps its stack until the program ends. So every goroutine needs a way to finish,
+    usually a `close` or a cancelled context.
+  ruby: >-
+    You know most of this. `Queue#close` is `close(ch)`, which ends a `range` loop, and
+    `Thread#join` is `WaitGroup.Wait`. You've maybe even seen Ruby's `No live threads left`
+    when every thread sleeps. Go's version of that is `all goroutines are asleep`.
+  php: >-
+    Without threads, PHP has spared you both deadlocks and leaked workers. In a long-running
+    Go server, a goroutine that waits forever stays in memory until the process exits. So
+    every one you start needs a defined way out: a closed channel or a cancelled context.
+  java: >-
+    You know how an `ExecutorService` you forgot to `shutdown()` keeps the JVM alive, and
+    you notice because the program won't quit? Go is the other way round. When `main`
+    returns, every goroutine dies, blocked or not. So a leak doesn't hang the program. It
+    quietly grows a long-running one.
+  kotlin: >-
+    You're used to a `coroutineScope` waiting for its children. Go has no scopes: the
+    `WaitGroup` and `close(jobs)` above are doing that job by hand. A goroutine nobody waits
+    for can outlive the function that started it. So where a stuck child would make your
+    Kotlin scope hang, a stuck goroutine leaks without a sound.
+  csharp: >-
+    Where you'd write `Task.WhenAll` you'll write `wg.Wait()`, and closing a channel is
+    `BlockingCollection.CompleteAdding()`. The one that'll catch you out: a Go mutex isn't
+    re-entrant like `lock`, so if you lock it twice in one goroutine, it deadlocks.
+  c: >-
+    `pthread_join` becomes `wg.Wait()`, and there's no detach because every goroutine is
+    already detached: it runs until its function returns or `main` does. You know how a pthreads deadlock just sits there?
+    Go's runtime will stop the program with a message, as long as every goroutine is
+    blocked.
+  cpp: >-
+    A `std::jthread` joins when it goes out of scope. A goroutine has no owner and joins
+    nothing, so you wait with `sync.WaitGroup` and end loops with `close`. The mutex won't
+    surprise you: like `std::mutex` it isn't recursive, so locking it twice in one goroutine
+    deadlocks.
+notes:
+  - >-
+    Three workers `range` over `jobs`. That loop only ends when `jobs` is closed and empty,
+    so the `close(jobs)` after the last job is what lets each worker go home.
+  - >-
+    The loop in `main` has the same problem, so a separate goroutine waits for the workers
+    (`wg.Wait()`) and then closes `results`. Now everybody has a way out.
+  - >-
+    `runtime.NumGoroutine()` counts live goroutines. One before (that's `main`) and one
+    after means we left nothing behind.
+gotcha:
+  title: "Taking the first answer, and leaving the rest waiting"
+  kind: leak
+  shows: "goroutines after: 11"
+  looks_fine: >-
+    You ask three replicas and use whichever answers fastest, which is a very normal way to
+    cut latency. It returns the right result every time, and the program ends normally. What
+    could be wrong with it?
+  go_does: >-
+    The channel is unbuffered, so each send waits for a receiver. `first` receives once and
+    returns, and the two slower goroutines are left holding their answers, for ever. Five
+    calls leave ten goroutines behind. Nothing reports it, and when `main` returns they
+    simply vanish.
+  why: >-
+    A goroutine is never collected while it's blocked, and Go only reports a deadlock when
+    every goroutine is stuck, `main` included. The fix is to give the channel room for every
+    answer (`make(chan string, len(replicas))`), so each sender can finish whether or not
+    anyone reads. A cancelled context is the other way out.
+  langs:
+    python:
+      status: runs
+      says: >-
+        No leak here. `queue.Queue()` has no size limit, so `put` never waits: every thread
+        finishes and the count goes back to one.
+    typescript:
+      status: runs
+      says: >-
+        No leak. `Promise.race` takes the first result, the other promises settle on their
+        own, and nothing waits for anyone to read them.
+    ruby:
+      status: runs
+      says: >-
+        This one's fine, because `Queue.new` has no size limit. Every push returns at once
+        and every thread ends.
+    php:
+      status: none
+      says: >-
+        Without threads there's nothing to leave waiting.
+    java:
+      status: hangs
+      says: >-
+        `SynchronousQueue` is Java's unbuffered channel, so the slower threads wait in `put`
+        for ever. And the JVM won't exit while they're alive: the program prints its counts
+        and then just hangs. In Go, `main` returning kills them, which is what hides the
+        leak.
+    kotlin:
+      status: hangs
+      says: >-
+        Structured concurrency won't let you get away with this. `first` runs its senders in
+        a `coroutineScope`, which returns only when all its children have finished, and two
+        of them are suspended in `send` for good. So the first call never returns. The
+        program prints `coroutines before: 0` and hangs until it's killed. Cancelling the
+        rest after the first answer (`coroutineContext.cancelChildren()`) fixes it, the way a
+        buffer fixes Go's.
+    csharp:
+      status: runs
+      says: >-
+        No leak. `Task.WhenAny` returns the first task, and the others run to completion on
+        the thread pool, with nothing to block on.
+    c:
+      status: none
+      says: >-
+        C has no channels. You can write the same leak with threads blocked on a condition
+        variable nobody signals, and returning from `main` ends them, as in Go.
+    cpp:
+      status: none
+      says: >-
+        There's no standard channel. A `std::jthread` blocked for ever would make its
+        destructor's `join` wait for ever, so you'd get a hang, like Java's.

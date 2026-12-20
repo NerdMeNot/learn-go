@@ -1,0 +1,134 @@
+---
+title: "Send small, schema-checked messages in Go with Protocol Buffers"
+description: "Protocol Buffers in Go: a schema, a 59-byte order and three bites with real runs: a false that never arrives, int64s as strings and a message that won't copy."
+sidebar:
+  label: "Protocol Buffers"
+lib:
+  name: "Protocol Buffers"
+  job: "binary-formats"
+  facts:
+    what: 'google.golang.org/protobuf is "the Go implementation for protocol buffers", a "language-neutral, platform-neutral, extensible mechanism for serializing structured data".'
+    source: "From its README. It has no dependencies outside itself."
+    repo: "https://github.com/protocolbuffers/protobuf-go"
+    version: "v1.36.12"
+    released: "10 Aug 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You've got an order with `paid: false` on it. You turn it into Protocol Buffers, send it to another service, and that service goes looking for `paid` and finds nothing. No error, no null. The field isn't in the message at all. Nothing is broken: leaving it out is how the format gets so small, and it's the first of a few things that look odd until you see why.
+
+</div>
+
+Protocol Buffers (protobuf) is a binary format where both sides agree on a schema first. You write the messages in a `.proto` file, give each field a number, and a tool generates Go types from it. [google.golang.org/protobuf](https://github.com/protocolbuffers/protobuf-go) is the Go runtime that turns those types into bytes and back. On the wire there are only field numbers and values, no names, which is why the order below shrinks to a third of its JSON.
+
+## Why it makes sense
+
+You'd pick it when the other end is a different team, a different language or a client you can't update on Tuesday. The schema is the contract, and the generated code in each language keeps both sides honest. You can add fields later and old readers carry on, as long as you never reuse or change a field's number. It's also what gRPC and Connect send, so you'll meet it there whether you chose it or not.
+
+You might not need it. Two Go programs talking to each other can use `encoding/gob`, which is built in. If you want compact bytes but no schema step, MessagePack and CBOR below encode JSON's own data model. And if people read the data by eye or `curl` it, plain JSON is easier to live with. A `protoc` plugin in your build is a real cost for a service with three endpoints.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.36.12, released on 10 August 2026, and the GitHub repository had a push on 17 December. It's BSD-3-Clause, not archived, with no known advisories. The README says development [moved to GitHub](https://github.com/protocolbuffers/protobuf-go) from Gerrit, so that's the repository to watch. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Here's the order from the [binary formats page](/libraries/binary-formats/#protocol-buffers-as-a-format) as a schema, and a program that encodes it, decodes it and prints the JSON form:
+
+<Files guide="libraries-binary-formats" dir="protobuf" files={['orders.proto', 'main.go']} />
+
+One honest stand-in: the runner image has no `protoc`, so `schema.go` (not shown) builds this same schema as a descriptor in Go, the form `protoc` hands to its plugins, and the program uses `dynamicpb` instead of generated types. The bytes are what generated code would write. In a real project you'd run `protoc` or [buf](https://buf.build/docs/) and get an `Order` struct, and the [messaging page](/libraries/messaging-rpc/#protocol-buffers-the-schema-both-rpc-libraries-use) shows that step run for real.
+
+<Session guide="libraries-binary-formats" run="protobuf" only={[0]} />
+
+59 bytes against JSON's 166, and the round trip came back equal. The `protojson:` line is the same message as JSON, and the next section is about what's strange in it.
+
+## What's unusual about it
+
+**A field's number is its identity.** The name never goes on the wire, so you can rename a field freely. [Changing its number](https://protobuf.dev/programming-guides/proto3/) is the same as deleting the field and adding a new one, which is how old data gets read as the wrong thing.
+
+**`protojson` is a separate format, and you have to use it.** The [package docs](https://pkg.go.dev/google.golang.org/protobuf/encoding/protojson) say `encoding/json` "does not operate correctly on protocol buffer messages". They also say not to depend on the output being stable, and [it isn't](https://github.com/protocolbuffers/protobuf-go/blob/v1.36.12/internal/detrand/rand.go): the spacing depends on a hash of your binary. Compare messages with `proto.Equal`, never as strings.
+
+**Getters are safe on nil.** On the messaging page, `GetName()` on a nil message returned an empty string instead of panicking. Use the getters when reading messages that came over the network.
+
+## Where it bites
+
+Three things that compile and look fine. The first two come out of the run above, so open them to see the lines.
+
+<details>
+<summary>A field at its zero value is not sent</summary>
+
+Look at the `unpaid:` line in the run: no `paid` at all, and `has paid: false`. In proto3 a plain field set to its zero value (`false`, `0`, `""`) isn't written, so the receiver can't tell "false" from "never set":
+
+<Session guide="libraries-binary-formats" run="protobuf" only={[0]} />
+
+That's fine until `0` is a real answer, like a discount of zero or a retry count of zero, and "not provided" means something else. Declare the field `optional` in the schema. The generated Go field becomes a pointer, and nil means unset. The protobuf docs on [field presence](https://protobuf.dev/programming-guides/field_presence/) recommend adding it to proto3 basic types by default.
+
+</details>
+
+<details>
+<summary>The JSON form writes 64-bit integers as strings</summary>
+
+In the same run, `"id":"1042"` and `"cents":"1250"` have quotes. That's the [specified ProtoJSON mapping](https://protobuf.dev/programming-guides/json/), because JavaScript numbers can't hold every `int64`:
+
+<Session guide="libraries-binary-formats" run="protobuf" only={[0]} />
+
+A browser client that does `order.id + 1` gets `"10421"`. If your front end reads protojson, parse those fields on purpose. Only 64-bit types are affected: `qty`, an `int32`, stayed a number.
+
+</details>
+
+<details>
+<summary>A message copies like a struct, and go vet says no</summary>
+
+A generated message looks like a plain struct, so passing one by value feels natural. It compiles and prints the right thing:
+
+<Files guide="libraries-messaging-rpc" dir="snippet-proto-copy" files={['main.go']} run="proto-copy" />
+
+`go vet` refuses it, because a message holds a `sync.Mutex` and a copied mutex is a bug waiting to happen. Pass messages as pointers and use `proto.Clone` when you need a copy. `==` on two messages doesn't even compile, so use [`proto.Equal`](https://pkg.go.dev/google.golang.org/protobuf/proto#Equal). `copylocks` isn't one of the checks `go test` runs by itself, so run `go vet` in CI.
+
+</details>
+
+## What else is out there
+
+**[encoding/gob](https://pkg.go.dev/encoding/gob)** is built in and easy, as long as both ends are Go. No schema file, no generator. It's for Go programs talking to each other, not for files other languages must read.
+
+**[MessagePack](/libraries/msgpack/)** is JSON's data model in binary: smaller, with no schema, readable from most languages. The Go library we ran decoded times in the local zone, so a test comparing structs behaved differently on another server.
+
+**[CBOR](/libraries/cbor/)** is the same idea as MessagePack, as an IETF standard (RFC 8949). The Go library's defaults dropped the fraction of a second in our run until we set a time mode.
+
+## If an AI writes your Protocol Buffers code
+
+Your AI assistant knows protobuf well, but it will happily write the three mistakes above. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In proto3, a field at its zero value is not sent. Mark a field optional when "not set" must differ from zero, and check presence with the generated pointer or Has, not with == 0.
+- Use protojson for the JSON form of a message, never encoding/json. Never compare protojson output as a string; use proto.Equal.
+- protojson writes int64 and uint64 as strings. Any JSON client must parse those fields as strings.
+- Pass messages as pointers and copy them with proto.Clone. Run go vet in CI, because copying a message by value compiles.
+```
+
+## The health check, in full
+
+Protobuf, with MessagePack and CBOR, on 29 November 2026 (it gives the day it ran). The protobuf module isn't on GitHub, so its Scorecard, archived and last push columns show `n/a`; the repository facts at the top come from the GitHub mirror on 18 December.
+
+<Session guide="libraries-binary-formats" run="health" />
+
+## Related on this site
+
+- [Binary serialization compared](/libraries/binary-formats/), for sizes, dependency counts and the other formats side by side
+- [Messaging and RPC](/libraries/messaging-rpc/), for generating code from a `.proto` file and for gRPC
+- [Connect](/libraries/connect/), for RPC that sends protobuf over plain HTTP
+- [JSON](/learn/encoding-json/), for the format protobuf's JSON form is standing in for
+- [Types and zero values](/learn/types-zero-values/), for why a zero value looks the same as an unset one
+
+<Aside type="note" title="How this page was checked">
+Every run on this page is a recording from the sessions on the [binary formats](/libraries/binary-formats/) and [messaging and RPC](/libraries/messaging-rpc/) pages, made on 19 December 2026 with Go 1.27.5 and google.golang.org/protobuf v1.36.12 on Linux (arm64). The first program uses `dynamicpb` because the runner has no `protoc`. The version, release date, licence and push date were read again on 18 December 2026. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

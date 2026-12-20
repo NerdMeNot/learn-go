@@ -1,0 +1,116 @@
+{
+ "id": "libraries-workerpool",
+ "files": {
+  "ws": {
+   "app/main.go": "// Ten jobs, a pool of three workers: how many run at once, and how long Do takes to return.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"github.com/gammazero/workerpool\"\n)\n\nfunc main() {\n\tpool := workerpool.New(3)\n\n\tvar wg sync.WaitGroup\n\tvar active, peak atomic.Int32\n\tsquares := make([]int, 10)\n\n\tstart := time.Now()\n\tfor i := range squares {\n\t\twg.Add(1)\n\t\terr := pool.Do(func() {\n\t\t\tdefer wg.Done()\n\n\t\t\tn := active.Add(1)\n\t\t\tfor p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {\n\t\t\t}\n\t\t\ttime.Sleep(50 * time.Millisecond) // pretend this is real work\n\t\t\tsquares[i] = i * i\n\t\t\tactive.Add(-1)\n\t\t})\n\t\tif err != nil {\n\t\t\twg.Done() // never ran, so nobody else will call Done\n\t\t\tfmt.Println(\"do:\", err)\n\t\t}\n\t}\n\tfmt.Println(\"submitting all ten took under 10ms:\", time.Since(start) < 10*time.Millisecond)\n\n\ttime.Sleep(10 * time.Millisecond)\n\tfmt.Println(\"waiting in the queue:\", pool.WaitingQueueSize())\n\n\twg.Wait()\n\tpool.StopWait()\n\n\tfmt.Println(\"results:\", squares)\n\tfmt.Println(\"most at once:\", peak.Load())\n\tfmt.Println(\"stopped:\", pool.Stopped())\n}\n",
+   "go.mod": "module example.com/workers\n\ngo 1.27\n\nrequire github.com/gammazero/workerpool v1.3.0\n\nrequire github.com/gammazero/deque v1.2.2 // indirect\n",
+   "go.sum": "github.com/gammazero/deque v1.2.2 h1:zD+4g/JzU5MdHWiPzMeG7OeFW5plbhYKqHfSNDnQ3E8=\ngithub.com/gammazero/deque v1.2.2/go.mod h1:b0Hd32YGkBkCvq+lAX5i2bKhsBc9AJNZvv4vqNqsvJc=\ngithub.com/gammazero/workerpool v1.3.0 h1:TD/xAtP7MXbBoFyBGV4lj3LlWBi6P0wOcyRFvWqIx0g=\ngithub.com/gammazero/workerpool v1.3.0/go.mod h1:nbtgxeEYc+vZWZdZjYpHOyVwqXlStlplhfOf1bQu27s=\n",
+   "nested/main.go": "// A task that gives more work to its own pool, with Do and then with DoWait.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/gammazero/workerpool\"\n)\n\nfunc try(title string, submit func(pool *workerpool.WorkerPool, inner func())) {\n\tfmt.Println(title)\n\tpool := workerpool.New(1)\n\n\tdone := make(chan string, 1)\n\tpool.Do(func() {\n\t\tsubmit(pool, func() {})\n\t\tdone <- \"outer task finished\"\n\t})\n\n\tselect {\n\tcase msg := <-done:\n\t\tfmt.Println(msg)\n\t\tpool.StopWait()\n\tcase <-time.After(time.Second):\n\t\tfmt.Println(\"nothing after 1s; waiting in the queue =\", pool.WaitingQueueSize())\n\t}\n}\n\nfunc main() {\n\ttry(\"a pool of one, inner task with Do:\", func(pool *workerpool.WorkerPool, inner func()) {\n\t\tpool.Do(inner)\n\t})\n\tfmt.Println()\n\ttry(\"a pool of one, inner task with DoWait:\", func(pool *workerpool.WorkerPool, inner func()) {\n\t\tpool.DoWait(inner)\n\t})\n}\n",
+   "panic/main.go": "// A task that panics, in a pool. Does the program survive? Run it as it is, then with SAFE=1.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"sync\"\n\n\t\"github.com/gammazero/workerpool\"\n)\n\nfunc resize(name string) {\n\theader := []byte{}\n\tif name != \"corrupt.jpg\" {\n\t\theader = []byte(\"JPEG\")\n\t}\n\tfmt.Println(\"resizing\", name, \"- header\", string(header[:4]))\n}\n\n// safely wraps a task so that a panic inside it ends only that task.\nfunc safely(task func()) func() {\n\treturn func() {\n\t\tdefer func() {\n\t\t\tif r := recover(); r != nil {\n\t\t\t\tfmt.Println(\"recovered:\", r)\n\t\t\t}\n\t\t}()\n\t\ttask()\n\t}\n}\n\nfunc main() {\n\tpool := workerpool.New(2)\n\n\tvar wg sync.WaitGroup\n\tfor _, name := range []string{\"a.jpg\", \"corrupt.jpg\", \"c.jpg\"} {\n\t\ttask := func() {\n\t\t\tdefer wg.Done()\n\t\t\tresize(name)\n\t\t}\n\t\tif os.Getenv(\"SAFE\") == \"1\" {\n\t\t\ttask = safely(task)\n\t\t}\n\n\t\twg.Add(1)\n\t\tif err := pool.Do(task); err != nil {\n\t\t\twg.Done()\n\t\t\tfmt.Println(\"do:\", err)\n\t\t}\n\t}\n\twg.Wait()\n\tpool.StopWait()\n\tfmt.Println(\"all done\")\n}\n",
+   "queue/main.go": "// The queue has no limit: one worker, stuck, and a million tasks submitted behind it.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n\n\t\"github.com/gammazero/workerpool\"\n)\n\nfunc heapMB() uint64 {\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\treturn m.HeapAlloc / 1024 / 1024\n}\n\nfunc main() {\n\tpool := workerpool.New(1)\n\tstuck := make(chan struct{})\n\tpool.Do(func() { <-stuck }) // the only worker is busy, and stays busy\n\n\tbefore := heapMB()\n\tstart := time.Now()\n\tfor i := range 1_000_000 {\n\t\tpool.Do(func() { _ = i })\n\t}\n\tfmt.Println(\"a million calls to Do took\", time.Since(start).Round(time.Millisecond))\n\n\ttime.Sleep(100 * time.Millisecond)\n\tfmt.Println(\"waiting in the queue:\", pool.WaitingQueueSize())\n\tfmt.Println(\"heap grew by about\", heapMB()-before, \"MB\")\n\n\tclose(stuck)\n\tpool.StopWait()\n\tfmt.Println(\"after StopWait, waiting:\", pool.WaitingQueueSize())\n}\n",
+   "sizezero/main.go": "// What does New(0) give you? The size comes from an environment variable that may not be set.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"strconv\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"github.com/gammazero/workerpool\"\n)\n\nfunc main() {\n\tsize, _ := strconv.Atoi(os.Getenv(\"POOL_SIZE\")) // not set: 0\n\n\tpool := workerpool.New(size)\n\tfmt.Println(\"asked for\", size, \"workers, Size() says\", pool.Size())\n\n\tvar wg sync.WaitGroup\n\tvar active, peak atomic.Int32\n\tfor range 8 {\n\t\twg.Add(1)\n\t\tpool.Do(func() {\n\t\t\tdefer wg.Done()\n\t\t\tn := active.Add(1)\n\t\t\tfor p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {\n\t\t\t}\n\t\t\ttime.Sleep(20 * time.Millisecond)\n\t\t\tactive.Add(-1)\n\t\t})\n\t}\n\twg.Wait()\n\tpool.StopWait()\n\tfmt.Println(\"most at once:\", peak.Load())\n}\n",
+   "stop/main.go": "// Stop against StopWait: what happens to the tasks that are still waiting in the queue?\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"github.com/gammazero/workerpool\"\n)\n\nfunc run(title string, stop func(*workerpool.WorkerPool)) {\n\tpool := workerpool.New(2)\n\n\tvar finished atomic.Int32\n\tfor range 6 {\n\t\terr := pool.Do(func() {\n\t\t\ttime.Sleep(50 * time.Millisecond)\n\t\t\tfinished.Add(1)\n\t\t})\n\t\tif err != nil {\n\t\t\tfmt.Println(\"do:\", err)\n\t\t}\n\t}\n\n\tstop(pool)\n\tfmt.Printf(\"%s: %d of 6 finished\\n\", title, finished.Load())\n\tfmt.Println(\"Do afterwards returns:\", pool.Do(func() {}))\n}\n\nfunc main() {\n\trun(\"Stop\", (*workerpool.WorkerPool).Stop)\n\trun(\"StopWait\", (*workerpool.WorkerPool).StopWait)\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "submitting all ten took under 10ms: true\nwaiting in the queue: 7\nresults: [0 1 4 9 16 25 36 49 64 81]\nmost at once: 3\nstopped: true\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "panic": [
+   {
+    "show": "$ go run ./panic",
+    "cmd": "go run ./panic",
+    "out": "resizing a.jpg - header JPEG\nresizing c.jpg - header JPEG\npanic: runtime error: slice bounds out of range [:4] with capacity 0\n\ngoroutine 20 [running]:\nmain.resize({0xb0e46?, 0xae2a0?})\n\t/home/you/workers/panic/main.go:17 +0x118\nmain.main.func1()\n\t/home/you/workers/panic/main.go:39 +0x48\ngithub.com/gammazero/workerpool.worker(0x0?, 0x············, 0x············)\n\t/home/you/go/pkg/mod/github.com/gammazero/workerpool@v1.3.0/workerpool.go:300 +0x30\ncreated by github.com/gammazero/workerpool.(*WorkerPool).dispatch in goroutine 19\n\t/home/you/go/pkg/mod/github.com/gammazero/workerpool@v1.3.0/workerpool.go:261 +0x268\nexit status 2\n",
+    "exit": 1,
+    "error": true,
+    "varies": true
+   },
+   {
+    "show": "$ SAFE=1 go run ./panic",
+    "cmd": "SAFE=1 go run ./panic",
+    "out": "resizing a.jpg - header JPEG\nresizing c.jpg - header JPEG\nrecovered: runtime error: slice bounds out of range [:4] with capacity 0\nall done\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "stop": [
+   {
+    "show": "$ go run ./stop",
+    "cmd": "go run ./stop",
+    "out": "Stop: 2 of 6 finished\nDo afterwards returns: submitting work to stopped workerpool\nStopWait: 6 of 6 finished\nDo afterwards returns: submitting work to stopped workerpool\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "nested": [
+   {
+    "show": "$ go run ./nested",
+    "cmd": "go run ./nested",
+    "out": "a pool of one, inner task with Do:\nouter task finished\n\na pool of one, inner task with DoWait:\nnothing after 1s; waiting in the queue = 1\n",
+    "exit": 0
+   }
+  ],
+  "queue": [
+   {
+    "show": "$ go run ./queue",
+    "cmd": "go run ./queue",
+    "out": "a million calls to Do took 130ms\nwaiting in the queue: 1000000\nheap grew by about 23 MB\nafter StopWait, waiting: 0\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "sizezero": [
+   {
+    "show": "$ go run ./sizezero",
+    "cmd": "go run ./sizezero",
+    "out": "asked for 0 workers, Size() says 1\nmost at once: 1\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ POOL_SIZE=4 go run ./sizezero",
+    "cmd": "POOL_SIZE=4 go run ./sizezero",
+    "out": "asked for 4 workers, Size() says 4\nmost at once: 4\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/gammazero/workerpool@v1.3.0 github.com/panjf2000/ants/v2 github.com/alitto/pond/v2 github.com/sourcegraph/conc",
+    "cmd": "go run . -strict github.com/gammazero/workerpool@v1.3.0 github.com/panjf2000/ants/v2 github.com/alitto/pond/v2 github.com/sourcegraph/conc",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                           USED    NEWEST   RELEASED    LICENCE  ADVISORIES  SCORECARD  REPOSITORY                       ARCHIVED  LAST PUSH\ngithub.com/gammazero/workerpool  v1.3.0  v1.3.0   2026-10-19  MIT      0           3.4        github.com/gammazero/workerpool  unknown   unknown\ngithub.com/panjf2000/ants/v2     -       v2.12.1  2026-05-25  MIT      0           2.8        github.com/panjf2000/ants        unknown   unknown\ngithub.com/alitto/pond/v2        -       v2.7.3   2026-10-17  MIT      0           4.0        github.com/alitto/pond           unknown   unknown\ngithub.com/sourcegraph/conc      -       v0.3.0   2023-02-25  MIT      0           3.8        github.com/sourcegraph/conc      unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

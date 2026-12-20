@@ -1,0 +1,356 @@
+You've got a folder full of photos, and every one of them needs a thumbnail, a small copy for the gallery page. Making one takes a moment. Do them one at a time and you'll be waiting all afternoon.
+
+You already know how to do many things at once: put `go` in front of a call. This lesson is about doing that without letting it get out of hand. Every program here pretends to do the slow work with a short sleep, so you can run them all. Put each one in `main.go` and run `go run .`.
+
+## One goroutine for every photo
+
+The first thing to try is the obvious one. A hundred photos, a hundred goroutines, and a `WaitGroup` to wait for them.
+
+<Snippet file="one-each.go" />
+
+It works, and all hundred are running together. `runtime.NumGoroutine` tells you how many goroutines are alive, and `main` is one of them, which is why we take one off.
+
+Now picture ten thousand photos. Each goroutine would open its photo, so you'd have ten thousand photos open in memory at the same moment. If the work were a call to a database, you'd be hitting it ten thousand times at once. We want a few at a time.
+
+<details>
+<summary>If you're used to handing the goroutine its value</summary>
+
+You may see older code written as `go func(n int) { ... }(i)`. `wg.Go` wants a function that takes nothing, so keeping the `(i)` on the end doesn't work:
+
+<Snippet file="wg-go-arg.fail.go" />
+
+Drop the argument. Since Go 1.22 each turn of a loop has its own `i`, so the function can use it directly.
+
+</details>
+
+## Bounded parallelism: a goroutine per item and a token each
+
+Running only a set number at once is called **bounded parallelism**. Imagine a darkroom with three trays. You can only work on a photo if you're holding a tray. When all three are taken, you wait for one to come free. A tray is your **token**, your permission to work.
+
+A buffered channel does this. Make one with room for three, and call each of those spaces a slot: a slot is the token. To take a slot you send into the channel, and when it's full the send waits. To give the slot back you receive from it. What you send doesn't matter, so Go programmers send `struct{}{}`, an empty value that takes no space. The type is `struct{}` and the extra `{}` makes one.
+
+So each goroutine takes a slot, does its work, and gives the slot back. How many goroutines do you think exist after this loop?
+
+<Snippet file="limit-inside.go" guess />
+
+Still a hundred. Only three were working, but the other ninety-seven had already been created and were standing in a queue for a slot. We limited the work and forgot to limit the goroutines.
+
+## Take the slot before you start
+
+Move one line. Take the slot in the loop, before the `go` part, and keep giving it back inside.
+
+<Snippet file="limit-before.go" />
+
+Now the loop itself does the waiting. It can't start the fourth goroutine until one of the first three has given its slot back. So there are only about three at a time, whether the folder holds a hundred photos or a million. One that has just given its slot back may take an instant to finish, so your count can come out a little higher.
+
+<Coming only="python typescript">
+The channel is doing the job of `asyncio.Semaphore(3)`, or of a `p-limit` helper. Go has no `await` here: the send simply waits until there's room.
+</Coming>
+
+## Keeping the answers in order
+
+So far nothing comes back. Let's have `thumbnail` return the new file's name, and collect the names in the same order as the photos, even though some finish sooner than others.
+
+The trick is to make the result list first, with one space per photo, and give each goroutine its own space to write in.
+
+<Snippet file="in-order.go" />
+
+`dog.jpg` has the shortest name, so it's done first, and it still lands second. No two goroutines ever write to the same element of `small`, so they don't need a lock. `wg.Wait()` makes sure they've all written before `main` reads.
+
+This loop (a slot, a goroutine, `out[i]`, then `Wait`) will cover a lot of your needs.
+
+## Three workers and one pile of photos
+
+Here's a second way to get "three at a time". Instead of a new goroutine per photo, start exactly three and keep them around. Each one takes the next photo from a shared channel, does it, and comes back for another. This arrangement is called a **worker pool**, and the three goroutines are the **workers**.
+
+We need two channels: `jobs` carries photos to the workers, and `results` carries thumbnails back. One goroutine hands out the work and closes `jobs`, so each worker's `range` loop ends.
+
+Then `main` does what feels natural: wait for the workers to finish, and collect what they made. Read it through, and guess what happens.
+
+<Snippet file="pool-wait.deadlock.go" guess />
+
+A deadlock: every goroutine is waiting, so nothing can ever happen again. Each worker finished a thumbnail and tried to send it. `results` is unbuffered, so a send waits until somebody receives. The only one who would receive is `main`, and `main` is stuck in `wg.Wait()`, waiting for the workers. Round and round.
+
+<Coming only="python ruby java csharp">
+The queue you usually reach for has no size limit, so putting results in it never waits, and "join first, read after" works. A Go channel holds only what you gave it room for, and here that's nothing.
+</Coming>
+
+## Wait in a goroutine of its own
+
+Somebody has to be collecting while the workers work. So let `main` collect, and give the waiting to a small goroutine of its own. It waits for the workers, then closes `results` so that `main`'s loop knows to stop.
+
+<Snippet file="pool.go" />
+
+How many workers? If the work keeps the processor busy, about `runtime.GOMAXPROCS(0)`, the number of goroutines that can run at the same instant. If it mostly waits on a network or a database, the real limit is usually at the other end, so measure. And a pool is the better of your two shapes when each worker owns something, such as a connection.
+
+The results arrive in whatever order the workers finish, so we sort them before printing. Read the steps from top to bottom to see who does what:
+
+<Flow
+  title="Who sends, who closes, and in what order"
+  lanes={['handout', 'workers', 'closer', 'main']}
+  chans={[{ name: 'jobs' }, { name: 'results' }]}
+  tokens={[{ id: 'p', label: 'photo' }, { id: 's', label: 'small' }, { id: 'c1', label: 'closed', tone: 'bad' }, { id: 'c2', label: 'closed', tone: 'bad' }]}
+  beats={[
+    { say: 'Photos go in through `jobs`, thumbnails come back through `results`. `main` is collecting from the start, so no worker gets stuck.',
+      lanes: [['run', 'jobs <- photo'], ['run', 'results <- ...'], ['wait', 'wg.Wait()', 'waiting'], ['run', 'for small := range results']],
+      tokens: { p: 'chan:0', s: 'chan:1' } },
+    { say: 'The last photo is handed out, and `jobs` is closed. Only this goroutine sends on `jobs`, so it knows there are no more.',
+      lanes: [['done', 'close(jobs)'], ['run', 'the last photo'], ['wait', 'wg.Wait()', 'waiting'], ['run', 'for small := range results']],
+      tokens: { c1: 'chan:0' } },
+    { say: 'Each worker finds `jobs` closed and returns. When the third has gone, `wg.Wait()` returns.',
+      lanes: [['done', 'close(jobs)'], ['done', 'range jobs ended'], ['run', 'close(results)'], ['run', 'for small := range results']],
+      tokens: { c1: 'chan:0', c2: 'chan:1' } },
+    { say: '`main` sees that `results` is closed, leaves its loop, sorts the names and prints all six.',
+      lanes: [['done', 'close(jobs)'], ['done', 'range jobs ended'], ['done', 'close(results)'], ['run', 'fmt.Println(done)']],
+      tokens: { c1: 'chan:0', c2: 'chan:1' } },
+  ]}
+  caption="Drawn from a script, not measured. The three workers are shown as one lane. The real run is `pool.go` above."
+/>
+
+## Who closes results?
+
+Why the extra goroutine? `jobs` has one sender, and it closes the channel when it's done. `results` has three senders. It's tempting to let each worker close it on the way out:
+
+<Snippet file="pool-close.panic.go" guess />
+
+All six thumbnails arrived, and then the program crashed. The first worker to finish closed `results`, and the next one closed it again. Closing a closed channel is a **panic**: Go stops the program on the spot. (The `[recovered, repanicked]` in the message is `wg.Go` passing the panic on, as [its source](https://go.dev/src/sync/waitgroup.go) explains.)
+
+In [the channels lesson](/learn/channels/) the rule was "the sender closes". With several senders it becomes: close after the last one has finished. A worker can't know whether it's the last. The `WaitGroup` can, which is why `wg.Wait()` and `close(results)` sit together.
+
+## When one photo is broken
+
+One of the files in the folder turns out to be a text file. Should everything stop? Usually not. Make the thumbnails you can, and report the one you couldn't.
+
+The simplest way is to send the error back along with the result. Put both in one small struct:
+
+<Snippet file="errors.go" />
+
+A failure is just another kind of answer. The goroutines don't decide anything. `main` reads all the answers afterwards and chooses what to do: skip, count, or give up.
+
+## The first error cancels the rest
+
+Sometimes one failure means the whole job is pointless. If the disk is full, there's no reason to shrink the other 9,999 photos. We need a way to tell the other goroutines to stop, and you've met it: a [context](/learn/context/).
+
+`context.WithCancelCause` gives you a context and a `cancel` function that takes an error, the reason for stopping. Each goroutine watches `ctx.Done()` while it works, and the one that fails calls `cancel(err)`.
+
+<Snippet file="stop.go" />
+
+The other two were in the middle of five seconds of work, and they left at once. They returned `context canceled` and passed that to `cancel` too, which changed nothing, because [only the first cause is kept](https://pkg.go.dev/context#Cause). So `context.Cause(ctx)` still gives you the real reason.
+
+Go doesn't force a goroutine to stop. Cancelling only closes `ctx.Done()`, and a goroutine that never looks at it runs to the end, with `wg.Wait()` waiting for it.
+
+<Coming only="typescript">
+`Promise.all` rejects on the first error, and the other promises [aren't cancelled by it](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise#promise_concurrency). A context here plays the part of an `AbortController`.
+</Coming>
+
+<Coming only="python kotlin">
+A [`TaskGroup`](https://docs.python.org/3/library/asyncio-task.html#task-groups) or a [`coroutineScope`](https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines/coroutine-scope.html) cancels the other tasks for you. In Go you write it, and each goroutine has to check for itself.
+</Coming>
+
+The package `golang.org/x/sync` has a ready-made version of this called `errgroup`. It isn't part of the standard library, so it has [its own page](/concurrency/x-sync/).
+
+## Pipelines that stop
+
+The last shape is an assembly line. One goroutine loads photos, the next shrinks them, and each passes its output along a channel to the next. That's a **pipeline**, and each step is a **stage**. You may have met it in [the channels lesson](/learn/channels/#pipelines-a-goroutine-per-stage).
+
+Starting one is easy. Stopping one early is where people slip. If `main` stops reading, the stage behind it is stuck on its send forever, and so is the one behind that. A goroutine stuck for good like this is called a **leak**. The cure is to never send without also watching `ctx.Done()`:
+
+<Snippet file="stages.go" />
+
+`load` would happily count forever, and we only wanted three. After `cancel()`, three goroutines became one: just `main`.
+
+<Flow
+  title="One cancel frees every stage"
+  lanes={['load', 'shrink', 'main']}
+  tokens={[{ id: 'a', label: 'photo' }, { id: 'b', label: 'small' }]}
+  beats={[
+    { say: '`main` has read its three thumbnails and stops reading. Each stage is holding the next one, stuck with nobody to take it.',
+      lanes: [['wait', 'case out <- photo:', 'blocked: send'], ['wait', 'case out <- ...:', 'blocked: send'], ['run', 'runtime.NumGoroutine()']],
+      tokens: { a: 'lane:0', b: 'lane:1' } },
+    { say: '`main` calls `cancel()`. That makes `ctx.Done()` ready, the other case in each stage\'s `select`.',
+      lanes: [['run', 'case <-ctx.Done():'], ['run', 'case <-ctx.Done():'], ['run', 'cancel()']],
+      tokens: { a: 'lane:0', b: 'lane:1' } },
+    { say: 'Both stages return, closing their channels on the way out. Only `main` is left.',
+      lanes: [['done', 'return'], ['done', 'return'], ['run', 'runtime.NumGoroutine()  // 1']] },
+  ]}
+  caption="Drawn from a script, not measured. The real run is `stages.go` above."
+/>
+
+<details>
+<summary>Writing the send-and-watch code only once</summary>
+
+Every stage has the same `select`. A generic helper called `stage` can hold it, so you only write the work each step does:
+
+<Snippet file="pipeline-ctx.go" />
+
+</details>
+
+That's the core of it: a limit, a way to collect, a rule for who closes, and a way to stop. You can stop here and head to [the exercises](#your-turn), or read on for bigger versions of the same ideas.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Fan-out and fan-in
+
+You'll see these two names in other people's code. **Fan-out** is several goroutines receiving from one channel, so each value goes to exactly one of them. Your three workers did that. **Fan-in** is several channels merged into one, so the reader has only one thing to `range` over:
+
+<Snippet file="fan-out-in.go" />
+
+`merge` starts one forwarding goroutine per input, and closes the output after all of them have returned. It's the pool's closer goroutine again. Fanning out loses the order of the items, which is why this program sorts.
+
+## A group you can reuse
+
+If you write "first error stops everyone" often, you'll want to wrap it up. Start with the tempting shortcut: a `firstErr` variable that any goroutine sets if it's still empty.
+
+<Snippet file="first-error.race.go" />
+
+The output looks right, and the program is still broken. Several goroutines read and write `firstErr` with nothing to order them, which is a [data race](/learn/race-detector/). The wrapped-up version guards it with `sync.Once`, which runs something only the first time:
+
+<Snippet file="first-error.racefree.go" />
+
+`Go` starts a goroutine, the first error is stored and cancels the context, and `Wait` returns it once everyone has returned. You've written a small `errgroup.Group`.
+
+## A result type for any job
+
+The `result` struct earlier only held a name. With **generics** (a type that takes another type as a setting, from [the generics lesson](/learn/generics/)), one definition serves every job:
+
+<Snippet file="result.go" />
+
+`errors.Join` glues several errors into one, and because each was wrapped with `%w`, `errors.Is` can still find the cause inside.
+
+## An ordered parallel map, with a limit and a context
+
+Writing into `out[i]` needs the whole input up front, and you get nothing back until the last item is done. What if the photos arrive one at a time and might never end? We want to read one, run at most n calls at once, and hand out results in input order as soon as each is ready.
+
+Two words first. An `iter.Seq` is a function that feeds values to a `for` loop one at a time ([the iterators lesson](/learn/iterators/)), and an `iter.Seq2` feeds pairs. The other promise we want is that every goroutine we start has returned before the caller's loop ends.
+
+The trick is a **channel of channels**. Think of a dry cleaner's. When a value comes in, one goroutine (the feeder) makes a ticket for it, a one-slot channel where that call's result will appear, and hangs the ticket at the back of a queue called `pending`. The reader takes tickets from the front and waits on each one. The size of the queue is the limit. Its capacity is n−1, because the reader is holding one more ticket.
+
+<Snippet file="ordered-map.go" />
+
+The results came out in order, even though the first call took eight times as long as the others.
+
+Look at the first line of output, though. When the first result came back, only three calls had been started. Calls 2 and 3 had long finished, and nothing new began, because the queue was full. A slow item at the front holds up everyone behind it, which is called **head-of-line blocking**. It's the price of keeping order.
+
+<Flow
+  title="Tickets in a queue keep the order, and the queue's size is the limit"
+  lanes={['feeder', 'call 1', 'call 2', 'call 3', 'consumer']}
+  chans={[{ name: 'pending', cap: 2 }]}
+  boxes={[{ name: 'yielded' }]}
+  tokens={[{ id: 't1', label: '#1' }, { id: 't2', label: '#2' }, { id: 't3', label: '#3' }, { id: 't2f', label: '#2', tone: 'ok' }, { id: 't3f', label: '#3', tone: 'ok' }, { id: 't4', label: '#4' }]}
+  beats={[
+    { say: 'Value 1 comes in. The feeder makes ticket #1, a one-slot channel for that call\'s result, puts it in `pending` and starts call 1. The consumer takes #1 off the front and waits on it.',
+      lanes: [['run', 'pending <- done  // #1'], ['run', 'f(ctx, 1)  // slow'], ['idle', ' '], ['idle', ' '], ['wait', 'r := <-done', 'waiting']],
+      tokens: { t1: 'lane:4' }, boxes: [''] },
+    { say: 'Values 2 and 3 get tickets #2 and #3, which wait in `pending` behind #1, and their calls start. Three calls outstanding: two tickets in the queue, one in the consumer\'s hand.',
+      lanes: [['run', 'next value: 4'], ['run', 'f(ctx, 1)  // slow'], ['run', 'f(ctx, 2)'], ['run', 'f(ctx, 3)'], ['wait', 'r := <-done', 'waiting']],
+      tokens: { t1: 'lane:4', t2: 'chan:0:0', t3: 'chan:0:1' }, boxes: [''] },
+    { say: 'Calls 2 and 3 finish and drop their results into their tickets, which turn green. They sit there, because the consumer is still waiting on #1. The feeder has ticket #4 and nowhere to put it.',
+      lanes: [['wait', 'pending <- done  // #4', 'queue full'], ['run', 'f(ctx, 1)  // slow'], ['done', 'done <- result{4, nil}'], ['done', 'done <- result{9, nil}'], ['wait', 'r := <-done', 'waiting']],
+      tokens: { t1: 'lane:4', t2f: 'chan:0:0', t3f: 'chan:0:1', t4: 'lane:0' }, boxes: [''] },
+    { say: 'Call 1 returns at last. The consumer yields 1, then takes #2 and #3, already full, and yields 4 and 9 at once. The queue has room again, so the feeder puts #4 in and starts call 4.',
+      lanes: [['run', 'pending <- done  // #4'], ['done', 'done <- result{1, nil}'], ['done', 'done <- result{4, nil}'], ['done', 'done <- result{9, nil}'], ['run', 'yield(r.val, r.err)']],
+      tokens: { t4: 'chan:0:0' }, boxes: ['1 4 9'] },
+    { say: 'The caller writes `break`. `yield` returns false and the deferred `cancel()` runs. The feeder\'s `select` sees `ctx.Done()` and it returns. Call 4 sees it too, and its result goes into its own ticket, which has room, so it never blocks.',
+      lanes: [['done', 'case <-ctx.Done(): return'], ['done', ' '], ['done', ' '], ['done', ' '], ['wait', 'cancel(); wg.Wait()', 'waiting']],
+      tokens: { t4: 'chan:0:0' }, boxes: ['1 4 9, then break'] },
+    { say: '`wg.Wait()` returns once the feeder and every call have returned. Nothing `Map` started outlives the loop.',
+      lanes: [['done', 'case <-ctx.Done(): return'], ['done', ' '], ['done', ' '], ['done', ' '], ['done', 'the for loop is over']],
+      boxes: [{ v: '1 4 9, then break', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script with n = 3, not measured. The real runs are `ordered-map.go` (three calls started when the first result came back, then results in order) and `ordered-map-break.go` (the break, with one goroutine left afterwards)."
+/>
+
+Each ticket has room for its one value, so a call never gets stuck handing over its result, even if nobody's reading. And the deferred function runs on every way out of the loop, including `break`:
+
+<Snippet file="ordered-map-break.go" />
+
+The first loop broke out of an endless source, and the goroutine count went back to one. In the second, the context timed out, and again nothing was left running. The `cancel()` and `wg.Wait()` share one deferred function on purpose. Two separate `defer`s run in reverse order, and written the obvious way round they'd wait before cancelling, forever on an endless source.
+
+This version leaves things out: a call that panics crashes the program. If you want a fuller one, [`parallel.Map`](https://pkg.go.dev/github.com/NerdMeNot/catena/parallel) in `github.com/NerdMeNot/catena` recovers a callback's panic and raises it again in your loop, runs the source on your goroutine, and yields a failed call as an error instead of stopping.
+
+## Backpressure: why every buffer has a size
+
+If I wash up faster than you can dry, at some point the rack is full and I have to wait for you. That's **backpressure**: a slow consumer slowing its producer down, so that work doesn't pile up in between. A Go channel does this by itself, because a send on a full channel waits.
+
+You throw it away when you start a goroutine per item with nothing to limit them. Here are both, with 100,000 items. A **stack** is the memory each goroutine gets for its own variables, and MiB is about a million bytes.
+
+<Snippet file="backpressure.go" />
+
+With a goroutine per item, all 100,000 existed at once, and their stacks alone took about 195 MiB. With a pool there were 9 goroutines, and the sender waited whenever the buffer was full. The memory figures vary a little between runs and machines.
+
+A buffer smooths out bursts, but it can't make a slow consumer fast:
+
+<Snippet file="bounded-buffer.go" />
+
+The buffer never held more than four values, and sending fifty took as long as the consumer needed. A channel's size is fixed when `make` creates it ([the specification](https://go.dev/ref/spec#Channel_types)), so when it's full you choose: wait, or throw something away.
+
+## Generators: a goroutine, or an iterator
+
+A **generator** produces values one at a time, only as they're wanted. You can write one as a goroutine sending on a channel, but if the reader stops early, that goroutine is left blocked for good. An iterator gives the same values with no goroutine at all:
+
+<Snippet file="generators.go" />
+
+Both loops said `break`. Only the channel version left something behind. `yield` is the function the iterator calls to hand over a value, and it returns `false` when the loop has stopped. So reach for an iterator, unless producing really should run at the same time as consuming.
+
+## Pub/sub with channels
+
+**Pub/sub** (publish and subscribe) means one side publishes messages and everyone who subscribed gets a copy. The thing in the middle is often called a **broker**. Each subscriber gets its own channel.
+
+The awkward part is a subscriber who stops reading. If `Publish` waits for every send, one slow subscriber stops everybody. So this broker never waits: a `select` with `default` drops the message for a full subscriber and counts it.
+
+<Snippet file="pubsub.go" />
+
+The fast subscriber got all five values. The slow one, with room for two, got the first two. The one that left after the first value got one. Notice the `closed` flag, checked under the same lock that `Close` takes. Leave it out and you get the classic shutdown bug:
+
+<Snippet file="pubsub-closed.panic.go" />
+
+`Close` closed the channels, and a publisher that hadn't heard the news sent on one. Dropping the new value isn't your only choice for a slow subscriber:
+
+| Policy | How | Costs |
+|---|---|---|
+| Drop the new value | `select` with `default`, as above | the subscriber misses values |
+| Drop the oldest | when full, receive one, then send | more code |
+| Wait | a plain send | one slow subscriber stalls every publisher |
+| Disconnect | close the subscriber's channel after n drops | it has to notice and subscribe again |
+
+## Choosing a shape
+
+| You have | Shape | Don't forget |
+|---|---|---|
+| a list of items, results in order | a goroutine per item behind a slot channel, `out[i]` | take the slot before `go` |
+| workers that own something (a connection) | a worker pool | close `results` after `wg.Wait()`, in its own goroutine |
+| a stream, results in order | the ordered map | a slow item holds up the rest |
+| stages that transform a stream | a pipeline | `ctx.Done()` beside every send |
+| tasks where one failure ruins all | cancel on first error, or `errgroup` | cancel, then still wait |
+| one message, many readers | a broker | decide what happens to slow readers |
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then run `go test` (add `-race` to check for races too). The tests count goroutines before and after, so if you leak one, they'll know. The [next lesson](/learn/testing-concurrency/#checking-for-leaks-in-tests) shows how to do that check well.
+
+<Exercise name="workers" title="A worker pool that can be cancelled">
+Write `Workers(ctx, n, jobs, f)`, which starts `n` workers and returns the channel their results arrive on. Close that channel once every worker has returned, whether `jobs` ran out or `ctx` was cancelled. One test cancels while a worker is holding a result nobody will ever read, so watch `ctx.Done()` beside the send as well as beside the receive, as the pipeline stages did.
+</Exercise>
+
+<Exercise name="parallel-map" title="A parallel map that stops at the first error">
+Write `Map(ctx, n, items, f)`, which calls `f` on every item with at most `n` calls at once and returns the results in the order of the items. The first error cancels the context the other calls got, and once they've all returned, `Map` returns that first error. If `ctx` is already cancelled (check `ctx.Err()`), call nothing and return that error. No items give an empty slice, not `nil`.
+</Exercise>
+
+<Exercise name="batch" title="Group a stream by size or by time">
+This one is a stretch. `Batch(ctx, in, size, wait)` groups values into slices of up to `size`, and sends a group when it's full or when `wait` has passed since its first value. Use a timer channel that is `nil` while the group is empty, so its `select` case stays switched off ([nil channels in select](/learn/select/#switching-a-case-off-with-a-nil-channel)). Never send an empty group, and send what's left when `in` closes.
+</Exercise>
+
+## What you can do now
+
+You can run many jobs with a limit, get the results back in order, build a worker pool without deadlocking it, and stop the whole thing when one job fails.
+
+Next up: [testing concurrent code](/learn/testing-concurrency/), so you can prove it works.
+
+## Read more
+
+- [Pipelines and cancellation](https://go.dev/blog/pipelines) on the Go blog.
+- [`sync.WaitGroup.Go`](https://pkg.go.dev/sync#WaitGroup.Go), new in Go 1.25.
+- [`context.WithCancelCause`](https://pkg.go.dev/context#WithCancelCause) and [the `iter` package](https://pkg.go.dev/iter).
+- [errgroup and golang.org/x/sync](/concurrency/x-sync/) on this site.

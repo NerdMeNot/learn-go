@@ -1,0 +1,145 @@
+---
+title: "Encode Thrift without generated code in Go with Frugal"
+description: "Frugal serializes Go structs as Thrift binary using struct tags: a quick example on arm64, panics on cut-off input, and fields that silently vanish."
+sidebar:
+  label: "Frugal"
+lib:
+  name: "Frugal"
+  job: "binary-formats"
+  facts:
+    what: 'Frugal is "a very fast dynamic Thrift serializer & deserializer without generating code".'
+    source: "From its README. It reads struct field tags at run time and uses the Thrift binary protocol."
+    repo: "https://github.com/cloudwego/frugal"
+    version: "v0.3.1"
+    released: "7 Nov 2025"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "29 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a message eight bytes long. Hand it to Frugal and it'll set aside 80 megabytes of memory, find there's nothing to put in it, and panic. That doesn't make Frugal a bad serializer, but it does tell you whose bytes you should be feeding it.
+
+</div>
+
+[Frugal](https://github.com/cloudwego/frugal) turns Go structs into [Thrift](https://thrift.apache.org/) bytes and back. Turning a value into bytes so it can be stored or sent is called serializing, and Thrift is one agreed way of doing it, with numbered fields. Most Thrift tools write Go code for every struct you have. Frugal writes none: you put a tag on each field and it works the rest out while your program runs.
+
+## Why it makes sense
+
+It's for people who already speak Thrift and are tired of reviewing pages of generated encoding code. The [Kitex](/libraries/kitex/) framework [depends on it](https://github.com/cloudwego/kitex/blob/v0.16.4/go.mod), and you can also call it on its own.
+
+Speed is the other selling point. The [README's benchmarks](https://github.com/cloudwego/frugal/blob/v0.3.1/README.md) have it at three to four times Apache Thrift, on an amd64 machine. That's their measurement, and we didn't repeat it.
+
+Check one thing before you get attached: it [speaks Thrift's binary protocol](https://github.com/cloudwego/frugal/blob/v0.3.1/frugal.go#L31-L33). Thrift also has a compact protocol, and if the other end uses that one, the two won't understand each other.
+
+If nothing around you uses Thrift, you don't need it. `encoding/json` is fine for most services, and [`encoding/gob`](https://pkg.go.dev/encoding/gob) is a binary format in the standard library when both ends are Go.
+
+## Is anyone still looking after it?
+
+Sort of quietly. The latest release, v0.3.1, is from 7 November 2025, over a year old. The repository was last pushed to on 29 October 2026, so it isn't abandoned. It's Apache-2.0, not archived, and has no known security advisories. It's also still 0.x. (Checked 18 December 2026, [table at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+An order goes in, bytes come out, and the bytes turn back into an order. The only setup is the tag: field number, `default`, `required` or `optional`, then the Thrift type.
+
+<Files guide="libraries-frugal" dir="ws" files={['app/main.go']} />
+
+<Session guide="libraries-frugal" run="run" />
+
+There are three calls to learn. `EncodedSize` tells you how big a buffer to make, `EncodeObject` fills it, and `DecodeObject` reads it back into a struct you provide. The buffer is yours, which is handy if you want to reuse one, and it means the struct mustn't change between measuring and writing. If it grows in that gap, [you get an error](https://github.com/cloudwego/frugal/blob/v0.3.1/frugal.go#L33-L41) about an index out of range. The `nil` is for an optional zero-copy writer we don't need here.
+
+Look at the first three bytes: `0a` means "a 64-bit integer" and `00 01` means field 1. The name `ID` never gets sent. The numbers are the contract, so rename fields all you like and never reuse a number.
+
+## What's unusual about it
+
+**It runs on arm64 the same way it runs anywhere.** Frugal used to compile machine code at run time, and you can still see the leftover: [`Pretouch` is marked "It was for JIT"](https://github.com/cloudwego/frugal/blob/v0.3.1/frugal.go#L48-L53) and does nothing. v0.3.1 is Go code with no per-processor versions, so there's no slow fallback to land in. It does reach into the Go runtime [for one memory function](https://github.com/cloudwego/frugal/blob/v0.3.1/internal/reflect/hack.go#L250), and [checks its assumptions on start](https://github.com/cloudwego/frugal/blob/v0.3.1/internal/reflect/hack.go#L29-L38). On Go 1.27.5 it's happy, with the race detector on too:
+
+<Session guide="libraries-frugal" run="race" />
+
+**Your `.thrift` file still works.** The README shows how to have `thriftgo` [generate just the tagged structs](https://github.com/cloudwego/frugal/blob/v0.3.1/README.md), so the schema stays in one place and other languages can share it. Frugal also [reads `thrift:` tags](https://github.com/cloudwego/frugal/blob/v0.3.1/internal/defs/resolver.go) and prefers a `frugal:` tag when there are both. One catch: a slice other than `[]byte` needs `list<...>` or `set<...>` spelled out, because Go has one kind of slice and Thrift has two kinds of collection.
+
+**Thrift's types, not Go's.** There are no unsigned integers. `EncodeObject` tells you politely. `EncodedSize`, which you usually call first, panics:
+
+<Session guide="libraries-frugal" run="unsigned" />
+
+## Where it bites
+
+<details>
+<summary>Cut-off input panics, and a lie about length costs memory</summary>
+
+You'd expect `DecodeObject` to return an error for a broken message. We gave it a whole one, the same one chopped to eight bytes, and eight bytes that promise a list of ten million numbers:
+
+<Session guide="libraries-frugal" run="cutoff" />
+
+The decoder [reads the next byte without checking there is one](https://github.com/cloudwego/frugal/blob/v0.3.1/internal/reflect/decoder.go#L88), and for a list it [allocates whatever length the message claims](https://github.com/cloudwego/frugal/blob/v0.3.1/internal/reflect/decoder.go#L349) before reading a single element. A `recover` around the call saves you from the panic. It can't give back the memory, and the claim can be far bigger than ours. Keep Frugal for senders you trust.
+
+<Files guide="libraries-frugal" dir="ws" files={['cutoff/main.go']} />
+
+</details>
+
+<details>
+<summary>A field without a tag is silently left behind</summary>
+
+Someone adds a field and forgets the tag. It compiles, `go vet` says nothing, and there's no error at either end:
+
+<Session guide="libraries-frugal" run="untagged" />
+
+Frugal [skips anything without a tag](https://github.com/cloudwego/frugal/blob/v0.3.1/internal/defs/resolver.go#L180-L183). The lines just above it also skip embedded structs, so shared fields you've tucked into a `Base` type don't travel either. A test that fills in every field, encodes, decodes and compares will catch both.
+
+<Files guide="libraries-frugal" dir="ws" files={['untagged/main.go']} />
+
+</details>
+
+<details>
+<summary>`nocopy` strings change when you reuse the buffer</summary>
+
+The `nocopy` tag option saves a copy when decoding: the string points straight into your input bytes. Strings in Go aren't supposed to change. This one does:
+
+<Session guide="libraries-frugal" run="nocopy" />
+
+`Name` was copied and still says alice. `Fast` now shows the next customer. If your server recycles read buffers, leave `nocopy` off unless you're done with the struct before the buffer goes back.
+
+<Files guide="libraries-frugal" dir="ws" files={['nocopy/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[Apache Thrift](https://github.com/apache/thrift)** is the original project, with its own code generator and Go library. (The advisory against it in the table below is [filed against the Java library](https://osv.dev/vulnerability/OSV-2026-629).)
+
+**[Protocol Buffers](/libraries/protocol-buffers/)** generates code from a schema and is what gRPC speaks.
+
+**[MessagePack](/libraries/msgpack/)** and **[CBOR](/libraries/cbor/)** need no schema file at all. The message carries its own shape.
+
+They're compared in [binary formats](/libraries/binary-formats/).
+
+## If an AI writes your Frugal code
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never pass bytes from an untrusted sender to frugal.DecodeObject, and recover panics around every call: cut-off input panics.
+- Every field that must be sent needs a `frugal:"number,requiredness,type"` tag. Untagged and embedded fields are dropped without an error.
+- Don't use unsigned integers or float32 in Frugal structs.
+- Don't add the nocopy tag option if the input buffer can be reused while the struct is alive.
+```
+
+## The health check, in full
+
+Frugal, with Apache Thrift and Go's Protobuf module (the table's date is UTC):
+
+<Session guide="libraries-frugal" run="health" />
+
+## Related on this site
+
+- [Kitex](/libraries/kitex/), the RPC framework that depends on Frugal
+- [Binary formats](/libraries/binary-formats/), the wider choice
+- [Errors](/learn/errors/), for errors, panics and `recover`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Frugal v0.3.1 on Linux (arm64). Every output is from a real run of a complete program. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+We didn't run amd64, benchmarks, or a decode against another Thrift implementation.
+</Aside>

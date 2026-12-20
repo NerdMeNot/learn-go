@@ -1,0 +1,139 @@
+---
+title: "Build an HTTP API with Gin"
+description: "What Gin adds to net/http in Go, a quick JSON API example, where its defaults surprise you (real runs), how heavy it is, and when chi or Echo fits better."
+sidebar:
+  label: "Gin"
+lib:
+  name: "Gin"
+  job: "serve-an-http-api"
+  facts:
+    what: 'Gin is "a high-performance HTTP web framework" with "a Martini-like API".'
+    source: "From its README at v1.12.0."
+    repo: "https://github.com/gin-gonic/gin"
+    version: "v1.12.0"
+    released: "28 Feb 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You've written `GET /books/{id}` and your client sends `DELETE /books/1`. The honest answer is "405, that URL exists but not for DELETE". Gin's answer, out of the box, is `404 page not found`. Then your client asks for `/books/1/` with a slash on the end and Gin sends it away with a redirect. Nothing is broken. Gin is doing what its documentation says, and the defaults are just not the ones you'd have picked.
+
+</div>
+
+[Gin](https://github.com/gin-gonic/gin) is a web framework: a router, JSON in and out, and a pile of conveniences, all behind one `*gin.Context` that every handler receives. Its README calls it "a high-performance HTTP web framework" with "a Martini-like API". You'll meet it in a lot of codebases, so it's worth knowing where it's different from plain `net/http`.
+
+## Why it makes sense
+
+Maybe you don't need it. Since Go 1.22 the standard library's [`ServeMux`](https://pkg.go.dev/net/http#ServeMux) matches methods and path wildcards, and a small API with a few middleware functions needs nothing else. If that's your app, stay there.
+
+Gin earns its place when you'd like the framework to do the boring parts. You hand `c.ShouldBindJSON` a struct and it decodes the body. You call `c.JSON(status, value)` and the response is written. There's route grouping, middleware, and a large pile of third-party middleware and answered questions, because so many people have used it. Pick it because your team already knows it or because that ecosystem saves you work, not because someone said it's fast. A JSON API that talks to a database is rarely limited by its router.
+
+The price is that your handlers are written Gin's way. A `func(*gin.Context)` isn't an `http.Handler`, so a handler moves to another router only by being rewritten. The engine itself is an `http.Handler`, which means `httptest` and any `net/http` server can run it.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.12.0, released on 28 February 2026, and someone pushed to the repository on 14 December. It's MIT licensed, not archived, and the deps.dev advisory list for v1.12.0 is empty. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).) It's also the most imported of chi, Echo, Gin and Fiber: pkg.go.dev listed 80,811 known importing modules on 28 November.
+
+## A quick example
+
+Here is a small books API. `GET /books/{id}` returns a book and `POST /books` adds one from a JSON body. `main.go` is the Gin part. The store and the client that sends the requests are shared with the other versions on the comparison page:
+
+<Files guide="libraries-web" dir="gin" files={['main.go']} />
+
+The two handlers are all of it. `c.Param("id")` reads the URL, `c.ShouldBindJSON(&in)` fills the struct, and `c.JSON` writes status and body together. Here's the run, nine requests against it:
+
+<Session guide="libraries-web" run="gin" only={[0]} />
+
+The first six lines are what you'd expect. The last three are the Gin accent: the `DELETE` and the unknown `/authors` both get a plain-text 404, and the slash gets a `301`.
+
+## What's unusual about it
+
+**One context carries everything.** Params, the request, the response writer and a little key-value store all hang off `*gin.Context`. It's handy. It also gets reused between requests, so if a goroutine outlives the handler it needs `c.Copy()`. The [source's comment](https://github.com/gin-gonic/gin/blob/v1.12.0/context.go#L120) says so: "This has to be used when the context has to be passed to a goroutine."
+
+**`Bind` and `ShouldBind` are different.** The `Bind...` methods write a 400 response themselves when the input is bad ([source](https://github.com/gin-gonic/gin/blob/v1.12.0/context.go#L757)). The `ShouldBind...` ones just return the error and leave the response to you. The example above uses `ShouldBindJSON` because it wants its own error body, `{"error": ...}`. Mix them up and you can answer twice. We didn't run the `Bind` version here.
+
+**It brings every format with it.** The example only speaks JSON. This is what the build looks like anyway:
+
+<Session guide="libraries-web" run="gin" only={[1, 4, 5]} />
+
+Twenty modules end up compiled into a 30 MB program. That includes an HTTP/3 implementation, the MongoDB driver's BSON package, protobuf, YAML and TOML. Gin's `binding` and `render` packages import every format they support, and `gin` imports both, so you get them all whether you use them or not. If binary size or supply-chain surface matters to you, that's the line to read.
+
+## Where it bites
+
+Two things that will get you. Both compile, both pass `go vet`, and both are documented, which is the only reason they're forgivable.
+
+<details>
+<summary>A wrong method is a 404 and a trailing slash redirects</summary>
+
+`HandleMethodNotAllowed` is off by default, and `RedirectTrailingSlash` is on. This program tries both sides of each, on the defaults and then with the two fields changed:
+
+<Files guide="libraries-web" dir="snippet-gin-options" files={['main.go']} run="gin-options" />
+
+With the defaults, `DELETE /books/1` is a 404 with no `Allow` header, and `GET /books/1/` is a 301 to `/books/1`. With the two fields flipped you get a proper 405 that says `Allow: GET`, and the slash URL is just a 404.
+
+The redirect matters most for an API. The [`Engine` docs](https://pkg.go.dev/github.com/gin-gonic/gin#Engine) say other methods than GET get a 307, which asks the client to repeat the request with the same method. Whether your client does that for a POST is up to your client, and we didn't run it, so test yours. Pick the behaviour on purpose.
+
+One more thing the run showed: after Gin rewrote the URL, `req.URL.Path` read `/books/1`, not `/books/1/`. Gin changes the request in place, so anything that reads the path after the engine has seen the request gets the new one. The program reads it first for that reason.
+
+</details>
+
+<details>
+<summary>The default mode is debug, and it's noisy</summary>
+
+`gin.Default()` without choosing a mode prints a warning about itself and a line for every route you register:
+
+<Files guide="libraries-web" dir="snippet-gin-debug" files={['main.go']} run="gin-debug" />
+
+That's useful at your desk. In a production log it's noise on every start, and it's easy to ship because nothing is wrong. Set `GIN_MODE=release` in the environment, or call `gin.SetMode(gin.ReleaseMode)` before you build the engine, as the main example does.
+
+</details>
+
+We went looking for a bite in `ShouldBindJSON` itself, since "bind and validate" frameworks tend to have one. The one we ran, a missing `title`, was caught by the store's own check and gave a clean 400. We didn't find a surprise there, so we haven't claimed one.
+
+## What else is out there
+
+**[net/http on its own](/learn/net-http/)** has method and path routing since Go 1.22, and it's where to start. You write a little more yourself and depend on nothing.
+
+**[chi](/libraries/chi/)** adds middleware and route groups while your handlers stay plain `net/http` functions. It's the easiest of these to change your mind about later.
+
+**[Echo](/libraries/echo/)** is a tidy framework with binding, centralised error handling and middleware included. Handlers return an `error`. It's lighter to build than Gin. Its own page is on its way.
+
+**[Fiber](/libraries/fiber/)** feels like Express and runs on fasthttp, which isn't `net/http`, so standard middleware needs an adaptor. Its own page is on its way.
+
+
+
+## If an AI writes your Gin code
+
+An assistant will write Gin that looks fine and answers 404 where you'd want 405. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Call gin.SetMode(gin.ReleaseMode) (or set GIN_MODE=release) before gin.New or gin.Default in anything that is deployed.
+- Set Engine.HandleMethodNotAllowed = true, and decide RedirectTrailingSlash on purpose. The defaults give 404 for a wrong method and a 301 for a trailing slash.
+- Do not read req.URL.Path after the engine has handled the request. A trailing-slash redirect rewrites it in place.
+- Use ShouldBindJSON when you write your own error response. BindJSON writes a 400 itself.
+- Pass c.Copy() to a goroutine, never c.
+```
+
+## The health check, in full
+
+Gin, with the other libraries on the comparison page. This run is from 28 November 2026, which is why its dates are earlier than the ones above:
+
+<Session guide="libraries-web" run="health" />
+
+## Related on this site
+
+- [chi](/libraries/chi/), for the same job with plain `net/http` handlers
+- [net/http](/learn/net-http/), for handlers, servers and clients from the start
+- [Interfaces](/learn/interfaces/), for why a Gin engine can be an `http.Handler`
+- [Context and cancellation](/learn/context/), for what `c.Request.Context()` carries
+
+<Aside type="note" title="How this page was checked">
+The programs and their outputs are the recorded runs of the comparison page, made on 19 December 2026 with Go 1.27.5 and Gin v1.12.0 on Linux (arm64). The version, release, push date, licence and advisory count were re-read on 18 December 2026. The health table is one run and changes between runs. The `Bind` behaviour and the 307 for other methods come from Gin's source and docs, and were not run here. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

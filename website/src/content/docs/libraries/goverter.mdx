@@ -1,0 +1,185 @@
+---
+title: "Convert one Go struct to another with goverter"
+description: "How goverter generates struct-to-struct conversion code in Go: a quick example, five places it bites with real runs, how it's kept up, and the alternatives."
+sidebar:
+  label: "goverter"
+lib:
+  name: "goverter"
+  job: "convert-copy-and-merge-values"
+  facts:
+    what: 'goverter is, in its README, "a tool for creating type-safe converters".'
+    source: "From its README, docs and source. The generator needs a few modules (see its go.mod), but the code it writes imports none of them."
+    repo: "https://github.com/jmattheis/goverter"
+    version: "v1.11.1"
+    released: "10 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "5 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Every Go service ends up with the same dull function. A `User` comes out of the database, the API wants a `UserView`, and somebody types `view.Name = user.Name`, and then the next field, and the next. goverter writes that function for you. You never import it: you run it once, it writes a Go file, and the program you ship has no trace of it.
+
+</div>
+
+[goverter](https://github.com/jmattheis/goverter) is a code generator: you write an interface saying "I'd like a function from `User` to `UserView`", and it writes the body, field by field, as plain Go.
+
+## Why it makes sense
+
+Go has no built-in way to turn one struct into another. Assigning fields is right for two small structs. If they have exactly the same field names and types, a [conversion](https://go.dev/ref/spec#Conversions) like `UserView(user)` does it in one line (not run).
+
+It gets old with dozens of types (database rows, API types, an old API version). goverter's [use-case page](https://goverter.jmattheis.de/use-case) lists those, plus deep copies. A hand-written converter also fails quietly: add a field to the target, forget to fill it, and nothing complains. goverter's README lists ["Clear errors when generating the conversion methods"](https://github.com/jmattheis/goverter/blob/v1.11.1/README.md).
+
+## Is anyone still looking after it?
+
+Yes. We used v1.11.1, released on 10 October 2026, still the newest tag, and the newest commit on `main` is from the same day. GitHub shows a push on 5 December 2026 to the branch of [pull request #239](https://github.com/jmattheis/goverter/pull/239), which is still open.
+
+A better sign is how it handles a break: [issue #234](https://github.com/jmattheis/goverter/issues/234), "goverter v1.11.0 is not working with go v1.27.2", was opened on 9 October, fixed on the 10th, and v1.11.1 went out the same day. It isn't archived, the licence is MIT, and deps.dev lists no advisories for v1.11.1. As of 18 December, GitHub counts 26 open issues and pull requests. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A `User` as it sits in the database, with a password hash and an address, and a `UserView` for the API: no hash, and the city instead of the address. What should happen to the `Tags` slice?
+
+<Files guide="libraries-goverter" dir="ws" files={['app/shop/shop.go', 'app/main.go', 'go.mod']} />
+
+The `// goverter:` lines are the instructions. `converter` marks the interface, and `map Address.City City` says where `City` comes from. The `tool` line in `go.mod` is what lets `go tool goverter` run it ([Go's way](/tooling/go-tool/) of pinning a program your project uses).
+
+<Session guide="libraries-goverter" run="run" />
+
+`ID`, `Name` and `Email` are copied by name, `City` comes from the `map` line, and nothing reads `PasswordHash`, because the view has no such field. `Tags` gets a new slice with each element copied, so `views[0].Tags[0] = "changed"` left the user's `[admin]` alone. A `nil` slice stays `nil`, hence Grace's `Tags` prints as `[]`.
+
+## What's unusual about it
+
+**The settings are comments.** There's no config file: a comment above the interface sets things for the whole converter, and one above a method for that method, as in the [settings reference](https://goverter.jmattheis.de/reference/settings) (or a command-line flag).
+
+**It checks the target, and it's strict.** Every field of the output has to come from somewhere, or `gen` stops. Three converters it refused:
+
+<Session guide="libraries-goverter" run="errs" />
+
+The first has a field nothing fills. The second is `Id` against `ID`: names match exactly unless you switch on [`matchIgnoreCase`](https://goverter.jmattheis.de/reference/matchIgnoreCase). The third is `int64` to `int32`: goverter only converts a basic type to [the same kind](https://github.com/jmattheis/goverter/blob/v1.11.1/builder/basic.go#L12-L15), so narrowing goes through an [`extend`](https://goverter.jmattheis.de/reference/extend) function. All three arrive at generate time, not when a customer hits them.
+
+**The finished program doesn't contain goverter.** This is what went into the binary:
+
+<Session guide="libraries-goverter" run="deps" />
+
+No `dep` lines. goverter and `golang.org/x/tools` stay in `go.mod`, but none of it is compiled in.
+
+**It copies deeply by default**, as `Tags` showed. The generated file starts with `//go:build !goverter`, which is how goverter [skips its own old output](https://goverter.jmattheis.de/reference/build-constraint) next time.
+
+## Where it bites
+
+<details>
+<summary>A time.Time field stops it</summary>
+
+A blog post with a `CreatedAt`, copied to a view with a `CreatedAt`. Same type both sides.
+
+<Session guide="libraries-goverter" run="bite4" />
+
+goverter copies a struct field by field, and `time.Time` has fields you can't set from outside (the message names `wall`), so it refuses. The [guide for unexported fields](https://goverter.jmattheis.de/guide/unexported-field) uses `time.Time` as its example: a function that returns the time as it is, because the type is "immutable and therefore can be safely passed through". Name it with `extend` and the second step generates cleanly.
+
+<Files guide="libraries-goverter" dir="ws" files={['bite4/plain/conv.go', 'bite4/fixed/conv.go', 'bite4/main.go']} />
+
+</details>
+
+<details>
+<summary>The generated code goes stale, and it still compiles</summary>
+
+Add a field to both structs. Does anything complain if you don't run goverter again? First the converter as written, then `Phone` added, then goverter run again:
+
+<Session guide="libraries-goverter" run="bite1" />
+
+`go vet` and the build were both happy, and the phone number just wasn't there. A hand-written converter would fail the same way, but there it's in front of you while you edit the struct, and here it's in a `generated/` folder you stopped looking at. Generating again fixed it. A [`//go:generate` line](/tooling/generate/) (not run here) helps you remember.
+
+<Files guide="libraries-goverter" dir="ws" files={['bite1/conv/conv.go', 'bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>skipCopySameType shares memory with the original</summary>
+
+The default copy is deep. If both sides have the same type, [`skipCopySameType`](https://goverter.jmattheis.de/reference/skipCopySameType) skips it. Two converters, same input, and the same edit to the result:
+
+<Session guide="libraries-goverter" run="bite2" />
+
+With the setting, `view.Items` and `cart.Items` are the same slice, so editing the view edits the cart. The [rule in the source](https://github.com/jmattheis/goverter/blob/v1.11.1/builder/skipcopy.go#L14-L16) is "identical types: use the source value", so maps and pointers are shared too. If anything later changes the result, leave the setting off.
+
+<Files guide="libraries-goverter" dir="ws" files={['bite2/conv/conv.go', 'bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>The setting that fixes a pointer error makes nil look like empty</summary>
+
+`Nickname` is a `*string` on the way in and a `string` on the way out. What should a `nil` become? goverter asks you:
+
+<Session guide="libraries-goverter" run="bite3" />
+
+The error offers [`useZeroValueOnPointerInconsistency`](https://goverter.jmattheis.de/reference/useZeroValueOnPointerInconsistency), which works, but no nickname and an empty nickname come out the same, as the last two lines show. If that matters, keep the pointer on both sides, or write an `extend` function.
+
+<Files guide="libraries-goverter" dir="ws" files={['bite3/lenient/conv.go', 'bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>A new Go release can break an old goverter</summary>
+
+The generator reads your code through `golang.org/x/tools`, and its [changelog](https://goverter.jmattheis.de/changelog) repeats a line: v1.9.1 "Increase minimal go version to go1.23 due to breaking changes in x/tools for go1.24", then the same for go1.27 in v1.10.0 and go1.27.2 in v1.11.1. So we tried v1.9.4 (March 2026) on Go 1.27.5 with a converter that imports `time`:
+
+<Session guide="libraries-goverter" run="old" />
+
+The message is `internal error: package "time" without types was imported`, and a `go get` to v1.11.1 fixed it. That version's [`go.mod`](https://github.com/jmattheis/goverter/blob/v1.11.1/go.mod#L3) says `go 1.26.0`. When you upgrade Go, upgrade goverter in the same change.
+
+<Files guide="libraries-goverter" dir="old" files={['conv/conv.go', 'go.mod']} />
+
+</details>
+
+## What else is out there
+
+**Plain assignments** are right for a few structs: no extra tool, and a debugger steps through them.
+
+**[cast](/libraries/cast/)** converts one value to the type you want: `"8"` to an `int`, a number to a string. Its README says it's for data from YAML, TOML or JSON. A failed conversion gives the zero value, and the `To…E` versions return an error too. It doesn't copy structs. Newest release: v1.10.0, 8 September 2025.
+
+**[mapstructure](/libraries/mapstructure/)** decodes a `map[string]interface{}` into a struct. This is the `go-viper` fork (`github.com/go-viper/mapstructure/v2`), which its README says achieved "blessed fork" status for mitchellh's original. v2.5.0 is from 12 January 2026.
+
+**[mergo](/libraries/mergo/)** merges structs and maps, filling zero-value fields from defaults, for configuration rather than converting types. Its README says it's "stable and frozen". Import it as `dario.cat/mergo`; the health table shows `imdario/mergo`, the name the module proxy still reports. Newest release: v1.0.2, 7 May 2025.
+
+**[copier](/libraries/copier/)** is the one goverter's README names, as something goverter is an alternative to "that doesn't use reflection". copier copies between structs with matching field names at run time, with no generate step. Its newest tag is v0.4.0 from 9 August 2023, though its last push was 14 March 2026. It fits when you can't or won't run a generator.
+
+goverter's [alternatives page](https://goverter.jmattheis.de/alternatives) also lists [copygen](https://github.com/switchupcb/copygen), "a code generator similar to Goverter".
+
+## If an AI writes your goverter code
+
+An assistant will happily edit the generated file. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never edit anything under generated/. Change the converter interface or its // goverter: comments, then run go tool goverter gen <package>.
+- Run goverter gen again whenever a struct used by a converter gains, loses or renames a field. The old generated file still compiles and silently skips the new field.
+- A time.Time field needs an extend function (func(time.Time) time.Time returning its argument). Without one, gen fails with "Cannot set value for unexported field".
+- Do not add skipCopySameType or useZeroValueOnPointerInconsistency just to clear a gen error. The first shares slices and maps with the source, and the second turns a nil pointer into a zero value.
+- Upgrade goverter in the same change as Go. An old goverter can fail on a new Go with "internal error: package ... without types was imported".
+```
+
+## The health check, in full
+
+goverter, with the four libraries named above for comparison:
+
+<Session guide="libraries-goverter" run="health" />
+
+GitHub's rate limit ran out while this table was made, so the GitHub columns say "unknown". `gh api` on 18 December 2026 says none of the five is archived. Last pushes: goverter 5 December 2026, mapstructure 1 December, mergo 12 October, cast 9 September and copier 14 March (all 2026). Licences are MIT except mergo's BSD-3-Clause.
+
+## Related on this site
+
+- [go tool and tool dependencies](/tooling/go-tool/), for the `tool` line in `go.mod`
+- [Code generation and embedding](/tooling/generate/), for `//go:generate` and the "Code generated ... DO NOT EDIT" marker
+- [Structs and embedding](/learn/structs-embedding/), for the types goverter reads
+- [Slices in depth](/learn/slices-in-depth/), for why two slices can be one list in memory
+- [Time](/learn/time/), for what is inside a `time.Time`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and goverter v1.11.1 on Linux (arm64), except one session that runs v1.9.4 on purpose. Every output is from a real run, after `goverter gen` wrote the code the program calls. The health table is one run and changes between runs. cast, mapstructure, mergo, copier and copygen were not run: what's said about them comes from their READMEs, the module proxy and `gh api`. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

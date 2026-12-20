@@ -1,0 +1,177 @@
+---
+title: "Join realtime audio and video rooms in Go with the LiveKit SDK"
+description: "What the LiveKit Go SDK does: rooms, access tokens and server-side participants, a run on a real server, four places it bites, and the alternatives."
+sidebar:
+  label: "LiveKit SDK"
+lib:
+  name: "LiveKit SDK"
+  job: "do-audio-video-or-low-level-networking"
+  facts:
+    what: 'The LiveKit Go SDK is for interacting "with LiveKit server APIs" and creating "access tokens from your Go backend", and it can join a room as a participant.'
+    source: "From its README. Version v2.20.1 asks for Go 1.26.8 in its go.mod and builds on Pion WebRTC."
+    repo: "https://github.com/livekit/server-sdk-go"
+    version: "v2.20.1"
+    released: "25 Nov 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "15 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You remove a troublemaker from a room. `RemoveParticipant` returns no error, they're disconnected, and a moment later they're back in the room on the very same token. On a LiveKit server you run yourself, that's how it works.
+
+</div>
+
+[LiveKit](https://github.com/livekit/livekit) is an open source server that moves audio, video and data between people and programs. Its own README says the server "is written in Go, using the awesome Pion WebRTC implementation". The [Go SDK](https://github.com/livekit/server-sdk-go) is what your Go program uses to talk to it. It's an API client that creates rooms, lists who's in them and removes people, and it signs the access tokens your users' browsers need. It can also join a room as a participant, which is where a voice agent starts.
+
+## Why it makes sense
+
+If your backend is Go and your realtime part is LiveKit, your backend has to hand a browser a signed token. Check what you want first, though. LiveKit's [docs](https://docs.livekit.io/agents/) say the Agents framework, the one with the ready-made speech-to-text, model and text-to-speech pipeline, is for Python and Node.js programs. This SDK has no pipeline. It gives you the room, the tracks and the packets, and you build the rest. [200 milliseconds: a voice agent in Go](/articles/voice-agent-in-go/) shows that work. Without LiveKit, none of this applies. Go's standard library has nothing for WebRTC, and for plain sockets `net` is already there.
+
+## Is anyone still looking after it?
+
+Yes. We used v2.20.1, released on 25 November 2026, after v2.20.0 on 16 November and v2.19.0 on 8 October. The last push was 15 December, and on 18 December `main` was [14 commits ahead of v2.20.1](https://github.com/livekit/server-sdk-go/compare/v2.20.1...main). It's Apache-2.0, not archived, and has no known advisories as of 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+Its [go.mod](https://github.com/livekit/server-sdk-go/blob/v2.20.1/go.mod#L3) says Go 1.26.8, so a project that uses it needs that or newer.
+
+## A quick example
+
+We create a room, put two participants in it, ask who's there, and delete the room. The server is LiveKit's own `livekit-server` v1.14.1 in dev mode, which makes up a key and secret for itself, `devkey` and `secret`. It's the real server, on one machine, with no cloud, browser or microphone.
+
+<Session guide="libraries-livekit-sdk" run="live" only={[0, 1]} />
+
+<Files guide="libraries-livekit-sdk" dir="ws" files={['app/main.go']} />
+
+The `notetaker` joins with a key and secret and the SDK signs a token for it. For `maya` we sign the token ourselves, the way your web server would for a browser, and a second Go participant stands in for the browser.
+
+<Session guide="libraries-livekit-sdk" run="live" only={[3]} />
+
+Both are `ACTIVE`. `notetaker` heard about `maya` through a callback, and the list came from an API call over a different connection: the two halves of the library.
+
+## What's unusual about it
+
+**It's two clients in one package.** `NewLiveKitAPI` makes HTTP calls through a [Twirp](https://github.com/twitchtv/twirp) client, and each call [signs a fresh token](https://github.com/livekit/server-sdk-go/blob/v2.20.1/auth.go#L66-L80) with just the permission that call needs. `ConnectToRoom` opens a WebSocket and a WebRTC connection. Both took the same `ws://127.0.0.1:7880`, and the SDK [rewrites it to `http://`](https://github.com/livekit/server-sdk-go/blob/v2.20.1/signalling/utils.go#L24-L29) for the API calls.
+
+**A token is signed, and it isn't secret.** Here are four tokens, made offline, then read back without the secret:
+
+<Session guide="libraries-livekit-sdk" run="token" />
+
+Anyone who holds a token can read it. The comment on [`SetAllowSensitiveCredentials`](https://github.com/livekit/protocol/blob/v1.54.1/auth/accesstoken.go#L173-L177) says: "JWT tokens are not encrypted, so anything that is issued in them can be read by anyone." Also, `valid for 6h0m0s` on the first one: without `SetValidFor`, you get [six hours](https://github.com/livekit/protocol/blob/v1.54.1/auth/accesstoken.go#L33). The fourth token, with no identity, no room and no grant, was signed without complaint. I didn't send it to a server.
+
+**Tokens weigh something.** The `auth` package imports the generated types for the whole LiveKit protocol. Here's how many packages outside the standard library a program has to compile, and how big the binary is. `token` is the offline program above; `app` is the quick example:
+
+<Session guide="libraries-livekit-sdk" run="weight" />
+
+Even just signing tokens is 264 packages.
+
+**Context is optional.** `ConnectToRoom` has [no context argument](https://github.com/livekit/server-sdk-go/blob/v2.20.1/room.go#L412-L420), and gives up after a [default of five seconds](https://github.com/livekit/server-sdk-go/blob/v2.20.1/room.go#L507). To cancel a join yourself, use `Room.JoinWithContext`.
+
+## Where it bites
+
+<details>
+<summary>The person you removed can come back</summary>
+
+A `troll` joins with a plain token, no `SetValidFor`. We remove them, wait for the disconnect, and connect again with the same token.
+
+<Session guide="libraries-livekit-sdk" run="live" only={[5]} />
+
+That's no SDK bug. LiveKit's [token docs](https://docs.livekit.io/frontends/reference/tokens-grants/) say: "For self-hosted deployments, removing a participant or updating their permissions doesn't invalidate the participant's existing token." Their advice is a short lifetime, with `SetValidFor(10 * time.Minute)` as the Go example. The same page says LiveKit Cloud does revoke the token, for a while. We ran only the self-hosted case.
+
+<Files guide="libraries-livekit-sdk" dir="ws" files={['kick/main.go']} />
+
+</details>
+
+<details>
+<summary>No mention of publishing means they can publish, and "no" looks like a timeout</summary>
+
+Ana's token says she can join a room. Ben's says the same, plus `SetCanPublish(false)`. Each tries to publish a microphone track, and then we ask the server what they can do.
+
+<Session guide="libraries-livekit-sdk" run="live" only={[4]} />
+
+Ana's token never mentioned publishing, and the server let her. That's [on purpose](https://github.com/livekit/protocol/blob/v1.54.1/auth/grants.go#L266-L269): the permission fields are pointers, "an unset (nil) field defaults to granted". So a token for a listener has to say `SetCanPublish(false)` out loud. The token run above shows `"canPublish":false` in the viewer's token and nothing in the plain one.
+
+Ben's server-side permission is `canPublish=false`, and the SDK's answer is `timed out publishing track` after ten seconds: `PublishTrack` [waits ten seconds for a reply](https://github.com/livekit/server-sdk-go/blob/v2.20.1/localparticipant.go#L224-L227). A permission problem reached the code as a slow timeout, so check the participant's permissions before you check the network.
+
+<Files guide="libraries-livekit-sdk" dir="ws" files={['perms/main.go']} />
+
+</details>
+
+<details>
+<summary>A token that has expired still works for a while</summary>
+
+A token valid for one second, tried straight away, after five seconds, and after 65.
+
+<Session guide="libraries-livekit-sdk" run="live" only={[7]} />
+
+The five-second-old token joined: the verifier in the `protocol` module [allows a minute](https://github.com/livekit/protocol/blob/v1.54.1/auth/verifier.go#L24) of leeway on its time checks. Five seconds is inside it, 65 isn't. I haven't checked which version of that module `livekit-server` v1.14.1 was built with, so the run is the evidence and the source is the likely reason.
+
+<Files guide="libraries-livekit-sdk" dir="ws" files={['leeway/main.go']} />
+
+</details>
+
+<details>
+<summary>It logs a lot, to stderr, unless you tell it not to</summary>
+
+Every program above starts with `lksdk.SetLogger(logger.GetDiscardLogger())`. Here's why: a program that only joins a room and leaves, with no `SetLogger`. The step sends everything to a file, counts the lines and shows the first four, shortened:
+
+<Session guide="libraries-livekit-sdk" run="live" only={[8]} />
+
+The default logger [writes through the standard `log` package](https://github.com/livekit/server-sdk-go/blob/v2.20.1/logger.go#L25), and Pion's logs are [routed through it](https://github.com/livekit/server-sdk-go/blob/v2.20.1/transport.go#L238), hence the `pion.pc` lines. Set a logger at startup.
+
+<Files guide="libraries-livekit-sdk" dir="ws" files={['chatty/main.go']} />
+
+</details>
+
+Two more things. A failed join: `ConnectToRoom` against a port with nothing on it, and against the server with the wrong secret. Both come back as an ordinary error.
+
+<Session guide="libraries-livekit-sdk" run="live" only={[6]} />
+
+API calls also retry across regions on a 5xx response, but [only for LiveKit Cloud hosts](https://github.com/livekit/server-sdk-go/blob/v2.20.1/failover.go#L71-L76). I have no Cloud account, so that's from the source.
+
+## What else is out there
+
+**[Pion WebRTC](/libraries/pion-webrtc/)** is the WebRTC implementation this SDK is built on. Its README calls it "A pure Go implementation of the WebRTC API". Use it for peer connections, tracks and data channels without a LiveKit server. The SDK hands you Pion's `*webrtc.TrackRemote` anyway.
+
+**[quic-go](/libraries/quic-go/)** implements QUIC (RFCs 9000 to 9002) and HTTP/3, per its README. It fits streams or datagrams over QUIC, or an HTTP/3 server or client. It isn't WebRTC.
+
+**[gnet](/libraries/gnet/)** is an event-loop framework built on epoll and kqueue. Its README says it "is not designed to displace the Go net", and that building with it "can be significantly different". It fits your own protocol on TCP or UDP with very many connections, and its roadmap lists TLS as not done.
+
+**[fasthttp](/libraries/fasthttp/)** is an HTTP implementation tuned for throughput. Its README opens with "fasthttp might not be for you!" and says that for most cases `net/http` is much better. It also says its API isn't identical to `net/http`. It fits an HTTP service handling thousands of small to medium requests per second.
+
+**[miekg/dns](/libraries/miekg-dns/)** builds and queries DNS: servers, resolvers and every record type. Its README says version 2 lives at [codeberg.org/miekg/dns](https://codeberg.org/miekg/dns), and that the GitHub repository "will only see specific fixes and nothing else. At some point this repo will be archived." Look at both before you start something new.
+
+## If an AI writes your LiveKit code
+
+An assistant will happily write the version that joins a room and prints "connected":
+
+```text title="AGENTS.md or CLAUDE.md"
+- Always call SetValidFor on access tokens, with 10 minutes or less for user tokens. The default is 6 hours, and on a self-hosted server RemoveParticipant does not stop a removed participant rejoining with the same token.
+- A listener-only token needs SetCanPublish(false) on its VideoGrant. A grant that does not mention publishing allows it.
+- If PublishTrack returns "timed out publishing track", check the participant's permissions with GetParticipant before blaming the network.
+- Do not rely on exact expiry: a token was still accepted 5 seconds after it expired in a real run.
+- Call lksdk.SetLogger(logger.GetDiscardLogger()), or a logger of your own, at startup. The default logged 14 lines to stderr for one join and leave in a real run.
+- Tokens are signed, not encrypted. Never put anything secret in identity, name, metadata or attributes.
+```
+
+## The health check, in full
+
+The LiveKit SDK, with the five libraries named above:
+
+<Session guide="libraries-livekit-sdk" run="health" />
+
+## Related on this site
+
+- [200 milliseconds: a voice agent in Go](/articles/voice-agent-in-go/), for what you build with this SDK once you're in the room
+- [Pion WebRTC](/libraries/pion-webrtc/), for the WebRTC layer underneath
+- [gorilla/websocket](/libraries/gorilla-websocket/), for the WebSocket library the SDK's own go.mod lists
+- [Errors](/learn/errors/), for `errors.As` and the SDK's API errors
+- [context](/learn/context/), for the cancellation `ConnectToRoom` doesn't take
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and LiveKit SDK v2.20.1 on Linux (arm64), against `livekit-server` v1.14.1 in dev mode on the same machine. Every program on the page is complete and every output is from a real run of it. The programs use the dev server's built-in key and secret, and the token programs sign with made-up values. Not run: LiveKit Cloud and region failover, egress, ingress, SIP, agent dispatch, end-to-end encryption, and sending real audio or video. The health table changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

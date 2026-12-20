@@ -1,0 +1,544 @@
+---
+title: "The case of the three idle CPUs"
+description: "A Go API crawls when fifty people use it at once. Learn to read a pprof profile from scratch, then find the lock, the slow line and the allocations."
+sidebar:
+  label: "The case of the three idle CPUs"
+read:
+  order: 10
+  shelf: "When it's in production"
+  dek: "Your search API answers in a millisecond and a half, until fifty people use it at once. Let's learn to read a profiler and find out who did it."
+  cover: "Type: cpu\nDuration: 3s, Total samples = 3580ms (119.29%)\nType: delay\nDuration: 3s, Total samples = 135.91s (4525.94%)"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Bribes from '../../../components/read/finding-the-slow-line/Bribes.astro'
+import Cpus from '../../../components/read/finding-the-slow-line/Cpus.astro'
+import Lamps from '../../../components/read/finding-the-slow-line/Lamps.astro'
+import OneLine from '../../../components/read/finding-the-slow-line/OneLine.astro'
+import Photos from '../../../components/read/finding-the-slow-line/Photos.astro'
+import Twist from '../../../components/read/finding-the-slow-line/Twist.astro'
+
+You search your little online shop for a lamp, and the lamps are on your screen in a millisecond and a half. That's faster than you can notice. You do it again, just because it's nice.
+
+Then fifty people search at the same moment. Now a typical search takes 92 milliseconds, and the unluckiest one in a hundred takes 197.
+
+There's no error. Nothing crashed, the logs are clean, the code is the same code that was lovely a minute ago. So you go and look at how badly the poor machine is struggling, already composing the message in which you ask for a bigger one.
+
+It has four CPUs. Your program is using about one of them.
+
+Fifty people are standing in a queue, and three quarters of the computer is having a lie down.
+
+Somebody did this. We're going to find out who, and our main tool is going to be a profiler called pprof, which comes with Go. If you have never opened a profile in your life, or you opened one once, saw a wall of numbers and quietly closed it again, this is written for you. If you know what a function, a loop and a struct are, you know enough. And by the end I'm going to hand you a profile with no explanation at all, and you're going to read it.
+
+## The scene of the crime
+
+The shop is about as small as a web API can be. It keeps 5,000 products in memory and it has one interesting URL, `/search`. You tell it what you want in the query string, it sends back JSON.
+
+Let's ask it for the two cheapest lamps:
+
+<Session guide="articles-finding-the-slow-line" run="first" only={[2]} />
+
+It found 260 lamps and sent back the first two. Remember that 260, we'll want it later.
+
+And here's the handler, with the boring parts taken out. You don't have to follow every line. Just get a feel for the room.
+
+```go
+func (s *Store) Search(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()         // prices can change while we run, so take the lock
+	defer s.mu.Unlock() // and let go of it when we return
+
+	q := r.URL.Query()
+	term := strings.ToLower(q.Get("q")) // "lamp"
+	if !regexp.MustCompile(`^[a-z0-9 -]{0,40}$`).MatchString(term) {
+		// ... reject anything that looks dodgy
+	}
+
+	// ... read the category, max price and so on out of q
+
+	// copy the catalogue, and sort the copy
+	items := make([]Product, len(s.products))
+	copy(items, s.products)
+	sort.Slice(items, func(i, j int) bool { return less(&items[i], &items[j], q.Get("sort")) })
+
+	// walk through it and keep the products that match
+	for _, p := range items {
+		if term != "" && !strings.Contains(strings.ToLower(p.Name), term) {
+			continue
+		}
+		// ... check the category and price, keep the first 20
+	}
+
+	json.NewEncoder(w).Encode(res) // send it back
+}
+```
+
+It's perfectly ordinary code. I would approve this pull request.
+
+Before we go on, pick your culprit. Is it the JSON, which everyone says is slow? Is it the regular expression? The lock? The sort? Actually pick one. It's much more fun if you can be wrong.
+
+## Fifty impatient people
+
+We can't investigate a crime we can't reproduce, and `curl` is one polite person asking one question. So the project comes with a little load generator, about two hundred lines of Go (it's [at the bottom](#run-it-yourself)). You tell it how many people to pretend to be. Each pretend person searches, waits for the answer, and immediately searches again, and it times every single search.
+
+It reports three numbers, and they sound more technical than they are. Imagine lining up a hundred people by how long they had to wait, quickest on the left. Walk to the middle of the line and ask that person how long they waited. That's the **p50**. Walk almost to the far end, to person 99, and ask again. That's the **p99**, the unluckiest one in a hundred. (p90 is person 90.)
+
+First we pretend to be one person, and then fifty:
+
+<Session guide="articles-finding-the-slow-line" run="first" only={[3, 4]} />
+
+Your eye goes to the latencies, 1.5ms turning into 92.1ms. But look at `req/s` first, the number of searches answered per second. One person got 582. Fifty people got 483.
+
+We made fifty times as many requests at once, on a machine with four CPUs, and it got *no more work done*. Think about a café that serves ten coffees a minute when there's one customer, and ten coffees a minute when there's a queue out of the door. You'd be fairly sure there was one person making coffee. The typical search takes 92ms because it's standing behind forty-nine other searches.
+
+So before we've opened a single tool, we have a hunch: something is making these requests take turns.
+
+## A quick word about witnesses
+
+We're going to change code and compare timings, so there's something I want to show you first, because it'll save you from convicting an innocent line of code.
+
+I built that server once, started it twice on two ports, and had the load generator alternate between the two copies for five rounds each. They are the same program. They are, byte for byte, the same file on disk.
+
+<Session guide="articles-finding-the-slow-line" run="noise" only={[3]} />
+
+Read the last two lines. On throughput the two copies came out even, but single rounds wandered from 9% worse to 7% better. And on p99, one round was **2.76 times worse**. Look up at round 3 for `b` and you'll find it: 450ms, for no reason at all. Something else on the machine woke up and wanted a CPU.
+
+If we'd changed one line of code between `a` and `b`, we would now have a very convincing story about that line.
+
+Notice what *didn't* wobble, though. `allocs/req`, the number of times a search asked Go for some memory, is 2044 for both. Timings are a witness who's had a few drinks. Counts are a receipt. We'll use both.
+
+<Remember>Before you compare two versions of your program, race the old one against itself. Any improvement smaller than the difference you get is a rumour.</Remember>
+
+## How a profiler knows anything
+
+Let's get the usual suspect out of the way. When a Go API is slow, somebody will say "it's the JSON" within about four minutes. We could argue about it, or we could ask the program.
+
+That's what a CPU profiler is for, and the way it works is almost disappointingly simple.
+
+Suppose you wanted to know what your flatmate does all day. You could follow them around with a stopwatch. Or you could burst into their room at random moments, take a photo, and leave. Do that a few hundred times and count the photos. If they're playing the guitar in half of them, they spend about half their day playing the guitar. You never timed anything.
+
+Go does this to your program. While profiling is on, it [stops about 100 times a second](https://go.dev/blog/pprof) and takes a photo of what's running: which function, and which function called that one, all the way up. Then pprof counts the photos.
+
+The whole trick to reading a profile is one subtlety. When you look at a photo, a function can be in it two different ways. It can be the one actually running. Or it can be further up, having called something else and now waiting for that to finish. Watch.
+
+<Photos
+  title="A profile is a pile of photos, counted two ways"
+  caption="The totals are from the profile we're about to take. The three photos up close, and the order of the squares, are drawn."
+/>
+
+So there are two numbers for every function:
+
+- **flat** is how often it was the one running. Its own work.
+- **cum**, short for cumulative, is how often it was in the photo at all. Its own work *plus everything it called*.
+
+A manager who does nothing all day but send people on enormous errands has a tiny flat and a gigantic cum. That's it. That's the hard part of pprof, and you've done it.
+
+## Your first profile
+
+The server already has Go's [`net/http/pprof`](https://pkg.go.dev/net/http/pprof) handlers switched on, so a profile is one HTTP request away. The load generator can do it for us: keep fifty people searching, and download three seconds of photos while they do. Then `go tool pprof -top` prints the count.
+
+<Session guide="articles-finding-the-slow-line" run="profile" only={[2, 3]} />
+
+Okay. I know. This is the point where people close the tab. But you only need one row of it to read all of it, so let's take the first row and pull it apart.
+
+<OneLine
+  title="One line of pprof, taken apart"
+  caption="The first row of the profile above. Each value comes with a percentage, which is its share of all the photos."
+/>
+
+Now go back up and read the right-hand side of the table only: the **cum%** column and the names next to it. That's how I read one of these. I ignore everything until I find a big cum% next to a name I recognise.
+
+- `sort.partition_func`, 49.44%. I don't know what partitioning is, but I know the word `sort`. **Half of everything this server does is sorting.**
+- `example.com/shop.(*Store).Search.func1`, 38.83%. That's our module, our type, our method, and `.func1` means "the first little anonymous function inside it". It's the `less` closure we handed to `sort.Slice`. More sorting.
+- `net/url.Values.Get`, 24.30%.
+
+Hang on. `Values.Get` is how you read a parameter out of a URL. It's about the dullest operation in web programming, a map lookup. Why is *a quarter of the server's effort* going on reading the URL?
+
+That makes no sense at all. Pin it to the board. We'll come back.
+
+(The names starting with `runtime.` or `internal/` are Go's own machinery. They're real costs, but they rarely tell you who's responsible. Skip them until you know who called them.)
+
+And the JSON? It isn't in the top twelve. To be fair to the accused, we can ask pprof to show only our code and anything from `encoding/json`, sorted by cum:
+
+<Session guide="articles-finding-the-slow-line" run="profile" only={[4]} />
+
+Find `encoding/json.(*Encoder).Encode` and read its cum%. **1.68%.**
+
+(When you filter with `-show`, the time of everything hidden gets poured into the rows that are left, so only the cum column means anything in this view.)
+
+So imagine we spent a week on it. Imagine we found a JSON library so good that it encodes our response in zero time, instantaneously, a gift from the future. The server would get 1.68% faster, and we've just seen two copies of the same program differ by 7%. We wouldn't be able to tell we'd done it.
+
+This is called Amdahl's law, and it's probably the most money-saving idea in performance work: **if something is 2% of the time, the best possible fix for it is worth 2%.**
+
+The JSON has an alibi. Let the JSON go home.
+
+## The dog that didn't bark
+
+There's a Sherlock Holmes story where the vital clue is that a dog *didn't* bark in the night. Our profile has one of those, and it's been sitting in the header the whole time. Scroll back up and find this:
+
+`Duration: 3s, Total samples = 3580ms (119.29%)`
+
+We photographed the server for three seconds. It has four CPUs, and fifty people were hammering it, so if all four had been working we'd have about twelve seconds' worth of photos. We got three and a half. That 119% is pprof telling you it saw roughly *one CPU's worth* of work.
+
+That's our three idle CPUs. And notice that nothing in the table mentions them, because it can't. A CPU profiler photographs code that's running. A request that's waiting for something isn't running, so it isn't in any of the photos. If forty-nine searches are stuck and one is working, the profiler shows you a lovely picture of the one that's working.
+
+For the other forty-nine, Go has a second profile. The **mutex profile** records time spent waiting for a lock. It's off by default, and our server [switches it on](https://pkg.go.dev/runtime#SetMutexProfileFraction) with one line at startup. It was being collected during the same three seconds, and it reads exactly like the other one:
+
+<Session guide="articles-finding-the-slow-line" run="profile" only={[5]} />
+
+`Total samples = 135.91s`.
+
+A hundred and thirty-six *seconds* of waiting, in a three-second window. How is that possible?
+
+Because lots of them were waiting at the same time. If forty-five people stand in a queue for three seconds, that's 135 seconds of standing. That's what was going on in there: about forty-five requests queued up, the entire time.
+
+And the table says for what. 100% of it is `Unlock`, called from `Search`. (A mutex profile [points at where the holder let go](https://pkg.go.dev/runtime/pprof#Profile), which is why it says `Unlock` and not `Lock`.)
+
+## Four tills and one calculator
+
+A **mutex** is a lock that one goroutine can hold at a time. Imagine a shop with four tills and exactly one calculator. You need the calculator to serve a customer. It doesn't matter how many people you hire to stand behind those tills.
+
+That would be bad enough. But now go back and read the first two lines of our handler:
+
+```go
+	s.mu.Lock()         // pick up the calculator
+	defer s.mu.Unlock() // put it down when this function returns
+```
+
+`defer` means "do this when the function returns". And this function returns after it has copied the catalogue, *and* sorted it, *and* filtered it, *and* encoded the JSON, *and* written the answer out to the network.
+
+Our cashier picks up the only calculator, adds up your shopping, then bags it, wraps it, walks you to your car and waves you off, still holding the calculator.
+
+<Cpus
+  scene="mutex"
+  title="Four CPUs, one lock, held for the whole request"
+  caption="A drawing of what the two profiles are telling us, slowed right down and not to scale."
+/>
+
+If your culprit was the lock, take a bow.
+
+## We fixed it, and made it worse
+
+What does the lock even protect? A list of products that gets read by every single search and changed once in a blue moon, when a price changes.
+
+Go has a lock for exactly that shape, called `sync.RWMutex`. It's like a painting in a gallery. Any number of people can look at it at once, and only when somebody needs to hang a new one does everybody have to step back. In [the docs'](https://pkg.go.dev/sync#RWMutex) words, it "can be held by an arbitrary number of readers or a single writer".
+
+So `SetPrice` keeps taking the full lock, searches take the read lock, and they only hold it for the bit that actually reads the catalogue:
+
+```go
+	s.mu.RLock() // "I'd like to look at the products" (so can everyone else)
+	items := make([]Product, len(s.products))
+	copy(items, s.products)
+	s.mu.RUnlock() // got my copy, done looking
+
+	// sorting, filtering, JSON: all on my own copy, no lock needed
+```
+
+That's the entire change.
+
+<Cpus
+  scene="rw"
+  title="The same four CPUs, with a lock held only for the copy"
+  caption="A drawing of the new code. In reality Go is juggling all fifty requests over these four CPUs, which is about to matter."
+/>
+
+Now we race the old build against the new one, five rounds each, taking turns. Guess before you open it. You know roughly what'll happen to throughput. What happens to the p99, our unluckiest customer?
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="articles-finding-the-slow-line" run="lock" only={[4]} />
+
+</details>
+
+Throughput nearly tripled, x2.97, and even the worst round was more than twice as good. That's far outside anything we saw from noise.
+
+And the p99 got **worse**. In every single round.
+
+<Twist
+  title="Most people got served much faster. The unlucky ones waited longer."
+  caption="All ten rounds from the run above. The p99 is our noisiest number, but it went the same way five times out of five."
+/>
+
+I love this, in the way you can only love something that isn't happening to you.
+
+With the old lock, everybody stood in one orderly queue, so everybody waited about the same: a long time. We removed the queue, and now fifty searches pile onto four CPUs at once. Most of them fly through. Some of them get shoved aside again and again by the others.
+
+And every one of those fifty is carrying its own private copy of the entire catalogue. Look at the last column of the counters, `max RSS`, which is the most memory the process ever used: 17 MiB before, 45 MiB after. My reading is that all that memory, and the garbage collector cleaning up after it, is a good part of what the unlucky ones are stuck behind. I haven't isolated that with an experiment of its own. But it gives us somewhere to look.
+
+The lock was real, and the fix was right. It was also standing in front of the next bug.
+
+## The slow line
+
+Time for another profile, of the new server. This time you go first. Give it thirty seconds and try to answer three things:
+
+1. How many CPUs' worth of work is it doing now?
+2. Reading down cum%, what's the first big thing whose name you recognise?
+3. What would you want to know next?
+
+<Session guide="articles-finding-the-slow-line" run="lock" only={[7]} />
+
+<details>
+<summary>What I see</summary>
+
+1. The header says 248%. About two and a half CPUs, where we used to have one. They're awake! (The load generator is running on the same four, and wants some too.)
+2. `sort.partition_func`, 38.66%. Still sorting. A few lines down, `runtime.mapaccess2_faststr` at 16.38% is a map lookup with a string key, which should remind you of something pinned to our board.
+3. **Which line.** We know the neighbourhood. I want an address.
+
+</details>
+
+pprof will give you the address. `-list` takes a function name and prints its source code, with the time spent on each line in the margin. The left number is flat and the right one is cum, same as before.
+
+<Session guide="articles-finding-the-slow-line" run="lock" only={[8]} />
+
+Run your eye down the second column of numbers. Dots, dots, dots, a few hundred milliseconds, 1.40s for the copy, and then, on line 42:
+
+**4.41s.**
+
+Out of the 6.92 seconds spent in this function, 4.41 are on one line. (And the JSON, down on line 61, is 40ms. We were right to let it go home.)
+
+Read line 42 slowly:
+
+```go
+sort.Slice(items, func(i, j int) bool { return less(&items[i], &items[j], q.Get("sort")) })
+```
+
+To sort 5,000 things you have to compare them tens of thousands of times. Every comparison calls that little function. And the last thing inside that little function is...
+
+`q.Get("sort")`.
+
+**There's our URL.** That's why a quarter of the first profile was reading a query parameter. We look up the word "price" in the query string, compare two products, look up the word "price" again in case it's changed, compare two more, and we do that tens of thousands of times, *per search*. It was hiding in plain sight, at the end of a line that looks completely reasonable.
+
+And there's a second thing wrong with that line, which is *what* it's sorting. All 5,000 products. The filter doesn't run until afterwards. Somebody asks for lamps, there are 260 lamps, and before we go and find them we put every kettle, trowel and monitor stand in the shop into price order.
+
+<Lamps
+  title="We sorted the whole shop to find the lamps"
+  caption="A drawing. One square is ten products. The counts are real, the prices and the speed are made up."
+/>
+
+The fix is to do the same two things in the other order, and to read the URL once:
+
+```go
+	matches := []Product{}
+	for _, p := range s.products {
+		// ... not a lamp? continue
+		matches = append(matches, p)
+	}
+
+	by := q.Get("sort") // once. it was never going to change
+	slices.SortFunc(matches, func(a, b Product) int { return compare(&a, &b, by) })
+```
+
+One worry, whenever you make code faster: you might have made it wrong. A search that returns nothing is *extremely* fast. So the project has a test that sends eight different searches and checks that every response is byte for byte what the very first version said. It passes, here and for every other fix in this story.
+
+<Session guide="articles-finding-the-slow-line" run="sort" only={[4]} />
+
+Throughput x3.21 again on top, and our unlucky friend at p99 is at x0.26, about a quarter of the wait. Even the worst round is nowhere near the noise. Memory fell back from 49 MiB to 22.
+
+## Have you tried bribing the garbage collector?
+
+There's one number in that output going the wrong way. `GC CPU` went from 8.1% to 14.1%.
+
+Every time Go code makes a new string or grows a slice, that can mean asking for a bit of memory. When you're done with it you don't give it back. You just walk away, like a teenager from a cereal bowl. Every so often the **garbage collector** comes round, works out which bowls nobody is using any more, and clears them up. That takes CPU. We've made everything else faster, so the clearing up is now a bigger slice of what's left.
+
+At about this point in any performance story, somebody discovers that Go has settings for this. `GOGC` controls how big you let the mess get before the collector comes round: the default is 100, and [the GC guide](https://go.dev/doc/gc-guide#GOGC) says that "doubling GOGC will double heap memory overheads and roughly halve GC CPU cost". `GOMEMLIMIT` sets [a ceiling on memory](https://go.dev/doc/gc-guide#Memory_limit), and if you pair it with `GOGC=off`, the collector doesn't come round at all until the flat is nearly full.
+
+They're environment variables. No code changes, not even a rebuild. Same binary, started three ways:
+
+<Session guide="articles-finding-the-slow-line" run="tune" only={[4]} />
+
+Well. That's annoyingly good. `GOGC=400` gave us x1.81, and the memory limit x2.07, for typing about fifteen characters.
+
+It isn't free, and the price is in the last column: 27 MiB, 38 MiB, 64 MiB. We bought speed with memory. The last one simply filled up to the limit we gave it, and the GC guide is unusually blunt about doing that on a box you share with anything else: "**Don't** set GOGC to off with a memory limit if the Go program might share some of its limited memory with other programs".
+
+So we could take the bribe. But I'd like to ask a ruder question first. Why does a search for a lamp make so much mess?
+
+## Follow the money
+
+Another thing pprof can count is allocations, the individual times your code asked for memory. And for this we don't need load, or luck. The project has a test that runs each of our eight searches and counts, and it can write a profile while it does:
+
+<Session guide="articles-finding-the-slow-line" run="allocs-before" />
+
+At the top, the receipts. A search for `lamp` asks for memory **5,522 times**. These are counts, so they come out the same every time you run it.
+
+Below that is a profile, and you already know how to read it, because it's the same table with objects where the milliseconds used to be. Down the cum% column, first names you recognise:
+
+`strings.ToLower`, 73.89%. `regexp.MustCompile`, 19.51%.
+
+Two names, 93% of all the garbage. Go and find them in the handler at the top of the page. I'll wait.
+
+The first one is in the filter. To check whether a product's name contains "lamp", we lower-case the name, which makes a new string. We do that for all 5,000 products, on every search, forever. The names haven't changed since the program started. We can lower-case them once, when we load the catalogue, and keep the answer in the struct:
+
+```go
+// before: a brand new string for every product, on every search
+strings.Contains(strings.ToLower(p.Name), term)
+
+// after: lowerName was filled in once, at startup
+strings.Contains(p.lowerName, term)
+```
+
+The second one is your regular expression, if that was your culprit. It gets compiled from scratch on every request, and it's the same regular expression every time:
+
+```go
+// move it out of the handler, so it's compiled once
+var validTerm = regexp.MustCompile(`^[a-z0-9 -]{0,40}$`)
+```
+
+(While we're in there, the fix also sorts pointers to the matching products and copies out only the 20 we're going to send.)
+
+<Session guide="articles-finding-the-slow-line" run="allocs" only={[2]} />
+
+From 2,095 allocations per search to **45**.
+
+Now for the fun one. The bribed servers are still the old code. What happens if we race both bribes against the fixed code, with no settings changed at all?
+
+<details>
+<summary>All four, five rounds each, taking turns</summary>
+
+<Session guide="articles-finding-the-slow-line" run="allocs" only={[8]} />
+
+</details>
+
+<Bribes
+  title="Both bribes work. Fixing the code works better, in less memory."
+  caption="From the run above: median of five rounds against the default server, and each server's max RSS."
+/>
+
+The boring fix beats both settings, and it does it in the *least* memory of the four.
+
+There's a trap in the full output, if you opened it. The server with `GOGC=off` spends 1.9% of its CPU on garbage collection, and the fixed server spends 7.3%. If you'd only been watching the GC, you'd have picked the wrong winner. You pay for an allocation twice: once when you ask for the memory, and again later when somebody has to clean it up. The settings only touch the second bill. If you never ask, you don't get either one.
+
+<Remember>GC settings decide how often you clean up. Only your code decides how much mess there is. Cut the allocations first, then tune if you still want to.</Remember>
+
+## Two suspects who wouldn't confess
+
+Once you're on a roll it's very hard to stop, so here's what it looks like when the roll runs out.
+
+There's a line in the middleware that logs every request, at debug level:
+
+```go
+log.Debug(fmt.Sprintf("%s %s?%s -> %d in %v", r.Method, r.URL.Path, r.URL.RawQuery, sw.status, d))
+```
+
+Debug logging is off in production, so this prints nothing. But Go [works out a call's arguments before it makes the call](https://go.dev/ref/spec#Calls). We build the whole message, with `Sprintf` and all, hand it to `log.Debug`, and `log.Debug` goes "no thanks" and drops it on the floor. We've been writing letters and posting them into a bin.
+
+So we ask first, with `if log.Enabled(...)`. While we're there, the request metrics build a map key with `Sprintf` too, and a struct works as a map key, so that goes as well. The count drops from 45 to 36, on every run.
+
+And did the server get faster?
+
+<details>
+<summary>See for yourself</summary>
+
+<Session guide="articles-finding-the-slow-line" run="parallel" only={[2, 10]} />
+
+</details>
+
+No idea. The median says x1.06 and the rounds say anywhere from x0.80 to x3.51. That's our drunk witness again. I'd still keep it, because it's two tiny edits and it's simply less silly. I just wouldn't put "improves performance" in the commit message. "Removes 9 allocations per request" is a thing I can prove.
+
+The last suspect is me, being clever. We have four CPUs, and the biggest job left in a search is scanning 5,000 names. So what if each search split the catalogue into four and scanned the quarters in parallel, one goroutine each? It's about ten lines. It passes the test. I was *delighted* with it.
+
+<details>
+<summary>How did that go?</summary>
+
+<Session guide="articles-finding-the-slow-line" run="parallel" only={[11, 12]} />
+
+</details>
+
+With fifty people searching, the median round was slower, x0.72. With one person searching, x1.00. Both ranges straddle "no difference", so the timings won't commit to anything. The receipts will: 75 allocations per search where there had been 38, and more garbage collections.
+
+And if you think it through, of course. Splitting a job across four CPUs helps when three of them are idle. An hour ago, three of them were idle! But we fixed that. Now all four are busy with other people's searches, and there's nobody to borrow. All I added was the work of splitting things up and gluing them back together.
+
+It came back out. It was beautiful and it came back out.
+
+## Fifty people search for a lamp
+
+Let's do the opening scene again.
+
+In one corner, the original server, exactly as we found it. In the other, the same server with the four fixes that held up: the read lock, filter before sort, the two lines that made most of the garbage, and the log line. Same fifty people, same eight searches, same four CPUs, taking turns for five rounds.
+
+<Session guide="articles-finding-the-slow-line" run="final" only={[5]} />
+
+**Thirty-one times as many searches a second.** Our unluckiest customer waits a tenth as long as they used to. A search that asked for memory two thousand times asks thirty-eight times. And every response is still, to the byte, what the slow server used to say.
+
+And we never did send that message asking for a bigger machine.
+
+And now, I believe I promised you something. Here's a profile of the fixed server, under the same load. I'm not going to explain it.
+
+<Session guide="articles-finding-the-slow-line" run="final" only={[8]} />
+
+Read it. Then see if you can answer these, out loud, before you open the box:
+
+1. Are the CPUs awake?
+2. `example.com/shop.compare` has 6% flat and 16.6% cum. What does the gap mean?
+3. A colleague suggests a faster JSON library. What do you say to them?
+4. Would you keep optimising?
+
+<details>
+<summary>Check your answers</summary>
+
+1. Yes. 275%, so nearly three CPUs' worth, with the load generator eating into the rest.
+2. It only spent 6% running its own code. The other ten and a bit points are things it called: comparing strings, comparing floats. If you got that one, you can read pprof.
+3. The only JSON function that made the top twelve is `AppendQuote`, at 1.57% cum. You say something kind about their enthusiasm.
+4. Probably not. Under `Search`, the biggest thing is `stringslite.Index` at 23%, and that's `strings.Contains` doing the actual searching. Below it is the sort. This is a search endpoint, and it's spending its time searching and sorting. To do much better you'd change the design, with an index or results sorted in advance, and you'd only do that if somebody needed it.
+
+</details>
+
+That last one is how you know a case is closed. When the top of the profile is the job the program exists to do, you can go outside.
+
+## What I'd like you to keep
+
+If it's six months from now, something is slow, and all of this has fallen out of your head, three things will get you most of the way.
+
+**Ask the program before you ask your gut.** Take a profile, read down the cum% column until you hit a name you recognise, then `-list` that function to get the line. And check the percentage in the header. If it says about 100% on a busy machine with four CPUs, you're looking for something that's waiting, so go and get the mutex profile.
+
+**Don't believe a timing on its own.** Run the old version against itself first, alternate your rounds, and lean on the things you can count.
+
+**Do less.** Every fix that worked here was the program doing less: holding a lock for less time, sorting fewer things, not making the same string five thousand times. The one that tried to do the same work more cleverly went in the bin.
+
+There are things we haven't dealt with. Our pretend people are unrealistically polite: each one waits for their answer before asking again, so when the server stalls they stop arriving, and the percentiles look kinder than real traffic would make them. The load generator shares its four CPUs with the server it's measuring. And `/debug/pprof` is sitting on the public port, which is fine on a laptop and a genuinely bad idea in production, where it belongs on an internal one.
+
+If you want to keep going, we have lessons on [every profile and pprof view](/learn/profiling-in-depth/), [benchmarks](/learn/benchmarks-profiles/), [why things get allocated](/learn/allocations-escape-analysis/) and [the garbage collector](/learn/garbage-collector/).
+
+As for the case: it was the lock, on line one, with a `defer`. It had accomplices.
+
+And somewhere, three CPUs would like to know who told you they were free.
+
+## Run it yourself
+
+<details>
+<summary>The shop as we found it, and the load generator</summary>
+
+Put these in one folder, run `go run ./cmd/server` in one terminal, and point `go run ./cmd/load` at it from another. Standard library only.
+
+<Files guide="articles-finding-the-slow-line" dir="app" files={['search.go', 'catalog.go', 'middleware.go', 'server.go', 'debug.go', 'search_test.go', 'cmd/server/main.go', 'cmd/load/main.go', 'go.mod']} />
+
+</details>
+
+<details>
+<summary>The fixes, in the order we made them</summary>
+
+Each one replaces the files of the same name. First the lock:
+
+<Files guide="articles-finding-the-slow-line" dir="fix-lock" files={['catalog.go', 'search.go']} />
+
+Then the sort:
+
+<Files guide="articles-finding-the-slow-line" dir="fix-sort" files={['search.go']} />
+
+Then the allocations:
+
+<Files guide="articles-finding-the-slow-line" dir="fix-allocs" files={['catalog.go', 'search.go']} />
+
+Then the log line and the metrics key:
+
+<Files guide="articles-finding-the-slow-line" dir="fix-log" files={['middleware.go']} />
+
+And, for the record, the clever one:
+
+<Files guide="articles-finding-the-slow-line" dir="try-parallel" files={['search.go']} />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs shared with other work), on 19 December 2026. The servers and the load generator were separate processes talking over localhost. Timings, latencies, CPU and mutex profiles change from run to run, and each output shows one run; the allocation counts from the test are the same every time. When two versions were compared, the session built the old one, copied the next fix's files in and built again, and the page shows only the `go build` commands. Code snippets in the prose are shortened and have comments added. Why the p99 got worse after the lock fix is a reading of the counters and was not tested on its own. The animations and the drawings of CPUs and lamps are drawings, slowed down so you can follow them; where a figure shows measurements, its caption says which run they came from. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

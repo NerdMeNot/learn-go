@@ -1,0 +1,180 @@
+---
+title: "Call someone else's API in Go with Heimdall"
+description: "What Heimdall adds to Go's http.Client: retries, backoff and a circuit breaker. A quick example, five places it bites with real runs, and the alternatives."
+sidebar:
+  label: "Heimdall"
+lib:
+  name: "Heimdall"
+  job: "call-someone-else-s-api"
+  facts:
+    what: 'Heimdall is "an HTTP client that helps your application make a large number of requests, at scale".'
+    source: "From its README. Its circuit breaker is Gojek's fork of hystrix-go."
+    repo: "https://github.com/gojek/heimdall"
+    version: "v8.0.0"
+    released: "1 Jul 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "1 Jul 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody else's API is down. How many more times should your program knock on a door nobody answers? We pointed 30 requests at a server that only ever said 500, through Heimdall's circuit breaker. The server saw 10 of them. The other 20 never left the program.
+
+</div>
+
+[Heimdall](https://github.com/gojek/heimdall) is an HTTP client from Gojek. It wraps `net/http` and adds retries with a backoff, and, if you ask for it, a circuit breaker: after enough failures it stops calling the other side for a while. 
+
+## Why it makes sense
+
+Go's own [`http.Client`](https://pkg.go.dev/net/http#Client) is fine, and has a timeout if you set one, but no retry policy. The [HTTP clients page](/libraries/http-clients/#the-standard-library-first-nethttp) writes one in about 50 lines of standard library, and for one or two services that is the better trade: you can read every line.
+
+Heimdall pays off when you call several flaky services and want "retry three times, wait longer each time, and stop hammering a service that's clearly down" to be a few options instead of your own code. It's easy to back out of: the client has the same `Do(*http.Request)` method as `http.Client`, returns a plain `*http.Response`, and will call through anything with a `Do` method (a `Doer`), such as your own `http.Client`.
+
+It doesn't read `Retry-After` (I searched its source for the header and found nothing), so the wait is whatever backoff you picked. And it has no idea which requests are safe to send twice, which is the first bite below.
+
+## Is anyone still looking after it?
+
+Yes, in a burst. We used v8.0.0, released on 1 July 2026, the newest. It had eight releases that year, from v7.1.0 on 2 February, after almost two years with none (v7.0.3 was April 2024). The last push was also 1 July, so as of 18 December that's five and a half months of quiet. I can't tell whether it's finished or between bursts.
+
+It's Apache-2.0, not archived, and has no known advisories. Coming from v7, [the v8.0.0 release notes](https://github.com/gojek/heimdall/releases/tag/v8.0.0) matter in two places: the import path becomes `.../v8`, and `WithSleepWindow` takes a `time.Duration` instead of milliseconds. They also say v8 switched the circuit breaker to Gojek's own fork of `hystrix-go`. The original, which v7 used (a commit from May 2018), last had a push in February 2024, and the fork's newest tag is from 6 July 2026. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's the retry half. The server is an `httptest` stand-in that answers 503 twice and then works. The client allows three retries, waiting a little longer each time. What does the client print?
+
+<Files guide="libraries-heimdall" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-heimdall" run="run" />
+
+Three attempts, and the caller sees only the last one: a `200`. `WithRetryCount(3)` means three *retries*, so up to four attempts, and without it you get none: [the default is 0](https://github.com/gojek/heimdall/blob/v8.0.0/httpclient/client.go#L27-L30). The wait before each retry [doubles from the first number, up to the second, plus jitter](https://github.com/gojek/heimdall/blob/v8.0.0/backoff.go#L59-L65).
+
+## What's unusual about it
+
+**There are two clients.** `httpclient.NewClient` gives you retries. `hystrix.NewClient` gives you the same methods with a circuit breaker around them. The breaker's defaults are [in the source](https://github.com/gojek/heimdall/blob/v8.0.0/hystrix/hystrix_client.go#L39-L49): it won't judge anything until it has seen 10 requests, it opens when 25% or more failed, and after 500 milliseconds it lets one request through to see if the other side is back. A 5xx counts as a failure. Here's the lede as a program:
+
+<Files guide="libraries-heimdall" dir="ws" files={['breaker/main.go']} />
+
+<Session guide="libraries-heimdall" run="breaker" />
+
+Ten requests reached the server, the "I won't judge before ten" rule. After that, 20 calls came back with `hystrix: circuit open` without touching the network.
+
+**Plugins hear about every request.** A plugin has three methods, `OnRequestStart`, `OnRequestEnd` and `OnError`, and the [README](https://github.com/gojek/heimdall/blob/v8.0.0/README.md#plugins) shows a request logger. We didn't run one.
+
+**A test mock comes along for the ride.** The `httpclient` package has a `MockPlugin` built on testify's `mock` package, in a non-test file, so a program that only imports `httpclient` still compiles testify in:
+
+<Session guide="libraries-heimdall" run="deps" />
+
+That's `go list -deps` on the quick example.
+
+## Where it bites
+
+<details>
+<summary>A POST that got a 5xx is sent again</summary>
+
+You're placing an order. The server saves it, and then a gateway in front of it turns the answer into a 502. Here's the same request through a client with `WithRetryCount(3)` and one with no retries. How many coffees do you get?
+
+<Session guide="libraries-heimdall" run="bite1" />
+
+Three orders for one `Post` call. [The retry loop](https://github.com/gojek/heimdall/blob/v8.0.0/httpclient/client.go#L179-L185) retries anything that came back 5xx, whatever the method. The docs say: ["All 5xx status codes are always eligible for retry"](https://github.com/gojek/heimdall/blob/v8.0.0/httpclient/options.go#L46-L48).
+
+The fix is a second client with no retries for calls that aren't safe to repeat, as in the second block of the run. An idempotency key, if the API supports one, makes a repeat harmless.
+
+<Files guide="libraries-heimdall" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>Two services share one circuit unless you name them</summary>
+
+Payments is down and search is fine. The first scenario builds both clients without a command name, the second with one each:
+
+<Session guide="libraries-heimdall" run="bite2" />
+
+Search is healthy, and Heimdall refused to call it. The circuit lives in a [global map in `hystrix-go`, keyed by the command name](https://github.com/gojek/hystrix-go/blob/hystrix/v1.0.0/hystrix/circuit.go#L34-L50), and [`NewClient` never sets a default name](https://github.com/gojek/heimdall/blob/v8.0.0/hystrix/hystrix_client.go#L55-L65), so it's the empty string, and every unnamed client is the same circuit. The README's examples all call `WithCommandName`, but nothing makes you. Two clients with the same name share a circuit too, so give every service its own.
+
+<Files guide="libraries-heimdall" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>A fallback that works gives you a nil response and a nil error</summary>
+
+The README shows a fallback function that runs "when your code returns an error" and returns an error of its own. What if the fallback succeeds, say from a cache? Here the server is shut down and the fallback returns `nil`:
+
+<Session guide="libraries-heimdall" run="bite3" />
+
+Hystrix took `nil` to mean "all handled", and Heimdall then had no response to give you. `client.Get` returned `(nil, nil)`, and the next line that touched `res` panicked. Hystrix's own code [treats a nil from the fallback as success](https://github.com/gojek/hystrix-go/blob/hystrix/v1.0.0/hystrix/hystrix.go#L192-L204), and Heimdall's [`Do` returns whatever response it has](https://github.com/gojek/heimdall/blob/v8.0.0/hystrix/hystrix_client.go#L209-L217), here none.
+
+With a fallback set, check `res == nil` as well as `err != nil`, or have the fallback return an error and do the cached read in the caller.
+
+<Files guide="libraries-heimdall" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>The README's first example and its custom client panic together</summary>
+
+The README's first example is `client.Get("http://google.com", nil)`. Further down, a custom client's `Do` calls `request.SetBasicAuth`. Each is fine alone. Together, with a nil and a non-nil header:
+
+<Session guide="libraries-heimdall" run="bite4" />
+
+`Get` [overwrites the header the request was created with](https://github.com/gojek/heimdall/blob/v8.0.0/httpclient/client.go#L64) with whatever you passed, so `nil` means no header map. A plain `http.Client` copes. `SetBasicAuth` writes into the map, and writing to a nil map panics. Pass `http.Header{}` instead of `nil` whenever a custom client or a plugin might add headers. The `hystrix` client does the same on [its own line](https://github.com/gojek/heimdall/blob/v8.0.0/hystrix/hystrix_client.go#L102).
+
+<Files guide="libraries-heimdall" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+<details>
+<summary>The import path without a version is from 2018</summary>
+
+An old blog post says `go get github.com/gojek/heimdall`. What do you get?
+
+<Session guide="libraries-heimdall" run="oldpath" />
+
+The newest version of the unversioned path, `v5.0.2+incompatible`, [dates from 5 November 2018](https://proxy.golang.org/github.com/gojek/heimdall/@v/v5.0.2+incompatible.info). The current code lives at `github.com/gojek/heimdall/v8`, and `go get` installs the old one without a word. Check the version in `go.mod`.
+
+</details>
+
+## What else is out there
+
+**[net/http on its own](/libraries/http-clients/#the-standard-library-first-nethttp)** is the right answer for one or two services. A timeout, a context on every request and a short retry loop that only repeats safe requests is a few dozen lines.
+
+**[req](/libraries/req/)** is a different kind of client. Its README leads with debugging: a `DevMode()` that dumps every request and response, plus tracing, HTTP/1.1, HTTP/2 and HTTP/3, and middleware. It also supports retries ("fully customizable", with rules you write as functions). I searched its source for a circuit breaker and didn't find one. If your pain is "what exactly did we send and what came back", req is aimed at that. We didn't run it.
+
+The [HTTP clients page](/libraries/http-clients/) has runs of other retry and circuit breaker libraries, including ones that wrap any function.
+
+## If an AI writes your Heimdall code
+
+An assistant will happily use `httpclient.NewClient(httpclient.WithRetryCount(3))` for everything. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/gojek/heimdall/v8, never the unversioned path (go get on that gives a 2018 version).
+- Use a client with WithRetryCount only for requests that are safe to repeat. Heimdall retries every 5xx, whatever the method. Send POSTs through a client with no retries.
+- Give every hystrix.NewClient its own hystrix.WithCommandName, one per remote service. Without it, all clients share one circuit.
+- After a client.Get or Post on a hystrix client with a fallback, check res == nil as well as err != nil.
+- Pass http.Header{} instead of nil as the headers argument.
+```
+
+## The health check, in full
+
+Heimdall, with its circuit breaker library and the other client named above:
+
+<Session guide="libraries-heimdall" run="health" />
+
+GitHub's rate limit left the last two columns empty. So here are the GitHub numbers from `gh api`, run on 18 December 2026: `gojek/heimdall` is not archived and was last pushed on 1 July 2026. `gojek/hystrix-go` is not archived, last pushed 6 July 2026. `imroc/req` is not archived, last pushed 11 September 2026. The upstream `afex/hystrix-go` is not archived, last pushed 24 February 2024.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for clients, timeouts and servers from the start
+- [Context and cancellation](/learn/context/), for the `request.Context()` Heimdall checks before it retries
+- [HTTP clients](/libraries/http-clients/), for retries and circuit breakers written five different ways
+- [Errors](/learn/errors/), for why `(nil, nil)` from a function that returns a response is a surprise
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Heimdall v8.0.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. Every server is an `httptest` stand-in inside the same program, so no real API was called. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

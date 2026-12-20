@@ -1,0 +1,182 @@
+---
+title: "Write files atomically in Go with renameio"
+description: "How renameio replaces a file in Go so nobody ever reads half of it: a quick example, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "renameio"
+lib:
+  name: "renameio"
+  job: "manage-files-and-folders"
+  facts:
+    what: 'renameio is "a way to atomically create or replace a file or symbolic link".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/google/renameio"
+    version: "v2.0.2"
+    released: "10 Jan 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "10 Jan 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your program is saving `settings.conf`. Halfway through, the network drops and the save fails. You handled the error. Now open `settings.conf`. Is it the old settings, or the new ones? That's why this little library exists.
+
+</div>
+
+[renameio](https://github.com/google/renameio) does one thing, in the README's words "a way to atomically create or replace a file or symbolic link". Atomically means anybody who opens the file sees the whole old version or the whole new one, never a bit of each or an empty file.
+
+## Why it makes sense
+
+`os.WriteFile` opens the file, empties it and then writes into it, so for a moment the file is half written and anyone can see that, including your own program after a crash and a restart.
+
+The usual fix is to write a temporary file and rename it over the top, since a rename replaces a file in one step. The README lists the fiddly parts: the temp file has to be removed if something fails but *not* if the rename worked (a plain `defer os.Remove` can't tell), it has to be on the same filesystem as the target, and on Unix you need `fsync` first, or a crash can leave a zero-length file.
+
+The standard library has no function for it. Searching `go doc -all os` for "atomic" finds only a warning that `Rename` isn't atomic on non-Unix platforms:
+
+<Session guide="libraries-renameio" run="std" />
+
+You can skip it if only the writing program reads the file, once at startup, or if you can regenerate the file whenever it's damaged (a cache, say). It won't be enough if the data has to survive a power cut, and on Windows, read "Where it bites" first.
+
+## Is anyone still looking after it?
+
+Quietly. We used v2.0.2, released on 10 January 2026, also the day of the last push. It's Apache-2.0, not archived, with no known security advisories and no dependencies. As of 18 December 2026 that's eleven months without a push, which for a one-job library may just mean it's finished.
+
+The releases are lumpy: v1.0.1 in April 2021, v2.0.0 in October 2021, then v2.0.1 and v2.0.2 in November 2025 and January 2026. Among the [open pull requests](https://github.com/google/renameio/pulls), one from 11 December 2026 fixes a leak we'll meet below, and [one from February 2024](https://github.com/google/renameio/pull/42) is still unmerged. The README says "This is not an official Google product". [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's the scenario from the top, twice. `produce` writes two lines of a new config and then fails, standing in for the network dropping. `saveByHand` writes into the file directly. `saveAtomically` writes into a pending file and swaps it in only at the end.
+
+<Files guide="libraries-renameio" dir="ws" files={['app/main.go']} />
+
+<Session guide="libraries-renameio" run="run" />
+
+The hand-written save left half the new settings and none of the old ones: two lines, no `size`, no `lang`.
+
+The renameio version kept all four old lines. The error still came back, `defer t.Cleanup()` threw the temporary file away, and the folder holds one file. (Install it with `go get github.com/google/renameio/v2`. The `/v2` matters, as you'll see.)
+
+## What's unusual about it
+
+**You're handed a file that doesn't exist yet.** `NewPendingFile` gives you a `*PendingFile`, an `*os.File` with extra methods, and nothing is at the destination until you call `CloseAtomicallyReplace`. `Cleanup` is safe to defer: [it does nothing if the replace worked](https://github.com/google/renameio/blob/v2.0.2/tempfile.go#L154-L175), and removes the temp file if it didn't.
+
+**It syncs before it renames.** [`CloseAtomicallyReplace` calls `Sync` first](https://github.com/google/renameio/blob/v2.0.2/tempfile.go#L183-L210), and a comment quotes the ext4 lead developer: without it, "a zero-length file is a valid and possible outcome after the rename".
+
+**The temp file isn't necessarily next to yours.** [`TempDir`](https://github.com/google/renameio/blob/v2.0.2/tempfile.go#L86-L135) tries a test rename from `os.TempDir()` into the destination's folder, and uses `os.TempDir()` if it works. `WithTempDir` overrides it.
+
+**There's a one-line version.** `renameio.WriteFile(name, data, perm)` mirrors `os.WriteFile` and [does the whole dance](https://github.com/google/renameio/blob/v2.0.2/writefile.go#L21-L40). The [options](https://github.com/google/renameio/blob/v2.0.2/option.go) include `WithReplaceOnClose` and `WithRoot`, which takes an [`os.Root`](https://go.dev/blog/osroot).
+
+Does it work? One goroutine reads a 1 MiB file in a loop while the main goroutine rewrites it 200 times, flipping between all `a` and all `b`. A torn read is neither the full old file nor the full new one:
+
+<Files guide="libraries-renameio" dir="ws" files={['torn/main.go']} />
+
+<Session guide="libraries-renameio" run="torn" />
+
+On this run, `os.WriteFile` handed out a torn file (whether a run catches one depends on timing). renameio's reader only ever saw complete files.
+
+## Where it bites
+
+<details>
+<summary>It replaces the file, so links and open handles don't follow</summary>
+
+`os.WriteFile` writes *into* the existing file. renameio makes a new file and [renames it over the old one](https://github.com/google/renameio/blob/v2.0.2/tempfile.go#L204-L206). Here a symlink, a hard link and an open file handle all point at one file, with "v2" written through each:
+
+<Session guide="libraries-renameio" run="links" />
+
+Write through `link.txt` with `os.WriteFile` and the file behind it changes. Do it with renameio and `link.txt` becomes an ordinary file, while the file it used to point at still says v1. Once the target itself is replaced, the hard link and the open handle keep the old contents, because they're attached to the old file, which no longer has the name `target.txt`.
+
+That's fine for a settings file nobody links to, and a surprise for a log somebody is tailing. Only the old file's permission bits are carried over, as far as I can tell ([the code](https://github.com/google/renameio/blob/v2.0.2/tempfile.go#L269-L288)), not its owner.
+
+<Files guide="libraries-renameio" dir="ws" files={['links/main.go']} />
+
+</details>
+
+<details>
+<summary>If the process dies in the middle, a temp file stays behind</summary>
+
+`Cleanup` only runs if your program does. This one starts a pending file and dies with `os.Exit`, standing in for a crash (not an actual `kill -9`). Then we look in the destination folder and in `/tmp`:
+
+<Session guide="libraries-renameio" run="litter" />
+
+The destination folder is empty, so your real file is safe. But the temp file is in `/tmp`: a hidden file with the target's name and a long random number on the end. Nobody cleans that up.
+
+A related [open issue](https://github.com/google/renameio/issues/53) is titled "NewPendingFile leaks the tempfile when Stat or Chmod fails", and a [pull request](https://github.com/google/renameio/pull/54) fixes it. In the [source](https://github.com/google/renameio/blob/v2.0.2/tempfile.go#L302-L309), the early returns after the file is created don't remove it. We couldn't make `Stat` or `Chmod` fail on purpose, so that one is not run.
+
+<Files guide="libraries-renameio" dir="ws" files={['litter/main.go']} />
+
+</details>
+
+<details>
+<summary>On Windows the package has no functions at all</summary>
+
+Somebody builds your command-line tool for Windows, here with `GOOS=windows`:
+
+<Session guide="libraries-renameio" run="windows" />
+
+You find out at compile time. The README explains: ["It is not possible to reliably write files atomically on Windows"](https://github.com/google/renameio/blob/v2.0.2/README.md#windows-support), so it ["does not export any functions on Windows"](https://github.com/google/renameio/blob/v2.0.2/README.md#windows-support).
+
+The escape hatch is the [`maybe` package](https://github.com/google/renameio/tree/v2.0.2/maybe). On Unix its `WriteFile` calls renameio's, and on Windows it [falls back to `os.WriteFile`](https://pkg.go.dev/github.com/google/renameio/v2/maybe), with no atomicity.
+
+</details>
+
+<details>
+<summary>renameio and renameio/v2 are different about permissions</summary>
+
+`github.com/google/renameio` is v1.0.1 from April 2021, and `github.com/google/renameio/v2` is the one still developed. Here are both next to `os.WriteFile`, creating a new file with `0666` and rewriting a `0600` file with `0644` (umask `022`):
+
+<Session guide="libraries-renameio" run="perms" />
+
+v1 sets the permissions you pass and [ignores the umask](https://github.com/google/renameio/blob/v1.0.1/writefile.go#L31): a file you asked to be `0666` really is world-writable, and a `0600` file becomes `0644`. v2 applies the umask, as the README's ["Major changes in v2"](https://github.com/google/renameio/blob/v2.0.2/README.md#major-changes-in-v2) says, and keeps an existing file's permissions, as `os.WriteFile` does. If you move from v1 and need the old behaviour, add `renameio.IgnoreUmask()`.
+
+<Files guide="libraries-renameio" dir="ws" files={['perms/main.go']} />
+
+</details>
+
+One more we couldn't show. The README says "renameio concerns itself *only* with atomicity": losing a manpage in a power cut is fine, a 0-byte one isn't. After the rename, the code doesn't sync the folder, and a pull request to [add `WithSyncDirectory`](https://github.com/google/renameio/pull/42) has been open since February 2024. We can't pull the plug on a container, so that one is not run.
+
+## What else is out there
+
+The other libraries in this group do different file jobs. None of the five is archived.
+
+**The standard library**, by hand: `os.CreateTemp` plus `os.Rename` is the pattern renameio wraps, and you write the sync, rename and cleanup yourself.
+
+**[afero](/libraries/afero/)** is a filesystem interface, so your code can run against memory in tests.
+
+**[fsnotify](/libraries/fsnotify/)** tells you when a file or folder changes, with a backend for each of Linux, BSD and macOS, Windows and illumos.
+
+**[doublestar](/libraries/doublestar/)** adds `**` to globbing, so `**/child*` finds files at any depth.
+
+**[archives](/libraries/archives/)** creates and extracts zip, tar, 7z and others behind one API, and can treat an archive as an `io/fs` filesystem.
+
+**[compress](/libraries/compress/)** is gzip plus zstd, s2 and friends, with drop-in replacements for some of the standard `compress` packages.
+
+## If an AI writes your renameio code
+
+An assistant will write `renameio.WriteFile` and move on:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/google/renameio/v2, never github.com/google/renameio. v1 ignores the umask and chmods an existing file to the permissions you pass.
+- Call defer t.Cleanup() right after renameio.NewPendingFile. It does nothing once CloseAtomicallyReplace has succeeded.
+- renameio replaces the file at a path with a new one. A symlink at that path is replaced by a regular file, and hard links and open handles keep the old contents. Don't use it on paths that must stay links.
+- The renameio package has no functions on Windows. Import renameio/v2/maybe if the program must build there, and say that it falls back to a non-atomic os.WriteFile.
+- renameio gives atomicity, not durability. Don't promise the data survives a power cut.
+```
+
+## The health check, in full
+
+renameio, with the five libraries above for comparison:
+
+<Session guide="libraries-renameio" run="health" />
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for files and `os.WriteFile` from the start
+- [Defer, panic and recover](/learn/defer-panic-recover/), for why `defer t.Cleanup()` goes right after the call that can fail
+- [Errors](/learn/errors/), for the errors `CloseAtomicallyReplace` and `Cleanup` return
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and renameio v2.0.2 (and v1.0.1 for one comparison) on Linux (arm64). Every program is complete and every output is from a real run. The health table, the torn-read run and the temp file's name are one run each. The Windows build is a cross-compile; nothing was run on Windows. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

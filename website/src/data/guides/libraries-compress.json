@@ -1,0 +1,95 @@
+{
+ "id": "libraries-compress",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"bytes\"\n\tstdgzip \"compress/gzip\"\n\t\"fmt\"\n\t\"io\"\n\t\"math/rand\"\n\n\t\"github.com/klauspost/compress/gzip\"\n\t\"github.com/klauspost/compress/s2\"\n\t\"github.com/klauspost/compress/zstd\"\n)\n\nfunc main() {\n\t// 5,000 log lines: repetitive, but with enough changing numbers\n\t// that the compressor has to work.\n\trng := rand.New(rand.NewSource(1))\n\tvar text bytes.Buffer\n\tfor i := 0; i < 5000; i++ {\n\t\tfmt.Fprintf(&text, \"2026-12-18T09:%02d:%02d INFO request id=%d path=/api/items/%d status=200\\n\",\n\t\t\ti/60%60, i%60, rng.Intn(100000), rng.Intn(500))\n\t}\n\tdata := text.Bytes()\n\tfmt.Println(\"original:           \", len(data), \"bytes\")\n\n\t// The standard library's gzip, then the same code with a new import path.\n\tfmt.Println(\"compress/gzip:      \", gzipSize(func(b *bytes.Buffer) io.WriteCloser { return stdgzip.NewWriter(b) }, data))\n\tfmt.Println(\"klauspost gzip:     \", gzipSize(func(b *bytes.Buffer) io.WriteCloser { return gzip.NewWriter(b) }, data))\n\n\t// Level 9 is the strongest the standard library has. Level 10 exists only in klauspost's.\n\tfmt.Println(\"compress/gzip, 9:   \", gzipSize(func(b *bytes.Buffer) io.WriteCloser {\n\t\tw, err := stdgzip.NewWriterLevel(b, stdgzip.BestCompression)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\treturn w\n\t}, data))\n\tfmt.Println(\"klauspost gzip, 9:  \", gzipSize(func(b *bytes.Buffer) io.WriteCloser {\n\t\tw, err := gzip.NewWriterLevel(b, gzip.BestCompression)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\treturn w\n\t}, data))\n\t_, err := stdgzip.NewWriterLevel(io.Discard, 10)\n\tfmt.Println(\"compress/gzip, 10:   error:\", err)\n\tfmt.Println(\"klauspost gzip, 10: \", gzipSize(func(b *bytes.Buffer) io.WriteCloser {\n\t\tw, err := gzip.NewWriterLevel(b, gzip.UltraCompression)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\treturn w\n\t}, data))\n\n\t// zstd and s2, which the standard library doesn't have at all.\n\tenc, err := zstd.NewWriter(nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer enc.Close()\n\tz := enc.EncodeAll(data, nil)\n\tfmt.Println(\"zstd:               \", len(z))\n\tdec, err := zstd.NewReader(nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer dec.Close()\n\tback, err := dec.DecodeAll(z, nil)\n\tfmt.Println(\"  round trip ok:    \", err == nil && bytes.Equal(back, data))\n\n\ts := s2.Encode(nil, data)\n\tfmt.Println(\"s2:                 \", len(s))\n\tback, err = s2.Decode(nil, s)\n\tfmt.Println(\"  round trip ok:    \", err == nil && bytes.Equal(back, data))\n}\n\nfunc gzipSize(newWriter func(*bytes.Buffer) io.WriteCloser, data []byte) int {\n\tvar out bytes.Buffer\n\tw := newWriter(&out)\n\tif _, err := w.Write(data); err != nil {\n\t\tpanic(err)\n\t}\n\tif err := w.Close(); err != nil {\n\t\tpanic(err)\n\t}\n\tsize := out.Len()\n\t// Prove the bytes are a real gzip stream by reading them back with the\n\t// standard library.\n\tr, err := stdgzip.NewReader(&out)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tback, err := io.ReadAll(r)\n\tif err != nil || !bytes.Equal(back, data) {\n\t\tpanic(\"round trip failed\")\n\t}\n\treturn size\n}\n",
+   "bomb/main.go": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\n\t\"github.com/klauspost/compress/zstd\"\n)\n\nfunc main() {\n\t// 256 MiB of zeros, squeezed down. This stands in for a file somebody uploaded.\n\tenc, err := zstd.NewWriter(nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tupload := enc.EncodeAll(make([]byte, 256<<20), nil)\n\tenc.Close()\n\tfmt.Println(\"upload size:\", len(upload), \"bytes\")\n\n\t// A decoder with the default settings.\n\tdec, err := zstd.NewReader(nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer dec.Close()\n\tout, err := dec.DecodeAll(upload, nil)\n\tfmt.Println(\"default decoder, DecodeAll:  \", len(out), \"bytes, error:\", err)\n\tout = nil\n\n\t// A decoder that has been told how much it may produce.\n\tlimited, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(1<<20))\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer limited.Close()\n\tout, err = limited.DecodeAll(upload, nil)\n\tfmt.Println(\"limited to 1 MiB, DecodeAll: \", len(out), \"bytes, error:\", err)\n\n\t// The same limit on a stream: read it the way you would read an upload.\n\tif err := limited.Reset(bytes.NewReader(upload)); err != nil {\n\t\tpanic(err)\n\t}\n\tn, err := io.Copy(io.Discard, limited)\n\tfmt.Println(\"limited to 1 MiB, streaming: \", n, \"bytes, error:\", err)\n\n\t// The same 256 MiB, but this time compressed as a stream instead of in one go.\n\tvar streamed bytes.Buffer\n\tsenc, err := zstd.NewWriter(&streamed)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tif _, err := senc.Write(make([]byte, 256<<20)); err != nil {\n\t\tpanic(err)\n\t}\n\tif err := senc.Close(); err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"streamed upload size:\", streamed.Len(), \"bytes\")\n\n\troomy, err := zstd.NewReader(bytes.NewReader(streamed.Bytes()), zstd.WithDecoderMaxMemory(64<<20))\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer roomy.Close()\n\tn, err = io.Copy(io.Discard, roomy)\n\tfmt.Println(\"limited to 64 MiB, streaming:\", n, \"bytes, error:\", err)\n\n\t// What does cap a stream is a limit on what you read.\n\tif err := roomy.Reset(bytes.NewReader(streamed.Bytes())); err != nil {\n\t\tpanic(err)\n\t}\n\tn, err = io.Copy(io.Discard, io.LimitReader(roomy, 1<<20))\n\tfmt.Println(\"io.LimitReader, 1 MiB:       \", n, \"bytes, error:\", err)\n}\n",
+   "go.mod": "module example.com/compress\n\ngo 1.27\n\nrequire (\n\tgithub.com/golang/snappy v1.0.0\n\tgithub.com/klauspost/compress v1.21.0\n)\n",
+   "go.sum": "github.com/golang/snappy v1.0.0 h1:Oy607GVXHs7RtbggtPBnr2RmDArIsAefDwvrdWvRhGs=\ngithub.com/golang/snappy v1.0.0/go.mod h1:/XxbfmMg8lxefKM7IXC3fBNl/7bRcc72aCRzEWrmP2Q=\ngithub.com/klauspost/compress v1.21.0 h1:sGk6j2IOVftytfzKQhHFlCqk29knNsn5S4tp4k0vNGw=\ngithub.com/klauspost/compress v1.21.0/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=\n",
+   "leak/main.go": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\t\"runtime\"\n\t\"time\"\n\n\t\"github.com/klauspost/compress/zstd\"\n)\n\nfunc main() {\n\t// A 64 MiB frame, so a decoder that stops reading early still has work waiting.\n\tvar frame bytes.Buffer\n\tenc, err := zstd.NewWriter(&frame)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tenc.Write(make([]byte, 64<<20))\n\tenc.Close()\n\n\tfmt.Println(\"goroutines at the start:\", runtime.NumGoroutine())\n\n\tfor i := 0; i < 20; i++ {\n\t\td, err := zstd.NewReader(bytes.NewReader(frame.Bytes()))\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tio.ReadFull(d, make([]byte, 10)) // read ten bytes, walk away\n\t}\n\ttime.Sleep(200 * time.Millisecond)\n\tfmt.Println(\"after 20 decoders dropped after ten bytes:\", runtime.NumGoroutine())\n\n\tfor i := 0; i < 20; i++ {\n\t\td, err := zstd.NewReader(bytes.NewReader(frame.Bytes()))\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tio.ReadFull(d, make([]byte, 10))\n\t\td.Close()\n\t}\n\ttime.Sleep(200 * time.Millisecond)\n\tfmt.Println(\"after 20 more, closed:                    \", runtime.NumGoroutine())\n}\n",
+   "snappy/main.go": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\n\t\"github.com/golang/snappy\"\n\t\"github.com/klauspost/compress/s2\"\n)\n\nfunc main() {\n\tdata := bytes.Repeat([]byte(\"hello from the other side, \"), 100)\n\n\tfor _, compat := range []bool{false, true} {\n\t\tvar out bytes.Buffer\n\t\tvar w *s2.Writer\n\t\tif compat {\n\t\t\tw = s2.NewWriter(&out, s2.WriterSnappyCompat())\n\t\t} else {\n\t\t\tw = s2.NewWriter(&out)\n\t\t}\n\t\tif _, err := w.Write(data); err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tif err := w.Close(); err != nil {\n\t\t\tpanic(err)\n\t\t}\n\n\t\t// Somebody else's program, reading with golang/snappy.\n\t\tgot, err := io.ReadAll(snappy.NewReader(&out))\n\t\tfmt.Printf(\"WriterSnappyCompat: %-5v  read %4d of %d bytes, error: %v\\n\", compat, len(got), len(data), err)\n\t}\n}\n",
+   "unclosed/main.go": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\t\"strings\"\n\n\t\"github.com/klauspost/compress/zstd\"\n)\n\nfunc main() {\n\ttext := strings.Repeat(\"the quick brown fox jumps over the lazy dog\\n\", 1000)\n\n\tfor _, how := range []string{\"nothing\", \"Flush\", \"Close\"} {\n\t\tvar out bytes.Buffer\n\t\tenc, err := zstd.NewWriter(&out)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tif _, err := io.WriteString(enc, text); err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tswitch how {\n\t\tcase \"Flush\":\n\t\t\tenc.Flush()\n\t\tcase \"Close\":\n\t\t\tenc.Close()\n\t\t}\n\t\tfmt.Printf(\"after %-7s %2d bytes written\\n\", how+\":\", out.Len())\n\n\t\tdec, err := zstd.NewReader(&out)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tgot, err := io.ReadAll(dec)\n\t\tdec.Close()\n\t\tfmt.Printf(\"  read back %5d of %d bytes, error: %v\\n\", len(got), len(text), err)\n\t}\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "original:            363375 bytes\ncompress/gzip:       44842\nklauspost gzip:      45264\ncompress/gzip, 9:    41662\nklauspost gzip, 9:   41660\ncompress/gzip, 10:   error: gzip: invalid compression level: 10\nklauspost gzip, 10:  38765\nzstd:                44414\n  round trip ok:     true\ns2:                  70913\n  round trip ok:     true\n",
+    "exit": 0
+   }
+  ],
+  "unclosed": [
+   {
+    "show": "$ go run ./unclosed",
+    "cmd": "go run ./unclosed",
+    "out": "after nothing:  0 bytes written\n  read back     0 of 44000 bytes, error: <nil>\nafter Flush:  63 bytes written\n  read back 44000 of 44000 bytes, error: unexpected EOF\nafter Close:  68 bytes written\n  read back 44000 of 44000 bytes, error: <nil>\n",
+    "exit": 0
+   }
+  ],
+  "bomb": [
+   {
+    "show": "$ go run ./bomb",
+    "cmd": "go run ./bomb",
+    "out": "upload size: 28676 bytes\ndefault decoder, DecodeAll:   268435456 bytes, error: <nil>\nlimited to 1 MiB, DecodeAll:  0 bytes, error: window size exceeded\nlimited to 1 MiB, streaming:  0 bytes, error: window size exceeded\nstreamed upload size: 28675 bytes\nlimited to 64 MiB, streaming: 268435456 bytes, error: <nil>\nio.LimitReader, 1 MiB:        1048576 bytes, error: <nil>\n",
+    "exit": 0
+   }
+  ],
+  "snappy": [
+   {
+    "show": "$ go run ./snappy",
+    "cmd": "go run ./snappy",
+    "out": "WriterSnappyCompat: false  read    0 of 2700 bytes, error: snappy: corrupt input\nWriterSnappyCompat: true   read 2700 of 2700 bytes, error: <nil>\n",
+    "exit": 0
+   }
+  ],
+  "leak": [
+   {
+    "show": "$ go run ./leak",
+    "cmd": "go run ./leak",
+    "out": "goroutines at the start: 1\nafter 20 decoders dropped after ten bytes: 61\nafter 20 more, closed:                     61\n",
+    "exit": 0
+   }
+  ],
+  "stdlib": [
+   {
+    "show": "$ go list compress/...",
+    "cmd": "go list compress/...",
+    "out": "compress/bzip2\ncompress/flate\ncompress/gzip\ncompress/lzw\ncompress/zlib\n",
+    "exit": 0
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/klauspost/compress@v1.21.0 github.com/spf13/afero github.com/fsnotify/fsnotify github.com/bmatcuk/doublestar/v4 github.com/google/renameio/v2 github.com/mholt/archives",
+    "cmd": "go run . -strict github.com/klauspost/compress@v1.21.0 github.com/spf13/afero github.com/fsnotify/fsnotify github.com/bmatcuk/doublestar/v4 github.com/google/renameio/v2 github.com/mholt/archives",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                            USED     NEWEST   RELEASED    LICENCE                        ADVISORIES  SCORECARD  REPOSITORY                     ARCHIVED  LAST PUSH\ngithub.com/klauspost/compress     v1.21.0  v1.21.0  2026-12-13  BSD-3-Clause, Apache-2.0, MIT  0           6.8        github.com/klauspost/compress  unknown   unknown\ngithub.com/spf13/afero            -        v1.16.1  2026-12-02  Apache-2.0                     0           4.6        github.com/spf13/afero         unknown   unknown\ngithub.com/fsnotify/fsnotify      -        v1.10.1  2026-05-04  BSD-3-Clause                   0           4.4        github.com/fsnotify/fsnotify   unknown   unknown\ngithub.com/bmatcuk/doublestar/v4  -        v4.10.7  2026-11-22  MIT                            0           3.1        github.com/bmatcuk/doublestar  unknown   unknown\ngithub.com/google/renameio/v2     -        v2.0.2   2026-01-10  Apache-2.0                     0           3.9        github.com/google/renameio     unknown   unknown\ngithub.com/mholt/archives         -        v0.1.5   2025-10-09  MIT                            0           none       github.com/mholt/archives      unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

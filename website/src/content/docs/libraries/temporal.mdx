@@ -1,0 +1,171 @@
+---
+title: "Run long-lived background work in Go with Temporal"
+description: "What Temporal's Go SDK does that a job queue doesn't: a workflow that survives kill -9, a 14-day wait tested in no time, and three real bites with runs."
+sidebar:
+  label: "Temporal"
+lib:
+  name: "Temporal"
+  job: "do-work-in-the-background"
+  facts:
+    what: 'The Go SDK for Temporal, which its README calls "a distributed, scalable, durable, and highly available orchestration engine".'
+    source: "From its README. The SDK talks to a Temporal server, so you run one as well."
+    repo: "https://github.com/temporalio/sdk-go"
+    version: "v1.53.0"
+    released: "8 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A signup: charge the card, wait out a free trial, email a receipt. We start it, and three seconds in we `kill -9` the program. Then we start a brand new program that has never heard of this customer. It finishes the signup, and the card was charged exactly once. Nothing in our code says "remember where we were".
+
+</div>
+
+[Temporal](https://github.com/temporalio/sdk-go) is a place to run code that has to finish, even if it takes two weeks and your servers get replaced four times on the way. You write the steps as an ordinary Go function. A Temporal server keeps a diary of everything that function has done, and any worker can pick the diary up and carry on.
+
+## Why it makes sense
+
+You could write `go chargeThenEmail(user)`. For something that takes a second, and where losing it on a deploy is fine, you should. The standard library has `time.AfterFunc` for "do this later", and it lives exactly as long as your process does.
+
+A queue like [River](/libraries/river/) is the next step up. Each job is one unit of work, written down in a database, and it gets retried until it works. That covers most background work, and it's simpler than anything on this page.
+
+Temporal is for when the thing you're running is a *process* with several steps, waits in the middle, and a question like "where was this customer?" that you'd rather not answer with a status column and a cron job. Trials, orders, onboarding, anything that sleeps for days. The price is a server to run (with a database behind it), plus some rules about how you write the code, and the rules are most of this page.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.53.0 from 8 December 2026, and the repository was pushed to on 18 December. MIT, not archived, no known security advisories. [The Temporal server](https://github.com/temporalio/temporal) it talks to is a separate MIT project, also not archived and also pushed on 18 December. The health table below couldn't reach GitHub (the shared rate limit ran out), so the archived and pushed facts come from `gh api` on 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+The SDK on its own does nothing, because the diary lives on the server. For these runs I downloaded the Temporal command line tool (v1.11.0) and started its development server with `temporal server start-dev`: one process, an in-memory database, listening on port 7233. That's a stand-in for a real cluster, and it's the only server anything on this page ran against.
+
+Then there's the code. A *workflow* is the function that sequences things. An *activity* is a function that touches the outside world, like charging a card. The workflow never does the touching itself, it asks for an activity and waits:
+
+<Files guide="libraries-temporal" dir="ws" files={['app/main.go', 'go.mod']} />
+
+(The program dials `127.0.0.1:7233` rather than `localhost:7233`. In my runner a plain `localhost` made `client.Dial` sit there until its deadline, and the same address as `passthrough:///localhost:7233` connected. I only tried it from Go and I haven't worked out why.)
+
+<Session guide="libraries-temporal" run="run" only={[5]} />
+
+The first half is what you'd expect. The second half is the diary. Events 5 to 7 are `ChargeCard` being scheduled, started and finished. Event 11 is the two-second trial starting, and 12 is it ending. The workflow's whole life is a list of facts like these, kept by the server. Hold on to that, because the next section is just that list being used.
+
+## What's unusual about it
+
+**A crashed workflow is replayed, not restored.** Here's the same signup, split into a worker and a starter so we can kill the worker, with the trial stretched to 20 seconds. Before you look: the worker dies during the trial, and a new one takes over. How many times does the ledger say the card was charged?
+
+<Files guide="libraries-temporal" dir="ws" files={['crash/main.go']} />
+
+<Session guide="libraries-temporal" run="crash" only={[5, 6, 7, 8, 9, 10, 11]} />
+
+The ledger has one charge in it, and the server's history stops at `TimerStarted`. Now a new worker, which has never run this workflow:
+
+<Session guide="libraries-temporal" run="crash" only={[12, 13, 14]} />
+
+Once the timer fired, the new worker got the workflow's history, ran the function from the top, and fed it the recorded results. When the code reached `ExecuteActivity(ChargeCard)`, that call returned the receipt from the diary instead of charging anyone. That's what *replay* means, and it's why the workflow function has to behave the same way every time it runs. The bites below all come from that.
+
+**Activities retry on their own.** Temporal's [docs on retry policies](https://docs.temporal.io/encyclopedia/retry-policies) say an activity that fails is retried by default, starting at one second, doubling each time, with no maximum number of attempts. A workflow, on the other hand, isn't retried by default. I didn't run a failing activity, so that's the docs' word.
+
+**Time can be skipped in tests.** That 14-day free trial is real in production and a problem in a test. The SDK's test environment [skips time automatically](https://docs.temporal.io/develop/go/testing-suite) while nothing is running. No server needed, it's an ordinary `go test`:
+
+<Files guide="libraries-temporal" dir="ws" files={['trial/trial.go', 'trial/trial_test.go']} />
+
+<Session guide="libraries-temporal" run="trial" />
+
+Fourteen days went by in 0.00 seconds, and a workflow's clock really did move forward 336 hours. (The log lines carry timestamps, so that's one real run.)
+
+## Where it bites
+
+These three are the ones I think a newcomer, or an AI assistant helping one, is most likely to hit. All three were reproduced against the dev server.
+
+<details>
+<summary>An activity that was killed after the email went out runs again</summary>
+
+We saw the diary protect a charge. Here's the opposite case. The activity sends an email, then spends five seconds updating a CRM, and we kill the worker in between. Temporal can't know whether the email left the building. All it knows is that the activity never reported back.
+
+<Files guide="libraries-temporal" dir="ws" files={['mailer/main.go']} />
+
+<Session guide="libraries-temporal" run="mailer" only={[5, 6, 7, 8, 9]} />
+
+Now a new worker. The activity has a `StartToCloseTimeout` of ten seconds, so the server waits for it to run out and then hands the activity to whoever's asking:
+
+<Session guide="libraries-temporal" run="mailer" only={[10, 11, 12]} />
+
+Ada got two welcome emails, and the second one says attempt 2. Nothing broke here. This is how Temporal works: an activity runs *at least* once. The [docs say](https://docs.temporal.io/activity-definition) "Temporal recommends that Activities be idempotent", meaning running one twice has the same effect as running it once. For an email that usually means giving the mail provider a key that's the same on every attempt, so it can drop the repeat. `activity.GetInfo(ctx)` hands you the workflow execution and the activity ID to build one from. I didn't run that fix.
+
+</details>
+
+<details>
+<summary>Adding a step to a workflow that's already waiting breaks it</summary>
+
+Version 1 of the signup workflow is deployed, and it has a customer in the middle of their trial. Then version 2 ships with one extra step at the top: an `Audit` activity before the charge. What happens to the customer who's waiting?
+
+<Files guide="libraries-temporal" dir="ws" files={['deploy/v1/main.go', 'deploy/v2/main.go']} />
+
+The v2 file is the same as v1 plus the `Audit` call and its registration. Here's a v1 worker started, killed three seconds in, and replaced by a v2 worker. (The history command is built to show failures.)
+
+<Session guide="libraries-temporal" run="deploy" only={[5, 6, 7, 8, 9, 10, 11, 12]} />
+
+When the timer fired, the v2 worker replayed the history against the new code and the two didn't line up: the diary has one activity and then a timer, and v2 asks for two activities before the timer. Event 15 is the SDK refusing to carry on. Look at what it didn't do, though. It didn't fail the workflow. Events 16 and 17 are the server scheduling another try, and it'll go on trying until some worker shows up whose code agrees with the history. (I stopped looking after about 25 seconds.)
+
+The fix is to make the change in a way old histories can follow. Temporal's [versioning docs](https://docs.temporal.io/develop/go/versioning) show `workflow.GetVersion` for that, and its [testing docs](https://docs.temporal.io/develop/go/testing-suite) suggest replaying saved histories with `worker.WorkflowReplayer` in CI so you find out before production does. I didn't run either.
+
+</details>
+
+<details>
+<summary>time.Sleep in a workflow</summary>
+
+This one is valid Go, so the compiler and vet say nothing. The free trial is a `time.Sleep` instead of `workflow.Sleep`:
+
+<Files guide="libraries-temporal" dir="ws" files={['native/main.go']} />
+
+<Session guide="libraries-temporal" run="native" only={[5]} />
+
+The workflow never finished. The SDK [notices a workflow function that holds on to its thread](https://github.com/temporalio/sdk-go/blob/v1.53.0/internal/internal_workflow.go#L1202-L1203) for over a second, fails the task, and starts again, and a real sleep is exactly that. A workflow sleep is a timer in the diary, which is what lets it survive a restart, and `time.Sleep` leaves nothing in the diary.
+
+The same goes for the other things in Temporal's [determinism rules](https://docs.temporal.io/workflow-definition): code in a workflow has to make the same calls in the same order given the same history. I ran only `time.Sleep`. The SDK ships [a static checker called `workflowcheck`](https://github.com/temporalio/sdk-go/tree/v1.53.0/contrib/tools/workflowcheck) for this class of mistake, which I didn't run.
+
+</details>
+
+## What else is out there
+
+**[River](/libraries/river/)** keeps jobs in your Postgres and inserts them in the same transaction as your data. It's the right size when each job is one unit of work and you already have Postgres.
+
+**[Asynq](/libraries/asynq/)** is a job queue on Redis. Its README lists retries, scheduled tasks and "automatic recovery of tasks in the event of a worker crash", and there's a separate web UI, Asynqmon. It fits when Redis is already part of your system and tasks are independent. Latest release v0.26.0 from 3 February 2026, last push 11 November 2026, MIT.
+
+**[Machinery](/libraries/machinery/)** is a Celery-style task queue over several brokers, with groups, chords and chains for tasks that depend on each other. A chain runs tasks one by one, each success triggering the next. Latest release v2.0.16 from 22 August 2025, last push 15 November 2025, MPL-2.0. That's about a year without a release, so check it's moving the way you need.
+
+**[Watermill](/libraries/watermill/)** is a library for message streams, with handlers over Kafka, NATS, SQL and more. It fits when your system is already built around events, and a "job" is a message someone else publishes. Latest release v1.5.3 from 25 August 2026, last push 20 November 2026, MIT.
+
+## If an AI writes your Temporal code
+
+Every bite above is a valid Go program that compiles, so a code review might not flag it, and neither will your assistant. Unless you tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In a workflow function, use workflow.Sleep and the other workflow package calls. time.Sleep in a workflow fails the task with a TMPRL1101 deadlock error and the workflow never finishes.
+- Never add, remove or reorder activities or timers in a workflow function that may have running executions. Use workflow.GetVersion, and replay saved histories in CI.
+- Activities run at least once. Make each one safe to run twice, with an idempotency key that is the same on every attempt.
+- Test workflows with testsuite.TestWorkflowEnvironment, which skips time, instead of waiting.
+```
+
+## The health check, in full
+
+The Go SDK, with the four alternatives above for comparison:
+
+<Session guide="libraries-temporal" run="health" />
+
+## Related on this site
+
+- [River](/libraries/river/), for background jobs that live in Postgres
+- [Time and scheduling](/libraries/time-scheduling/), for cron expressions and running a job at 9am every day
+- [Goroutines](/learn/goroutines/), for what `go chargeThenEmail(user)` really gives you
+- [Context](/learn/context/), for the `ctx` that every activity and client call takes
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go.temporal.io/sdk v1.53.0 on Linux (arm64), against the Temporal CLI v1.11.0 development server (server 1.33.0, in-memory database). Every program on the page is complete and every output is from a real run of it. Not run here: a production Temporal cluster or Temporal Cloud, more than one worker machine, `workflow.GetVersion`, `WorkflowReplayer`, `workflowcheck`, and an idempotency key. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

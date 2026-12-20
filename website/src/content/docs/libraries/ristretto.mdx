@@ -1,0 +1,140 @@
+---
+title: "Cache hot keys with a cost budget in Go with ristretto"
+description: "What ristretto's cache does in Go, a quick example with a cost budget, three places Set surprises you, and when otter, golang-lru or bigcache fits better."
+sidebar:
+  label: "ristretto"
+lib:
+  name: "ristretto"
+  job: "caching"
+  facts:
+    what: 'ristretto is "a fast, concurrent cache library built with a focus on performance and correctness".'
+    source: "From its README. It compiles in three modules besides itself: xxhash, go-humanize and golang.org/x/sys."
+    repo: "https://github.com/dgraph-io/ristretto"
+    version: "v2.4.2"
+    released: "7 Jul 2026"
+    licence: "Apache-2.0 (deps.dev also lists MIT)"
+    advisories: "0"
+    pushed: "21 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You put a value in the cache. `Set` says `true`. On the very next line you ask for it, and it isn't there. You check the key, you check the type, you check the key again. Nothing is wrong with your code. ristretto just hasn't got round to it yet, and it tells you so in the docs, in a sentence most people skip.
+
+</div>
+
+[ristretto](https://github.com/dgraph-io/ristretto) is an in-memory cache from the Dgraph project. You tell it how much it may hold, in whatever unit you like, and it decides for itself which keys deserve a place. It was built for caches under heavy traffic, where one lock around one map becomes the thing everyone queues for.
+
+## Why it makes sense
+
+Start with the honest bit: a `map` and a `sync.Mutex` is a fine cache when your keys are a small, known set, like one config per tenant. It stops being fine the day it has to forget something, because a map never does.
+
+When you do need a bounded cache, ristretto's pitch is two ideas. The first is that a new key doesn't automatically get in. It has to look popular enough to push an old key out, so a flood of one-off keys can't wash away your hot ones. The second is that capacity is a *cost* you define. If your values are 50 bytes or 5 MB, you say so on each `Set`, and a big new item can push out several small ones.
+
+So it suits a big cache, values of very different sizes, and lots of goroutines at once. If you have a few thousand entries and one caller at a time, [otter](/libraries/otter/) or a plain LRU will do the same job with less to learn.
+
+## Is anyone still looking after it?
+
+Yes, at a steady pace. We used v2.4.2, released on 7 July 2026, and the last push to the repository was 21 September. It's Apache-2.0, not archived and has no known security advisories. That's a quieter three months than some of its neighbours, so look at the commit history if that matters to you. (This is as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+One trap with the name: `github.com/dgraph-io/ristretto` without `/v2` is the older, pre-generics version (v0.2.0, September 2023), and a lot of tutorials still import it. The README says to use v2 for new programs.
+
+## A quick example
+
+Eight lookups, room for two entries, and a stand-in `loadUser` that counts how often the "database" gets asked:
+
+<Files guide="libraries-caching" dir="shared" files={['users.go']} />
+<Files guide="libraries-caching" dir="ristretto" files={['main.go', 'go.mod']} />
+
+`NumCounters` is how many keys ristretto keeps popularity counts for (about ten times the entries you expect). `MaxCost` is the budget, and each `Set` spends some of it. Here the cost is `1` per entry, which is why `IgnoreInternalCost` is on. Hold that thought, it comes back below. Here's a run:
+
+<Session guide="libraries-caching" run="ristretto" only={[0]} />
+
+Six loads for eight requests, and four keys evicted. With room for two entries ristretto is working below the size it was designed for. It samples a few entries at random and drops the least used of them, so which keys go differs from one run to the next. Treat this as one run, not a rule.
+
+## What's unusual about it
+
+**New keys have to earn their place.** This is TinyLFU admission, from the [paper the README links](https://arxiv.org/abs/1512.00727). The cache counts how often it has seen each key, and a new one only gets in if its count beats the one it would replace. That's why `sets rejected` is a number in the output above.
+
+**Cost is whatever you say it is.** The `MaxCost` field is "the capacity, in the units of the cost passed to Set". Pass byte sizes and it's a memory budget. You can also set a `Cost` function in the config, pass `0` to `Set`, and let ristretto work the cost out from the value.
+
+**Metrics are opt-in.** Set `Metrics: true` and you get counters for hits, misses, evictions, dropped and rejected sets. The program above printed three of them. They cost a little to keep, so they're off until you ask.
+
+## Where it bites
+
+All three come from `Set` not being a plain write. Here's one program that shows each of them, and what it printed:
+
+<Files guide="libraries-caching" dir="snippet-ristretto-async" files={['main.go']} run="ristretto-async" />
+
+<details>
+<summary>Set returns true, and Get can't see the value yet</summary>
+
+That's line 1 of the output. `Set` puts the item in a buffer and a goroutine of ristretto's applies it later. The [`Wait` doc](https://pkg.go.dev/github.com/dgraph-io/ristretto/v2#Cache.Wait) says it "blocks until all buffered writes have been applied. This ensures a call to Set() will be visible to future calls to Get()." After `Wait`, the same `Get` found it.
+
+In production this is rarely a problem, because a cache miss just means one more load. In a test that sets a value and reads it straight back, it's a flaky test waiting to happen. Call `Wait` there.
+
+</details>
+
+<details>
+<summary>The cost you pass isn't the cost you get charged</summary>
+
+Line 2. `MaxCost` was 100 and every entry cost 1, so you'd expect 100 entries. The cache kept **1**. Unless `IgnoreInternalCost` is `true`, ristretto adds the size of its own record for each item to your cost: `i.Cost += itemSize` in [cache.go](https://github.com/dgraph-io/ristretto/blob/v2.4.2/cache.go#L552). That's a few dozen bytes per entry, and it's the right default when your cost is in bytes. It's a nasty surprise when your cost is a count. Counting entries means `IgnoreInternalCost: true`, as in the example above. Nothing warns you, you just get a tiny cache.
+
+</details>
+
+<details>
+<summary>New Sets can be dropped, and the Set doc says so</summary>
+
+Line 3. A hundred thousand `Set` calls in a loop, into a cache with room for all of them: about half returned `false` and were never stored. The number changes with how fast ristretto's goroutine empties the buffer, so don't hold on to 48,082. The [README's FAQ](https://github.com/dgraph-io/ristretto/blob/v2.4.2/README.md#how-are-you-achieving-this-performance-what-shortcuts-are-you-taking) is upfront about it: "a Set call for a new item (updates are guaranteed) isn't guaranteed to make it into the cache."
+
+For a cache that's a fair trade, because the keys you ask for often get `Set` again and eventually get in. But it means ristretto is not a place to keep things you can't recompute.
+
+</details>
+
+I also looked for trouble in `Close`, `Clear` and TTLs and didn't reproduce anything worth a section. If you hit one, I'd like to know.
+
+## What else is out there
+
+Same job, same workload, one run. One million requests over 100,000 possible keys, room for 1,000 entries each:
+
+<Session guide="libraries-caching" run="compare" only={[0]} />
+
+That's one run, ristretto's row moves by a point or so between runs, and your own traffic will rank them differently. [The comparison page](/libraries/caching/) has the allocations, timings and the other gotchas side by side.
+
+**[otter](/libraries/otter/)** gets size limits, expiry and one load when a hundred callers miss at once, all from one `Options` struct. Its `Get` takes a loader, so you don't write `Get`, `Set`, `Get` yourself.
+
+**[golang-lru](/libraries/golang-lru/)** is a plain LRU. It drops whatever was used longest ago and brings no dependencies. It is the one to pick when "least recently used" is all you want.
+
+**[bigcache](/libraries/bigcache/)** stores millions of entries as bytes, so the garbage collector has few pointers to follow. You encode on the way in and copy on the way out.
+
+## If an AI writes your ristretto code
+
+Assistants write ristretto as if `Set` were a map assignment. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/dgraph-io/ristretto/v2, never the path without /v2.
+- If MaxCost counts entries rather than bytes, set IgnoreInternalCost: true in the Config.
+- Call cache.Wait() after Set in tests, and anywhere a read must see the write. Set can also return false: treat that as a miss later, not an error.
+- Never use ristretto as the only copy of data. It may drop or evict any key.
+```
+
+## The health check, in full
+
+ristretto, with the other three caches from the comparison, and `golang.org/x/sync`. This is the table recorded for the comparison page on 28 November 2026, and it changes between runs. The facts at the top of this page were checked again by hand on 18 December:
+
+<Session guide="libraries-caching" run="health" />
+
+## Related on this site
+
+- [Go in-memory caches compared](/libraries/caching/), for the same eight lookups and the same workload across all five
+- [otter](/libraries/otter/), for the cache that scored higher on that workload
+- [Mutexes and sync](/learn/sync/), for the map and a mutex that this replaces
+- [sync.Pool, Cond and Map](/learn/pool-cond-map/), for when `sync.Map` is enough
+
+<Aside type="note" title="How this page was checked">
+Programs and outputs are real runs from the comparison page's recording on 19 December 2026, with Go 1.27.5 and ristretto v2.4.2 on Linux (arm64). The version, date, licence and advisory count were checked again on 18 December 2026. Ristretto's runs change from one run to the next. Nothing here needed a server or an account. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

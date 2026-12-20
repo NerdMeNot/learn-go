@@ -1,0 +1,128 @@
+---
+title: "Produce and consume Kafka messages in Go with kafka-go"
+description: "How kafka-go's Writer and Reader work in Go, a runnable example against a fake cluster, the one-second write delay that catches people, and the alternatives."
+sidebar:
+  label: "kafka-go"
+lib:
+  name: "kafka-go"
+  job: "messaging-rpc"
+  facts:
+    what: 'kafka-go is "a Kafka library in Go" that "provides both low and high level APIs for interacting with Kafka".'
+    source: "From its README and GitHub description. It is pure Go, with no C library underneath."
+    repo: "https://github.com/segmentio/kafka-go"
+    version: "v0.4.51"
+    released: "23 Apr 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You send one message to Kafka and your program sits there for a full second. You send a second message: another second. The broker is fine, your network is fine, and nothing is logging an error. The program is waiting on purpose. It's a setting you didn't know you had, and kafka-go's default for it is a second.
+
+</div>
+
+[kafka-go](https://github.com/segmentio/kafka-go) is a client for Apache Kafka, written in Go from top to bottom. Kafka keeps messages in a log on a broker, split into partitions. Your program either writes to a topic (a `Writer`) or reads from one (a `Reader`). The library is built around those two types, and they're meant to feel like the rest of Go's standard library.
+
+## Why it makes sense
+
+If you only need services to talk to each other, you may not need Kafka at all. Plain HTTP and JSON can do a lot, and [the comparison page](/libraries/messaging-rpc/) starts there. Kafka earns its keep when you want messages kept for a while, replayed, and read by several independent consumers, each keeping its own place in the log.
+
+If you're going to use Kafka from Go, kafka-go is the easy one to read. A `Writer` has a handful of fields, `WriteMessages` takes a context, and a `Reader` gives you the next message. Its README says it was written because the existing choices were "not ideal" at the time, and that it mirrors "concepts and implementing interfaces of the Go standard library" ([README, v0.4.51](https://github.com/segmentio/kafka-go/blob/v0.4.51/README.md)). Pure Go also means no C compiler, so cross-compiling works the way you're used to.
+
+The cost is reach. It's still version 0, and the README says it is "currently tested with Kafka versions 0.10.1.0 to 2.7.1" and that "newer features available in the Kafka API may not yet be implemented in the client". If you need every protocol feature, [franz-go](/libraries/franz-go/) is the one to look at.
+
+## Is anyone still looking after it?
+
+It's MIT licensed, not archived, and has no known security advisories. We used v0.4.51, released on 23 April 2026, which is also the newest release as of 18 December. The newest commit on the main branch is from the same day, so the code has been still for about eight months. GitHub shows a push on 17 December, but GitHub counts any branch, so that doesn't tell you the main branch moved. A quiet library isn't a broken one, but it's something to know before you build on it. The [full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This program writes to a topic called `orders` and reads the messages back. There's no Kafka broker in our runner, so it talks to **kfake**, a fake in-memory Kafka cluster from the franz-go repository that speaks the real Kafka protocol. It proves the client's API works on the wire. It tells you nothing about how a real cluster behaves under load, or what a rebalance feels like.
+
+<Files guide="libraries-messaging-rpc" dir="kafkago" files={['main.go', 'go.mod']} />
+
+First the fake cluster is started and left running, then the program runs:
+
+<Session guide="libraries-messaging-rpc" run="kafkago" only={[0, 1]} />
+
+Three orders went in and the same three came out, with offsets 0, 1 and 2. They kept their order because they share a key, `customer-7`, and `kafka.Hash{}` sends the same key to the same partition. Look at the two lines about timing, though. That's the next section but one.
+
+## What's unusual about it
+
+**The `Writer` is a struct, and the zero value mostly works.** You fill in `Addr` and `Topic` and you're off. Fields you leave alone get defaults, such as batches of up to 100 messages and `MaxAttempts` of 10 ([writer.go](https://github.com/segmentio/kafka-go/blob/v0.4.51/writer.go#L96-L119)).
+
+**A `Writer` doesn't create topics unless you ask.** In the run above, writing to a topic called `invoices` came back with `Unknown Topic Or Partition`. The field that changes this is [`AllowAutoTopicCreation`](https://github.com/segmentio/kafka-go/blob/v0.4.51/writer.go#L200-L201), and it's off by default. That's a sensible default, since a typo in a topic name shouldn't quietly make a new topic.
+
+**With no `Balancer` set, messages are spread round-robin.** The [source says](https://github.com/segmentio/kafka-go/blob/v0.4.51/writer.go#L779-L784) the writer falls back to a `RoundRobin` value when `Balancer` is nil. Our program set `kafka.Hash{}` so the same key would land in the same partition. If your messages need to stay in order per customer, you need to pick a balancer that looks at the key. We didn't run a program that shows the difference, so treat this one as what the source says.
+
+## Where it bites
+
+We went looking for real bites and found one we could reproduce, and one that we hit while writing the comparison page but didn't record.
+
+<details>
+<summary>Each synchronous write waits for the batch timeout</summary>
+
+Look back at the run above. Three `WriteMessages` calls, one message each, took **3 seconds**. The same three writes with `BatchTimeout: 10 * time.Millisecond` took `0s`, rounded to the nearest 100 ms.
+
+The reason is in the [`Writer` docs](https://github.com/segmentio/kafka-go/blob/v0.4.51/writer.go#L127-L131): `BatchTimeout` is the "time limit on how often incomplete message batches will be flushed", and "the default is to flush at least every second". The writer collects messages into a batch, and it sends the batch when it's full or when the timeout passes. `WriteMessages` without `Async` waits until its message is actually sent. If you write one message and your batch isn't full, you wait for the timer.
+
+A service that writes one event per request with the defaults adds up to a second to every request. You have three ways out: set `BatchTimeout` to something small, hand `WriteMessages` many messages in one call, or set `Async: true` and look at errors in `Completion` instead of in the return value.
+
+<Files guide="libraries-messaging-rpc" dir="kafkago" files={['main.go']} />
+
+</details>
+
+<details>
+<summary>"localhost" can be the wrong address (not run here)</summary>
+
+An early version of the comparison page's program dialled `localhost:9092`. kafka-go tried the IPv6 address `[::1]:9092` and got "connection refused", because kfake listens on `127.0.0.1` only. The final program uses `127.0.0.1`. We didn't keep a recorded run of the failure, so there's no output to show here. The same refusal can happen against any broker that listens on IPv4 only, and the fix is a matching address in `Addr`.
+
+</details>
+
+## What else is out there
+
+**[Connect](/libraries/connect/)** isn't a Kafka client. It's RPC on plain `net/http`, and it speaks gRPC, gRPC-Web and its own protocol, so browsers can call it. It's what you'd look at if you have services calling services and nobody needs a log.
+
+**[gRPC-Go](/libraries/grpc-go/)** is the standard gRPC implementation, with the widest ecosystem. Like Connect, it's call-and-answer rather than a log of messages.
+
+**[NATS](/libraries/nats/)** is lightweight pub/sub and request/reply, and small enough to embed in your own program.
+
+**[franz-go](/libraries/franz-go/)** is a pure Go Kafka client with very full protocol support. Same job as kafka-go, with more features and a bigger API to learn.
+
+**[confluent-kafka-go](/libraries/confluent-kafka-go/)** is Confluent's client, on top of librdkafka. It needs cgo, so cross-compiling stops being just `GOOS` and `GOARCH`.
+
+[IBM/sarama](https://github.com/IBM/sarama) is another pure Go Kafka client. We didn't run it. The [side-by-side with every one of these is on the comparison page](/libraries/messaging-rpc/#messaging-kafka-clients).
+
+## If an AI writes your kafka-go code
+
+An assistant will happily write you a `kafka.Writer` that works, then leave out every setting that mattered. These lines come only from what we found on this page:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In kafka-go, set BatchTimeout on every Writer that sends one message per call. The default flushes once a second, and a synchronous WriteMessages waits for it.
+- Use 127.0.0.1 or the broker's real hostname in kafka.TCP(...) when testing locally. "localhost" may resolve to ::1.
+- Set Balancer to kafka.Hash{} when messages with the same key must stay in order. Without a Balancer, the Writer spreads them round-robin.
+- Create topics on purpose. Writer does not create them unless AllowAutoTopicCreation is true.
+```
+
+## The health check in full
+
+kafka-go is one row of the table the comparison page ran for every module it uses, including the sibling clients above. Its row is `github.com/segmentio/kafka-go`. This run is from 28 November, and the facts at the top of this page were checked again on 18 December:
+
+<Session guide="libraries-messaging-rpc" run="health" />
+
+## Related on this site
+
+- [Messaging and RPC](/libraries/messaging-rpc/), the side-by-side with every client above and the dependency counts
+- [Context and cancellation](/learn/context/), for the `ctx` that `WriteMessages` and `ReadMessage` take
+- [Errors](/learn/errors/), for reading what a failed write sends back
+- [Goroutines](/learn/goroutines/), for what `Async: true` is doing behind your back
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and kafka-go v0.4.51 on Linux (arm64), against kfake, a fake Kafka cluster, not a real broker. The programs and outputs are real runs from the comparison page's guide, recorded on 28 November 2026. Quotations are from the README and `writer.go` at v0.4.51. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

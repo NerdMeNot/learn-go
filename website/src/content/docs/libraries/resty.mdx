@@ -1,0 +1,149 @@
+---
+title: "Call a REST API with retries in Go with resty"
+description: "What resty v2 adds to Go's net/http client, a quick example with retries, three real gotchas (503s, Retry-After, old x/net), and when other clients fit."
+sidebar:
+  label: "resty"
+lib:
+  name: "resty"
+  job: "http-clients"
+  facts:
+    what: 'resty is a "Simple HTTP and REST client library for Go (inspired by Ruby rest-client)".'
+    source: "From its README at v2.17.2. This page uses v2; v3 lives at a different module path and is still a release candidate."
+    repo: "https://github.com/go-resty/resty"
+    version: "v2.17.2"
+    released: "14 Feb 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "15 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You call a payments API. It's having a bad minute and answers `503 Service Unavailable`. Your program checks `err`, finds it `nil`, and carries on as though the payment went through. That's how resty works: a 503 is a perfectly good answer, so it isn't an error. Once you know that, resty is a pleasant client. Until you know it, it's a quiet way to lose requests.
+
+</div>
+
+[resty](https://github.com/go-resty/resty) wraps Go's `net/http` client in a chain of method calls. You set a base URL, a timeout and some retries on a client once, then write `client.R().Get("/users/42")` for each call. It also does JSON in and out, path parameters and request middleware.
+
+## Why it makes sense
+
+Here's the honest alternative: the standard library. `http.Client` with a `Timeout`, `http.NewRequestWithContext`, and `json.NewDecoder(resp.Body).Decode(&out)` is about ten lines per call, and you can write a helper once and be done. If you make a handful of calls to one service, you don't need resty. (The [comparison page](/libraries/http-clients/#the-standard-library-first-nethttp) has that helper and its retry loop in full.)
+
+Resty earns its place when you talk to a lot of REST endpoints and the same chores come up on every call: a base URL, an auth header, JSON encoding, an error body shaped like `{"message": "..."}`. Those become one line each. And because it sits on top of `net/http`, you can still reach the plain `*http.Client` underneath when you need to.
+
+## Is anyone still looking after it?
+
+Yes, with one wrinkle. The newest v2 is v2.17.2, from 14 February 2026, and someone pushed to the repository on 15 November. It's MIT licensed, not archived, and deps.dev lists no advisories for it. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+The wrinkle is the major version. A v3 is being built at a new module path, `resty.dev/v3`, and its newest release is `v3.0.0-rc.4` from 6 September 2026. It's a release candidate, so this page sticks to v2, which is what `github.com/go-resty/resty/v2` gives you. Pick one deliberately, because moving between them is an import-path change plus whatever v3 changed.
+
+## A quick example
+
+Here's resty with retries turned on, against a test server that fails on purpose. (The server lives in `upstream.go`, which the recorded run overlays; it isn't resty code, so it isn't shown.)
+
+<Files guide="libraries-http-clients" dir="resty" files={['main.go', 'go.mod']} />
+
+`resty.New()` plus the setters is the client, and `client.R()` starts a request. `SetRetryCount(3)` means three retries after the first try, so four attempts at most. Each numbered block in `main` is one question we ask the server. Let's run it:
+
+<Session guide="libraries-http-clients" run="resty" only={[0]} />
+
+Look at numbers 3, 6 and 7. A GET that fails twice and then succeeds comes back fine, a POST with a body is sent again with the body intact, and a server that never recovers gives up after four attempts. Those are the parts that work as hoped, once the retry condition is in. Now for how we got there.
+
+## What's unusual about it
+
+**Retries are off until you ask, and then they only cover errors.** `SetRetryCount` alone retries when `err != nil`, which means a dropped connection but not a 503. You add a retry condition with `AddRetryCondition` to say what else counts, and that function replaces the default, so it has to include `err != nil` itself. Number 3 above does.
+
+**A closed connection costs more requests than you set.** Block 2 of the run asks for a retry count of 3, and the server logs five requests. The first went out on a reused connection, and `net/http`'s own transport sent it again on a new one before resty ever heard about it. If your server logs show more attempts than your limit, that's the reason, and it's the same for any client built on `net/http`.
+
+**It logs for you.** By default, retried errors print `WARN RESTY` lines to stderr. The program here passes `SetLogger` a logger that throws them away, so the output stays readable. In your own service you probably want them going to your real logger instead, and `SetLogger` is how:
+
+<Session guide="libraries-http-clients" run="resty-logger" />
+
+## Where it bites
+
+Three things that compile fine and pass `go vet`, and each of them has a run behind it.
+
+<details>
+<summary>A 503 isn't an error, and isn't retried</summary>
+
+Block 1 of the run set `SetRetryCount(3)` and asked for a URL that fails twice before working. It got the 503 back after a single attempt, with `err == nil`. Both of those are documented: in resty a response with a status code isn't an error, `resp.IsError()` is how you ask whether the code was 400 or above, and the README says "By default, resty will retry requests that return a non-nil error during execution". The retry condition in block 3 is the fix, and it's the same program, so that's where two 503s then a 200 turns into a success.
+
+The other half of this is the check at the call site. Without `if resp.IsError()` after every call, a 404 or a 500 looks like a success to the rest of your code. Wrap it once in a helper of your own and you'll only write it once.
+
+</details>
+
+<details>
+<summary>Retry-After is ignored, and then it's capped</summary>
+
+A 429 means "slow down", and `Retry-After: 1` says how long. Block 4 got that 429 and retried straight away: the line `waited at least 1s: false` is the proof. A server that's rate-limiting you gets asked again within milliseconds.
+
+Resty v2 will only read that header through a function you hand to `SetRetryAfter`. Block 5 did that, and it *still* didn't wait. Resty works out the sleep in [`sleepDuration`](https://github.com/go-resty/resty/blob/v2.17.2/retry.go), and that cuts any value down to `RetryMaxWaitTime`, which this program set to 100 ms. Only after the maximum was raised to 2 seconds did the same request wait the full second. So honouring `Retry-After` takes three things together: a retry condition for 429, a `SetRetryAfter` function and a maximum wait at least as long as the longest wait the server asks for.
+
+One more oddity in block 7: the retry hook ran four times for three retries, the last time after the final attempt had already failed. If you count attempts in a hook, subtract one.
+
+</details>
+
+<details>
+<summary>It pulls in an old golang.org/x/net</summary>
+
+Resty v2.17.2 requires `golang.org/x/net` v0.43.0, and deps.dev lists advisories on that version. Resty itself compiles only the `publicsuffix` package from it, which is why `govulncheck` says this program isn't affected:
+
+<Session guide="libraries-http-clients" run="resty" only={[6]} />
+
+That's 17 vulnerabilities in modules the build list requires, and none of them in code the program calls. A scanner that only reads `go.mod`, though, will flag the version and your security channel will ask you about it. Upgrading `x/net` in your own module clears it:
+
+<Session guide="libraries-http-clients" run="resty-xnet" />
+
+The recorded run did that with `go get golang.org/x/net@v0.63.0`, and `govulncheck` then reported nothing.
+
+</details>
+
+## What else is out there
+
+**[net/http](/libraries/http-clients/#the-standard-library-first-nethttp)** is built in, and it's the right answer more often than people expect. Set a `Timeout` and you're most of the way there.
+
+**[failsafe-go](/libraries/failsafe-go/)** composes retries, circuit breakers, timeouts and fallbacks, and it can turn them into an `http.RoundTripper`, so you still hold a plain `*http.Client`.
+
+**[go-retryablehttp](/libraries/go-retryablehttp/)** is an HTTP client that retries for you, from HashiCorp. In the comparison's runs it obeyed `Retry-After`, which resty only did after the changes above.
+
+**[backoff](/libraries/backoff/)** gives you exponential backoff for any function, HTTP or not.
+
+**[gobreaker](/libraries/gobreaker/)** is only a circuit breaker: it stops you calling something that's down.
+
+For the same server and the same failures run through all of them, see [the comparison](/libraries/http-clients/).
+
+## If an AI writes your resty code
+
+An assistant will write resty cheerfully, and every gotcha above reads as fine in a pull request. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After every resty call, check err and then resp.IsError(). A 4xx or 5xx answer comes back with err == nil.
+- SetRetryCount alone retries only errors. For 429 and 5xx, add AddRetryCondition, and keep err != nil in the condition.
+- To honour Retry-After in resty v2, set SetRetryAfter and raise SetRetryMaxWaitTime above the longest wait the server asks for.
+- Use the github.com/go-resty/resty/v2 import path. resty.dev/v3 is a different module, still a release candidate.
+```
+
+## The health check, in full
+
+resty and its siblings from the comparison, as recorded on 28 November 2026 (the dates and versions in the first section are re-checked for 18 December):
+
+<Session guide="libraries-http-clients" run="health" />
+
+The `golang.org/x/net` version resty requires, checked on its own:
+
+<Session guide="libraries-http-clients" run="health-xnet" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for clients and servers from the start
+- [Context and cancellation](/learn/context/), for giving each call a deadline
+- [Errors](/learn/errors/), for why a response with a status code can still leave `err` nil
+- [HTTP clients and resilience](/libraries/http-clients/), for resty beside five other options
+
+<Aside type="note" title="How this page was checked">
+Every program and output on this page is a recorded run from the HTTP clients comparison guide, made with Go 1.27.5 and resty v2.17.2 on Linux (arm64) on 19 December 2026. The health tables are one run each and change between runs. Version, release, licence, advisory and push dates were re-checked from proxy.golang.org, GitHub and deps.dev on 18 December 2026. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

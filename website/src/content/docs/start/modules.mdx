@@ -1,0 +1,156 @@
+---
+title: "Go modules: go.mod, go.sum, go get, go mod tidy and govulncheck"
+description: "How Go modules work: go.mod and go.sum, adding a dependency with go get, minimal version selection, go mod tidy, workspaces, and govulncheck, all run for real."
+sidebar:
+  label: "Modules and dependencies"
+---
+
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+
+Sooner or later you'll want some code you didn't write. In your language you'd reach for a package manager. Go has one built into the `go` command, and it's pleasantly boring.
+
+Three words first. A **package** is a folder of Go files that belong together, and it's what you `import`. A **module** is a bundle of packages that gets a version number and is downloaded as one thing. It has a file called `go.mod` at its top, which gives its name. A **dependency** is a module that your code needs.
+
+On this page we'll add a real dependency to a small program, look at what Go writes down, see how it picks versions, and check them for known security holes. The commands below are real runs, and when one downloads a module, it comes from the public servers you'd use too.
+
+<Remember>`go.mod` says what you need, `go.sum` checks that you got it unchanged, and Go never upgrades anything behind your back.</Remember>
+
+## Where modules come from
+
+You'll go looking for Go's npm, and there isn't one. No central registry, nothing to sign up to. A module's name is its address: something like `golang.org/x/text` or `github.com/google/uuid` says where the code lives.
+
+In practice Go doesn't go straight there. It asks a **proxy**, a server run by Google that keeps copies of modules. It also checks each download against a public database of **checksums**, which are short fingerprints calculated from the files. If the fingerprint doesn't match, something has changed. These two Go settings show which servers it uses:
+
+<Session guide="modules" run="env" />
+
+The first line is the proxy, and `GOPROXY` is "a comma-separated list of proxy URLs or the keywords direct or off" ([Go Modules Reference: module proxies](https://go.dev/ref/mod#module-proxy)); `direct` means "communicate with a version control system". The second is the checksum database: the first time a module is downloaded, "the go command verifies its hash using the checksum database" ([checksum database](https://go.dev/ref/mod#checksum-database)). If your code is private, the `GOPRIVATE` setting keeps it out of both.
+
+## Adding a dependency: go get
+
+Say you want to title-case a greeting. The `golang.org/x/text` module can do that. It's maintained by the Go team, outside the **standard library** (the code that comes with Go).
+
+Here's the program, and its `go.mod`. Notice that `go.mod` lists no dependencies yet:
+
+<Files guide="modules" dir="app" files={['main.go', 'go.mod']} />
+
+Now watch what happens when we try to run it, and what `go get` changes:
+
+<Session guide="modules" run="get" />
+
+- The first `go run` didn't quietly download anything. It stopped and told you which `go get` command would fetch what's missing.
+- `go get golang.org/x/text@v0.21.0` added a `require` line to `go.mod`, with that exact version. It also wrote a second file, `go.sum`.
+- Then the program ran, and printed `Hello, Gopher`.
+
+You can leave off `@v0.21.0`, and you'll get the newest release. We name the version so the output stays the same next year.
+
+<details>
+<summary>Why does that line say // indirect?</summary>
+
+We very directly import this code, so it's a fair question. "If the resolved package is not imported by a package in the main module, the new requirement will have an // indirect comment" ([`go get`](https://go.dev/ref/mod#go-get)). We asked for the module, and `main.go` imports packages inside it (`cases` and `language`), so `go get` marked it indirect. `go mod tidy`, coming next, puts that right.
+
+</details>
+
+And **`go.sum`**? Those long strings are the fingerprints of what you downloaded. "Each line in go.sum has three fields separated by spaces: a module path, a version (possibly ending with /go.mod), and a hash" ([go.sum files](https://go.dev/ref/mod#go-sum-files)). The `/go.mod` line covers only that module's `go.mod` file, and the other line covers its code.
+
+Commit both files to version control. They're how the next machine builds exactly the same thing, and there's no separate lock file.
+
+## go mod tidy
+
+You try a library, delete the code that used it, and the requirement is still sitting in your `go.mod`. `go mod tidy` cleans that up. It "ensures that the go.mod file matches the source code in the module. It adds any missing module requirements necessary to build the current module's packages and dependencies, and it removes requirements on modules that don't provide any relevant packages. It also adds any missing entries to go.sum" ([`go mod tidy`](https://go.dev/ref/mod#go-mod-tidy)).
+
+Here's a `go.mod` that's wrong in both directions. It asks for `github.com/google/uuid`, which no code imports. And there's no `go.sum`, so there's no fingerprint for the module the code *does* use:
+
+<Files guide="modules" dir="untidy" files={['go.mod']} />
+
+Look for the build failing first, then what `go.mod` says after tidying:
+
+<Session guide="modules" run="tidy" />
+
+With no `go.sum` entry, the build refused. It would rather stop than trust a download it can't check. After one `go mod tidy`, `uuid` was gone, `x/text` was still there, and the program ran. Run it after you add or remove imports, and in your automated checks (CI) to catch anyone who forgot.
+
+## Which version you get: minimal version selection
+
+This is the part that'll feel backwards. Lots of package managers give you the newest version that fits a range. Go doesn't have ranges at all. Each `require` line is a **minimum**: "at least this version".
+
+It works like booking a table. One friend needs at least four seats, another needs at least six, so you book for six. You don't book the biggest table in the restaurant.
+
+Go does that for each module. It takes the highest minimum that anything you depend on asks for, and no higher. This is called **minimal version selection**. In the reference's words, "the highest required versions comprise the build list: they are the minimum versions that satisfy all requirements" ([Minimal version selection](https://go.dev/ref/mod#minimal-version-selection); Russ Cox's [design article](https://research.swtch.com/vgo-mvs) explains why).
+
+Let's watch it happen. This module asks for `golang.org/x/text v0.14.0`. Its `main.go` also wants a package from another module, `golang.org/x/net`:
+
+<Files guide="modules" dir="mvs" files={['go.mod', 'main.go']} />
+
+The catch is that `golang.org/x/net v0.30.0` has its own `go.mod`, and that one asks for `golang.org/x/text v0.19.0`. So when we add `x/net`, which `x/text` do we end up with?
+
+<Session guide="modules" run="mvs" />
+
+- **v0.19.0.** Adding `x/net` raised `x/text` from v0.14.0 to the version `x/net` needs, and `go get` told you it was doing it. `go.mod` now records v0.19.0, so the file shows the version the build really uses.
+- **Who asked for it?** `go mod graph` lists who requires what, and `go list -m` shows the one version chosen.
+- **A newer one exists.** The `@latest` line shows the newest on the day of the run, and Go didn't touch it. Nothing upgrades unless someone asks: `go get golang.org/x/text@latest` for one module, `go get -u ./...` for every dependency of your packages.
+
+So your build doesn't change because somebody published a new version while you were asleep. The price is that you upgrade on purpose.
+
+**A new major version is a different module.** The major version is the first number. "Starting with major version 2, module paths must have a major version suffix like /v2 that matches the major version" ([major version suffixes](https://go.dev/ref/mod#major-version-suffixes)). You import `example.com/mod/v2` by its own path, so nobody moves to v2 by accident. The rule behind it: "If an old package and a new package have the same import path, the new package must be backwards compatible with the old package." If a module wants to break its callers, a v2 release is how ([Developing a major version update](https://go.dev/doc/modules/major-version)).
+
+## Checking for known vulnerabilities: govulncheck
+
+A **vulnerability** is a security hole that someone has found and published. You may know the feeling of an audit tool shouting about holes in code you never call. [govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) tries hard not to do that to you.
+
+It "reports known vulnerabilities that affect Go code. It uses static analysis of source code or a binary's symbol table to narrow down reports to only those that could affect the application." In other words, it looks at which functions your code can reach. It reads the Go vulnerability database at `vuln.go.dev`, sending "only module paths with vulnerabilities already known to the database, not code". Install it with `go install golang.org/x/vuln/cmd/govulncheck@latest` ([Tutorial: Find and fix vulnerable dependencies](https://go.dev/doc/tutorial/govulncheck)); the runs here use v1.10.0.
+
+So let's give it something to find. This module asks for an old `golang.org/x/text`, v0.3.7. The program reads the list of preferred languages that a browser sends to a web server:
+
+<Files guide="modules" dir="vuln" files={['main.go', 'go.mod']} />
+
+Run it first, then check it:
+
+<Session guide="modules" run="vuln" />
+
+- **The program works.** It prints the right answer, so you'd never notice anything in normal use. The hole is [GO-2022-1059](https://pkg.go.dev/vuln/GO-2022-1059): someone can send a specially made request that ties up your server (a denial of service).
+- **govulncheck shows the route**, from your code (`main.go:11:46`) to the faulty function. It also found two more vulnerabilities in modules you require, in functions your code doesn't appear to call, and doesn't count those against you.
+- **It fails on purpose.** It "exits unsuccessfully" when it finds something (here with status 3), so it can fail an automated check. After moving to the fixed version, v0.3.8, it found nothing that affects you.
+
+The database grows as new vulnerabilities are published, so the same command on the same code can report more next month. That's why you run it in CI, and keep running it. It can't see everything, either: the tool's own [limitations section](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck#hdr-Limitations) notes that calls made through `reflect`, Go's package for inspecting values while the program runs, are not visible to it.
+
+## Several modules at once: workspaces and replace
+
+You can skip this until you need it. It's for when the dependency is your own code, in the next folder, not published anywhere. Like this, two modules side by side:
+
+<Tree guide="modules" dir="ws" name="ws" notes={{ 'app/main.go': 'imports example.com/greet', 'greet/greet.go': 'module example.com/greet' }} />
+
+The code is *right there*, and on its own `app` still can't find `example.com/greet`:
+
+<Session guide="modules" run="nows" />
+
+A **workspace** fixes that without touching either `go.mod`: "A workspace is a collection of modules on disk that are used as the main modules when running minimal version selection" ([Workspaces](https://go.dev/ref/mod#workspaces)). `go work init` writes a `go.work` file that lists them:
+
+<Session guide="modules" run="workspace" />
+
+Workspaces are for your own machine, while you work on several modules together ([Tutorial: Getting started with multi-module workspaces](https://go.dev/doc/tutorial/workspaces)). The reference says "It is generally inadvisable to commit go.work files into version control systems" ([go.work files](https://go.dev/ref/mod#go-work-file)).
+
+The older way is a **`replace` line** in `go.mod`, which other people building the module also see. It "replaces the contents of a specific version of a module, or all versions of a module, with contents found elsewhere" ([replace directive](https://go.dev/ref/mod#go-mod-file-replace)):
+
+<Session guide="modules" run="replace" />
+
+That very silly version number, `v0.0.0-00010101000000-000000000000`, is a placeholder `go mod tidy` wrote, because the replaced module has no published version. And a `replace` pointing at a folder only works where that folder exists, so remove it before you publish a module.
+
+## Coming from another package manager
+
+This table is for looking things up: find the tool you know, and read across.
+
+| You know | In Go |
+| --- | --- |
+| `package.json` + `package-lock.json`, `pyproject.toml` + a lock file, `Gemfile` + `Gemfile.lock`, `composer.json` + `composer.lock` | `go.mod` (the minimums) + `go.sum` (checksums). The versions used are already in `go.mod`, so there is no separate lock file |
+| `npm install pkg`, `pip install pkg`, `composer require` | `go get example.com/pkg@v1.2.3` |
+| Version ranges (`^1.2.0`, `~=1.2`) | No ranges: a minimum per `require`, and minimal version selection |
+| `node_modules/`, a virtualenv per project | One [module cache](https://go.dev/ref/mod#module-cache) on your machine (by default `$GOPATH/pkg/mod`), which "may be shared by multiple Go projects" |
+| npm, PyPI, RubyGems, Maven Central, NuGet | No registry: the module path is the repository; proxy.golang.org caches it |
+| `npm audit`, `pip-audit`, `dotnet list package --vulnerable` | `govulncheck ./...`, which also checks whether your code calls the vulnerable function |
+
+Only the Go column was run on this page.
+
+## Where next
+
+- [Your first Go project](/start/first-project/), if you skipped it: `go run`, `go build`, packages, `go vet`, `gofmt` and `go test`.
+- [Lesson 1, Your first lines of Go](/learn/go-at-a-glance/).
+- [Managing dependencies](https://go.dev/doc/modules/managing-dependencies) and the [Go Modules Reference](https://go.dev/ref/mod), for everything this page leaves out (`exclude`, `retract`, private modules, vendoring).

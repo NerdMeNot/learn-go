@@ -1,0 +1,186 @@
+---
+title: "Copy values between structs in Go with Copier"
+description: "What Copier does for struct-to-struct copying in Go, a quick example, five places it silently does the wrong thing with real runs, and the alternatives."
+sidebar:
+  label: "Copier"
+lib:
+  name: "copier"
+  job: "convert-copy-and-merge-values"
+  facts:
+    what: 'Copier is, in its repository description, "Copier for golang, copy value from struct to struct and more".'
+    source: "From its README and its source at v0.4.0. It uses reflection, and needs nothing outside the standard library."
+    repo: "https://github.com/jinzhu/copier"
+    version: "v0.4.0"
+    released: "9 Aug 2023"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "14 Mar 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Say your customer struct has a `Phone` field, and so does the response struct you send out. Somebody renames the response's one to `Telephone`, because it reads better. It compiles, the tests pass (nothing checks phone numbers), and from then on every customer's number is blank. The line that copies one struct into the other still returns `nil`. That's Copier, and it has four more quiet ones just like it.
+
+</div>
+
+[Copier](https://github.com/jinzhu/copier) copies the fields of one struct into another struct, matching them by name. One call, `copier.Copy(&dst, &src)`, replaces the twelve lines of `resp.Name = user.Name`.
+
+## Why it makes sense
+
+You have a database struct and an API struct that are mostly the same, and you don't want to type out the copy every time you add a field. Copier does that for structs, slices of structs and maps.
+
+You might not need it. If the two structs have the same field names, types and order, Go will [convert one to the other](https://go.dev/ref/spec#Conversions) for you, ignoring struct tags: `Response(user)`. And for five or six fields, a plain function is easy to read and the compiler checks every line of it. Copier's whole trick happens at run time, and that's where all five bites below come from.
+
+## Is anyone still looking after it?
+
+Sort of. We used v0.4.0, released on 9 August 2023, and that's still the newest release. The code on `master` has moved on: it's [30 commits ahead](https://github.com/jinzhu/copier/compare/v0.4.0...master), and the last push was on 14 March 2026. MIT, not archived, no known security advisories. GitHub counts 87 open issues and pull requests together. All of that is as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+So some fixes can't come from a normal `go get`. The fifth bite is one of them. It's also still a `v0` module, so the API isn't promised to stay put.
+
+## A quick example
+
+A `User` row turns into a `UserResponse`. Have a look at which fields you think will make it across.
+
+<Files guide="libraries-copier" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-copier" run="run" />
+
+`ID` landed in `Id`, because by default Copier [ignores case](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L822-L828) when it matches names. `PasswordHash` stayed behind, since the response has nowhere to put it. And `Initials` is the odd one: `User` has no such field, but it has a method called `Initials`, and Copier [calls it](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L392-L412) to fill the response field with the same name.
+
+## What's unusual about it
+
+**It's reflection all the way.** Nothing is generated and nothing is checked at build time. Whether a field gets copied is decided each time the program runs, by name and by type. The [goverter README](/libraries/goverter/) describes itself as an alternative to Copier "that doesn't use reflection".
+
+**Methods count as fields.** A method on the source with no arguments and one result can fill a field in the destination (that's `Initials` above). The README also lists the other direction: a field copied into a method with the same name. It's clever, and it means a method you add to the source for some other reason can start filling a field in the destination.
+
+**Tags are the way to steer it.** `copier:"-"` skips a field, `copier:"Name"` maps it to a differently named one, and `copier:"must"` [panics](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L755-L770) if the field wasn't copied. The README documents all three. `CopyWithOption` takes `IgnoreEmpty`, `DeepCopy` and `CaseSensitive`, which come up below.
+
+## Where it bites
+
+None of these return an error, and `go vet` has no opinion on any of them.
+
+<details>
+<summary>A renamed field, or a different type, is skipped without a word</summary>
+
+Here's the phone number story, plus a second one: the old struct stores the age as the string `"36"` and the new one wants an `int`.
+
+<Session guide="libraries-copier" run="skipped" />
+
+Both fields stayed empty, and `Copy` returned `nil`. When it can't find a field, or can't convert it, [it just moves on](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L239-L242): the comment in the source says "skip not supported type". Copier will never parse `"36"` for you. (If you want that, that's what [cast](/libraries/cast/) is for.)
+
+The fix is a test that fills in every field of the source and checks every field of the result. Copier won't tell you when the structs drift apart, so the test has to.
+
+<Files guide="libraries-copier" dir="ws" files={['skipped/main.go']} />
+
+</details>
+
+<details>
+<summary>An int copied into a string becomes a character</summary>
+
+So different types sometimes get skipped. When are they *not* skipped? Here's a `Reading` with `ID: 65` and the `Report` that wants the ID as a string. Guess first.
+
+<Session guide="libraries-copier" run="numbers" />
+
+The ID is `A`, not `65`. If two types can be converted, Copier [converts them](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L608-L609) with reflection's [`Convert`](https://pkg.go.dev/reflect#Value.Convert), and Go's rule for an integer becoming a string is [a character with that code](https://go.dev/ref/spec#Conversions_to_and_from_a_string_type). The rest of the row went the same way: 5,000,000,000 into an `int32` wrapped around to 705032704, `9.99` into an `int` lost its `.99`, and 300 into an `int8` became 44. None of that is flagged.
+
+Give the fields the same types in both structs, and decide yourself where a conversion belongs.
+
+<Files guide="libraries-copier" dir="ws" files={['numbers/main.go']} />
+
+</details>
+
+<details>
+<summary>Slices and maps are shared with the original</summary>
+
+Copy an account that has some tags, some preferences and a home address. Change the copy afterwards. What happens to the original?
+
+<Session guide="libraries-copier" run="shallow" />
+
+With plain `Copy`, the slice and the map are the same slice and the same map. Change one and you've changed both. (Go slices and maps work like that, [as the slices lesson explains](/learn/slices-in-depth/).) The pointer behaved better: the original still says London, because Copier [allocated a new `Address`](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L567-L590) for the copy. With `DeepCopy: true`, the original is left alone.
+
+If the copy is going to be changed, or the original is going to be changed while the copy is still alive, ask for the deep copy.
+
+<Files guide="libraries-copier" dir="ws" files={['shallow/main.go']} />
+
+</details>
+
+<details>
+<summary>A zero in the source overwrites the destination</summary>
+
+A PATCH request only sent a new name. The stored member is 30 and subscribed to the newsletter. We'll try plain `Copy`, then `IgnoreEmpty`, and then a person who really does want to unsubscribe.
+
+<Session guide="libraries-copier" run="zero" />
+
+Everything you didn't send is a zero, and Copier copies zeros. That's the first row: the member is 0 years old and unsubscribed, because nobody mentioned it. `IgnoreEmpty` fixes that, and the [option's own comment](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L36-L47) says it skips zero values "including bools". So row three: somebody who sends `false` on purpose can't turn the newsletter off.
+
+What worked in the last row is pointer fields in the patch. A nil pointer means "not sent", and `false` through a pointer is a real `false`.
+
+<Files guide="libraries-copier" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>copier:"must,nopanic" never returns its error</summary>
+
+The README says a destination field tagged `must` makes Copier panic if it wasn't copied, and with `must,nopanic` it should ["return an error"](https://github.com/jinzhu/copier/blob/v0.4.0/README.md#usage) instead. Let's try both. The source has no `Email`.
+
+<Session guide="libraries-copier" run="must" />
+
+The panic is right. The error is `nil`. Inside `Copy`, the loop that does the work declares [its own `err`](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L304), the check [stores its answer in that one](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L453), and the function [returns a different `err`](https://github.com/jinzhu/copier/blob/v0.4.0/copier.go#L456) that's still `nil`. This has been reported at least twice, as issues [#132](https://github.com/jinzhu/copier/issues/132) and [#163](https://github.com/jinzhu/copier/issues/163), and both are still open on GitHub.
+
+The code on `master` looks different, so we ran the same program against the latest commit, [c6b47b0](https://github.com/jinzhu/copier/commit/c6b47b092d9840406d0abc347e68a28a7b812643). It's a separate module that requires that pseudo-version:
+
+<Files guide="libraries-copier" dir="master" files={['go.mod']} />
+
+<Session guide="libraries-copier" run="master" />
+
+It's fixed there, but there's no release with it in. Until there is, don't rely on `nopanic`. Check the field yourself.
+
+<Files guide="libraries-copier" dir="ws" files={['must/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[cast](/libraries/cast/)** converts one *value*, such as turning whatever you got out of JSON or YAML into an `int` or a `string`. Its README says that it converts "when an obvious conversion is possible", so `"8"` becomes 8, and it doesn't try to guess more than that. It covers the field-level problem from the first two bites, one value at a time. There's a [page about it here](/libraries/cast/).
+
+**[mapstructure](/libraries/mapstructure/)** is for when what you hold is a `map[string]any`, perhaps from a config file or a JSON document whose shape you don't know until you've read part of it. Its README describes decoding maps into structs and "vice versa", with "helpful error handling". It fits when your source isn't a struct. There's a [page about it here](/libraries/mapstructure/).
+
+**[mergo](/libraries/mergo/)** (the module is `dario.cat/mergo`) does nearly the opposite of the zero-values bite: it merges two values of the same type and fills in only the zero fields of the destination, which is the way you layer defaults under a config. Its README calls it "stable and frozen" and says no new features are being accepted. There's a [page about it here](/libraries/mergo/).
+
+**[goverter](/libraries/goverter/)** is for when you want the checking. You write an interface, run the generator, and get generated Go code that doesn't use reflection. Its README says it reports an error at generation time for an unmapped target field and for types that can't be converted without losing information, and that it deep-copies by default. The price is a generate step in your build.
+
+## If an AI writes your Copier code
+
+An assistant will happily write `copier.Copy(&dst, &src)` and never think about any of the above. These lines come from the five bites.
+
+```text title="AGENTS.md or CLAUDE.md"
+- copier.Copy returns nil when it skips a field (renamed, or a type it can't convert). Add a test that fills every field of the source and checks every field of the result.
+- Give matching fields the same type in both structs. Copier converts like a Go conversion: int to string gives a character, int64 to int32 wraps, float to int truncates.
+- Use CopyWithOption with DeepCopy: true if the source's slices or maps can change later. Plain Copy shares them.
+- For partial updates, use pointer fields in the patch struct. Copy writes zero values over the destination, and IgnoreEmpty also skips deliberate false and 0.
+- In v0.4.0 the tag copier:"must,nopanic" returns a nil error. Check the field yourself.
+```
+
+## The health check, in full
+
+Copier, with the four libraries named above for comparison:
+
+<Session guide="libraries-copier" run="health" />
+
+The GitHub columns say "unknown" because the rate limit for GitHub's API had run out when this ran. Here are those facts from `gh api`, run on 18 December 2026: none of the five repositories is archived, and the last pushes were copier 14 March 2026, cast 9 September 2026, mapstructure 1 December 2026, mergo 12 October 2026 and goverter 5 December 2026. The table is one run and changes between runs.
+
+## Related on this site
+
+- [Structs and embedding](/learn/structs-embedding/), for how Go structs and their fields work
+- [Types and zero values](/learn/types-zero-values/), for why a field you didn't set is `0` or `false`
+- [Slices in depth](/learn/slices-in-depth/), for why a copied slice still points at the same elements
+- [Pointers](/learn/pointers/), for why a pointer field can tell "not sent" from "zero"
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Copier v0.4.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The fifth bite also ran against the `master` commit named there. mapstructure, mergo, goverter and cast were not run for this page: what it says about them comes from their READMEs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

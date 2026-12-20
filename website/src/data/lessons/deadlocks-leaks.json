@@ -1,0 +1,368 @@
+{
+ "id": "deadlocks-leaks",
+ "title": "Deadlocks and goroutine leaks",
+ "seo_title": "Go deadlocks and goroutine leaks: all goroutines are asleep, and how to find leaks",
+ "part": "concurrency",
+ "description": "Go deadlocks and goroutine leaks: fatal error all goroutines are asleep, WaitGroup and mutex traps, hangs Go cannot detect, and leaks counted for real.",
+ "layout": "steps",
+ "intro": "Sometimes a program doesn't crash and doesn't do anything either: it just sits there, because one part is waiting for another that will never answer. This lesson makes that happen on purpose, one way at a time, so that you can recognise it, find it and fix it.",
+ "coming_from": {
+  "python": "You're used to a `ThreadPoolExecutor` in a `with` block waiting for its workers. In Go you say how each goroutine ends yourself: `close` the channel it ranges over, and wait with a `WaitGroup`. A goroutine left blocked is never collected, and `main` returning drops it silently.",
+  "typescript": "A promise that never settles just gets garbage collected once nothing refers to it, so you've probably never worried about one. A goroutine blocked on a channel doesn't: it keeps its stack until the program ends. So every goroutine needs a way to finish, usually a `close` or a cancelled context.",
+  "ruby": "You know most of this. `Queue#close` is `close(ch)`, which ends a `range` loop, and `Thread#join` is `WaitGroup.Wait`. You've maybe even seen Ruby's `No live threads left` when every thread sleeps. Go's version of that is `all goroutines are asleep`.",
+  "php": "Without threads, PHP has spared you both deadlocks and leaked workers. In a long-running Go server, a goroutine that waits forever stays in memory until the process exits. So every one you start needs a defined way out: a closed channel or a cancelled context.",
+  "java": "You know how an `ExecutorService` you forgot to `shutdown()` keeps the JVM alive, and you notice because the program won't quit? Go is the other way round. When `main` returns, every goroutine dies, blocked or not. So a leak doesn't hang the program. It quietly grows a long-running one.",
+  "kotlin": "You're used to a `coroutineScope` waiting for its children. Go has no scopes: the `WaitGroup` and `close(jobs)` above are doing that job by hand. A goroutine nobody waits for can outlive the function that started it. So where a stuck child would make your Kotlin scope hang, a stuck goroutine leaks without a sound.",
+  "csharp": "Where you'd write `Task.WhenAll` you'll write `wg.Wait()`, and closing a channel is `BlockingCollection.CompleteAdding()`. The one that'll catch you out: a Go mutex isn't re-entrant like `lock`, so if you lock it twice in one goroutine, it deadlocks.",
+  "c": "`pthread_join` becomes `wg.Wait()`, and there's no detach because every goroutine is already detached: it runs until its function returns or `main` does. You know how a pthreads deadlock just sits there? Go's runtime will stop the program with a message, as long as every goroutine is blocked.",
+  "cpp": "A `std::jthread` joins when it goes out of scope. A goroutine has no owner and joins nothing, so you wait with `sync.WaitGroup` and end loops with `close`. The mutex won't surprise you: like `std::mutex` it isn't recursive, so locking it twice in one goroutine deadlocks."
+ },
+ "notes": [
+  "Three workers `range` over `jobs`. That loop only ends when `jobs` is closed and empty, so the `close(jobs)` after the last job is what lets each worker go home.",
+  "The loop in `main` has the same problem, so a separate goroutine waits for the workers (`wg.Wait()`) and then closes `results`. Now everybody has a way out.",
+  "`runtime.NumGoroutine()` counts live goroutines. One before (that's `main`) and one after means we left nothing behind."
+ ],
+ "gotcha": {
+  "title": "Taking the first answer, and leaving the rest waiting",
+  "kind": "leak",
+  "shows": "goroutines after: 11",
+  "looks_fine": "You ask three replicas and use whichever answers fastest, which is a very normal way to cut latency. It returns the right result every time, and the program ends normally. What could be wrong with it?",
+  "go_does": "The channel is unbuffered, so each send waits for a receiver. `first` receives once and returns, and the two slower goroutines are left holding their answers, for ever. Five calls leave ten goroutines behind. Nothing reports it, and when `main` returns they simply vanish.",
+  "why": "A goroutine is never collected while it's blocked, and Go only reports a deadlock when every goroutine is stuck, `main` included. The fix is to give the channel room for every answer (`make(chan string, len(replicas))`), so each sender can finish whether or not anyone reads. A cancelled context is the other way out.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc query(replica string) string {\n\treturn \"result from \" + replica\n}\n\n// first asks every replica and returns the first answer.\nfunc first(replicas []string) string {\n\tch := make(chan string)\n\tfor _, r := range replicas {\n\t\tgo func() { ch <- query(r) }()\n\t}\n\treturn <-ch\n}\n\nfunc main() {\n\treplicas := []string{\"a\", \"b\", \"c\"}\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 5 {\n\t\tfirst(replicas)\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 11\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc query(replica string) string {\n\treturn \"result from \" + replica\n}\n\n// first asks every replica and returns the first answer.\nfunc first(replicas []string) string {\n\t// Room for every answer: a sender never waits, even when nobody reads its answer.\n\tch := make(chan string, len(replicas))\n\tfor _, r := range replicas {\n\t\tgo func() { ch <- query(r) }()\n\t}\n\treturn <-ch\n}\n\nfunc main() {\n\treplicas := []string{\"a\", \"b\", \"c\"}\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 5 {\n\t\tfirst(replicas)\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 1\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "runs",
+    "says": "No leak here. `queue.Queue()` has no size limit, so `put` never waits: every thread finishes and the count goes back to one.",
+    "code": "import queue\nimport threading\n\n\ndef query(replica):\n    return \"result from \" + replica\n\n\ndef first(replicas):\n    q = queue.Queue()  # unbounded: put never waits\n    for r in replicas:\n        threading.Thread(target=lambda r=r: q.put(query(r))).start()\n    return q.get()\n\n\nprint(\"threads before:\", threading.active_count())\nfor _ in range(5):\n    first([\"a\", \"b\", \"c\"])\nthreading.Event().wait(0.05)\nprint(\"threads after:\", threading.active_count())\n",
+    "cmd": "$ python3 main.py",
+    "out": "threads before: 1\nthreads after: 1\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "runs",
+    "says": "No leak. `Promise.race` takes the first result, the other promises settle on their own, and nothing waits for anyone to read them.",
+    "code": "async function query(replica: string): Promise<string> {\n  return \"result from \" + replica;\n}\n\n// The other promises still settle; nothing waits for anyone to read them.\nasync function first(replicas: string[]): Promise<string> {\n  return Promise.race(replicas.map(query));\n}\n\nasync function main() {\n  for (let i = 0; i < 5; i++) await first([\"a\", \"b\", \"c\"]);\n  console.log(\"done: nothing is left waiting\");\n}\n\nmain();\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "done: nothing is left waiting\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "This one's fine, because `Queue.new` has no size limit. Every push returns at once and every thread ends.",
+    "code": "def query(replica) = \"result from #{replica}\"\n\ndef first(replicas)\n  q = Queue.new # unbounded: push never waits\n  replicas.each { |r| Thread.new { q << query(r) } }\n  q.pop\nend\n\nputs \"threads before: #{Thread.list.size}\"\n5.times { first(%w[a b c]) }\nsleep 0.05\nputs \"threads after: #{Thread.list.size}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "threads before: 1\nthreads after: 1\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "Without threads there's nothing to leave waiting."
+   },
+   "java": {
+    "status": "hangs",
+    "says": "`SynchronousQueue` is Java's unbuffered channel, so the slower threads wait in `put` for ever. And the JVM won't exit while they're alive: the program prints its counts and then just hangs. In Go, `main` returning kills them, which is what hides the leak.",
+    "code": "import java.util.concurrent.SynchronousQueue;\n\npublic class Main {\n    static String query(String replica) {\n        return \"result from \" + replica;\n    }\n\n    // SynchronousQueue is Java's unbuffered channel: put waits for a take.\n    static String first(String[] replicas) throws InterruptedException {\n        var ch = new SynchronousQueue<String>();\n        for (String r : replicas) {\n            new Thread(() -> {\n                try {\n                    ch.put(query(r));\n                } catch (InterruptedException e) {\n                    return;\n                }\n            }).start();\n        }\n        return ch.take();\n    }\n\n    public static void main(String[] args) throws InterruptedException {\n        System.out.println(\"threads before: \" + Thread.activeCount());\n        for (int i = 0; i < 5; i++) first(new String[] {\"a\", \"b\", \"c\"});\n        Thread.sleep(50);\n        System.out.println(\"threads after: \" + Thread.activeCount());\n        // main returns here, but the JVM waits for the blocked threads.\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "threads before: 1\nthreads after: 11\n",
+    "exit": -9,
+    "timed_out": true
+   },
+   "kotlin": {
+    "status": "hangs",
+    "says": "Structured concurrency won't let you get away with this. `first` runs its senders in a `coroutineScope`, which returns only when all its children have finished, and two of them are suspended in `send` for good. So the first call never returns. The program prints `coroutines before: 0` and hangs until it's killed. Cancelling the rest after the first answer (`coroutineContext.cancelChildren()`) fixes it, the way a buffer fixes Go's.",
+    "code": "import kotlinx.coroutines.channels.Channel\nimport kotlinx.coroutines.coroutineScope\nimport kotlinx.coroutines.job\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\n\nfun query(replica: String) = \"result from $replica\"\n\n// first asks every replica and returns the first answer.\nsuspend fun first(replicas: List<String>): String = coroutineScope {\n    val ch = Channel<String>() // rendezvous, like Go's unbuffered channel\n    for (r in replicas) launch { ch.send(query(r)) }\n    ch.receive() // coroutineScope returns only when all three senders have finished\n}\n\nfun main() = runBlocking {\n    println(\"coroutines before: ${coroutineContext.job.children.count()}\")\n    repeat(5) { first(listOf(\"a\", \"b\", \"c\")) }\n    println(\"coroutines after: ${coroutineContext.job.children.count()}\")\n}\n",
+    "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+    "out": "coroutines before: 0\n",
+    "exit": -9,
+    "timed_out": true
+   },
+   "csharp": {
+    "status": "runs",
+    "says": "No leak. `Task.WhenAny` returns the first task, and the others run to completion on the thread pool, with nothing to block on.",
+    "code": "static string Query(string replica) => \"result from \" + replica;\n\n// The other tasks still finish; nothing waits for anyone to read their results.\nstatic async Task<string> First(string[] replicas)\n{\n    var tasks = replicas.Select(r => Task.Run(() => Query(r)));\n    return await await Task.WhenAny(tasks);\n}\n\nfor (int i = 0; i < 5; i++) await First([\"a\", \"b\", \"c\"]);\nConsole.WriteLine(\"done: nothing is left waiting\");\n",
+    "cmd": "$ dotnet run",
+    "out": "done: nothing is left waiting\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "none",
+    "says": "C has no channels. You can write the same leak with threads blocked on a condition variable nobody signals, and returning from `main` ends them, as in Go."
+   },
+   "cpp": {
+    "status": "none",
+    "says": "There's no standard channel. A `std::jthread` blocked for ever would make its destructor's `join` wait for ever, so you'd get a hang, like Java's."
+   }
+  }
+ },
+ "order": 32,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"slices\"\n\t\"sync\"\n)\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\n\tjobs := make(chan int)\n\tresults := make(chan int)\n\tvar wg sync.WaitGroup\n\tfor range 3 { // three workers\n\t\twg.Go(func() {\n\t\t\tfor n := range jobs { // ends when jobs is closed\n\t\t\t\tresults <- n * n\n\t\t\t}\n\t\t})\n\t}\n\tgo func() {\n\t\tfor n := 1; n <= 5; n++ {\n\t\t\tjobs <- n\n\t\t}\n\t\tclose(jobs) // no more jobs: the workers' loops end\n\t}()\n\tgo func() {\n\t\twg.Wait()\n\t\tclose(results) // every worker is done: the loop below ends\n\t}()\n\n\tvar squares []int\n\tfor sq := range results {\n\t\tsquares = append(squares, sq)\n\t}\n\tslices.Sort(squares) // the workers finish in any order\n\tfmt.Println(\"squares:\", squares)\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\nsquares: [1 4 9 16 25]\ngoroutines after: 1\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import threading\nfrom concurrent.futures import ThreadPoolExecutor\n\nprint(\"threads before:\", threading.active_count())\n\n# Three workers; leaving the with block waits for them and shuts them down.\nwith ThreadPoolExecutor(max_workers=3) as pool:\n    squares = sorted(pool.map(lambda n: n * n, range(1, 6)))\n\nprint(\"squares:\", squares)\nprint(\"threads after:\", threading.active_count())\n",
+   "cmd": "$ python3 main.py",
+   "out": "threads before: 1\nsquares: [1, 4, 9, 16, 25]\nthreads after: 1\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// One thread: \"workers\" are async tasks taking jobs from a shared list.\nasync function main() {\n  const jobs = [1, 2, 3, 4, 5];\n  const squares: number[] = [];\n  const worker = async () => {\n    for (let n = jobs.shift(); n !== undefined; n = jobs.shift()) {\n      squares.push(n * n);\n      await Promise.resolve();\n    }\n  };\n  await Promise.all([worker(), worker(), worker()]); // wait for all three\n  squares.sort((a, b) => a - b);\n  console.log(\"squares:\", squares);\n}\n\nmain();\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "squares: [ 1, 4, 9, 16, 25 ]\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "puts \"threads before: #{Thread.list.size}\"\n\njobs = Queue.new\n(1..5).each { |n| jobs << n }\njobs.close # no more jobs: pop returns nil once the queue is empty\n\nresults = Queue.new\nworkers = 3.times.map do\n  Thread.new do\n    while (n = jobs.pop)\n      results << n * n\n    end\n  end\nend\nworkers.each(&:join)\n\nsquares = Array.new(results.size) { results.pop }.sort\nputs \"squares: #{squares}\"\nputs \"threads after: #{Thread.list.size}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "threads before: 1\nsquares: [1, 4, 9, 16, 25]\nthreads after: 1\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP's standard build has no threads: the \"workers\" run one after another,\n// and nothing can be left waiting.\n$squares = array_map(fn($n) => $n * $n, range(1, 5));\nsort($squares);\necho \"squares: [\", implode(\" \", $squares), \"]\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "squares: [1 4 9 16 25]\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.*;\nimport java.util.concurrent.*;\n\npublic class Main {\n    public static void main(String[] args) throws Exception {\n        System.out.println(\"threads before: \" + Thread.activeCount());\n        ExecutorService pool = Executors.newFixedThreadPool(3); // three workers\n        List<Future<Integer>> futures = new ArrayList<>();\n        for (int n = 1; n <= 5; n++) {\n            final int x = n;\n            futures.add(pool.submit(() -> x * x));\n        }\n        List<Integer> squares = new ArrayList<>();\n        for (var f : futures) squares.add(f.get());\n        pool.shutdown(); // without this, the idle workers keep the JVM running\n        pool.awaitTermination(5, TimeUnit.SECONDS);\n        Collections.sort(squares);\n        System.out.println(\"squares: \" + squares);\n        System.out.println(\"threads after: \" + Thread.activeCount());\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "threads before: 1\nsquares: [1, 4, 9, 16, 25]\nthreads after: 1\n",
+   "exit": 0,
+   "varies": true
+  },
+  "kotlin": {
+   "code": "import kotlinx.coroutines.channels.Channel\nimport kotlinx.coroutines.job\nimport kotlinx.coroutines.joinAll\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\n\nfun main() = runBlocking {\n    println(\"coroutines before: ${coroutineContext.job.children.count()}\")\n\n    val jobs = Channel<Int>()\n    val results = Channel<Int>()\n    val workers = List(3) { // three workers\n        launch {\n            for (n in jobs) results.send(n * n) // ends when jobs is closed\n        }\n    }\n    launch {\n        for (n in 1..5) jobs.send(n)\n        jobs.close() // no more jobs: the workers' loops end\n    }\n    launch {\n        workers.joinAll()\n        results.close() // every worker is done: the loop below ends\n    }\n\n    val squares = mutableListOf<Int>()\n    for (sq in results) squares += sq\n    squares.sort() // the workers finish in any order\n    println(\"squares: $squares\")\n    println(\"coroutines after: ${coroutineContext.job.children.count()}\")\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "coroutines before: 0\nsquares: [1, 4, 9, 16, 25]\ncoroutines after: 0\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "// Tasks run on the shared thread pool; WhenAll waits for every one.\nvar tasks = Enumerable.Range(1, 5).Select(n => Task.Run(() => n * n));\nvar squares = (await Task.WhenAll(tasks)).Order().ToList();\nConsole.WriteLine($\"squares: [{string.Join(\" \", squares)}]\");\n",
+   "cmd": "$ dotnet run",
+   "out": "squares: [1 4 9 16 25]\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <pthread.h>\n#include <stdio.h>\n#include <stdlib.h>\n\nstatic int squares[5];\n\nstatic void *worker(void *arg) {\n    int id = *(int *)arg; // worker id takes jobs id, id+3, ...\n    for (int i = id; i < 5; i += 3) squares[i] = (i + 1) * (i + 1);\n    return NULL;\n}\n\nint main(void) {\n    pthread_t threads[3];\n    int ids[3] = {0, 1, 2};\n    for (int t = 0; t < 3; t++) pthread_create(&threads[t], NULL, worker, &ids[t]);\n    for (int t = 0; t < 3; t++) pthread_join(threads[t], NULL); // wait for each one\n    printf(\"squares: [\");\n    for (int i = 0; i < 5; i++) printf(i ? \" %d\" : \"%d\", squares[i]);\n    printf(\"]\\n\");\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "squares: [1 4 9 16 25]\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <iostream>\n#include <thread>\n#include <vector>\n\nint main() {\n    std::vector<int> squares(5);\n    {\n        std::vector<std::jthread> workers;\n        for (int id = 0; id < 3; id++) {\n            workers.emplace_back([&squares, id] {\n                for (int i = id; i < 5; i += 3) squares[i] = (i + 1) * (i + 1);\n            });\n        }\n    } // a jthread joins when it goes out of scope: none can be left behind\n    std::cout << \"squares: [\";\n    for (size_t i = 0; i < squares.size(); i++) std::cout << (i ? \" \" : \"\") << squares[i];\n    std::cout << \"]\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "squares: [1 4 9 16 25]\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "cycle.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\ttoB := make(chan string)\n\ttoA := make(chan string)\n\tvar wg sync.WaitGroup\n\twg.Go(func() { // A: waits to hear from B, then answers\n\t\tmsg := <-toA\n\t\ttoB <- \"A got \" + msg\n\t})\n\twg.Go(func() { // B: also waits to hear from A first\n\t\tmsg := <-toB\n\t\ttoA <- \"B got \" + msg\n\t})\n\twg.Wait()\n\tfmt.Println(\"done\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [sync.WaitGroup.Wait]:\nsync.runtime_SemacquireWaitGroup(0x············?, 0x8?)\n\t/usr/local/go/src/runtime/sema.go:114 +0x38\nsync.(*WaitGroup).Wait(0x············)\n\t/usr/local/go/src/sync/waitgroup.go:206 +0xa4\nmain.main()\n\t/home/you/example/main.go:20 +0x110\n\ngoroutine 7 [chan receive]:\nmain.main.func1()\n\t/home/you/example/main.go:13 +0x2c\nsync.(*WaitGroup).Go.func1()\n\t/usr/local/go/src/sync/waitgroup.go:258 +0x48\ncreated by sync.(*WaitGroup).Go in goroutine 1\n\t/usr/local/go/src/sync/waitgroup.go:238 +0x78\n\ngoroutine 8 [chan receive]:\nmain.main.func2()\n\t/home/you/example/main.go:17 +0x2c\nsync.(*WaitGroup).Go.func1()\n\t/usr/local/go/src/sync/waitgroup.go:258 +0x48\ncreated by sync.(*WaitGroup).Go in goroutine 1\n\t/usr/local/go/src/sync/waitgroup.go:238 +0x78\nexit status 2\n",
+   "exit": 2,
+   "varies": true,
+   "lang": "go"
+  },
+  "first-answer-fixed.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// first asks every server and returns the first answer.\nfunc first(servers []string) string {\n\tch := make(chan string, len(servers)) // room for every answer\n\tfor _, s := range servers {\n\t\tgo func() { ch <- \"answer from \" + s }()\n\t}\n\treturn <-ch\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 5 {\n\t\tfirst([]string{\"a\", \"b\", \"c\"})\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "first-answer.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// first asks every server and returns the first answer.\nfunc first(servers []string) string {\n\tch := make(chan string)\n\tfor _, s := range servers {\n\t\tgo func() { ch <- \"answer from \" + s }()\n\t}\n\treturn <-ch\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 5 {\n\t\tfirst([]string{\"a\", \"b\", \"c\"})\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 11\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "goroutine-profile.go": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"os\"\n\t\"runtime/pprof\"\n\t\"time\"\n)\n\nfunc lines() <-chan string {\n\tout := make(chan string)\n\tgo func() {\n\t\tdefer close(out)\n\t\tfor _, l := range []string{\"ok\", \"BAD\", \"ok\"} {\n\t\t\tout <- l\n\t\t}\n\t}()\n\treturn out\n}\n\nfunc check() error {\n\tfor l := range lines() {\n\t\tif l == \"BAD\" {\n\t\t\treturn errors.New(\"bad line\")\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tfor range 10 {\n\t\t_ = check()\n\t}\n\ttime.Sleep(50 * time.Millisecond)\n\t// Every goroutine, grouped by where it is: the 10 leaked senders show up as one line.\n\tpprof.Lookup(\"goroutine\").WriteTo(os.Stdout, 1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutine profile: total 11\n10 @ 0x881c8 0x21214 0x20e28 0xdbb00 0x8dfe4\n#\t0xdbaff\tmain.lines.func1+0x8f\t/home/you/example/main.go:15\n\n1 @ 0x4cc7c 0x874f4 0xce344 0xcdff0 0xcb854 0xdba50 0x56350 0x8dfe4\n#\t0xce343\truntime/pprof.writeRuntimeProfile+0xb3\t/usr/local/go/src/runtime/pprof/pprof.go:848\n#\t0xcdfef\truntime/pprof.writeGoroutine+0x4f\t/usr/local/go/src/runtime/pprof/pprof.go:781\n#\t0xcb853\truntime/pprof.(*Profile).WriteTo+0x143\t/usr/local/go/src/runtime/pprof/pprof.go:405\n#\t0xdba4f\tmain.main+0xdf\t\t\t\t/home/you/example/main.go:36\n#\t0x5634f\truntime.main+0x37f\t\t\t/usr/local/go/src/runtime/proc.go:302\n\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "goroutineleak-profile.go": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"os\"\n\t\"runtime/pprof\"\n\t\"time\"\n)\n\nfunc lines() <-chan string {\n\tout := make(chan string)\n\tgo func() {\n\t\tdefer close(out)\n\t\tfor _, l := range []string{\"ok\", \"BAD\", \"ok\"} {\n\t\t\tout <- l\n\t\t}\n\t}()\n\treturn out\n}\n\nfunc check() error {\n\tfor l := range lines() {\n\t\tif l == \"BAD\" {\n\t\t\treturn errors.New(\"bad line\")\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tfor range 10 {\n\t\t_ = check()\n\t}\n\ttime.Sleep(50 * time.Millisecond)\n\t// Only goroutines that can never wake up: their channel is unreachable from any\n\t// goroutine that could still run. Found by the garbage collector.\n\tpprof.Lookup(\"goroutineleak\").WriteTo(os.Stdout, 1)\n\tfmt.Println(\"leaked:\", pprof.Lookup(\"goroutineleak\").Count())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutineleak profile: total 10\n10 @ 0x881c8 0x21214 0x20e28 0xdbf60 0x8dfe4\n#\t0xdbf5f\tmain.lines.func1+0x8f\t/home/you/example/main.go:16\n\nleaked: 10\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "hang.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"runtime/pprof\"\n\t\"time\"\n)\n\nfunc main() {\n\t// A heartbeat goroutine that runs for ever, as servers often have.\n\tgo func() {\n\t\tfor {\n\t\t\ttime.Sleep(100 * time.Millisecond)\n\t\t}\n\t}()\n\n\t// A watchdog, so this page's run ends: after 2s, show every goroutine and exit.\n\tgo func() {\n\t\ttime.Sleep(2 * time.Second)\n\t\tfmt.Println(\"after 2s, main is still waiting. Every goroutine:\")\n\t\tpprof.Lookup(\"goroutine\").WriteTo(os.Stdout, 2)\n\t\tos.Exit(0)\n\t}()\n\n\tch := make(chan int)\n\t<-ch // nobody sends; the runtime does not call this a deadlock\n}\n",
+   "cmd": "$ go run .",
+   "out": "after 2s, main is still waiting. Every goroutine:\ngoroutine 8 [running]:\nruntime/pprof.writeGoroutineStacks({0x············, 0x············})\n\t/usr/local/go/src/runtime/pprof/pprof.go:816 +0x6c\nruntime/pprof.writeGoroutine({0x············?, 0x············?}, 0x············?)\n\t/usr/local/go/src/runtime/pprof/pprof.go:779 +0x2c\nruntime/pprof.(*Profile).WriteTo(0xe0897?, {0x············?, 0x············?}, 0x1?)\n\t/usr/local/go/src/runtime/pprof/pprof.go:405 +0x144\nmain.main.func2()\n\t/home/you/example/main.go:22 +0x80\ncreated by main.main in goroutine 1\n\t/home/you/example/main.go:19 +0x30\n\ngoroutine 1 [chan receive]:\nmain.main()\n\t/home/you/example/main.go:27 +0x48\n\ngoroutine 7 [sleep]:\ntime.Sleep(0x············)\n\t/usr/local/go/src/runtime/time.go:368 +0x150\nmain.main.func1()\n\t/home/you/example/main.go:14 +0x24\ncreated by main.main in goroutine 1\n\t/home/you/example/main.go:12 +0x24\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "leak-ctx-fixed.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// lines sends the lines of a file, one by one, until ctx is done.\nfunc lines(ctx context.Context) <-chan string {\n\tout := make(chan string)\n\tgo func() {\n\t\tdefer close(out)\n\t\tfor _, l := range []string{\"ok\", \"ok\", \"BAD\", \"ok\", \"ok\"} {\n\t\t\tselect {\n\t\t\tcase out <- l:\n\t\t\tcase <-ctx.Done(): // the receiver has gone: stop\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}()\n\treturn out\n}\n\nfunc check() error {\n\tctx, cancel := context.WithCancel(context.Background())\n\tdefer cancel() // runs on every return, and releases the sender\n\tfor l := range lines(ctx) {\n\t\tif l == \"BAD\" {\n\t\t\treturn errors.New(\"bad line\")\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 10 {\n\t\t_ = check()\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "leak-early-return.go": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// lines sends the lines of a file, one by one.\nfunc lines() <-chan string {\n\tout := make(chan string)\n\tgo func() {\n\t\tdefer close(out)\n\t\tfor _, l := range []string{\"ok\", \"ok\", \"BAD\", \"ok\", \"ok\"} {\n\t\t\tout <- l // blocks until someone receives\n\t\t}\n\t}()\n\treturn out\n}\n\nfunc check() error {\n\tfor l := range lines() {\n\t\tif l == \"BAD\" {\n\t\t\treturn errors.New(\"bad line\") // stops receiving; the sender is still waiting\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 10 {\n\t\t_ = check()\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 11\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "leak-range-fixed.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// sum starts a goroutine that adds up whatever is sent on the channel it returns.\nfunc sum(result chan<- int) chan<- int {\n\tin := make(chan int)\n\tgo func() {\n\t\ttotal := 0\n\t\tfor v := range in { // ends only when in is closed\n\t\t\ttotal += v\n\t\t}\n\t\tresult <- total\n\t}()\n\treturn in\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 10 {\n\t\tresult := make(chan int, 1)\n\t\tin := sum(result)\n\t\tin <- 1\n\t\tin <- 2\n\t\tclose(in) // the sender closes: the goroutine's loop ends\n\t\t<-result\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "leak-range.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// sum starts a goroutine that adds up whatever is sent on the channel it returns.\nfunc sum(result chan<- int) chan<- int {\n\tin := make(chan int)\n\tgo func() {\n\t\ttotal := 0\n\t\tfor v := range in { // ends only when in is closed\n\t\t\ttotal += v\n\t\t}\n\t\tresult <- total\n\t}()\n\treturn in\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\tfor range 10 {\n\t\tin := sum(make(chan int, 1))\n\t\tin <- 1\n\t\tin <- 2\n\t\t// forgot: close(in)\n\t}\n\ttime.Sleep(50 * time.Millisecond) // give finished goroutines time to exit\n\tfmt.Println(\"goroutines after:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines before: 1\ngoroutines after: 11\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "lock-order-fixed.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Account struct {\n\tmu      sync.Mutex\n\tid      int\n\tbalance int\n}\n\n// transfer always locks the account with the lower id first, whichever way the money goes.\nfunc transfer(from, to *Account, n int) {\n\tfirst, second := from, to\n\tif to.id < from.id {\n\t\tfirst, second = to, from\n\t}\n\tfirst.mu.Lock()\n\tdefer first.mu.Unlock()\n\tsecond.mu.Lock()\n\tdefer second.mu.Unlock()\n\tfrom.balance -= n\n\tto.balance += n\n}\n\nfunc main() {\n\ta := &Account{id: 1, balance: 100}\n\tb := &Account{id: 2, balance: 100}\n\tvar wg sync.WaitGroup\n\tfor range 1000 {\n\t\twg.Go(func() { transfer(a, b, 1) })\n\t\twg.Go(func() { transfer(b, a, 1) })\n\t}\n\twg.Wait()\n\tfmt.Println(\"a:\", a.balance, \"b:\", b.balance)\n}\n",
+   "cmd": "$ go run .",
+   "out": "a: 100 b: 100\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "lock-order-hang.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"time\"\n)\n\ntype Account struct {\n\tmu      sync.Mutex\n\tbalance int\n}\n\nfunc transfer(from, to *Account, n int, bothHoldOne *sync.WaitGroup) {\n\tfrom.mu.Lock()\n\tdefer from.mu.Unlock()\n\tbothHoldOne.Done()\n\tbothHoldOne.Wait()\n\n\tto.mu.Lock()\n\tdefer to.mu.Unlock()\n\tfrom.balance -= n\n\tto.balance += n\n}\n\nfunc main() {\n\ta, b := &Account{balance: 100}, &Account{balance: 100}\n\tvar bothHoldOne sync.WaitGroup\n\tbothHoldOne.Add(2)\n\tdone := make(chan bool)\n\tgo func() { transfer(a, b, 10, &bothHoldOne); done <- true }()\n\tgo func() { transfer(b, a, 20, &bothHoldOne); done <- true }()\n\n\tselect { // main has a timer pending, so the runtime reports nothing\n\tcase <-done:\n\t\tfmt.Println(\"a transfer finished\")\n\tcase <-time.After(500 * time.Millisecond):\n\t\tfmt.Println(\"no transfer finished in 500ms\")\n\t}\n\tfmt.Println(\"goroutines besides main:\", runtime.NumGoroutine()-1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "no transfer finished in 500ms\ngoroutines besides main: 2\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "lock-order.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Account struct {\n\tmu      sync.Mutex\n\tname    string\n\tbalance int\n}\n\n// transfer locks from, then to.\nfunc transfer(from, to *Account, n int, bothHoldOne *sync.WaitGroup) {\n\tfrom.mu.Lock()\n\tdefer from.mu.Unlock()\n\tbothHoldOne.Done()\n\tbothHoldOne.Wait() // make sure the other transfer has its first lock too\n\n\tto.mu.Lock()\n\tdefer to.mu.Unlock()\n\tfrom.balance -= n\n\tto.balance += n\n}\n\nfunc main() {\n\ta := &Account{name: \"a\", balance: 100}\n\tb := &Account{name: \"b\", balance: 100}\n\n\tvar bothHoldOne, done sync.WaitGroup\n\tbothHoldOne.Add(2)\n\tdone.Go(func() { transfer(a, b, 10, &bothHoldOne) }) // locks a, then wants b\n\tdone.Go(func() { transfer(b, a, 20, &bothHoldOne) }) // locks b, then wants a\n\tdone.Wait()\n\tfmt.Println(a.balance, b.balance)\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [sync.WaitGroup.Wait]:\nsync.runtime_SemacquireWaitGroup(0x············?, 0x8?)\n\t/usr/local/go/src/runtime/sema.go:114 +0x38\nsync.(*WaitGroup).Wait(0x············)\n\t/usr/local/go/src/sync/waitgroup.go:206 +0xa4\nmain.main()\n\t/home/you/example/main.go:35 +0x18c\n\ngoroutine 7 [sync.Mutex.Lock]:\ninternal/sync.runtime_SemacquireMutex(0x············?, 0x84?, 0x············?)\n\t/usr/local/go/src/runtime/sema.go:95 +0x28\ninternal/sync.(*Mutex).lockSlow(0x············)\n\t/usr/local/go/src/internal/sync/mutex.go:149 +0x174\ninternal/sync.(*Mutex).Lock(...)\n\t/usr/local/go/src/internal/sync/mutex.go:70\nsync.(*Mutex).Lock(...)\n\t/usr/local/go/src/sync/mutex.go:46\nmain.transfer(0x············, 0x············, 0xa, 0x············)\n\t/home/you/example/main.go:21 +0x110\nmain.main.func1()\n\t/home/you/example/main.go:33 +0x28\nsync.(*WaitGroup).Go.func1()\n\t/usr/local/go/src/sync/waitgroup.go:258 +0x48\ncreated by sync.(*WaitGroup).Go in goroutine 1\n\t/usr/local/go/src/sync/waitgroup.go:238 +0x78\n\ngoroutine 8 [sync.Mutex.Lock]:\ninternal/sync.runtime_SemacquireMutex(0x············?, 0x84?, 0x············?)\n\t/usr/local/go/src/runtime/sema.go:95 +0x28\ninternal/sync.(*Mutex).lockSlow(0x············)\n\t/usr/local/go/src/internal/sync/mutex.go:149 +0x174\ninternal/sync.(*Mutex).Lock(...)\n\t/usr/local/go/src/internal/sync/mutex.go:70\nsync.(*Mutex).Lock(...)\n\t/usr/local/go/src/sync/mutex.go:46\nmain.transfer(0x············, 0x············, 0x14, 0x············)\n\t/home/you/example/main.go:21 +0x110\nmain.main.func2()\n\t/home/you/example/main.go:34 +0x28\nsync.(*WaitGroup).Go.func1()\n\t/usr/local/go/src/sync/waitgroup.go:258 +0x48\ncreated by sync.(*WaitGroup).Go in goroutine 1\n\t/usr/local/go/src/sync/waitgroup.go:238 +0x78\nexit status 2\n",
+   "exit": 2,
+   "varies": true,
+   "lang": "go"
+  },
+  "mutex-relock.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Account struct {\n\tmu      sync.Mutex\n\tbalance int\n}\n\nfunc (a *Account) Balance() int {\n\ta.mu.Lock()\n\tdefer a.mu.Unlock()\n\treturn a.balance\n}\n\nfunc (a *Account) Withdraw(n int) bool {\n\ta.mu.Lock()\n\tdefer a.mu.Unlock()\n\tif a.Balance() < n { // Balance locks a.mu again, while Withdraw holds it\n\t\treturn false\n\t}\n\ta.balance -= n\n\treturn true\n}\n\nfunc main() {\n\tacc := &Account{balance: 100}\n\tfmt.Println(\"withdrew:\", acc.Withdraw(30))\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [sync.Mutex.Lock]:\ninternal/sync.runtime_SemacquireMutex(0x············?, 0x58?, 0x············?)\n\t/usr/local/go/src/runtime/sema.go:95 +0x28\ninternal/sync.(*Mutex).lockSlow(0x············)\n\t/usr/local/go/src/internal/sync/mutex.go:149 +0x174\ninternal/sync.(*Mutex).Lock(...)\n\t/usr/local/go/src/internal/sync/mutex.go:70\nsync.(*Mutex).Lock(...)\n\t/usr/local/go/src/sync/mutex.go:46\nmain.(*Account).Balance(0x············)\n\t/home/you/example/main.go:14 +0x78\nmain.(*Account).Withdraw(0x············, 0x1e)\n\t/home/you/example/main.go:22 +0xa0\nmain.main()\n\t/home/you/example/main.go:31 +0x3c\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "mutex-relock.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Account struct {\n\tmu      sync.Mutex\n\tbalance int\n}\n\nfunc (a *Account) Balance() int {\n\ta.mu.Lock()\n\tdefer a.mu.Unlock()\n\treturn a.balance\n}\n\nfunc (a *Account) Withdraw(n int) bool {\n\ta.mu.Lock()\n\tdefer a.mu.Unlock()\n\tif a.balance < n { // the field, not the locking method: the lock is already held\n\t\treturn false\n\t}\n\ta.balance -= n\n\treturn true\n}\n\nfunc main() {\n\tacc := &Account{balance: 100}\n\tfmt.Println(\"withdrew:\", acc.Withdraw(30))\n\tfmt.Println(\"balance:\", acc.Balance())\n}\n",
+   "cmd": "$ go run .",
+   "out": "withdrew: true\nbalance: 70\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "nil-channel.deadlock.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype Server struct {\n\tevents chan string // never made: nil\n}\n\nfunc main() {\n\tvar s Server\n\tgo func() { s.events <- \"started\" }() // a send on a nil channel waits forever\n\tfmt.Println(<-s.events)               // and so does a receive\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [chan receive (nil chan)]:\nmain.main()\n\t/home/you/example/main.go:12 +0x4c\n\ngoroutine 7 [chan send (nil chan)]:\nmain.main.func1()\n\t/home/you/example/main.go:11 +0x28\ncreated by main.main in goroutine 1\n\t/home/you/example/main.go:11 +0x3c\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "range-never-closed.deadlock.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tch := make(chan int)\n\tgo func() {\n\t\tfor i := 1; i <= 3; i++ {\n\t\t\tch <- i\n\t\t}\n\t\t// forgot: close(ch)\n\t}()\n\tfor v := range ch { // ends only when ch is closed\n\t\tfmt.Println(\"got\", v)\n\t}\n\tfmt.Println(\"done\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "got 1\ngot 2\ngot 3\nfatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [chan receive]:\nmain.main()\n\t/home/you/example/main.go:13 +0xdc\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "timer-delays.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\ttime.AfterFunc(time.Second, func() {\n\t\tfmt.Println(\"the timer fired\")\n\t})\n\tch := make(chan int)\n\tfmt.Println(\"waiting for a value nobody sends\")\n\t<-ch // no deadlock report while the timer is pending\n}\n",
+   "cmd": "$ go run .",
+   "out": "waiting for a value nobody sends\nthe timer fired\nfatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [chan receive]:\nmain.main()\n\t/home/you/example/main.go:14 +0x80\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "unbuffered-send.deadlock.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tch := make(chan int)\n\tch <- 42 // waits for a receiver; there is none\n\tfmt.Println(\"received:\", <-ch)\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [chan send]:\nmain.main()\n\t/home/you/example/main.go:7 +0x38\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "unbuffered-send.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tch := make(chan int, 1) // room for one value: the send does not wait\n\tch <- 42\n\tfmt.Println(\"received:\", <-ch)\n}\n",
+   "cmd": "$ go run .",
+   "out": "received: 42\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "waitgroup-negative.panic.go": {
+   "code": "package main\n\nimport \"sync\"\n\nfunc main() {\n\tvar wg sync.WaitGroup\n\twg.Add(1)\n\tgo func() {\n\t\tdefer wg.Done()\n\t\twg.Done() // one Done too many\n\t}()\n\twg.Wait()\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: sync: negative WaitGroup counter\n\ngoroutine 18 [running]:\nsync.(*WaitGroup).Add(0x············, 0x············)\n\t/usr/local/go/src/sync/waitgroup.go:118 +0x264\nsync.(*WaitGroup).Done(...)\n\t/usr/local/go/src/sync/waitgroup.go:156\nmain.main.func1()\n\t/home/you/example/main.go:11 +0x5c\ncreated by main.main in goroutine 1\n\t/home/you/example/main.go:8 +0x80\nexit status 2\n",
+   "exit": 2,
+   "varies": true,
+   "lang": "go"
+  },
+  "waitgroup.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvar wg sync.WaitGroup\n\tfiles := []string{\"a.txt\", \"b.txt\"}\n\tsizes := make([]int, len(files))\n\twg.Add(3) // one more than the goroutines started\n\tfor i, f := range files {\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tsizes[i] = len(f)\n\t\t}()\n\t}\n\tfmt.Println(\"waiting for the workers\")\n\twg.Wait() // waits for a third Done that never comes\n\tfmt.Println(\"sizes:\", sizes)\n}\n",
+   "cmd": "$ go run .",
+   "out": "waiting for the workers\nfatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [sync.WaitGroup.Wait]:\nsync.runtime_SemacquireWaitGroup(0x0?, 0x18?)\n\t/usr/local/go/src/runtime/sema.go:114 +0x38\nsync.(*WaitGroup).Wait(0x············)\n\t/usr/local/go/src/sync/waitgroup.go:206 +0xa4\nmain.main()\n\t/home/you/example/main.go:20 +0x160\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  }
+ },
+ "exercises": {
+  "first": {
+   "starter": "package first\n\n// First runs every function in its own goroutine and returns the result of\n// whichever finishes first. It must not leak: the goroutines that finish\n// later must be able to exit, even though nobody reads their results.\n// With no functions, it returns \"\".\nfunc First(fns ...func() string) string {\n\tpanic(\"TODO: a channel with room for len(fns) results, one goroutine per fn, return the first receive\")\n}\n",
+   "test": "package first\n\nimport (\n\t\"runtime\"\n\t\"testing\"\n\t\"time\"\n)\n\n// settled waits up to a second for the goroutine count to fall to want.\nfunc settled(want int) int {\n\tn := runtime.NumGoroutine()\n\tfor i := 0; i < 100 && n > want; i++ {\n\t\ttime.Sleep(10 * time.Millisecond)\n\t\tn = runtime.NumGoroutine()\n\t}\n\treturn n\n}\n\nfunc TestFastestWins(t *testing.T) {\n\tgot := First(\n\t\tfunc() string { time.Sleep(50 * time.Millisecond); return \"slow\" },\n\t\tfunc() string { return \"fast\" },\n\t\tfunc() string { time.Sleep(30 * time.Millisecond); return \"medium\" },\n\t)\n\tif got != \"fast\" {\n\t\tt.Fatalf(\"First = %q, want %q\", got, \"fast\")\n\t}\n}\n\nfunc TestNone(t *testing.T) {\n\tif got := First(); got != \"\" {\n\t\tt.Fatalf(\"First() = %q, want \\\"\\\"\", got)\n\t}\n}\n\nfunc TestNoLeak(t *testing.T) {\n\tbefore := runtime.NumGoroutine()\n\tfor range 20 {\n\t\tFirst(\n\t\t\tfunc() string { return \"a\" },\n\t\t\tfunc() string { time.Sleep(time.Millisecond); return \"b\" },\n\t\t\tfunc() string { time.Sleep(2 * time.Millisecond); return \"c\" },\n\t\t)\n\t}\n\tif after := settled(before); after > before {\n\t\tt.Fatalf(\"goroutines: %d before, %d after: the losers are still blocked\", before, after)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package first\n\n// First runs every function in its own goroutine and returns the result of\n// whichever finishes first. It must not leak: the goroutines that finish\n// later must be able to exit, even though nobody reads their results.\n// With no functions, it returns \"\".\nfunc First(fns ...func() string) string {\n\tpanic(\"TODO: a channel with room for len(fns) results, one goroutine per fn, return the first receive\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestFastestWins (0.00s)\npanic: TODO: a channel with room for len(fns) results, one goroutine per fn, return the first receive [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.First(...)\n\t/home/you/example/first.go:8\nexample.TestFastestWins(0x············?)\n\t/home/you/example/first_test.go:20 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.003s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package first\n\n// First runs every function in its own goroutine and returns the result of\n// whichever finishes first. It must not leak: the goroutines that finish\n// later must be able to exit, even though nobody reads their results.\n// With no functions, it returns \"\".\nfunc First(fns ...func() string) string {\n\tif len(fns) == 0 {\n\t\treturn \"\"\n\t}\n\tch := make(chan string, len(fns))\n\tfor _, f := range fns {\n\t\tgo func() { ch <- f() }()\n\t}\n\treturn <-ch\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.011s\n",
+    "exit": 0
+   }
+  },
+  "generate": {
+   "starter": "package gen\n\nimport \"context\"\n\n// Count returns a channel that yields 1, 2, 3, ... up to n, and is closed after\n// the last number. If ctx is cancelled first, the goroutine behind it stops\n// and closes the channel, so a caller can stop reading early without leaking it.\nfunc Count(ctx context.Context, n int) <-chan int {\n\tpanic(\"TODO: make a channel, start a goroutine that defers close and selects between sending i and <-ctx.Done()\")\n}\n",
+   "test": "package gen\n\nimport (\n\t\"context\"\n\t\"runtime\"\n\t\"slices\"\n\t\"testing\"\n\t\"time\"\n)\n\n// settled waits up to a second for the goroutine count to fall to want.\nfunc settled(want int) int {\n\tn := runtime.NumGoroutine()\n\tfor i := 0; i < 100 && n > want; i++ {\n\t\ttime.Sleep(10 * time.Millisecond)\n\t\tn = runtime.NumGoroutine()\n\t}\n\treturn n\n}\n\nfunc TestAll(t *testing.T) {\n\tvar got []int\n\tfor v := range Count(context.Background(), 5) {\n\t\tgot = append(got, v)\n\t}\n\tif want := []int{1, 2, 3, 4, 5}; !slices.Equal(got, want) {\n\t\tt.Fatalf(\"got %v, want %v\", got, want)\n\t}\n}\n\nfunc TestZero(t *testing.T) {\n\tfor v := range Count(context.Background(), 0) {\n\t\tt.Fatalf(\"Count(0) yielded %d; want a closed, empty channel\", v)\n\t}\n}\n\nfunc TestStopEarlyNoLeak(t *testing.T) {\n\tbefore := runtime.NumGoroutine()\n\tfor range 20 {\n\t\tctx, cancel := context.WithCancel(context.Background())\n\t\tfor v := range Count(ctx, 1_000_000) {\n\t\t\tif v == 3 {\n\t\t\t\tbreak // stop reading early\n\t\t\t}\n\t\t}\n\t\tcancel()\n\t}\n\tif after := settled(before); after > before {\n\t\tt.Fatalf(\"goroutines: %d before, %d after: the generators are still blocked\", before, after)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package gen\n\nimport \"context\"\n\n// Count returns a channel that yields 1, 2, 3, ... up to n, and is closed after\n// the last number. If ctx is cancelled first, the goroutine behind it stops\n// and closes the channel, so a caller can stop reading early without leaking it.\nfunc Count(ctx context.Context, n int) <-chan int {\n\tpanic(\"TODO: make a channel, start a goroutine that defers close and selects between sending i and <-ctx.Done()\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestAll (0.00s)\npanic: TODO: make a channel, start a goroutine that defers close and selects between sending i and <-ctx.Done() [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Count(...)\n\t/home/you/example/generate.go:9\nexample.TestAll(0x············?)\n\t/home/you/example/generate_test.go:23 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.004s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package gen\n\nimport \"context\"\n\n// Count returns a channel that yields 1, 2, 3, ... up to n, and is closed after\n// the last number. If ctx is cancelled first, the goroutine behind it stops\n// and closes the channel, so a caller can stop reading early without leaking it.\nfunc Count(ctx context.Context, n int) <-chan int {\n\tout := make(chan int)\n\tgo func() {\n\t\tdefer close(out)\n\t\tfor i := 1; i <= n; i++ {\n\t\t\tselect {\n\t\t\tcase out <- i:\n\t\t\tcase <-ctx.Done():\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}()\n\treturn out\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.011s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

@@ -1,0 +1,143 @@
+---
+title: "Build an HTTP API with chi"
+description: "What chi adds to net/http in Go, a quick example with route groups and auth, three places it bites with real runs, and when Echo or Gin fits better."
+sidebar:
+  label: "chi"
+lib:
+  name: "chi"
+  job: "serve-an-http-api"
+  facts:
+    what: 'chi is "a lightweight, idiomatic and composable router for building Go HTTP services".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/go-chi/chi"
+    version: "v5.5.0"
+    released: "14 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "7 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You've got an admin page, and you need a password to see it. Someone asks for `/admin/stats` without the password and your server says no. Great. Then they ask again with one extra slash, `//admin/stats`, and your server hands them all your revenue figures. Every line of that program looks fine! The problem is *where* the password check lives, and chi is very good at putting it in the right place.
+
+</div>
+
+[chi](https://github.com/go-chi/chi) is a router: a request comes in for `/notes/42`, and the router decides which of your functions handles it. It also decides which *middleware* runs first. Middleware is code that sees a request before your handler does, to check a login or write a log line. You keep `net/http`, and your handlers look exactly like they already do.
+
+## Why it makes sense
+
+First, a confession: you might not need this. Since Go 1.22 the standard library's [`ServeMux`](https://pkg.go.dev/net/http#ServeMux) can do `mux.HandleFunc("GET /notes/{id}", getNote)` all by itself. If that covers your app, close this tab and go enjoy your day.
+
+But then your app grows, and you want to say "these twelve pages need you to be logged in, and these three don't". `ServeMux` has no way to say that. So you start wrapping functions one at a time, or you write some middleware that stares at the URL and tries to guess. chi lets you draw a box around the twelve routes and put the login check on the box. It calls the box a group.
+
+And it's a very easy thing to change your mind about. A chi router is an ordinary `http.Handler`. Your handlers don't even import it unless they read a URL parameter, and any middleware written for `net/http` works as it is. If you're sick of chi in two years, you rewrite the one file where the routes are.
+
+## Is anyone still looking after it?
+
+Very much so. We used v5.5.0, which came out on 14 October 2026, and someone pushed to the repository on 7 December. It's MIT licensed, not archived and has no known security advisories. (That's as of 17 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's build a tiny notes API. Anyone can read a note, but you need a token to see the stats. This is the entire program:
+
+<Files guide="libraries-chi" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+Skip down to `main`, that's where the fun is. `r.Get` adds the route anyone can hit. `r.Route("/admin", ...)` draws the box, and the `r.Use` inside it means "check the token for everything in this box, and nothing outside it".
+
+Let's start it and poke it four times:
+
+<Session guide="libraries-chi" run="run" />
+
+We got the note, a polite no for a note that doesn't exist, a locked door without the token and the stats with it. Now look at the `stats` function. There isn't a word about tokens in it! Next month someone adds `/admin/users`, types it inside the box, and it's protected without them having to remember anything.
+
+## What's unusual about it
+
+**The `r` inside a group is a different router.** This confused me at first. `r.Route` and [`r.Group`](https://pkg.go.dev/github.com/go-chi/chi/v5#Mux.Group) both hand your function a brand new `r`, which is why a `Use` in there stays in there. The difference between them is that `Route` also puts a path in front, and `Group` doesn't.
+
+**If only one route needs something, say it on that line.** [`r.With(limit).Post("/login", login)`](https://pkg.go.dev/github.com/go-chi/chi/v5#Mux.With) reads almost like English: with a rate limit, post to login.
+
+**There's a box of freebies.** The [`middleware` package](https://pkg.go.dev/github.com/go-chi/chi/v5/middleware) has request IDs, panic recovery, timeouts, compression and more, and each one is a plain `func(http.Handler) http.Handler`. You can take `Recoverer` and never look at the rest.
+
+## Where it bites
+
+Three things that will get you. All of them compile, and `go vet` is perfectly happy with all of them.
+
+<details>
+<summary>Auth that checks the URL can be walked around</summary>
+
+This is the extra slash from the top of the page. We wrote the same app twice. The first one has a single check that says "if the URL starts with `/admin`, ask for a token". The second one puts the check on the group. Both use chi's `CleanPath`, which tidies up double slashes. Same three requests to each:
+
+<Session guide="libraries-chi" run="bypass" />
+
+So what happened? `CleanPath` tidies up the path that chi uses to pick a route, but it [doesn't touch `r.URL.Path`](https://github.com/go-chi/chi/blob/v5.5.0/middleware/clean_path.go). Which means two bits of code looked at the same request and saw different things. The router saw `/admin/stats` and said "ah, the admin page". The security check saw `//admin/stats`, said "well that doesn't start with `/admin`", and waved them in.
+
+The second app can't be fooled like this, because it never reads the URL. If you made it to a handler inside the box, you came through the box's check. So put auth on the routes it protects, and if you ever catch yourself writing `strings.HasPrefix` on a path to decide who's allowed in, stop.
+
+<Files guide="libraries-chi" dir="ws" files={['bypass/main.go']} />
+
+</details>
+
+<details>
+<summary>Register a route twice and the second one wins, silently</summary>
+
+You add `GET /users` on your branch. Your colleague adds `GET /users` on theirs. Git merges both without a peep. What does your server do?
+
+<Session guide="libraries-chi" run="twice" />
+
+It serves the second one and doesn't say a word. The standard library's mux would have refused to start and told you both line numbers, so this is a safety net you lose when you move to chi. A test that hits your important routes gets it back.
+
+<Files guide="libraries-chi" dir="ws" files={['twice/main.go']} />
+
+</details>
+
+<details>
+<summary>The route pattern is empty until after the handler has run</summary>
+
+You want to count how many requests each route gets. You want them counted as `/notes/{id}`, because otherwise note 8931 and note 8932 are two different lines on your dashboard and soon you have a million. chi knows the pattern, so you write some middleware and ask it:
+
+<Session guide="libraries-chi" run="pattern" />
+
+Empty. It makes sense once you see it: your middleware runs *before* chi has worked out which route this is, so you asked too early. Call `next.ServeHTTP` first, and read the pattern on the way back out.
+
+<Files guide="libraries-chi" dir="ws" files={['pattern/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[net/http on its own](/learn/net-http/)** is the right answer more often than people think. If you have ten routes and one kind of user, you don't need a router package.
+
+**[Echo](/libraries/echo/)** is for when you'd like more done for you. Your handlers can just return an error, and it'll read a JSON body into a struct without being asked twice. In exchange, your handlers are written Echo's way instead of the standard library's.
+
+**[Gin](/libraries/gin/)** is the one you'll probably find already there when you start a new job. There's a mountain of middleware and Stack Overflow answers for it. Like Echo, it has its own context type that ends up in all your handlers. If your codebase uses it, keep using it.
+
+## If an AI writes your chi code
+
+Your AI assistant will write chi happily, and it can make all three of those mistakes in code that looks great in a pull request. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Put auth middleware on a chi route group (r.Route or r.Group). Never decide whether a request needs auth by matching r.URL.Path.
+- Before adding a route, search for an existing registration of the same method and path. chi does not report duplicates.
+- In chi middleware added with Use, read RoutePattern() only after next.ServeHTTP has returned.
+```
+
+## The health check, in full
+
+chi, with the two frameworks named above for comparison:
+
+<Session guide="libraries-chi" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for handlers, servers and clients from the start
+- [Interfaces](/learn/interfaces/), for why a router can be an `http.Handler`
+- [Context and cancellation](/learn/context/), for what `r.Context()` is carrying
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and chi v5.5.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

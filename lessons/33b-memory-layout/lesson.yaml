@@ -1,0 +1,124 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "Memory layout"
+seo_title: "Go memory layout: struct padding and field order, []T vs []*T, sub-slice and map memory leaks"
+part: "performance"
+description: "How Go lays out memory: struct size, padding and field order, []T versus []*T for the GC, sub-slices and substrings that pin memory, and maps that never shrink."
+layout: steps
+intro: >-
+  Your program keeps a lot of things in memory, and the way you write them down decides how much
+  room they take. Let's see why moving one line in a struct can save a third of the space, and how
+  holding on to a tiny piece of a file can keep the whole file around.
+coming_from:
+  python: >-
+    You've never controlled how a Python object is laid out, except with `ctypes`, which follows C's
+    rules. A Go struct follows those same rules natively: fields in the order you write
+    them, padded to their alignment.
+  typescript: >-
+    If you've ever packed records into typed arrays, one per field, to get control of the memory, you
+    already have the idea. A Go struct is that kind of flat record to begin with, a `[]T` of them is
+    one block of memory, and your field order decides the padding.
+  ruby: >-
+    A Ruby Struct gives each member a reference-sized slot, whatever the order. A Go struct stores the
+    values themselves, inline, in the order you write them, which is how a `bool` next to an `int64`
+    can end up costing 8 bytes instead of 1.
+  php: >-
+    In PHP every property is a 16-byte zval, so order doesn't matter (96 bytes both ways below). Go
+    stores each field at its own size, so now there are gaps between fields, and how big they are
+    depends on the order you write them in.
+  java: >-
+    You've never had to think about this, because the JVM lays out an object's fields itself (both
+    classes below came out at 24 bytes). Go keeps your order, so the same fields cost 24 or 16 bytes
+    depending on how you write them. And a `[]T` holds the structs themselves, not references.
+  kotlin: >-
+    On the JVM you can write fields in any order and the object stays the same size (24 bytes both
+    ways below). In Go the order counts: a struct is laid out in source order, padded to each field's
+    alignment, as in C.
+  csharp: >-
+    A Go struct is a C# `struct` with `LayoutKind.Sequential`, which is C#'s default: fields in order,
+    padded, 24 or 16 bytes below. There's no `LayoutKind.Auto` to reorder for you, so you order the
+    fields yourself.
+  c: >-
+    Good news, you know all of this already. Same rules as C on this platform: fields in declaration
+    order, each aligned to its size, the struct padded to its largest alignment. `unsafe.Sizeof`,
+    `unsafe.Alignof` and `unsafe.Offsetof` are `sizeof`, `alignof` and `offsetof`.
+  cpp: >-
+    Picture a standard-layout C++ struct and you're done: declaration order, natural alignment, tail
+    padding. Then take away `alignas`, `#pragma pack` and bit-fields. Field order is the one control
+    you have.
+notes:
+  - >-
+    An `int64` has to start at an offset divisible by 8. So in `Loose`, the `bool` before it is
+    followed by 7 bytes of nothing, and then the struct is padded at the end to a multiple of 8, so
+    that every element of a `[]Loose` stays aligned.
+  - >-
+    `Tight` is the same fields, largest first, and now the two `bool`s get to share the last 8 bytes.
+    Across 2^20 elements that's 24 MiB against 16 MiB.
+  - >-
+    Don't let the package name scare you. `unsafe.Sizeof`, `Alignof` and `Offsetof` are evaluated at
+    compile time and are safe to call, and importing `unsafe` for them doesn't make the program unsafe.
+gotcha:
+  title: "Keeping 64 bytes of a file keeps the whole file"
+  kind: wrong
+  expected: |-
+    headers kept: 100 x 64 bytes
+    live heap: under 1 MB
+  looks_fine: >-
+    We read 100 files of 1 MiB, keep the first 64 bytes of each, and let the files go. That's 6,400
+    bytes of headers. The files are garbage as soon as `header` returns, aren't they?
+  go_does: >-
+    The live heap stays at 100 MB or more. `data[:64]` isn't a copy. It's a little window onto the
+    file's 1 MiB array, and as long as you're holding the window, the garbage collector can't throw
+    away the array behind it. So every 64-byte header is keeping its whole file in memory.
+  why: >-
+    A slice is a view of an array, and the collector frees whole arrays, never parts of one. So when
+    you want to keep a small piece of a large buffer, copy the piece out: `slices.Clone(data[:64])`,
+    as the fix does, or `bytes.Clone`. A substring of a long string does the same thing to you
+    (`strings.Clone`).
+  langs:
+    python:
+      status: runs
+      says: >-
+        You're safe by default: slicing `bytes` copies, so the 1 MiB buffers were freed and under 1 MB was
+        still traced. A `memoryview` slice would keep the buffer, as Go does.
+    typescript:
+      status: wrong
+      says: >-
+        You can do this in Node too. `Buffer.subarray` (and `slice`, on a `Buffer`) is a view, and the 100
+        views kept 100 MB or more of buffer memory alive.
+    ruby:
+      status: runs
+      says: >-
+        `byteslice(0, 64)` made a small string of its own, so there was under 10 MB held by strings after
+        `GC.start`.
+    php:
+      status: runs
+      says: >-
+        `substr` copies, so memory in use stayed under 1 MB. (Naming the function `header` fails, by the
+        way: PHP has a built-in of that name.)
+    java:
+      status: runs
+      says: >-
+        You don't hit it, because taking part of an array in Java means `Arrays.copyOfRange`, which is a
+        copy. The heap was under 10 MB after `System.gc()`. A `ByteBuffer.slice()` would be a view.
+    kotlin:
+      status: runs
+      says: >-
+        `copyOfRange` copies, just like in Java: under 10 MB in use after `System.gc()`.
+    csharp:
+      status: wrong
+      says: >-
+        You can walk into exactly the same trap. `AsMemory(0, 64)` is a view of the whole array, and the
+        heap stayed at 100 MB or more after a full collection. `array[..64]` would copy.
+    c:
+      status: wrong
+      says: >-
+        There's no collector and you get the same result. While you're pointing into the 1 MiB blocks you
+        can't `free` them without leaving the pointers dangling, so RSS was 100 MB or more. `memcpy` the
+        64 bytes out, then `free` the block: under 10 MB.
+    cpp:
+      status: wrong
+      says: >-
+        A `std::span` owns nothing, so the 100 vectors it was looking at had to stay: RSS 100 MB or more.
+        Copying each header into a `std::string` and then dropping the files brought it under 10 MB.
+output_varies:
+  - walk.bench

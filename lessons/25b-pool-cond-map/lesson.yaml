@@ -1,0 +1,143 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "sync.Pool, sync.Cond and sync.Map"
+seo_title: "Go sync.Pool, sync.Cond and sync.Map: reusing buffers, condition variables, concurrent maps"
+part: "concurrency-depth"
+description: "Go's sync.Pool, sync.Cond and sync.Map: reusing buffers safely, Wait in a loop, Signal or Broadcast, and when sync.Map beats a map with a mutex, measured."
+layout: steps
+intro: >-
+  A busy server keeps doing the same chores: making scratch space, waiting for work, and looking
+  things up in a shared map. Go's `sync` package has a special tool for each, and this lesson
+  shows what they do and when the simpler way is better.
+coming_from:
+  python: >-
+    You already know `sync.Cond`: it's `threading.Condition`. You wait in a `while` loop,
+    `Signal` is `notify`, and `Broadcast` is `notify_all`. An object pool will be newer,
+    since the standard library has none. `sync.Pool` and `sync.Map` exist because goroutines
+    run in parallel, and a busy Go server cares about every allocation.
+  typescript: >-
+    You've never needed a condition variable, because on a single thread a waiter is just a
+    pending promise. `sync.Cond` is that idea for goroutines that really run at once.
+    `sync.Pool` is like reusing a `Buffer` you allocated once, and `sync.Map` is a `Map`
+    that's safe across threads.
+  ruby: >-
+    `sync.Cond` is your `ConditionVariable`, with a mutex and a `while` loop, and if you'd
+    use a `Thread::SizedQueue` you want a bounded channel. Ruby has no standard object pool
+    or concurrent hash. `sync.Pool` and `sync.Map` cover those, and you'll need them less
+    often than they sound.
+  php: >-
+    PHP throws a request's memory away when the request ends, so you've probably never
+    thought about pooling objects. A Go server lives for months and allocates on every
+    request. `sync.Pool` reuses buffers between those requests, and `sync.Map` is shared by
+    all of them.
+  java: >-
+    `sync.Cond` is your `Condition` from `lock.newCondition()`: `Wait` is `await`, `Signal`
+    is `signal`, `Broadcast` is `signalAll`. The trap is reaching for `sync.Map` as your
+    `ConcurrentHashMap`. It's built for two narrow cases. And `sync.Pool` is a free list
+    that the garbage collector may empty.
+  kotlin: >-
+    Coroutines have no condition variable, because you'd use a `Channel` with a capacity,
+    and that's Go's buffered channel. `sync.Cond` is the JVM's `Condition`. Two false
+    friends: `sync.Map` isn't `ConcurrentHashMap`, and `sync.Pool` is a free list the GC may
+    empty.
+  csharp: >-
+    `sync.Cond` is `Monitor.Wait` with `Monitor.Pulse` and `PulseAll`, and your bounded
+    `Channel<T>` is Go's buffered channel. `sync.Pool` is close to `ArrayPool<T>.Shared`,
+    use-after-return trap included. And despite the name, `sync.Map` isn't
+    `ConcurrentDictionary`.
+  c: >-
+    `sync.Cond` is `pthread_cond_t`, except Go's `Wait` never wakes up spuriously. (You
+    still need the `for` loop, sorry.) `sync.Pool` is a free list that the garbage collector
+    may empty at any GC, and that never frees anything you still use.
+  cpp: >-
+    `sync.Cond` is `std::condition_variable`, but there's no predicate overload on `Wait`,
+    so you write the loop yourself. `sync.Pool` is an object pool with the garbage collector
+    behind it, and `sync.Map` is a concurrent map built for read-mostly or disjoint-key use.
+notes:
+  - >-
+    This is a bounded queue, built from a mutex and two `sync.Cond`s. `Put` waits on
+    `notFull`, `Get` waits on `notEmpty`, and each one signals the other after changing the
+    queue.
+  - >-
+    `Wait` lets go of the mutex while it sleeps and takes it again before it returns. So by
+    the time you're awake, the condition may not be true any more: always wait in a `for`
+    loop, never an `if`.
+  - >-
+    And now that you've read all that: for a queue like this one, a buffered channel
+    (`make(chan int, 2)`) does the same job in one line, and you can use it in a `select`
+    with a timeout. `sync.Cond` is for waiting on state that a channel doesn't hold.
+gotcha:
+  title: "Returning bytes from a buffer that goes back to the pool"
+  kind: wrong
+  expected: "hello, ana\nhello, bo"
+  looks_fine: >-
+    You take a buffer from a `sync.Pool` and put it back with `defer`, exactly as the pool's
+    documentation shows. `greeting` returns the bytes it built, and every call builds its
+    own greeting from scratch. Two calls, two greetings. What could they possibly have to do
+    with each other?
+  go_does: >-
+    The first greeting comes out as `hello, boa`. Who's boa? `buf.Bytes()` isn't a copy,
+    it's a view of the buffer's own array. The deferred `Put` returned the buffer to the
+    pool, the second call got the same buffer back, and writing `hello, bo` over the top
+    changed the first result.
+  why: >-
+    A pool will hand your object to the next caller as soon as you `Put` it back, so nothing
+    that still points into it can outlive the `Put`: not `Bytes()`, not a sub-slice, not a
+    goroutine still writing it out. Copy the result before the buffer goes back
+    (`bytes.Clone`, or `buf.String()`, which copies), as the fix does. With goroutines the
+    same mistake is a data race, which `-race` reports (below).
+  langs:
+    python:
+      status: crash
+      says: >-
+        Python won't let you. The `memoryview` returned by the first call still refers to
+        the `bytearray`, so `clear()` on it raises `BufferError: Existing exports of data:
+        object cannot be re-sized`. Go has no such check.
+    typescript:
+      status: wrong
+      says: >-
+        You can do exactly this in Node. `subarray` is a view of the pooled `Buffer`, not a
+        copy, the second call writes over it, and the first greeting comes out as
+        `hello, boa`.
+    ruby:
+      status: wrong
+      says: >-
+        Return the pooled `String` itself and both callers are holding the same object, so
+        both lines print `hello, bo`.
+    php:
+      status: none
+      says: >-
+        PHP strings are values, copied on write, and PHP frees memory per request. There's
+        no way to hand out a view of a reused buffer.
+    java:
+      status: runs
+      says: >-
+        Both greetings print correctly, because `StringBuilder.toString()` copies the
+        characters into a new `String`. To hit the trap you'd need to return a view, such as
+        a `ByteBuffer` slice, which Java code rarely does.
+    kotlin:
+      status: runs
+      says: >-
+        Same as Java: `toString()` copies, so both greetings are right.
+    csharp:
+      status: wrong
+      says: >-
+        `ArrayPool<byte>.Shared` has exactly Go's trap. After `Return`, the next `Rent` gets
+        the same array back, and the first greeting, an `ArraySegment` over it, reads
+        `hello, boa`.
+    c:
+      status: wrong
+      says: >-
+        This is the static buffer that `asctime` and `strerror` use. Both pointers point at
+        it, so both lines print `hello, bo`, and `-Wall -Wextra` says nothing.
+    cpp:
+      status: wrong
+      says: >-
+        Take a `std::string_view` of a reused `std::string` and the first view now shows the
+        second greeting over the first one's length: `hello, bo` and the string's
+        terminating zero byte. The compiler accepts it without a warning.
+test_flags:
+  render.bench_test.go: ["-benchmem"]
+  syncmap.bench: ["-benchmem"]
+output_varies:
+  - render.bench_test.go
+  - syncmap.bench

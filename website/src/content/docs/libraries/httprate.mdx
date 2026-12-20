@@ -1,0 +1,150 @@
+---
+title: "Rate limit an HTTP API in Go with httprate"
+description: "What httprate adds to net/http in Go: per-client rate limits as middleware, a quick example, three real gotchas with runs, and what else to look at."
+sidebar:
+  label: "httprate"
+lib:
+  name: "httprate"
+  job: "keep-a-service-up"
+  facts:
+    what: 'httprate is a "net/http request rate limiter based on the Sliding Window Counter pattern".'
+    source: "From its README. It is written for chi but works with any net/http handler."
+    repo: "https://github.com/go-chi/httprate"
+    version: "v0.16.1"
+    released: "8 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "8 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody points a script at your `/search` route, and it goes from ten requests a minute to ten thousand. Nothing is broken. Your server is just being very polite to someone who isn't. The fix is a few lines of middleware, and then a surprisingly large part of the job is deciding what counts as "someone".
+
+</div>
+
+[httprate](https://github.com/go-chi/httprate) is that middleware. You say "three requests a minute per client", it counts, and the fourth request gets a `429 Too Many Requests` before your handler runs. It lives under the go-chi organisation, but a limiter is just a function that wraps an `http.Handler`, so it works with the standard library mux too.
+
+## Why it makes sense
+
+You might not need it. If your service sits behind nginx, a load balancer or a CDN, those can limit requests before they ever reach Go, and that's often the better place. If all you want is "never do more than 50 calls a second to that other API", the standard-library-adjacent [`golang.org/x/time/rate`](https://pkg.go.dev/golang.org/x/time/rate) is a good fit: it limits one thing, not one thing per client.
+
+httprate is for the case in between. Your own Go server, many clients, and each of them gets its own allowance. It keeps a counter per key (an IP address, a user ID, whatever you pick) and takes care of the arithmetic.
+
+## Is anyone still looking after it?
+
+Yes, with a footnote. We used v0.16.1, released on 8 October 2026, and the last push to the repository was the same day. It's MIT licensed, not archived, and deps.dev lists no advisories for it. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+The footnote is the version number. It's still v0.x, and the source says so out loud: a comment in [`deprecated.go`](https://github.com/go-chi/httprate/blob/v0.16.1/deprecated.go) warns that a future major release may remove the old functions. This version already deprecates several of them, which we'll meet in a moment, so read the release notes when you upgrade.
+
+## A quick example
+
+Let's limit `/search` to three requests a minute per client, and leave the home page alone. This program starts its own server and then plays the client, so there's nothing else to set up:
+
+<Files guide="libraries-httprate" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Start with `main`. `ClientIPFromRemoteAddr` is chi's middleware that works out who's calling. It's the line that says "I'm exposed directly, no proxy in front". `LimitBy` takes the number, the window, and a function that returns the key for a request. Ours returns the client's address. The `r.Group` keeps the limiter on `/search` only.
+
+<Session guide="libraries-httprate" run="run" />
+
+Three searches get through, and the headers count down: `remaining` goes 2, 1, 0. The fourth gets a 429 and a `Retry-After` of 60, and the home page doesn't care.
+
+## What's unusual about it
+
+**You always say what the key is.** An older version had defaults like `LimitByIP`. The current `LimitBy` makes the key a required argument, so every limiter in your code says on its face what it limits by. A key is just `func(r *http.Request) (string, error)`: an IP, a header, a user ID from your auth middleware, or a few joined together with [`JoinKeys`](https://pkg.go.dev/github.com/go-chi/httprate#JoinKeys).
+
+**It counts with a sliding window.** Instead of resetting everything on the minute, it looks at the current window plus a share of the previous one, [weighted by how much of it still overlaps](https://github.com/go-chi/httprate/blob/v0.16.1/limiter.go#L176). So the allowance doesn't come back all at once at a fixed moment.
+
+**You can limit by something in the body.** Sometimes the key isn't in the headers. The README's login example decodes the JSON, then calls `RespondOnLimit(w, r, username)` on a limiter you built with `NewRateLimiter`, so five password guesses per username per minute, from any address.
+
+The counters live in the process's memory. The README lists a Redis backend as a separate module, [httprate-redis](https://github.com/go-chi/httprate-redis), so that several servers can share a count. We didn't run it, because it needs a Redis server.
+
+## Where it bites
+
+Everything below compiles, passes `go vet`, and looks fine in a code review. We drove each one with `httptest` and made-up client addresses, so no network is involved.
+
+<details>
+<summary>Limit by "real IP" and the attacker picks their own bucket</summary>
+
+`LimitByRealIP` looks like the obvious choice. It reads the client address from `True-Client-IP`, `X-Real-IP` or `X-Forwarded-For`. Those are headers, and the client writes headers. The program makes six requests from one address with a different `X-Forwarded-For` each time, then has the attacker pin a victim's address, then tries the same two moves against a limiter built the way the README recommends now:
+
+<Session guide="libraries-httprate" run="spoof" />
+
+The old helper lets all six through, because every request looked like a new person. Worse, three requests with the victim's address in the header used up the victim's allowance, and the real victim got the 429. The last block shows the fixed version: the address comes from the TCP connection, so the header does nothing.
+
+The library knows. [`KeyByRealIP`](https://github.com/go-chi/httprate/blob/v0.16.1/deprecated.go#L80) is marked deprecated and the README opens with a warning about it. But the function still compiles and still works as it did, so old code keeps using it.
+
+<Files guide="libraries-httprate" dir="ws" files={['spoof/main.go']} />
+
+</details>
+
+<details>
+<summary>Forget the client IP middleware and everybody shares one bucket</summary>
+
+The key function above reads an address that chi's `ClientIPFrom*` middleware put on the request. If that middleware isn't installed, the address is an empty string, and an empty string is a perfectly good key. Alice and Bob, limit of two:
+
+<Session guide="libraries-httprate" run="shared" />
+
+Bob's first request is refused because Alice used up the allowance for "nobody". The README and the [doc comment on `CanonicalizeIP`](https://github.com/go-chi/httprate/blob/v0.16.1/httprate.go#L71) both call this a footgun, and it's safe in the sense that it limits too much, not too little. You'll still notice it in production, when your whole user base hits the limit together. Test with two different addresses, not one.
+
+<Files guide="libraries-httprate" dir="ws" files={['shared/main.go']} />
+
+</details>
+
+<details>
+<summary>Waiting for Retry-After can still get you a 429</summary>
+
+When a request is refused, httprate sets `Retry-After` to the [length of the whole window](https://github.com/go-chi/httprate/blob/v0.16.1/limiter.go#L106). A polite client waits that long and tries again. This program limits to two requests per three seconds, burns through them, waits the three seconds it was told, then polls until a request gets in:
+
+<Session guide="libraries-httprate" run="retry" />
+
+After the wait it was still refused, and the first success came at about 3.8 seconds. The sliding window is still counting part of the old requests when the new window starts, so "wait one window" is a good guess, not a promise. The timing changes a little each run. A client that retries should expect a second 429 and back off a bit.
+
+<Files guide="libraries-httprate" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+## What else is out there
+
+The job here is keeping a service up and running well in production, and these four libraries each take a different piece of it. They don't compete with each other or with httprate.
+
+**[OpenFeature](/libraries/openfeature/)** is feature flags without tying your code to one vendor: you ask the SDK whether a flag is on, and a provider you choose answers.
+
+**[automaxprocs](/libraries/automaxprocs/)** sets `GOMAXPROCS` from a container's CPU limit. Go 1.25 and later do much of this on their own, so check your Go version before adding it.
+
+**[Sentry SDK](/libraries/sentry-sdk/)** sends panics and errors to Sentry, which is a hosted service (or one you run yourself), so you need an account to use it.
+
+**[gofakeit](/libraries/gofakeit/)** makes realistic fake data for tests, database seeds and load tests, including the kind of load that would trip a limiter like this one.
+
+## If an AI writes your httprate code
+
+An assistant will happily write `httprate.LimitByRealIP(100, time.Minute)` because it's all over older tutorials. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never use httprate.LimitByRealIP, KeyByRealIP or WithKeyByRealIP: they trust client headers. Use LimitBy with a key built from chi's middleware.ClientIPFrom* and middleware.GetClientIP.
+- Install exactly one ClientIPFrom* middleware before the limiter. Without one, every client shares one bucket.
+- Test a limiter with two different client addresses, not one.
+- A client that obeys Retry-After exactly may still get a 429. Make retry code back off.
+```
+
+## The health check, in full
+
+httprate, with the four libraries named above:
+
+<Session guide="libraries-httprate" run="health" />
+
+The table is one run and changes between runs. In this one, GitHub's request limit was used up, so the last two columns say "unknown" for every library. We asked GitHub separately on 18 December: httprate is not archived and was last pushed on 8 October 2026. The OpenSSF Scorecard figure for httprate is 3.6 out of 10, on the low side of the five here. It measures project practices rather than the code.
+
+## Related on this site
+
+- [chi](/libraries/chi/), the router httprate was written for
+- [net/http](/learn/net-http/), for handlers and middleware from the start
+- [Context and cancellation](/learn/context/), for what `r.Context()` carries, including the client address chi stores there
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, httprate v0.16.1 and chi v5.5.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The clients are simulated with `httptest`. The Redis backend was not run here. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

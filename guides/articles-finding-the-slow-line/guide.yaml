@@ -1,0 +1,240 @@
+# Finding the slow line: a small JSON search API (std only), a load generator, and the
+# fixes a profiler finds, one at a time.
+#
+# app/           the API as first written (module example.com/shop): catalog.go (the
+#                catalogue behind one sync.Mutex), search.go (/search: sorts a copy of the
+#                whole catalogue, compiles a regexp, lower-cases every name), middleware.go
+#                (a debug log line built with fmt.Sprintf, metrics keyed by fmt.Sprintf),
+#                server.go (routes and net/http/pprof), debug.go (/debug/runtime: counters
+#                from runtime/metrics), search_test.go (a benchmark, allocations per request
+#                with testing.AllocsPerRun, and the answers checked against testdata/), and
+#                cmd/server, cmd/load (the load generator).
+# fix-lock/      catalog.go + search.go: an RWMutex, held only to copy the catalogue.
+# fix-sort/      search.go: filter first, then sort only the matches.
+# fix-allocs/    catalog.go + search.go: lower-case names once, compile the regexp once,
+#                sort pointers and copy out only the page of results.
+# fix-log/       middleware.go: a struct as the metrics key, and the debug line only built
+#                when debug logging is on.
+# try-parallel/  search.go: the filter split across one goroutine per CPU (the fix that
+#                isn't).
+#
+# Each stage is app/ with the fixes so far swapped in (overlay). A session that compares
+# two versions builds the old one as ./before, copies the next stage's files from _next/
+# (a folder name starting with _ is ignored by ./...) and builds ./after. The copy stands in
+# for the reader editing their files, so that step shows only its `go build`.
+#
+# Every timing here varies: the runner shares its CPUs with whatever else the machine is
+# doing. Steps with timings or profiles are marked `varies`. The allocation counts from
+# TestAllocsPerRequest and the answers check do not vary.
+name: shop
+sessions:
+  first:
+    dir: app
+    steps:
+      - cmd: go build -o server ./cmd/server
+      - cmd: ./server
+        background: true
+        ready: listening
+      - cmd: curl -s 'http://127.0.0.1:8080/search?q=lamp&sort=price&limit=2'
+      - cmd: go run ./cmd/load -c 1 -n 500 shop=http://127.0.0.1:8080
+        varies: true
+      - cmd: go run ./cmd/load -c 50 shop=http://127.0.0.1:8080
+        varies: true
+
+  noise:
+    dir: app
+    steps:
+      - cmd: go build -o server ./cmd/server
+      - cmd: ./server -addr 127.0.0.1:8081
+        background: true
+        ready: listening
+      - cmd: ./server -addr 127.0.0.1:8082
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 5 -stats a=http://127.0.0.1:8081 b=http://127.0.0.1:8082
+        varies: true
+
+  profile:
+    dir: app
+    steps:
+      - cmd: go build -o server ./cmd/server
+      - cmd: ./server
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof -mutexprofile mutex.pprof http://127.0.0.1:8080
+        varies: true
+      - cmd: go tool pprof -top -nodecount 12 cpu.pprof
+        varies: true
+      - cmd: go tool pprof -top -cum -show 'shop|encoding/json' cpu.pprof
+        varies: true
+      - cmd: go tool pprof -top -nodecount 4 mutex.pprof
+        varies: true
+
+  lock:
+    dir: app
+    overlay:
+      _next/catalog.go: fix-lock/catalog.go
+      _next/search.go: fix-lock/search.go
+    steps:
+      - cmd: go build -o before ./cmd/server
+      - cmd: cp _next/*.go . && go build -o after ./cmd/server
+        show: "$ go build -o after ./cmd/server"
+      - cmd: ./before -addr 127.0.0.1:8081
+        background: true
+        ready: listening
+      - cmd: ./after -addr 127.0.0.1:8082
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 5 -stats before=http://127.0.0.1:8081 after=http://127.0.0.1:8082
+        varies: true
+      - cmd: go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof -mutexprofile mutex.pprof http://127.0.0.1:8082
+        varies: true
+      - cmd: go tool pprof -top -nodecount 4 mutex.pprof
+        varies: true
+      - cmd: go tool pprof -top -nodecount 12 cpu.pprof
+        varies: true
+      - cmd: go tool pprof -list 'Store..Search' cpu.pprof
+        varies: true
+
+  sort:
+    dir: app
+    overlay:
+      catalog.go: fix-lock/catalog.go
+      search.go: fix-lock/search.go
+      _next/search.go: fix-sort/search.go
+    steps:
+      - cmd: go build -o before ./cmd/server
+      - cmd: cp _next/*.go . && go build -o after ./cmd/server
+        show: "$ go build -o after ./cmd/server"
+      - cmd: ./before -addr 127.0.0.1:8081
+        background: true
+        ready: listening
+      - cmd: ./after -addr 127.0.0.1:8082
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 5 -stats before=http://127.0.0.1:8081 after=http://127.0.0.1:8082
+        varies: true
+      - cmd: go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof http://127.0.0.1:8082
+        varies: true
+      - cmd: go tool pprof -top -nodecount 14 cpu.pprof
+        varies: true
+
+  tune:
+    dir: app
+    overlay:
+      catalog.go: fix-lock/catalog.go
+      search.go: fix-sort/search.go
+    steps:
+      - cmd: go build -o server ./cmd/server
+      - cmd: ./server -addr 127.0.0.1:8081
+        background: true
+        ready: listening
+      - cmd: GOGC=400 ./server -addr 127.0.0.1:8082
+        background: true
+        ready: listening
+      - cmd: GOGC=off GOMEMLIMIT=64MiB ./server -addr 127.0.0.1:8083
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 5 -stats gogc100=http://127.0.0.1:8081 gogc400=http://127.0.0.1:8082 limit64=http://127.0.0.1:8083
+        varies: true
+
+  allocs-before:
+    dir: app
+    overlay:
+      catalog.go: fix-lock/catalog.go
+      search.go: fix-sort/search.go
+    steps:
+      - cmd: go test -run AllocsPerRequest -v -memprofile mem.out -memprofilerate 1 .
+        varies: true
+      - cmd: go tool pprof -sample_index alloc_objects -top -cum -focus Search -nodecount 16 mem.out
+        varies: true
+
+  allocs:
+    dir: app
+    overlay:
+      catalog.go: fix-lock/catalog.go
+      search.go: fix-sort/search.go
+      _next/catalog.go: fix-allocs/catalog.go
+      _next/search.go: fix-allocs/search.go
+    steps:
+      - cmd: go build -o before ./cmd/server
+      - cmd: cp _next/*.go . && go build -o after ./cmd/server
+        show: "$ go build -o after ./cmd/server"
+      - cmd: go test -run AllocsPerRequest -v -memprofile mem.out -memprofilerate 1 .
+      - cmd: go tool pprof -sample_index alloc_objects -top -focus Observe -nodecount 12 mem.out
+        varies: true
+      - cmd: ./before -addr 127.0.0.1:8081
+        background: true
+        ready: listening
+      - cmd: GOGC=400 ./before -addr 127.0.0.1:8082
+        background: true
+        ready: listening
+      - cmd: GOGC=off GOMEMLIMIT=64MiB ./before -addr 127.0.0.1:8083
+        background: true
+        ready: listening
+      - cmd: ./after -addr 127.0.0.1:8084
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 5 -stats gogc100=http://127.0.0.1:8081 gogc400=http://127.0.0.1:8082 limit64=http://127.0.0.1:8083 allocs=http://127.0.0.1:8084
+        varies: true
+
+  parallel:
+    dir: app
+    overlay:
+      catalog.go: fix-allocs/catalog.go
+      search.go: fix-allocs/search.go
+      _log/middleware.go: fix-log/middleware.go
+      _par/search.go: try-parallel/search.go
+    steps:
+      - cmd: go build -o allocs ./cmd/server
+      - cmd: cp _log/*.go . && go build -o logfix ./cmd/server
+        show: "$ go build -o logfix ./cmd/server"
+      - cmd: go test -run AllocsPerRequest -v .
+      - cmd: go test -run '^$' -bench . -benchmem -count 3 .
+        varies: true
+      - cmd: cp _par/*.go . && go build -o parallel ./cmd/server
+        show: "$ go build -o parallel ./cmd/server"
+      - cmd: go test -run AllocsPerRequest -v .
+      - cmd: go test -run '^$' -bench . -benchmem -count 3 .
+        varies: true
+      - cmd: ./allocs -addr 127.0.0.1:8081
+        background: true
+        ready: listening
+      - cmd: ./logfix -addr 127.0.0.1:8082
+        background: true
+        ready: listening
+      - cmd: ./parallel -addr 127.0.0.1:8083
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 5 -stats allocs=http://127.0.0.1:8081 logfix=http://127.0.0.1:8082
+        varies: true
+      - cmd: go run ./cmd/load -rounds 5 -stats logfix=http://127.0.0.1:8082 parallel=http://127.0.0.1:8083
+        varies: true
+      - cmd: go run ./cmd/load -rounds 5 -c 1 -n 500 logfix=http://127.0.0.1:8082 parallel=http://127.0.0.1:8083
+        varies: true
+
+  final:
+    dir: app
+    overlay:
+      _next/catalog.go: fix-allocs/catalog.go
+      _next/search.go: fix-allocs/search.go
+      _next/middleware.go: fix-log/middleware.go
+    steps:
+      - cmd: go build -o original ./cmd/server
+      - cmd: cp _next/*.go . && go build -o final ./cmd/server
+        show: "$ go build -o final ./cmd/server"
+      - cmd: go vet ./... && go test .
+      - cmd: ./original -addr 127.0.0.1:8081
+        background: true
+        ready: listening
+      - cmd: ./final -addr 127.0.0.1:8082
+        background: true
+        ready: listening
+      - cmd: go run ./cmd/load -rounds 5 -stats original=http://127.0.0.1:8081 final=http://127.0.0.1:8082
+        varies: true
+      - cmd: go run ./cmd/load -c 1 -n 500 final=http://127.0.0.1:8082
+        varies: true
+      - cmd: go run ./cmd/load -rounds 0 -cpuprofile cpu.pprof http://127.0.0.1:8082
+        varies: true
+      - cmd: go tool pprof -top -nodecount 12 cpu.pprof
+        varies: true

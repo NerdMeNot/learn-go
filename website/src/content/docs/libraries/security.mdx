@@ -1,0 +1,157 @@
+---
+title: "Go security libraries: crypto/rand, TLS, bcrypt, argon2 and govulncheck"
+description: "Go security by running it: crypto/rand, hmac and subtle, TLS defaults, bcrypt's 72-byte limit and argon2id from x/crypto, and govulncheck in CI."
+sidebar:
+  label: "Security and crypto"
+library:
+  order: 14
+  group: "Run it in production"
+  need: "Store a password safely"
+  libs:
+    - { name: "crypto/*", at: "the-standard-library-first-random-secrets-and-comparisons", about: "Built in: random secrets, HMAC, TLS with good defaults." }
+    - { name: "x/crypto", at: "passwords-golangorgxcrypto", about: "argon2id and bcrypt for storing passwords. From the Go team." }
+    - { name: "govulncheck", at: "known-vulnerabilities-govulncheck-in-ci", about: "Tells you which known vulnerabilities your code actually calls. Put it in CI." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Security is the one category where "write it yourself" is the wrong advice. Go's standard library and the Go team's `golang.org/x/crypto` already cover random secrets, TLS, message signatures and password hashing. You'll start with those, including the bcrypt limit that lets a wrong password log in. Then comes a job every service needs a tool for: checking dependencies for known vulnerabilities. Verifying JSON Web Tokens (JWTs) and acting as an OAuth2 client have [their own page](/libraries/auth-tokens/).
+
+The short answer: the standard library and x/crypto, and govulncheck in CI. The versions are **golang.org/x/crypto v0.59.0** and **govulncheck v1.10.0**.
+
+<Remember>Use `crypto/rand`, `crypto/tls` with its defaults and `hmac.Equal` from the standard library, and argon2id or bcrypt from x/crypto for passwords. Run govulncheck in CI. Never design a token format or a cipher construction of your own.</Remember>
+
+## Never roll your own crypto
+
+Cryptographic code fails without any visible sign. A homemade token scheme, a password hash built from SHA-256, or a comparison that returns early on the first differing byte gives the right answer to every test you write. The flaw shows up only when an attacker finds it.
+
+The Go team's [cryptography principles](https://github.com/golang/proposal/blob/master/design/cryptography-principles.md) say the libraries "aim to be **secure**, **safe**, **practical** and **modern**, in roughly that order", and that "The default behavior should be safe in as many scenarios as possible, and unsafe functionality, if at all available, should require explicit acknowledgement in the API." The packages on this page follow that rule, so the obvious use is the safe one. Your job is to choose the right package and leave its defaults alone, not to assemble primitives. Every program below uses a published construction (HMAC, bcrypt, argon2id) through a maintained implementation, and so do the RS256 tokens and PKCE on the [JWT and OAuth2 page](/libraries/auth-tokens/).
+
+## The standard library first: random secrets and comparisons
+
+Session ids, API keys, CSRF tokens, salts and keys all need unpredictable bytes, and those come from [`crypto/rand`](https://pkg.go.dev/crypto/rand), never from `math/rand`. Two things changed in Go 1.24 ([release notes](https://go.dev/doc/go1.24#cryptorandpkgcryptorand)): "The new Text function can be used to generate cryptographically secure random text strings", and "The Read function is now guaranteed not to fail. It will always return nil as the error result." So you no longer need the `if err != nil` after `rand.Read` that older code carries. The program makes a token and a key, signs a value with HMAC-SHA256 and compares secrets:
+
+<Files guide="libraries-security" dir="rand" files={['main.go']} />
+<Session guide="libraries-security" run="rand" />
+
+- **`rand.Text()` returned 26 base32 characters.** Its doc: "The result contains at least 128 bits of randomness, enough to prevent brute force guessing attacks". It's the one-line answer to "how do I make a session id".
+- **`hmac.Equal`** compares two MACs. The [`crypto/hmac`](https://pkg.go.dev/crypto/hmac) doc: "Receivers should be careful to use Equal to compare MACs in order to avoid timing side-channels."
+- **`subtle.ConstantTimeCompare`** does the same for any two secrets, such as an API key a client sent and the stored one. "The time taken is a function of the length of the slices and is independent of the contents" ([crypto/subtle](https://pkg.go.dev/crypto/subtle#ConstantTimeCompare)). `bytes.Equal` and `==` stop at the first differing byte, so the time they take tells an attacker how much of a guess was right. The run can't show a timing difference, since it's a few nanoseconds per byte and noisy, so this is the docs' claim, not a measurement on this page.
+
+Since Go 1.24 the standard library also has [`crypto/hkdf`](https://pkg.go.dev/crypto/hkdf) and [`crypto/pbkdf2`](https://pkg.go.dev/crypto/pbkdf2) ("based on pre-existing golang.org/x/crypto/... packages", the release notes say), and [`crypto/mlkem`](https://pkg.go.dev/crypto/mlkem) for post-quantum key exchange. It has no bcrypt, scrypt or argon2. Those are in x/crypto, [below](#passwords-golangorgxcrypto).
+
+## The standard library first: TLS with its defaults
+
+[`crypto/tls`](https://pkg.go.dev/crypto/tls) is the TLS implementation `net/http` uses for HTTPS, and its defaults are the safe choice. The program starts an HTTPS server with [`httptest.NewTLSServer`](https://pkg.go.dev/net/http/httptest#NewUnstartedServer) (unstarted first, to silence its handshake log) and connects to it four ways. Each client changes only the version limits:
+
+<Files guide="libraries-security" dir="tls" files={['main.go']} />
+<Session guide="libraries-security" run="tls" only={[0, 1]} />
+
+- **The defaults negotiated TLS 1.3 with `X25519MLKEM768`**, a hybrid post-quantum key exchange. Go 1.24 enabled it "by default when Config.CurvePreferences is nil" ([release notes](https://go.dev/doc/go1.24#cryptotlspkgcryptotls)), and `ConnectionState.CurveID`, which printed it, is new in Go 1.25.
+- **A TLS 1.2 client still connected**, with an ECDHE cipher suite and plain X25519 (the hybrid exchange is TLS 1.3 only).
+- **A client that offered at most TLS 1.1 was refused**: `remote error: tls: protocol version not supported`. As the `MinVersion` doc above says, TLS 1.2 is the default minimum. Go 1.27 removed the `tls10server` GODEBUG setting, along with `tlsrsakex` and `tls3des` ([Go 1.27 release notes](https://go.dev/doc/go1.27#cryptotlspkgcryptotls)), so those old defaults can no longer be switched back on.
+- **`http.DefaultClient` refused the test server's certificate** (`x509: certificate signed by unknown authority`), because it's self-signed. That's correct behaviour.
+
+### Gotcha: the fix for "unknown authority" is not InsecureSkipVerify
+
+The last line is the error that sends people to search for `InsecureSkipVerify: true`. That setting turns off certificate checking completely, so anyone between the client and the server can read and change the traffic. The `tls.Config` doc says so: "In this mode, TLS is susceptible to machine-in-the-middle attacks unless custom verification is used." The fix is to trust the right certificate. In tests, use `srv.Client()`, as the program does. Against an internal service, add its CA to `tls.Config.RootCAs` with an [`x509.CertPool`](https://pkg.go.dev/crypto/x509#CertPool).
+
+Leave `MinVersion`, `CipherSuites` and `CurvePreferences` unset unless a compliance rule says otherwise: "If CipherSuites is nil, a safe default list is used. The default cipher suites might change over time", and the defaults get better with each Go release.
+
+## Passwords: golang.org/x/crypto
+
+Store a password as a slow, salted hash, so that a stolen database can't be checked against billions of guesses a second. SHA-256 is designed to be fast, which is the wrong property here. The OWASP [Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) sums it up: "Use Argon2id with a minimum configuration of 19 MiB of memory, an iteration count of 2, and 1 degree of parallelism", and "For legacy systems using bcrypt, use a work factor of 10 or more and with a password limit of 72 bytes." Both are in [golang.org/x/crypto](https://pkg.go.dev/golang.org/x/crypto), maintained by the Go team (46,091 known modules import its `bcrypt` package and 4,337 its `argon2`, on pkg.go.dev on 28 November 2026):
+
+<Files guide="libraries-security" dir="passwords" files={['main.go']} />
+<Session guide="libraries-security" run="passwords" only={[0]} />
+
+**bcrypt** has the complete API: `GenerateFromPassword` makes the salt, stores the cost and the salt in the 60-byte hash, and `CompareHashAndPassword` reads them back. Two hashes of the same password differ because each has its own salt.
+
+**argon2id** in x/crypto is only the function, `argon2.IDKey`. There's no format, no salt and no verify function, so the program writes them:
+
+- It makes a 16-byte salt with `crypto/rand`.
+- It stores the parameters in the [PHC string format](https://github.com/P-H-C/phc-string-format/blob/master/phc-sf-spec.md) (`$argon2id$v=19$m=65536,t=3,p=4$...`) that other languages' libraries read.
+- It verifies by parsing them back and comparing with `subtle.ConstantTimeCompare`.
+
+Reading the parameters from the stored hash is what lets you raise them later without breaking old hashes. The parameters are the ones the [argon2 doc](https://pkg.go.dev/golang.org/x/crypto/argon2) quotes from RFC 9106 for when "much less memory is available": "time=3, memory=64*1024 KiB (64 MiB), and threads=4".
+
+**The pick is argon2id** for a new system, because OWASP and RFC 9106 recommend it and its memory cost makes GPU guessing expensive. The price is the thirty lines of format code above, which you write once and test. **bcrypt is a sound choice** when you want a finished API, or already have bcrypt hashes. Mind its limit:
+
+### Gotcha: bcrypt checks only the first 72 bytes
+
+<Files guide="libraries-security" dir="snippet-bcrypt-72" files={['main.go']} run="bcrypt-72" />
+
+Hashing refuses anything over 72 bytes (`bcrypt: password length exceeds 72 bytes`). The [doc](https://pkg.go.dev/golang.org/x/crypto/bcrypt#GenerateFromPassword) says "GenerateFromPassword does not accept passwords longer than 72 bytes, which is the longest password bcrypt will operate on". **`CompareHashAndPassword` doesn't refuse anything.** It returned `<nil>`, a match, for the 72-byte password with `b` and with `anything at all` appended. So a user whose password is a long passphrase is protected by its first 72 bytes only, and any password with the same first 72 bytes logs in. The limit is in bytes, not characters: 19 emoji are 76 bytes and were refused. Check `len(password) > 72` yourself at sign-up and at login, or use argon2id, which has no such limit.
+
+The check on hashing is fairly new. With x/crypto v0.4.0 (December 2022), `GenerateFromPassword` hashed a 73-byte password without an error, from its first 72 bytes; v0.5.0 is the first release that refuses it: [v0.4.0's bcrypt.go](https://github.com/golang/crypto/blob/v0.4.0/bcrypt/bcrypt.go) has no length check, and [v0.5.0's](https://github.com/golang/crypto/blob/v0.5.0/bcrypt/bcrypt.go) adds `ErrPasswordTooLong`. Hashes made by older code were made from the first 72 bytes.
+
+## Known vulnerabilities: govulncheck in CI
+
+The libraries above are only as safe as the versions you build with. [govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) reports known vulnerabilities in your dependencies that your code actually calls. The [modules page](/start/modules/#checking-for-known-vulnerabilities-govulncheck) shows how it reads its results. Here it is on a service that still depends on golang-jwt **v4.5.1**, an old major version of the JWT library the [JWT and OAuth2 page](/libraries/auth-tokens/) picks:
+
+<Files guide="libraries-security" dir="vuln" files={['main.go']} />
+<Session guide="libraries-security" run="vuln" />
+
+It found [GO-2025-3553](https://pkg.go.dev/vuln/GO-2025-3553), excessive memory allocation while parsing a token's header, and showed the call path from `main.go:14` (`jwt.Parse`) to the vulnerable function. Run with `go run`, its exit status 3 became `go run`'s `exit status 3` message and an exit status of 1, which fails a CI step just as well. `go get` of the fixed version, v4.5.2, cleared it. That's the whole workflow: the scan says which version fixes it, and the fix is one `go get`.
+
+To make it a guardrail rather than something you remember to run, put it in CI. This workflow runs the same pinned command on every push and pull request, and weekly, because "the same command on the same code can report more next month", as the modules page puts it:
+
+<Files guide="libraries-security" dir="vuln" files={['.github/workflows/govulncheck.yml']} lang="yaml" title="GitHub Actions" />
+
+The workflow file itself was not run on GitHub for this page. Its `run:` line is the command the session above ran. The Go team also publishes [golang/govulncheck-action](https://github.com/golang/govulncheck-action), which its README calls "currently experimental".
+
+Run `go vet`, the race detector in tests and govulncheck together; the [first project page](/start/first-project/) covers vet. Keep golang.org/x modules current as well. They're v0, and the x/crypto bcrypt length check above arrived in one of those v0 releases.
+
+## Dependencies side by side
+
+Each session ended with the same four commands as the other Libraries pages: the size of the built program in bytes, `go mod graph | wc -l`, `go list -m all | wc -l` and the number of modules that provide a package compiled into the program. For the TLS program, standard library only:
+
+<Session guide="libraries-security" run="tls" only={[2, 3, 4, 5]} />
+
+For x/crypto, with the modules compiled in:
+
+<Session guide="libraries-security" run="passwords" only={[1, 2, 3, 4, 5]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| crypto/tls, net/http (std) | 9,410,672 | 2 | 1 | 1 |
+| x/crypto v0.59.0 (bcrypt, argon2) | 2,856,391 | 10 | 6 | 2 |
+
+The sizes follow what each program does more than the library. The TLS program runs an HTTP server and client, so `net/http` is most of its size; the passwords program doesn't. x/crypto requires `golang.org/x/sys`, which `argon2` imports only in its amd64 and loong64 files (for CPU feature detection), so on this arm64 build only `x/crypto` was compiled in.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for the modules this page recommends, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-security" run="health" />
+
+Both are BSD-3-Clause, with no advisories on the versions used, and both released in 2026. x/crypto is v0, as most golang.org/x modules are. It's maintained by the Go team, but v0 means an upgrade can change an API, so read the release notes before moving. The golang.org/x repositories aren't on GitHub, so they show `n/a` for Scorecard, archived and last push.
+
+The old golang-jwt the govulncheck example depends on, without `-strict`:
+
+<Session guide="libraries-security" run="health-old" />
+
+golang-jwt v4.5.1 has the advisory govulncheck found above. The [JWT and OAuth2 page](/libraries/auth-tokens/#health-as-of-the-run) has the health of the JWT libraries themselves, including the original `dgrijalva/jwt-go`.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| Session ids, API keys, salts, keys | `crypto/rand`: `rand.Text()` or `rand.Read` |
+| To sign a value or compare secrets | `crypto/hmac` with `hmac.Equal`; `crypto/subtle.ConstantTimeCompare` |
+| HTTPS | `crypto/tls` defaults; trust a CA with `RootCAs`, never `InsecureSkipVerify` |
+| Password hashes, new system | argon2id from x/crypto, with the parameters stored in the hash |
+| Password hashes, finished API or existing hashes | bcrypt from x/crypto, with your own 72-byte check |
+| JWTs or OAuth2 client flows | the [JWT and OAuth2 page](/libraries/auth-tokens/#which-one-to-use) |
+| Know when a dependency has a vulnerability | govulncheck in CI, on every push and weekly |
+
+## Read more
+
+- [crypto/rand](https://pkg.go.dev/crypto/rand), [crypto/tls](https://pkg.go.dev/crypto/tls), [crypto/subtle](https://pkg.go.dev/crypto/subtle), [x/crypto/bcrypt](https://pkg.go.dev/golang.org/x/crypto/bcrypt), [x/crypto/argon2](https://pkg.go.dev/golang.org/x/crypto/argon2), [govulncheck](https://go.dev/doc/security/vuln/), and the Go team's [security best practices](https://go.dev/doc/security/best-practices).
+- The [net/http lesson](/learn/net-http/) for clients, servers and timeouts, and [Modules and dependencies](/start/modules/) for `go get` and govulncheck.
+- [How this section picks libraries](/libraries/how-we-pick/), the [JWT and OAuth2 page](/libraries/auth-tokens/) and the [command line and configuration page](/libraries/cli-config/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 in the site's runner image with Go 1.27.5, against the newest releases on proxy.golang.org on 28 November 2026: golang.org/x/crypto v0.59.0 and govulncheck (golang.org/x/vuln v1.10.0). The versions are pinned in each folder's `go.mod` and `go.sum`, and every output is from those runs. The govulncheck results and the health tables change between runs and are one run each; the health tables ran on 29 November 2026. The GitHub Actions workflow was not run on GitHub; its action versions (`actions/checkout@v7`, `actions/setup-go@v7`) are the newest major tags on that date. Quotations are from each project's README and docs at the pinned versions, the Go release notes, and the OWASP cheat sheet, opened on that date. The "Imported by" counts are from pkg.go.dev on the same day. The health tables are re-run weekly. A newer release may change a detail here; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

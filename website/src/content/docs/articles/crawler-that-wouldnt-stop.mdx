@@ -1,0 +1,592 @@
+---
+title: "The crawler that wouldn't stop"
+description: "A Go web crawler that explodes, races, deadlocks and ignores Ctrl-C, fixed step by step with bounded workers, context, leak tests and errgroup."
+sidebar:
+  label: "The crawler that wouldn't stop"
+read:
+  order: 1
+  shelf: "Build the real thing"
+  dek: "Let's write a little program that downloads web pages. We'll break it five times, and find out why it ignores you when you hit Ctrl-C."
+  cover: "--- Ctrl-C ---\nCtrl-C: no new pages. Finishing the 623 already queued.\nfetched 2000\n--- still running 3s after Ctrl-C. Ctrl-C again ---"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Bars from '../../../components/read/Bars.astro'
+import FullQueueLive from '../../../components/read/FullQueueLive.astro'
+import PhoneLines from '../../../components/read/crawler/PhoneLines.astro'
+import Race from '../../../components/read/crawler/Race.astro'
+import Scene from '../../../components/read/crawler/Scene.astro'
+import SlowRound from '../../../components/read/crawler/SlowRound.astro'
+import TooLate from '../../../components/read/crawler/TooLate.astro'
+
+Okay, picture this.
+
+You've written a little Go program that downloads web pages. It's been running for a bit, you've seen enough, and you want it to stop. So you do what you always do. You hit Ctrl-C.
+
+And it talks back!
+
+`Ctrl-C: no new pages. Finishing the 623 already queued.`
+
+Oh, that's nice. It's wrapping things up. You wrote that message yourself and you feel pretty good about it. So you wait.
+
+And wait.
+
+You hit Ctrl-C again. Nothing. You hit it again, harder, as if that helps. You are now jabbing Ctrl-C like a lift button, and this program, which you made with your own two hands, is completely ignoring you.
+
+I love this bug, because every line of code that causes it looks sensible. By the end of this post you'll know exactly why it happens. To get there we're going to write the whole thing and break it over and over. It'll crash for a reason you probably won't guess. It'll freeze without printing a single error. And then we'll fix it properly.
+
+If you know what a function, a loop and a map are in Go, you know enough. I'll explain everything else when we bump into it.
+
+## So what's a crawler?
+
+It's three steps:
+
+1. Download a page.
+2. Find the links on it.
+3. Go to step 1 with each of those links.
+
+That's it. That's how Google started.
+
+Now, most of the time this program isn't *doing* anything. It asks a server for a page and then sits there until the server answers. Which is a waste, right? While we wait for one page we could be asking for ten others.
+
+This is what Go is famous for. You put the word `go` in front of a function call:
+
+```go
+download(page)    // do this, and wait until it's finished
+go download(page) // start this, and carry on without waiting
+```
+
+That second line starts a **goroutine**. Think of it as hiring someone to go and do that one job while you get on with your day. Two letters and your program is doing two things at once. It feels a bit like cheating.
+
+One last thing before we write code. We are not going to test this on real websites, because a buggy crawler pointed at somebody's server is a very good way to take their server down. So we'll give it a fake internet, running on our own laptop:
+
+- Three websites, called **a**, **b** and **c**. About 2,600 pages between them.
+- The pages link to each other all over the place, and every page links back to its homepage.
+- Some pages are slow, like in real life.
+- And there's one page, called `c/hang`, that picks up the phone and then never says anything. Ever.
+
+Remember that last one. It's going to ruin our afternoon.
+
+## Attempt 1: just put `go` on everything
+
+You've probably heard that goroutines are cheap. They really are. Here's a program that starts a hundred thousand of them:
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="cheap" />
+
+A hundred thousand! About 2 KB each. (They can start a bit bigger than that. Go [adjusts the starting size](https://go.dev/doc/go1.19) based on what your program tends to need.)
+
+So if they're that cheap, the plan writes itself. Every time we find a link, hire someone to go and get it:
+
+```go
+func crawl(page string) {
+	defer wg.Done()
+	resp, err := http.Get(page)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	watch(fetched.Add(1))
+	for _, l := range links.In(page, body) {
+		if links.SameHost(l, page) {
+			wg.Add(1)
+			go crawl(l)
+		}
+	}
+}
+```
+
+Read it top to bottom. Download the page. Look at each link in it. If the link is on the same website, `go crawl(l)`, which starts a new goroutine that does all of this again.
+
+The `wg` is a `WaitGroup`, and it's just a counter. `wg.Add(1)` means "one more person is working". `wg.Done()` means "one of us finished". That's how the program knows when everybody's gone home.
+
+(`watch` prints how things are going, and pulls the plug at 10,000 goroutines in case it gets out of hand.)
+
+Before you scroll, have a guess. We're about to run this. What breaks first?
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="naive" />
+
+</details>
+
+If you said memory, so would most people. It was using 70 MB. Your browser uses more than that to show you a cookie banner.
+
+Look at the last line: `cannot assign requested address`.
+
+What on earth is that?
+
+Every time your computer connects to a server, it needs a **port**, which is just a number it uses to keep track of that one conversation. Think of them as phone lines. And your computer only has so many. This is the range on the machine we ran it on:
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="ports" />
+
+From 32768 to 60999. About 28,000 phone lines. And when you hang up, you don't get the line back straight away. It stays reserved for a while.
+
+So our cute little function started making calls faster than the computer could free up lines, and it **ran out of phones**. I think that's wonderful.
+
+<PhoneLines
+  title="How to run out of phones"
+  caption="The goroutine and memory numbers are from the run above. How fast the phone lines fill up is drawn."
+/>
+
+## Wait, I thought goroutines were cheap
+
+They are! This is the bit I really want you to take away, so stay with me.
+
+A goroutine that's sitting around doing nothing is cheap. But ours aren't sitting around. Each one is holding a phone line open. It's holding memory for the page it's downloading. And Go's HTTP client quietly starts [two more goroutines for every connection](https://go.googlesource.com/go/+/refs/tags/go1.27.4/src/net/http/transport.go#2123) to help out.
+
+It's like hiring waiters for a restaurant. Hiring them is free! Great, hire five thousand. But you still have twelve tables.
+
+And look at who decided how many we hired. We didn't. A page with three links on it means three new goroutines. A page with three thousand links means three thousand. We wrote a program where *the web page* decides how hard we hit our own computer.
+
+<Remember>A goroutine is cheap. What it's holding might not be. Always decide for yourself how many can run at once.</Remember>
+
+Oh, and there's a second bug in that output, which is kind of hilarious. It says it fetched 477 pages, but only 131 *different* ones. Remember how every page links back to the homepage? Nothing tells our crawler it's been there before. It was going round in circles the whole time. Even with infinite phones it would never have finished.
+
+## Attempt 2: give it a memory
+
+Easy fix. Keep a map of the pages we've already seen, and check it before we go anywhere:
+
+```go
+	for _, l := range links.In(page, body) {
+		if links.SameHost(l, page) && !seen[l] {
+			seen[l] = true
+			wg.Add(1)
+			go crawl(l)
+		}
+	}
+```
+
+"If I haven't seen this link, write it down and go fetch it." Looks perfect.
+
+Now, Go has a flag called `-race` that watches your program for a particular kind of trouble. Let's turn it on:
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="racy" />
+
+That's a lot of text, and you only need the first line of it: **DATA RACE**.
+
+What it means is that we have thousands of goroutines and one map, and two of them touched the map at the same instant. Imagine two people writing in the same notebook, on the same line, at the same time. You don't get both sentences. You get garbage. Go's maps are like that.
+
+The scary part is that without `-race`, this might look completely fine on your laptop. Then it falls over in production on a Friday.
+
+The fix is called a **mutex**, and if you've ever been to a café where the toilet key is attached to a wooden spoon, you already understand it. There's one key. You take it, you do your thing, you put it back. If someone else has it, you wait.
+
+```go
+// first reports whether this is the first time page has been seen.
+func first(page string) bool {
+	mu.Lock()         // take the key
+	defer mu.Unlock() // put it back when we leave this function
+	peak = max(peak, stats.Goroutines())
+	if seen[page] {
+		return false
+	}
+	seen[page] = true
+	return true
+}
+```
+
+Notice that checking the map *and* writing to it both happen while we have the key. If we put the key down in between, two goroutines could both check, both see "nope, never been there", and both go.
+
+<Race title="Why the check and the write have to happen together" />
+
+Okay. Moment of truth.
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="locked" />
+
+It works! All 2,000 pages, each one exactly once.
+
+This is the dangerous moment, by the way. It works, so you want to ship it. But read the last two lines. It had 2,970 goroutines going at once, and it was hitting that poor server with 83 requests at the same time. We never picked either of those numbers. Point this at a bigger website and we're out of phones again.
+
+## Attempt 3: hire eight people and stop there
+
+Here's a much better idea. Start exactly eight goroutines and never start any more. We'll call them workers. When there's a page to download, we put it in a pile, and whichever worker is free takes the next one.
+
+In Go, that pile is called a **channel**. It's honestly just a tray. One goroutine puts something on it, another takes something off.
+
+```go
+queue <- page   // put a page on the tray
+page := <-queue // take a page off the tray
+```
+
+You choose how big the tray is. Ours will hold 100 pages. And there's one rule that's about to become very important: **if the tray is full and you try to put something on it, you stand there and wait until there's room.**
+
+Here's a worker:
+
+```go
+func worker() {
+	for page := range queue {
+		resp, err := http.Get(page)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			for _, l := range links.In(page, body) {
+				if links.SameHost(l, page) && first(l) {
+					pending.Add(1)
+					queue <- l
+				}
+			}
+		}
+		pending.Done()
+	}
+}
+```
+
+Take a page off the tray. Download it. Any new links you find, put them on the tray for later. Grab the next page. (`pending` is another one of those counters, so we know when the pile is finished.)
+
+I really like this code. Let's run it. I've added a little alarm that goes off if nothing happens for a whole second, and tells us what everyone's doing.
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="stuck" />
+
+Sixty-eight pages and then... nothing. No crash. No error. It just stopped.
+
+The alarm tells us all eight workers are doing the same thing: `chan send`. They're all trying to put a link on the tray.
+
+See if you can work out why. Or just watch, because it's a good one.
+
+<FullQueueLive
+  workers={8}
+  slots={100}
+  pages={68}
+  title="Everybody is waiting for somebody to make room"
+  caption="A redrawing of the run above, slowed down so you can see it. Same eight workers, same tray of 100, stuck after the same 68 pages."
+/>
+
+Every page we download has a couple of new links on it. So for each page a worker takes off the tray, it puts about two back. The tray fills up.
+
+Then a worker tries to add a link, and there's no room, so it waits for someone to take a page off. Then the next worker does the same. And the next. Until all eight are standing there, holding a link, waiting for somebody to clear some space.
+
+But they *are* the somebody. There's nobody else.
+
+This is a **deadlock**, and now you'll spot them forever. Any time you have a channel, ask: if this fills up, who waits, and who's supposed to come and rescue them? If the answer is the same people, you've got one.
+
+You might be wondering why Go didn't say anything. It does have an error for this, `all goroutines are asleep - deadlock!`, but it only prints it when *every single* goroutine is stuck. Our fake websites are still running in the background, waiting for visitors, so as far as Go can tell, things are fine. That's what makes these so nasty in [real life](/learn/deadlocks-leaks/). The program is up. It's just not doing anything.
+
+For now we'll cheat and get a much bigger tray, one that holds 100,000 pages. (Remember that we cheated. It comes back to bite us.)
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="queue" />
+
+Look at that. Every page, once, and never more than eight requests at a time. And check out how many goroutines it took:
+
+<Bars
+  title="Same website, three crawlers. How many goroutines at once:"
+  caption="From the three runs above. The first one never finished, so that's how many were running when it fell over."
+  rows={[
+    { label: 'Put go on everything', value: 5000, text: '5,000, then it crashed' },
+    { label: 'Add a memory', value: 2970, text: '2,970' },
+    { label: 'Eight workers', value: 49, text: '49' },
+  ]}
+/>
+
+## Attempt 4: let it out of the house
+
+So far it's been staying on website **a**. Let's let it follow links to **b** and **c** as well.
+
+If we're visiting other people's websites we need some manners, so we'll add a **rate limiter**. It's exactly what it sounds like. Before each download, the worker asks "is it my turn yet?" and the limiter makes it wait if we're going too fast. It's one line:
+
+```go
+	for page := range queue {
+		limit(page).Wait(context.Background()) // wait for my turn
+		resp, err := http.Get(page)
+```
+
+I'll run it, give it eight seconds, and hit Ctrl-C.
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="polite" />
+
+It got through 2,500 pages and then went quiet. It never printed its results.
+
+Do you remember our friend `c/hang`? The page that picks up the phone and never says anything?
+
+One of our workers found it. That worker said "hi, can I have this page please", and then waited for an answer. And here's a fun fact about `http.Get`: [it has no timeout](https://pkg.go.dev/net/http#Client). None at all. If the server never replies, it will wait until the end of time.
+
+So one worker is stuck on the phone forever, which means the work is never finished, which means our program never ends.
+
+<Scene
+  scene="hang"
+  title="One page can hold up all of them"
+  caption="A drawing of the run above. We only gave it eight seconds; the end is fast-forwarded."
+/>
+
+Ctrl-C did kill it, at least. But it died on the spot and took all 2,500 pages with it, without telling us a thing. We can do better.
+
+## Attempt 5: teach it to say goodbye
+
+This seems very doable. When someone hits Ctrl-C, we won't die immediately. We'll stop looking for new pages, finish the ones we have, print the results and exit like a civilised program.
+
+Go has a function for catching Ctrl-C, and it's only a few lines:
+
+```go
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	go func() {
+		<-ctx.Done() // wait here until someone hits Ctrl-C
+		stopping.Store(true)
+		fmt.Printf("Ctrl-C: no new pages. Finishing the %d already queued.\n", len(queue))
+	}()
+```
+
+When Ctrl-C arrives, this sets `stopping` to true and prints a message. Then the workers check `stopping` before they add any new links.
+
+I would look at that code and say "yep, ship it". Let's run it, and hit Ctrl-C after three seconds. (If it won't die, the script hits it with Ctrl-\\, which is the big hammer. That one makes a Go program quit and print what everybody was doing.)
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="ctrlc" />
+
+**This is it!** This is the run from the top of the post. And now we can actually understand it, because three separate things went wrong. Here it is in slow motion, and then we'll take them one at a time.
+
+<Scene
+  scene="ctrlc"
+  title="You hit Ctrl-C. Twice."
+  caption="A redrawing of the run above: 623 pages on the tray when we hit Ctrl-C, and at the end seven workers waiting for a page and one waiting for c/hang."
+/>
+
+**One: it kept working.** Remember when we cheated and got a giant tray? When we hit Ctrl-C there were 623 pages already sitting on it. We told the workers not to *add* pages. We never told them to stop taking them.
+
+**Two: it could never have finished anyway.** One of the workers is on the phone with `c/hang`. We set `stopping` to true, but that worker isn't checking `stopping`. It isn't checking anything. It's stuck inside `http.Get`, waiting. It's like texting "dinner's ready" to someone who's scuba diving.
+
+**Three, and this is my favourite: our second Ctrl-C did nothing at all.** It turns out that once you catch Ctrl-C with `NotifyContext`, Go stops letting Ctrl-C kill your program. It's right there [in the docs](https://pkg.go.dev/os/signal#NotifyContext):
+
+> Calling NotifyContext(parent, os.Interrupt) will change the behavior to cancel the returned context. Future interrupts received will not trigger the default (exit) behavior until the returned stop function is called.
+
+"Until the returned stop function is called." And where do we call `stop`? In a `defer`, which runs when `main` finishes. And `main` is never going to finish, because it's waiting for the guy who's scuba diving.
+
+We tried to make our program quit nicely, and we broke Ctrl-C.
+
+<Aside type="tip" title="If you try to script this yourself">
+Bash starts background programs with Ctrl-C switched off unless you put `set -m` at the top of your script, and a Go program that starts that way [will ignore it](https://pkg.go.dev/os/signal). It's a great way to spend an afternoon fixing a bug your program doesn't have.
+</Aside>
+
+## The fix: give everybody a walkie-talkie
+
+What we need is a way to shout "we're done, everybody come home" and have every goroutine hear it, *including the ones that are in the middle of waiting for something*.
+
+Go has exactly this. It's called a **context**, that `ctx` you've seen in a lot of Go code and maybe never thought much about. It's a walkie-talkie. You hand it to anything that might have to wait, and when the context is cancelled, the waiting stops.
+
+The funny part is we already have one. `NotifyContext` gave it to us, and it gets cancelled when you hit Ctrl-C. We just never handed it to anybody.
+
+So let's hand it out. Here's the new download function, and the thing to look for is how many times `ctx` appears:
+
+```go
+func fetch(ctx context.Context, page string) ([]byte, error) {
+	// give up if this takes longer than pageTimeout (2 seconds)
+	ctx, cancel := context.WithTimeout(ctx, pageTimeout)
+	defer cancel()
+
+	// wait for my turn, unless we're told to stop
+	if err := limit(page).Wait(ctx); err != nil {
+		return nil, err
+	}
+
+	// ask for the page, but hang up if we're told to stop
+	req, err := http.NewRequestWithContext(ctx, "GET", page, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+```
+
+That `WithTimeout` line takes care of `c/hang`. It makes a new walkie-talkie from the old one, which goes off if you hit Ctrl-C *or* if two seconds pass, whichever happens first.
+
+There's one more place a worker waits, which is when it's standing by the tray with nothing to do. For that we use a `select`, which is Go for "wait for any of these things, and do whichever happens first":
+
+```go
+		select {
+		case <-ctx.Done():     // we've been told to stop
+			return
+		case p, ok := <-queue: // or there's a page to download
+			if !ok {
+				return
+			}
+			page = p
+		}
+```
+
+So compare where we were with where we are now:
+
+<Scene
+  scene="context"
+  title="The same Ctrl-C, with a context"
+  caption="A drawing of what the new code does if you hit Ctrl-C at that same moment, slowed right down. We'll run it for real in a second."
+/>
+
+One last line, and please take this one with you to every program you ever write. As soon as the first Ctrl-C arrives, call `stop`:
+
+```go
+	case <-ctx.Done():
+		stop() // from now on, a second Ctrl-C kills the program like normal
+```
+
+The first Ctrl-C asks nicely. If our nice shutdown has a bug in it, the second one still works.
+
+<details>
+<summary>Want to see the whole program?</summary>
+
+<Files guide="articles-crawler-that-wouldnt-stop" dir="crawl" files={['ctx/main.go']} />
+
+</details>
+
+Let's see if it finishes on its own:
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="ctx" />
+
+2,600 out of 2,601, and the one it missed is `c/hang`, which it gave up on after two seconds like a healthy adult. Now the real test. Three seconds in, Ctrl-C:
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="ctx-ctrlc" />
+
+**Stopped within a second.** It told us what it got and it left. I could watch that all day.
+
+<Remember>If a line of code can wait, give it a ctx. Otherwise nothing you do will make it stop.</Remember>
+
+## The sneaky version of this bug
+
+There's one more thing I want to show you, because it'll get you at work.
+
+When a Go program exits, all its goroutines die with it. So you can leave goroutines stuck all over a command-line tool and never notice. The program ends and sweeps them under the rug.
+
+Now imagine your boss says "this crawler is great, can we put it in our web server?" A web server doesn't exit. It runs for weeks. And suppose the crawler function has this very reasonable-looking shortcut in it:
+
+```go
+	done := make(chan struct{})
+	go func() { pending.Wait(); close(done) }()
+	select {
+	case <-done:
+		close(queue)
+	case <-ctx.Done(): // cancelled? just return, don't wait for anyone
+	}
+	return int(fetched.Load())
+```
+
+If it's cancelled, it returns straight away. Lovely and fast. But it never told its eight workers to go home, so they're still there, waiting on a tray that nobody will ever touch again. Every cancelled crawl leaves eight more behind. Your server slowly fills up with ghosts.
+
+That's called a **goroutine leak**, and there's a little package from Uber called [goleak](https://github.com/uber-go/goleak) that catches it. You add one line to the top of a test, `defer goleak.VerifyNone(t)`, and if anybody's still hanging around when the test ends, it fails and tells you who.
+
+<details>
+<summary>See it catch all eight</summary>
+
+<Files guide="articles-crawler-that-wouldnt-stop" dir="crawl" files={['leaky/crawl_test.go']} />
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="goleak" />
+
+</details>
+
+Add it to anything that starts goroutines. It's about the best value you'll ever get from one line.
+
+## The version I'd actually ship
+
+Now that we understand all of it, we get to delete most of it.
+
+Think about how much trouble came from having workers and a tray. The deadlock. The 623 pages we couldn't get rid of. Workers that had to be told to go home. What if there's no tray?
+
+We can crawl in rounds. Round one is the homepage. Every link we find goes into round two. We download round two, eight at a time, and whatever links those have become round three. When a round comes back empty, we're done.
+
+And there's a package from the Go team, [errgroup](/concurrency/x-sync/#errgroup-a-waitgroup-that-knows-about-errors), that does the "eight at a time" part for us:
+
+```go
+		var next []string   // the links for the next round
+		var g errgroup.Group
+		g.SetLimit(workers) // never more than 8 at once
+		for _, page := range level {
+			if ctx.Err() != nil {
+				break
+			}
+			g.Go(func() error { // waits here if 8 are already going
+```
+
+`g.Go` is like the `go` keyword with a bouncer. If eight are already running, it waits for one to finish. Then at the end of the round, `g.Wait()` waits until every last one is done.
+
+That's nearly the whole idea. Nothing to close, nobody to send home, and nobody can get left behind, because we don't leave the round until everyone's back.
+
+<details>
+<summary>The finished crawler, with its tests</summary>
+
+<Files guide="articles-crawler-that-wouldnt-stop" dir="crawl" files={['final/main.go', 'final/main_test.go']} />
+
+</details>
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="final" />
+
+And if we interrupt it:
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="final-ctrlc" />
+
+It isn't free. Look at how many pages it got in those three seconds: 690, when the version with workers got 1,758. (One run each, so the numbers bounce around.) A round isn't over until its slowest page is done, so when `c/hang` turns up, that whole round sits there for two seconds.
+
+<SlowRound title="A round is as slow as its slowest page" caption="One round, not to scale." />
+
+For most things I'd happily make that trade, because I can read this code in a year and know it's right. If I were building a search engine, I'd go back to the workers.
+
+## One more, because it's too good
+
+We weren't going to have another bug. Then this happened.
+
+The finished crawler has a test: start a crawl, cancel it after 300 milliseconds, check that we get back Go's standard "you ran out of time" error. The first time we ran it, it failed. The second time, it passed.
+
+You know this feeling. Every part of your body wants to say "huh, flaky", hit re-run and go to lunch. Here's what happens if you run it a hundred times instead:
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="final-test-bug" />
+
+Three failures out of a hundred, all with the same message: `would exceed context deadline`.
+
+It's the rate limiter. When a worker asks "is it my turn yet?", the limiter looks ahead. If it can see that your turn will come *after* your time runs out, it doesn't bother making you wait. It says no immediately, [with its own error message](https://pkg.go.dev/golang.org/x/time/rate#Limiter.WaitN).
+
+<TooLate title="It said no before the time was up" />
+
+Which is very considerate! But we were checking for "you ran out of time", and technically we hadn't yet. We had a few moments left. So our code saw an error it didn't recognise and reported that something had broken.
+
+Three percent of the time, and only if the timing lined up just so. Imagine finding that from a bug report.
+
+The fix: if the limiter says no, wait for the time to actually run out, and return the normal error.
+
+```go
+	if err := c.limiter(page).Wait(ctx); err != nil {
+		<-ctx.Done()          // wait until our time is really up
+		return nil, ctx.Err() // then give back the usual error
+	}
+```
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="final-test" />
+
+So the next time a test fails once and then passes, don't go to lunch. Run it with `-count=100` first.
+
+## Okay, what do I remember from all this?
+
+If it's next week and you've forgotten everything else, keep these three.
+
+**Before you write `go` inside a loop, decide how many.** Otherwise your data decides, and you find out how many phone lines your computer has.
+
+**When you use a channel, ask who waits if it's full.** And then ask who's coming to rescue them. If it's the same goroutines, that's your deadlock.
+
+**If it can wait, give it a `ctx`.** A download, a database query, a queue, a sleep. That's how your program hears you when you tell it to stop.
+
+Our crawler still isn't ready for the real internet. It doesn't read `robots.txt`, and if it crashes on page two million it'll cheerfully start again from page one.
+
+But you can hit Ctrl-C.
+
+Once.
+
+And it stops.
+
+If you want to go deeper on any of the pieces, we have lessons on [goroutines](/learn/goroutines/), [channels](/learn/channels/) and [context](/learn/context/), and one on [shutting down a web server properly](/learn/shutdown-structured/).
+
+## Run it yourself
+
+<details>
+<summary>The fake internet, and everything else you need</summary>
+
+<Files guide="articles-crawler-that-wouldnt-stop" dir="crawl" files={['fakeweb/fakeweb.go', 'links/links.go', 'stats/stats.go', 'where/main.go', 'ctrl-c.sh']} />
+
+<Session guide="articles-crawler-that-wouldnt-stop" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs), on 19 December 2026. No request left the machine. Numbers like goroutine counts, memory and how far a crawl got change from run to run, and each output shows one run. The first crawler doesn't always fail the same way: sometimes it hits the 10,000 limit first, or a connection times out. A few code snippets have extra comments added to explain them. The animations and diagrams are drawings of what the code does, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,312 @@
+{
+ "id": "unique-weak-cleanup",
+ "title": "unique, weak pointers and cleanups",
+ "seo_title": "Go unique.Make, weak.Pointer and runtime.AddCleanup vs SetFinalizer: interning, weak caches, cleanups",
+ "part": "performance",
+ "description": "Go's unique.Make for interning, weak.Pointer for caches that let values go, and runtime.AddCleanup instead of SetFinalizer, with the traps each one has.",
+ "layout": "steps",
+ "intro": "Go usually throws away what you're done with, and you never think about it. Now and then you'd like a say: to keep one copy of a word you've read a million times, to hold on to an image only while someone's using it, or to hear when something has been thrown away.",
+ "coming_from": {
+  "python": "You know these already under other names. `unique.Make` is `sys.intern` for any comparable type, and its `Handle`s compare with `==` like `is`. `weak.Pointer` is `weakref.ref`, and `runtime.AddCleanup` is `weakref.finalize`. What's different is that there's no reference counting, so nothing runs the moment the last reference goes, only after a garbage collection.",
+  "typescript": "There's no interning call in JavaScript (the run keeps its own `Map`), but the other two will feel familiar. `weak.Pointer` is `WeakRef`, and `runtime.AddCleanup` is `FinalizationRegistry`, down to the same promise: a callback that runs some time after collection, possibly never.",
+  "ruby": "You know `-\"str\"`, one frozen copy per distinct string. `unique.Make` does that for any comparable value. `weak.Pointer` is `WeakRef`, and `runtime.AddCleanup` is `ObjectSpace.define_finalizer`, minus the risk of the proc capturing the object.",
+  "php": "The habit to drop is trusting `__destruct`. PHP frees objects by reference counting, so it runs the moment the last reference goes, and Go's `runtime.AddCleanup` runs some time after a garbage collection, if at all. `weak.Pointer` is `WeakReference`. PHP interns only string literals, and `unique.Make` is the table the run builds by hand.",
+  "java": "You've met all three. `unique.Make` is `String.intern()` for any comparable type, and returns a `Handle` that compares by pointer. `weak.Pointer` is `WeakReference`. `runtime.AddCleanup` is `java.lang.ref.Cleaner`, with the same rule: the action must not reach the object.",
+  "kotlin": "Where you'd use `intern()`, `WeakReference` and `Cleaner` (as the run does), Go has `unique.Make` (for any comparable type), `weak.Pointer` and `runtime.AddCleanup`. And if you see Go's old `SetFinalizer`, that's the `finalize()` the JDK deprecated.",
+  "csharp": "Think `string.Intern` but for any comparable type, and that's `unique.Make`. `weak.Pointer` is `WeakReference<T>`. `runtime.AddCleanup` plays the part of a finalizer (`~Handle()`), except it never receives the object, so it can't bring it back to life.",
+  "c": "This'll be new, because C has none of it (the run's interning table is hand-written). Go's collector frees your memory for you, and these packages let you hook into that: share equal values, point at something without owning it, and close an OS resource after collection.",
+  "cpp": "Start from `std::weak_ptr` and take away the reference count: that's `weak.Pointer`, and the value goes when a garbage collection finds it unreachable. `runtime.AddCleanup` is a deleter that runs some time later, on another goroutine. It's never a destructor at the end of the scope."
+ },
+ "notes": [
+  "We've got a million events, each with a country read as a fresh string. Plain, that's a million copies of three words. Interned with `unique.Make`, it's three, one per distinct country.",
+  "You save twice. A `unique.Handle[string]` is one pointer (8 bytes) where a string is 16, and then the shared copies remove the rest. The live heap is less than half.",
+  "Two handles are equal exactly when their values are equal, so comparing them is just comparing two pointers. (The heap figures are rounded to the MiB and come from `runtime.ReadMemStats` after a forced collection.)"
+ ],
+ "gotcha": {
+  "title": "A cleanup that can reach its own object never runs",
+  "kind": "wrong",
+  "expected": "handles cleaned up: 3 of 3\nstill in the registry: 0",
+  "looks_fine": "Every handle gets a cleanup that counts it when it's collected. You've read the docs, so you were careful: the cleanup's argument is the registry and not the handle, and `AddCleanup`'s check for `arg == ptr` passes. The handles are dropped at once, and the program even asks for garbage collections.",
+  "go_does": "Not one cleanup runs: 0 of 3, with no error and no warning. Follow it round. The cleanup is holding the registry, the registry has a map, and the map holds every handle. So each handle is still reachable from its own cleanup, which means it's never garbage, which means the cleanup never runs.",
+  "why": "The `AddCleanup` docs say it: \"If ptr is reachable from cleanup or arg, ptr will never be collected and the cleanup will never run.\" The runtime catches only the plain cases. So keep the cleanup's argument small (a file descriptor, a key), and if you keep a registry of live objects, hold them through `weak.Pointer`, as the fix does.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"time\"\n)\n\ntype Handle struct {\n\tname string\n\tbuf  [64]byte\n}\n\n// Registry knows every open handle, for a debug page, and counts the ones cleaned up.\ntype Registry struct {\n\tmu      sync.Mutex\n\topen    map[*Handle]string\n\tcleaned int\n}\n\nfunc (r *Registry) Open(name string) *Handle {\n\th := &Handle{name: name}\n\tr.mu.Lock()\n\tr.open[h] = name\n\tr.mu.Unlock()\n\truntime.AddCleanup(h, func(r *Registry) { // when h is garbage, count it\n\t\tr.mu.Lock()\n\t\tr.cleaned++\n\t\tr.mu.Unlock()\n\t}, r)\n\treturn h\n}\n\nfunc (r *Registry) report() (cleaned, open int) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n\treturn r.cleaned, len(r.open)\n}\n\nfunc main() {\n\tr := &Registry{open: map[*Handle]string{}}\n\tfor _, name := range []string{\"a\", \"b\", \"c\"} {\n\t\tr.Open(name) // used and dropped at once\n\t}\n\tfor deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {\n\t\tif cleaned, _ := r.report(); cleaned == 3 {\n\t\t\tbreak\n\t\t}\n\t\truntime.GC() // ask for collections, so the run does not depend on timing\n\t\ttime.Sleep(10 * time.Millisecond)\n\t}\n\tcleaned, open := r.report()\n\tfmt.Println(\"handles cleaned up:\", cleaned, \"of 3\")\n\tfmt.Println(\"still in the registry:\", open)\n}\n",
+   "cmd": "$ go run .",
+   "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"time\"\n\t\"weak\"\n)\n\ntype Handle struct {\n\tname string\n\tbuf  [64]byte\n}\n\n// Registry knows every open handle, for a debug page, and counts the ones cleaned up.\n// It holds weak pointers, so being listed does not keep a handle alive.\ntype Registry struct {\n\tmu      sync.Mutex\n\topen    map[weak.Pointer[Handle]]string\n\tcleaned int\n}\n\ntype entry struct {\n\tr   *Registry\n\tkey weak.Pointer[Handle] // a weak pointer: reaching it does not reach the Handle\n}\n\nfunc (r *Registry) Open(name string) *Handle {\n\th := &Handle{name: name}\n\tkey := weak.Make(h)\n\tr.mu.Lock()\n\tr.open[key] = name\n\tr.mu.Unlock()\n\truntime.AddCleanup(h, func(e entry) {\n\t\te.r.mu.Lock()\n\t\tdelete(e.r.open, e.key)\n\t\te.r.cleaned++\n\t\te.r.mu.Unlock()\n\t}, entry{r, key})\n\treturn h\n}\n\nfunc (r *Registry) report() (cleaned, open int) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n\treturn r.cleaned, len(r.open)\n}\n\nfunc main() {\n\tr := &Registry{open: map[weak.Pointer[Handle]]string{}}\n\tfor _, name := range []string{\"a\", \"b\", \"c\"} {\n\t\tr.Open(name) // used and dropped at once\n\t}\n\tfor deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {\n\t\tif cleaned, _ := r.report(); cleaned == 3 {\n\t\t\tbreak\n\t\t}\n\t\truntime.GC() // ask for collections, so the run does not depend on timing\n\t\ttime.Sleep(10 * time.Millisecond)\n\t}\n\tcleaned, open := r.report()\n\tfmt.Println(\"handles cleaned up:\", cleaned, \"of 3\")\n\tfmt.Println(\"still in the registry:\", open)\n}\n",
+   "cmd": "$ go run .",
+   "out": "handles cleaned up: 3 of 3\nstill in the registry: 0\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "wrong",
+    "says": "You can make exactly this mistake. The registry's dict keeps every handle alive, so `weakref.finalize` never runs (until the interpreter exits, by default).",
+    "code": "import gc\nimport weakref\n\n\nclass Handle:\n    def __init__(self, name):\n        self.name = name\n\n\nregistry = {}  # every open handle, for a debug page\ncleaned = 0\n\n\ndef on_cleanup():\n    global cleaned\n    cleaned += 1\n\n\ndef open_handle(name):\n    h = Handle(name)\n    registry[name] = h\n    weakref.finalize(h, on_cleanup)  # runs when h is collected\n    return h\n\n\nfor name in \"abc\":\n    open_handle(name)  # used and dropped at once\ngc.collect()\nprint(\"handles cleaned up:\", cleaned, \"of 3\")\nprint(\"still in the registry:\", len(registry))\n",
+    "cmd": "$ python3 main.py",
+    "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "Same result. The cleanup itself captures nothing, but the `Map` is holding the handles, so `FinalizationRegistry` never calls back.",
+    "code": "import v8 from \"node:v8\";\nimport vm from \"node:vm\";\n\nv8.setFlagsFromString(\"--expose-gc\");\nconst gc = vm.runInNewContext(\"gc\") as () => void;\n\nclass Handle {\n  constructor(public name: string) {}\n}\n\nconst registry = new Map<string, Handle>(); // every open handle, for a debug page\nlet cleaned = 0;\nconst finalizers = new FinalizationRegistry<string>(() => cleaned++);\n\nfunction open(name: string): Handle {\n  const h = new Handle(name);\n  registry.set(name, h);\n  finalizers.register(h, name); // the callback runs some time after h is collected\n  return h;\n}\n\nfor (const name of [\"a\", \"b\", \"c\"]) open(name); // used and dropped at once\ngc();\nsetTimeout(() => {\n  console.log(\"handles cleaned up:\", cleaned, \"of 3\");\n  console.log(\"still in the registry:\", registry.size);\n}, 100);\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "wrong",
+    "says": "The hash keeps the handles alive, so their finalizers don't run at `GC.start`. (Ruby runs any remaining finalizers when the program exits.)",
+    "code": "Handle = Struct.new(:name)\n\n$registry = {} # every open handle, for a debug page\n$cleaned = 0\n\ndef open_handle(name)\n  h = Handle.new(name)\n  $registry[name] = h\n  ObjectSpace.define_finalizer(h, proc { $cleaned += 1 }) # runs when h is collected\n  h\nend\n\n%w[a b c].each { |name| open_handle(name) } # used and dropped at once\nGC.start\nputs \"handles cleaned up: #{$cleaned} of 3\"\nputs \"still in the registry: #{$registry.size}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "wrong",
+    "says": "The array holds a reference to each handle, so the reference count never reaches zero and `__destruct` waits for the end of the script.",
+    "code": "<?php\nfinal class Handle\n{\n    public static int $cleaned = 0;\n\n    public function __construct(public string $name) {}\n\n    public function __destruct()\n    {\n        self::$cleaned++; // runs when the last reference goes\n    }\n}\n\n$registry = []; // every open handle, for a debug page\n\nfunction openHandle(array &$registry, string $name): Handle\n{\n    $h = new Handle($name);\n    $registry[$name] = $h;\n    return $h;\n}\n\nforeach ([\"a\", \"b\", \"c\"] as $name) {\n    openHandle($registry, $name); // used and dropped at once\n}\ngc_collect_cycles();\necho \"handles cleaned up: \", Handle::$cleaned, \" of 3\\n\";\necho \"still in the registry: \", count($registry), \"\\n\";\n",
+    "cmd": "$ php main.php",
+    "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+    "exit": 0
+   },
+   "java": {
+    "status": "wrong",
+    "says": "`Cleaner` never runs, because the `HashMap` keeps each handle reachable. Its documentation warns you that the action must not refer to the object, and a strong registry does that indirectly.",
+    "code": "import java.lang.ref.Cleaner;\nimport java.util.HashMap;\nimport java.util.Map;\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic class Main {\n    record Handle(String name) {}\n\n    static final Map<String, Handle> registry = new HashMap<>(); // every open handle\n    static final Cleaner cleaner = Cleaner.create();\n    static final AtomicInteger cleaned = new AtomicInteger();\n\n    static Handle open(String name) {\n        Handle h = new Handle(name);\n        registry.put(name, h);\n        cleaner.register(h, cleaned::incrementAndGet); // runs when h is unreachable\n        return h;\n    }\n\n    public static void main(String[] args) throws Exception {\n        for (String name : new String[] {\"a\", \"b\", \"c\"}) open(name); // used and dropped at once\n        for (int i = 0; i < 5 && cleaned.get() < 3; i++) {\n            System.gc();\n            Thread.sleep(20);\n        }\n        System.out.println(\"handles cleaned up: \" + cleaned.get() + \" of 3\");\n        System.out.println(\"still in the registry: \" + registry.size());\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "wrong",
+    "says": "Same on the JVM: the map keeps the handles reachable, so the `Cleaner` actions never run.",
+    "code": "import java.lang.ref.Cleaner\nimport java.util.concurrent.atomic.AtomicInteger\n\ndata class Handle(val name: String)\n\nval registry = HashMap<String, Handle>() // every open handle, for a debug page\nval cleaner: Cleaner = Cleaner.create()\nval cleaned = AtomicInteger()\n\nfun open(name: String): Handle {\n    val h = Handle(name)\n    registry[name] = h\n    cleaner.register(h) { cleaned.incrementAndGet() } // runs when h is unreachable\n    return h\n}\n\nfun main() {\n    for (name in listOf(\"a\", \"b\", \"c\")) open(name) // used and dropped at once\n    repeat(5) {\n        if (cleaned.get() < 3) {\n            System.gc()\n            Thread.sleep(20)\n        }\n    }\n    println(\"handles cleaned up: ${cleaned.get()} of 3\")\n    println(\"still in the registry: ${registry.size}\")\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "The dictionary keeps the handles alive, so `GC.Collect` and `WaitForPendingFinalizers` find no finalizer to run.",
+    "code": "var registry = new Dictionary<string, Handle>(); // every open handle, for a debug page\n\nHandle Open(string name)\n{\n    var h = new Handle(name);\n    registry[name] = h;\n    return h;\n}\n\nforeach (var name in new[] { \"a\", \"b\", \"c\" }) Open(name); // used and dropped at once\nGC.Collect();\nGC.WaitForPendingFinalizers();\nConsole.WriteLine($\"handles cleaned up: {Handle.Cleaned} of 3\");\nConsole.WriteLine($\"still in the registry: {registry.Count}\");\n\nclass Handle(string name)\n{\n    public static int Cleaned;\n    public string Name = name;\n    ~Handle() => Interlocked.Increment(ref Cleaned); // a finalizer: runs after h is collected\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "none",
+    "says": "There's no collector, so nothing runs by itself. Your registry would have to close and free each handle explicitly."
+   },
+   "cpp": {
+    "status": "none",
+    "says": "You can build the same leak with `shared_ptr`: a registry holding `shared_ptr`s keeps the count above zero. And the fix is the same as in Go, hold `weak_ptr`s."
+   }
+  }
+ },
+ "output_varies": [
+  "main.ts"
+ ],
+ "order": 55,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"strings\"\n\t\"unique\"\n\t\"unsafe\"\n)\n\ntype Event struct {\n\tID      int\n\tCountry string\n}\n\ntype InternedEvent struct {\n\tID      int\n\tCountry unique.Handle[string] // one shared copy per distinct value\n}\n\nvar countries = []string{\"Germany\", \"Netherlands\", \"United Kingdom\"}\n\n// heapMiB is the live heap after a full collection, in MiB.\nfunc heapMiB() float64 {\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\treturn float64(m.HeapAlloc) / (1 << 20)\n}\n\nfunc main() {\n\tconst n = 1_000_000\n\tbase := heapMiB()\n\tplain := make([]Event, n)\n\tfor i := range plain {\n\t\t// strings.Clone makes a fresh copy, as a parser reading a file would.\n\t\tplain[i] = Event{i, strings.Clone(countries[i%3])}\n\t}\n\tplainMiB := heapMiB() - base\n\tcopies := map[*byte]bool{}\n\tfor _, e := range plain {\n\t\tcopies[unsafe.StringData(e.Country)] = true\n\t}\n\tfmt.Println(\"string copies, plain:   \", len(copies))\n\tplain = nil\n\n\tbase = heapMiB()\n\tinterned := make([]InternedEvent, n)\n\tfor i := range interned {\n\t\tinterned[i] = InternedEvent{i, unique.Make(strings.Clone(countries[i%3]))}\n\t}\n\tinternedMiB := heapMiB() - base\n\tcopies = map[*byte]bool{}\n\tfor _, e := range interned {\n\t\tcopies[unsafe.StringData(e.Country.Value())] = true\n\t}\n\tfmt.Println(\"string copies, interned:\", len(copies))\n\tfmt.Printf(\"heap for a million events: plain %.0f MiB, interned %.0f MiB\\n\", plainMiB, internedMiB)\n\tfmt.Println(\"same country, same handle:\", interned[0].Country == interned[3].Country)\n\truntime.KeepAlive(interned)\n}\n",
+   "cmd": "$ go run .",
+   "out": "string copies, plain:    1000000\nstring copies, interned: 3\nheap for a million events: plain 36 MiB, interned 15 MiB\nsame country, same handle: true\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import sys\n\ncountries = [\"Germany\", \"Netherlands\", \"United Kingdom\"]\nn = 1_000_000\n\n# Slicing and joining makes a fresh string object, as reading a file would.\nplain = [countries[i % 3][:1] + countries[i % 3][1:] for i in range(n)]\nprint(\"string objects, plain:   \", len({id(s) for s in plain}))\ninterned = [sys.intern(s) for s in plain]  # one canonical object per value\ndel plain\nprint(\"string objects, interned:\", len({id(s) for s in interned}))\nprint(\"same country, same object:\", interned[0] is interned[3])\n",
+   "cmd": "$ python3 main.py",
+   "out": "string objects, plain:    1000000\nstring objects, interned: 3\nsame country, same object: True\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// JavaScript has no interning call, and no way to ask whether two strings are the same\n// object: === compares contents. An interning table is a Map you write yourself.\nconst countries = [\"Germany\", \"Netherlands\", \"United Kingdom\"];\nconst n = 1_000_000;\n\nconst table = new Map<string, string>();\nfunction intern(s: string): string {\n  const seen = table.get(s);\n  if (seen !== undefined) return seen;\n  table.set(s, s);\n  return s;\n}\n\nconst interned: string[] = [];\nfor (let i = 0; i < n; i++) interned.push(intern(countries[i % 3].slice(0, 1) + countries[i % 3].slice(1)));\nconsole.log(\"entries in the table:\", table.size);\nconsole.log(\"same country, ===:\", interned[0] === interned[3]);\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "entries in the table: 3\nsame country, ===: true\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "countries = [\"Germany\", \"Netherlands\", \"United Kingdom\"]\nn = 1_000_000\n\nplain = Array.new(n) { |i| countries[i % 3].dup } # a fresh String each, as reading a file would\nputs \"string objects, plain:    #{plain.map(&:object_id).uniq.size}\"\ninterned = plain.map { |s| -s } # String#-@ returns the one frozen copy of an equal string\nplain = nil\nputs \"string objects, interned: #{interned.map(&:object_id).uniq.size}\"\nputs \"same country, same object: #{interned[0].equal?(interned[3])}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "string objects, plain:    1000000\nstring objects, interned: 3\nsame country, same object: true\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP interns string literals at compile time, but has no function to intern a string made\n// at run time; an array keyed by the string is the usual table. Strings have no identity\n// to compare, so the table's size is what can be shown.\n$countries = [\"Germany\", \"Netherlands\", \"United Kingdom\"];\n$n = 1_000_000;\n\n$table = [];\n$interned = [];\nfor ($i = 0; $i < $n; $i++) {\n    $s = str_repeat($countries[$i % 3], 1); // a fresh string, as reading a file would\n    $table[$s] ??= $s;\n    $interned[] = $table[$s];\n}\necho \"entries in the table: \", count($table), \"\\n\";\necho \"same country, ===: \", var_export($interned[0] === $interned[3], true), \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "entries in the table: 3\nsame country, ===: true\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.Collections;\nimport java.util.IdentityHashMap;\nimport java.util.Set;\n\npublic class Main {\n    static int distinctObjects(String[] xs) {\n        Set<String> seen = Collections.newSetFromMap(new IdentityHashMap<>());\n        Collections.addAll(seen, xs);\n        return seen.size();\n    }\n\n    public static void main(String[] args) {\n        String[] countries = {\"Germany\", \"Netherlands\", \"United Kingdom\"};\n        int n = 1_000_000;\n        String[] plain = new String[n];\n        for (int i = 0; i < n; i++) plain[i] = new String(countries[i % 3]); // a fresh copy each\n        System.out.println(\"string objects, plain:    \" + distinctObjects(plain));\n        String[] interned = new String[n];\n        for (int i = 0; i < n; i++) interned[i] = plain[i].intern(); // one canonical copy\n        System.out.println(\"string objects, interned: \" + distinctObjects(interned));\n        System.out.println(\"same country, same object: \" + (interned[0] == interned[3]));\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "string objects, plain:    1000000\nstring objects, interned: 3\nsame country, same object: true\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import java.util.Collections\nimport java.util.IdentityHashMap\n\nfun distinctObjects(xs: List<String>): Int {\n    val seen = Collections.newSetFromMap(IdentityHashMap<String, Boolean>())\n    seen.addAll(xs)\n    return seen.size\n}\n\nfun main() {\n    val countries = listOf(\"Germany\", \"Netherlands\", \"United Kingdom\")\n    val n = 1_000_000\n    val plain = List(n) { String(countries[it % 3].toCharArray()) } // a fresh copy each\n    println(\"string objects, plain:    ${distinctObjects(plain)}\")\n    val interned = plain.map { it.intern() } // the JVM's one canonical copy\n    println(\"string objects, interned: ${distinctObjects(interned)}\")\n    println(\"same country, same object: ${interned[0] === interned[3]}\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "string objects, plain:    1000000\nstring objects, interned: 3\nsame country, same object: true\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "string[] countries = [\"Germany\", \"Netherlands\", \"United Kingdom\"];\nconst int n = 1_000_000;\n\nint DistinctObjects(string[] xs) => new HashSet<string>(xs, ReferenceEqualityComparer.Instance).Count;\n\nvar plain = new string[n];\nfor (int i = 0; i < n; i++) plain[i] = new string(countries[i % 3].AsSpan()); // a fresh copy each\nConsole.WriteLine($\"string objects, plain:    {DistinctObjects(plain)}\");\nvar interned = new string[n];\nfor (int i = 0; i < n; i++) interned[i] = string.Intern(plain[i]); // the runtime's intern pool\nConsole.WriteLine($\"string objects, interned: {DistinctObjects(interned)}\");\nConsole.WriteLine($\"same country, same object: {ReferenceEquals(interned[0], interned[3])}\");\n",
+   "cmd": "$ dotnet run",
+   "out": "string objects, plain:    1000000\nstring objects, interned: 3\nsame country, same object: True\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n// C has no interning: the table is yours, and so is freeing what you copied.\n#define N 1000000\n\nstatic const char *pool[8];\nstatic int pooled;\n\nstatic const char *intern(const char *s) {\n    for (int i = 0; i < pooled; i++)\n        if (strcmp(pool[i], s) == 0) return pool[i];\n    return pool[pooled++] = strdup(s);\n}\n\nint main(void) {\n    const char *countries[] = {\"Germany\", \"Netherlands\", \"United Kingdom\"};\n    const char **interned = malloc(N * sizeof *interned);\n    for (int i = 0; i < N; i++) {\n        char *fresh = strdup(countries[i % 3]); // a fresh copy, as reading a file would\n        interned[i] = intern(fresh);\n        free(fresh);\n    }\n    printf(\"copies kept in the pool: %d\\n\", pooled);\n    printf(\"same country, same pointer: %s\\n\", interned[0] == interned[3] ? \"true\" : \"false\");\n    free(interned);\n    for (int i = 0; i < pooled; i++) free((void *)pool[i]);\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "copies kept in the pool: 3\nsame country, same pointer: true\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <iostream>\n#include <string>\n#include <unordered_set>\n#include <vector>\n\n// C++ has no interning in the standard library: an unordered_set of strings is the pool,\n// and its elements stay put, so pointers to them are stable.\nint main() {\n    const std::vector<std::string> countries = {\"Germany\", \"Netherlands\", \"United Kingdom\"};\n    std::unordered_set<std::string> pool;\n    std::vector<const std::string *> interned;\n    for (int i = 0; i < 1'000'000; i++) {\n        std::string fresh = countries[i % 3]; // a fresh copy, as reading a file would\n        interned.push_back(&*pool.insert(std::move(fresh)).first);\n    }\n    std::cout << \"copies kept in the pool: \" << pool.size() << '\\n';\n    std::cout << \"same country, same pointer: \" << std::boolalpha << (interned[0] == interned[3]) << '\\n';\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "copies kept in the pool: 3\nsame country, same pointer: true\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "checkfinalizers.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n)\n\ntype Handle struct {\n\tname string\n\tbuf  [64]byte\n}\n\ntype BigHandle struct {\n\tname string\n\tbuf  [4096]byte\n}\n\n// Registry is the gotcha's registry, for either kind of handle.\ntype Registry[H any] struct {\n\tmu      sync.Mutex\n\topen    map[*H]bool\n\tcleaned int\n}\n\nfunc (r *Registry[H]) Open() *H {\n\th := new(H)\n\tr.mu.Lock()\n\tr.open[h] = true\n\tr.mu.Unlock()\n\truntime.AddCleanup(h, func(r *Registry[H]) { r.mu.Lock(); r.cleaned++; r.mu.Unlock() }, r)\n\treturn h\n}\n\nfunc child() {\n\tif os.Getenv(\"CHILD\") == \"big\" {\n\t\t(&Registry[BigHandle]{open: map[*BigHandle]bool{}}).Open()\n\t} else {\n\t\t(&Registry[Handle]{open: map[*Handle]bool{}}).Open()\n\t}\n\tfor range 5 {\n\t\truntime.GC()\n\t\ttime.Sleep(10 * time.Millisecond)\n\t}\n}\n\nfunc main() {\n\tif os.Getenv(\"CHILD\") != \"\" {\n\t\tchild()\n\t\treturn\n\t}\n\t// The same as running `GODEBUG=checkfinalizers=1 ./program` in a shell, twice.\n\tfor _, kind := range []string{\"small\", \"big\"} {\n\t\tfmt.Println(\"== a registry of\", kind, \"handles\")\n\t\tcmd := exec.Command(os.Args[0])\n\t\tcmd.Env = append(os.Environ(), \"CHILD=\"+kind, \"GODEBUG=checkfinalizers=1\")\n\t\tout, err := cmd.CombinedOutput()\n\t\tfor line := range strings.Lines(string(out)) {\n\t\t\tif strings.HasPrefix(line, \"runtime stack:\") {\n\t\t\t\tbreak // the rest is the runtime's own stack\n\t\t\t}\n\t\t\tif !strings.HasPrefix(line, \"checkfinalizers:\") { // per-GC queue lengths\n\t\t\t\tfmt.Print(line)\n\t\t\t}\n\t\t}\n\t\tfmt.Println(\"exit error:\", err)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "== a registry of small handles\nWARNING: LIKELY CLEANUP/FINALIZER ISSUES\n\nValue of type main.Handle at 0x············\n  is reachable from cleanup or cleanup argument\n\nHas cleanup at 0x············\n  main.(*Registry[go.shape.struct { main.name string; main.buf [64]uint8 }]).Open.func1()\n      /home/you/example/main.go:35 +0x0\ncreated at: \n  main.(*Registry[go.shape.struct { main.name string; main.buf [64]uint8 }]).Open()\n      /home/you/example/main.go:36 +0x150\n\nfatal error: detected possible issues with cleanups and/or finalizers\n\nexit error: exit status 2\n== a registry of big handles\nexit error: <nil>\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cleanup-arg.panic.go": {
+   "code": "package main\n\nimport \"runtime\"\n\ntype File struct{ fd int }\n\nfunc main() {\n\tf := &File{fd: 3}\n\truntime.AddCleanup(f, func(f *File) { println(\"closing\", f.fd) }, f) // the object as arg\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: runtime.AddCleanup: ptr is equal to arg, cleanup will never run\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/you/example/main.go:9 +0x50\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "cleanup-captures.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\ntype File struct {\n\tname string\n\tfd   int\n}\n\nfunc Open(name string, fd int) *File {\n\tf := &File{name, fd}\n\truntime.AddCleanup(f, func(fd int) {\n\t\tfmt.Println(\"closing\", f.name, fd) // f in the closure keeps f alive for ever\n\t}, f.fd)\n\treturn f\n}\n\nfunc main() {\n\tOpen(\"data.txt\", 3)\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: runtime.AddCleanup: cleanup function closes over ptr, cleanup will never run\n\ngoroutine 1 [running]:\nmain.Open({0xb053c, 0x8}, 0x3)\n\t/home/you/example/main.go:15 +0xc8\nmain.main()\n\t/home/you/example/main.go:22 +0x2c\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "cleanup-first.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\ntype File struct{ name string }\n\nfunc main() {\n\tdone := make(chan string)\n\tf := &File{\"data.txt\"}\n\n\t// Once f is garbage, call this function with f's name.\n\truntime.AddCleanup(f, func(name string) { done <- name }, f.name)\n\n\tf = nil      // nothing points at the File now\n\truntime.GC() // ask for a collection, so we don't wait for one\n\tfmt.Println(\"cleaned up:\", <-done)\n}\n",
+   "cmd": "$ go run .",
+   "out": "cleaned up: data.txt\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cleanup-vs-finalizer.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync/atomic\"\n\t\"time\"\n)\n\ntype Node struct {\n\tnext *Node\n\tdata [64]byte\n}\n\nfunc settle() { // a few collections, with time for cleanups and finalizers to run\n\tfor range 5 {\n\t\truntime.GC()\n\t\ttime.Sleep(10 * time.Millisecond)\n\t}\n}\n\nvar saved *Node\n\nfunc main() {\n\tvar finalized, cleaned atomic.Int32\n\n\t// Two nodes pointing at each other, with a finalizer each.\n\ta, b := &Node{}, &Node{}\n\ta.next, b.next = b, a\n\truntime.SetFinalizer(a, func(*Node) { finalized.Add(1) })\n\truntime.SetFinalizer(b, func(*Node) { finalized.Add(1) })\n\t// The same cycle, with a cleanup each.\n\tc, d := &Node{}, &Node{}\n\tc.next, d.next = d, c\n\truntime.AddCleanup(c, func(int) { cleaned.Add(1) }, 0)\n\truntime.AddCleanup(d, func(int) { cleaned.Add(1) }, 0)\n\ta, b, c, d = nil, nil, nil, nil\n\tsettle()\n\tfmt.Println(\"cycle: finalizers run:\", finalized.Load(), \"- cleanups run:\", cleaned.Load())\n\n\t// A finalizer receives the object, so it can store it somewhere: resurrection.\n\tvar runs atomic.Int32\n\te := &Node{}\n\truntime.SetFinalizer(e, func(n *Node) { runs.Add(1); saved = n })\n\te = nil\n\tsettle()\n\tfmt.Println(\"finalizer runs:\", runs.Load(), \"- object brought back:\", saved != nil)\n\tsaved = nil\n\tsettle()\n\tfmt.Println(\"after it is dropped again, finalizer runs:\", runs.Load())\n\n\t// Any number of cleanups can be attached to one object.\n\tvar both atomic.Int32\n\tf := &Node{}\n\truntime.AddCleanup(f, func(int) { both.Add(1) }, 1)\n\truntime.AddCleanup(f, func(int) { both.Add(1) }, 2)\n\tf = nil\n\tsettle()\n\tfmt.Println(\"two cleanups on one object, run:\", both.Load())\n}\n",
+   "cmd": "$ go run .",
+   "out": "cycle: finalizers run: 0 - cleanups run: 2\nfinalizer runs: 1 - object brought back: true\nafter it is dropped again, finalizer runs: 1\ntwo cleanups on one object, run: 2\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "finalizer-twice.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime\"\n\t\"strings\"\n)\n\ntype File struct{ fd int }\n\nfunc main() {\n\tif os.Getenv(\"CHILD\") == \"1\" {\n\t\tf := &File{fd: 3}\n\t\truntime.SetFinalizer(f, func(f *File) { println(\"closing\", f.fd) })\n\t\truntime.SetFinalizer(f, func(f *File) { println(\"logging\", f.fd) }) // a second one\n\t\treturn\n\t}\n\t// Run the lines above as a child process, and show the first line of what it printed:\n\t// a fatal error is followed by every goroutine's stack, which changes from run to run.\n\tcmd := exec.Command(os.Args[0])\n\tcmd.Env = append(os.Environ(), \"CHILD=1\")\n\tout, err := cmd.CombinedOutput()\n\tfirst, _, _ := strings.Cut(string(out), \"\\n\")\n\tfmt.Println(first)\n\tfmt.Println(\"exit error:\", err)\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: runtime.SetFinalizer: finalizer already set\nexit error: exit status 2\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "handles.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\t\"unique\"\n)\n\nfunc main() {\n\ta := unique.Make(\"Germany\")\n\tb := unique.Make(strings.Clone(\"Germany\")) // a separate copy, same text\n\tc := unique.Make(\"Netherlands\")\n\n\tfmt.Println(\"a == b:\", a == b)\n\tfmt.Println(\"a == c:\", a == c)\n\tfmt.Println(\"a.Value():\", a.Value())\n}\n",
+   "cmd": "$ go run .",
+   "out": "a == b: true\na == c: false\na.Value(): Germany\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "intern-memory.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"strings\"\n\t\"unique\"\n)\n\nconst million = 1_000_000\n\nvar countries = []string{\"Germany\", \"Netherlands\", \"United Kingdom\"}\n\nvar asStrings []string\nvar asHandles []unique.Handle[string]\n\n// inUseMiB collects the garbage and says how much memory is left.\nfunc inUseMiB() uint64 {\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\treturn m.HeapAlloc >> 20\n}\n\nfunc main() {\n\tasStrings = make([]string, million)\n\tfor i := range asStrings {\n\t\t// Clone makes a fresh copy, as a program reading a file would.\n\t\tasStrings[i] = strings.Clone(countries[i%3])\n\t}\n\tfmt.Println(\"a million strings:\", inUseMiB(), \"MiB in use\")\n\tasStrings = nil\n\n\tasHandles = make([]unique.Handle[string], million)\n\tfor i := range asHandles {\n\t\tasHandles[i] = unique.Make(strings.Clone(countries[i%3]))\n\t}\n\tfmt.Println(\"a million handles:\", inUseMiB(), \"MiB in use\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "a million strings: 28 MiB in use\na million handles: 7 MiB in use\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "keepalive.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync/atomic\"\n\t\"time\"\n)\n\ntype File struct {\n\tfd   int\n\tname [64]byte\n}\n\nvar closed atomic.Bool\n\nfunc Open() *File {\n\tf := &File{fd: 3}\n\truntime.AddCleanup(f, func(int) { closed.Store(true) }, f.fd) // \"close the fd\"\n\treturn f\n}\n\n// use stands for a long system call on the raw descriptor.\nfunc use(fd int) bool {\n\tfor range 5 {\n\t\truntime.GC()\n\t\ttime.Sleep(10 * time.Millisecond)\n\t}\n\treturn !closed.Load()\n}\n\nfunc main() {\n\tf := Open()\n\tfmt.Println(\"without KeepAlive, fd still open during use:\", use(f.fd)) // f's last use is f.fd\n\n\tclosed.Store(false)\n\tg := Open()\n\tok := use(g.fd)\n\truntime.KeepAlive(g) // g counts as used until here\n\tfmt.Println(\"with KeepAlive, fd still open during use:   \", ok)\n}\n",
+   "cmd": "$ go run .",
+   "out": "without KeepAlive, fd still open during use: false\nwith KeepAlive, fd still open during use:    true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "make-slice.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unique\"\n)\n\nfunc main() {\n\th := unique.Make([]string{\"env\", \"prod\"}) // a slice can't be compared, so it can't be interned\n\tfmt.Println(h.Value())\n}\n",
+   "error": "# example\n./main.go:9:18: []string does not satisfy comparable",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "registry.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"time\"\n)\n\ntype Handle struct {\n\tname string\n\tbuf  [64]byte\n}\n\n// Registry knows every open handle, for a debug page, and counts the ones cleaned up.\ntype Registry struct {\n\tmu      sync.Mutex\n\topen    map[*Handle]string\n\tcleaned int\n}\n\nfunc (r *Registry) Open(name string) *Handle {\n\th := &Handle{name: name}\n\tr.mu.Lock()\n\tr.open[h] = name\n\tr.mu.Unlock()\n\truntime.AddCleanup(h, func(r *Registry) { // when h is garbage, count it\n\t\tr.mu.Lock()\n\t\tr.cleaned++\n\t\tr.mu.Unlock()\n\t}, r)\n\treturn h\n}\n\nfunc (r *Registry) report() (cleaned, open int) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n\treturn r.cleaned, len(r.open)\n}\n\nfunc main() {\n\tr := &Registry{open: map[*Handle]string{}}\n\tfor _, name := range []string{\"a\", \"b\", \"c\"} {\n\t\tr.Open(name) // used and dropped at once\n\t}\n\tfor deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {\n\t\tif cleaned, _ := r.report(); cleaned == 3 {\n\t\t\tbreak\n\t\t}\n\t\truntime.GC() // ask for collections, so the run does not depend on timing\n\t\ttime.Sleep(10 * time.Millisecond)\n\t}\n\tcleaned, open := r.report()\n\tfmt.Println(\"handles cleaned up:\", cleaned, \"of 3\")\n\tfmt.Println(\"still in the registry:\", open)\n}\n",
+   "cmd": "$ go run .",
+   "out": "handles cleaned up: 0 of 3\nstill in the registry: 3\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "weak-cache.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"time\"\n\t\"weak\"\n)\n\ntype Image struct {\n\tName   string\n\tPixels []byte\n}\n\n// Cache hands out images and remembers them only while someone else holds them.\ntype Cache struct {\n\tmu    sync.Mutex\n\titems map[string]weak.Pointer[Image]\n\tloads int\n}\n\nfunc (c *Cache) Get(name string) *Image {\n\tc.mu.Lock()\n\tdefer c.mu.Unlock()\n\tif img := c.items[name].Value(); img != nil {\n\t\treturn img // still alive: a hit\n\t}\n\tc.loads++\n\timg := &Image{name, make([]byte, 1<<20)} // \"load\" it\n\tw := weak.Make(img)\n\tc.items[name] = w\n\t// When the image is collected, drop its entry, unless a newer one replaced it.\n\truntime.AddCleanup(img, func(name string) {\n\t\tc.mu.Lock()\n\t\tdefer c.mu.Unlock()\n\t\tif c.items[name] == w {\n\t\t\tdelete(c.items, name)\n\t\t}\n\t}, name)\n\treturn img\n}\n\nfunc (c *Cache) size() int {\n\tc.mu.Lock()\n\tdefer c.mu.Unlock()\n\treturn len(c.items)\n}\n\nfunc main() {\n\tc := &Cache{items: map[string]weak.Pointer[Image]{}}\n\ta := c.Get(\"logo\")\n\tb := c.Get(\"logo\")\n\tfmt.Println(\"second Get is the same image:\", a == b, \"- loads:\", c.loads)\n\truntime.KeepAlive(a)\n\truntime.KeepAlive(b)\n\ta, b = nil, nil\n\n\tfor range 50 { // collect until the cleanup has run (explicit GCs keep this repeatable)\n\t\tif c.size() == 0 {\n\t\t\tbreak\n\t\t}\n\t\truntime.GC()\n\t\ttime.Sleep(5 * time.Millisecond)\n\t}\n\tfmt.Println(\"entries after the last user let go:\", c.size())\n\tc.Get(\"logo\")\n\tfmt.Println(\"Get again loads it again - loads:\", c.loads)\n}\n",
+   "cmd": "$ go run .",
+   "out": "second Get is the same image: true - loads: 1\nentries after the last user let go: 0\nGet again loads it again - loads: 2\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "weak-tiny.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"weak\"\n)\n\nfunc main() {\n\tbig := new([64]int) // 512 bytes, with an allocation of its own\n\tsmall := new(int)   // 8 bytes, pointer-free: may share a 16-byte block with others\n\twBig, wSmall := weak.Make(big), weak.Make(small)\n\tbig, small = nil, nil\n\truntime.GC()\n\tfmt.Println(\"512-byte value collected:\", wBig.Value() == nil)\n\tfmt.Println(\"8-byte value collected:  \", wSmall.Value() == nil)\n}\n",
+   "cmd": "$ go run .",
+   "out": "512-byte value collected: true\n8-byte value collected:   false\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "weak-value.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"weak\"\n)\n\ntype Image struct {\n\tName   string\n\tPixels []byte\n}\n\nfunc main() {\n\timg := &Image{\"logo\", make([]byte, 1<<20)}\n\tw := weak.Make(img) // does not keep img alive\n\tw2 := weak.Make(img)\n\n\tfmt.Println(\"while img is in use, Value() is img:\", w.Value() == img)\n\truntime.KeepAlive(img) // img is used up to here\n\timg = nil              // the last strong pointer is gone\n\n\t// Collection is up to the runtime. runtime.GC() runs one now, which is the only\n\t// reason this output is the same on every run.\n\truntime.GC()\n\tfmt.Println(\"after a GC, Value():\", w.Value())\n\tfmt.Println(\"two weak pointers made from img still equal:\", w == w2)\n}\n",
+   "cmd": "$ go run .",
+   "out": "while img is in use, Value() is img: true\nafter a GC, Value(): <nil>\ntwo weak pointers made from img still equal: true\n",
+   "exit": 0,
+   "lang": "go"
+  }
+ },
+ "exercises": {
+  "count-tags": {
+   "starter": "package tags\n\nimport \"unique\"\n\n// Count counts how often each value appears, keyed by its interned handle, so the map's\n// keys share one copy of each distinct string however many times it was read.\nfunc Count(values []string) map[unique.Handle[string]]int {\n\tpanic(\"TODO: counts[unique.Make(v)]++ for each value\")\n}\n",
+   "test": "package tags\n\nimport (\n\t\"strings\"\n\t\"testing\"\n\t\"unique\"\n)\n\nfunc TestCount(t *testing.T) {\n\tgot := Count([]string{\"prod\", \"dev\", \"prod\", strings.ToLower(\"PROD\"), \"\"})\n\tif len(got) != 3 {\n\t\tt.Errorf(\"%d distinct keys, want 3 (prod, dev and the empty string)\", len(got))\n\t}\n\tfor value, want := range map[string]int{\"prod\": 3, \"dev\": 1, \"\": 1} {\n\t\tif n := got[unique.Make(value)]; n != want {\n\t\t\tt.Errorf(\"count of %q = %d, want %d\", value, n, want)\n\t\t}\n\t}\n\tfor h := range got {\n\t\tif h != unique.Make(h.Value()) {\n\t\t\tt.Errorf(\"key for %q is not the interned handle\", h.Value())\n\t\t}\n\t}\n}\n\nfunc TestCountEmpty(t *testing.T) {\n\tif got := Count(nil); got == nil || len(got) != 0 {\n\t\tt.Errorf(\"Count(nil) = %v, want an empty, non-nil map\", got)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package tags\n\nimport \"unique\"\n\n// Count counts how often each value appears, keyed by its interned handle, so the map's\n// keys share one copy of each distinct string however many times it was read.\nfunc Count(values []string) map[unique.Handle[string]]int {\n\tpanic(\"TODO: counts[unique.Make(v)]++ for each value\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestCount (0.00s)\npanic: TODO: counts[unique.Make(v)]++ for each value [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Count(...)\n\t/home/you/example/count-tags.go:8\nexample.TestCount(0x············?)\n\t/home/you/example/count-tags_test.go:10 +0x3c\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.007s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package tags\n\nimport \"unique\"\n\n// Count counts how often each value appears, keyed by its interned handle, so the map's\n// keys share one copy of each distinct string however many times it was read.\nfunc Count(values []string) map[unique.Handle[string]]int {\n\tcounts := make(map[unique.Handle[string]]int)\n\tfor _, v := range values {\n\t\tcounts[unique.Make(v)]++\n\t}\n\treturn counts\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.003s\n",
+    "exit": 0
+   }
+  },
+  "weak-cache": {
+   "starter": "package cache\n\nimport \"weak\"\n\n// Cache remembers values only while something else still holds them.\ntype Cache[V any] struct {\n\titems map[string]weak.Pointer[V]\n\tload  func(key string) *V\n}\n\nfunc New[V any](load func(key string) *V) *Cache[V] {\n\treturn &Cache[V]{items: map[string]weak.Pointer[V]{}, load: load}\n}\n\n// Get returns the cached value for key if it is still alive, and otherwise loads it and\n// remembers it weakly.\nfunc (c *Cache[V]) Get(key string) *V {\n\tpanic(\"TODO: c.items[key].Value(); if nil, v := c.load(key), store weak.Make(v)\")\n}\n",
+   "test": "package cache\n\nimport (\n\t\"runtime\"\n\t\"testing\"\n)\n\ntype Page struct {\n\tKey  string\n\tBody [8192]byte\n}\n\nfunc TestWeakCache(t *testing.T) {\n\tloads := 0\n\tc := New(func(key string) *Page { loads++; return &Page{Key: key} })\n\n\tp := c.Get(\"home\")\n\tif q := c.Get(\"home\"); q != p {\n\t\tt.Error(\"Get returned a different value while the first was still held\")\n\t}\n\tif loads != 1 {\n\t\tt.Fatalf(\"loaded %d times while the value was held, want 1\", loads)\n\t}\n\tif c.Get(\"about\").Key != \"about\" {\n\t\tt.Error(\"Get(about) returned the wrong page\")\n\t}\n\truntime.KeepAlive(p)\n\n\tp = nil\n\truntime.GC() // explicit, so the test does not depend on when the runtime collects\n\tif c.Get(\"home\"); loads != 3 {\n\t\tt.Errorf(\"after the value was dropped and collected, loads = %d, want 3\", loads)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package cache\n\nimport \"weak\"\n\n// Cache remembers values only while something else still holds them.\ntype Cache[V any] struct {\n\titems map[string]weak.Pointer[V]\n\tload  func(key string) *V\n}\n\nfunc New[V any](load func(key string) *V) *Cache[V] {\n\treturn &Cache[V]{items: map[string]weak.Pointer[V]{}, load: load}\n}\n\n// Get returns the cached value for key if it is still alive, and otherwise loads it and\n// remembers it weakly.\nfunc (c *Cache[V]) Get(key string) *V {\n\tpanic(\"TODO: c.items[key].Value(); if nil, v := c.load(key), store weak.Make(v)\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestWeakCache (0.00s)\npanic: TODO: c.items[key].Value(); if nil, v := c.load(key), store weak.Make(v) [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Cache[...]).Get(...)\n\t/home/you/example/weak-cache.go:18\nexample.TestWeakCache(0x············?)\n\t/home/you/example/weak-cache_test.go:17 +0x8c\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package cache\n\nimport \"weak\"\n\n// Cache remembers values only while something else still holds them.\ntype Cache[V any] struct {\n\titems map[string]weak.Pointer[V]\n\tload  func(key string) *V\n}\n\nfunc New[V any](load func(key string) *V) *Cache[V] {\n\treturn &Cache[V]{items: map[string]weak.Pointer[V]{}, load: load}\n}\n\n// Get returns the cached value for key if it is still alive, and otherwise loads it and\n// remembers it weakly.\nfunc (c *Cache[V]) Get(key string) *V {\n\tif v := c.items[key].Value(); v != nil {\n\t\treturn v\n\t}\n\tv := c.load(key)\n\tc.items[key] = weak.Make(v)\n\treturn v\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.003s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

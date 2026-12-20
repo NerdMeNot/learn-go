@@ -1,0 +1,177 @@
+---
+title: "Read and write Parquet files in Go with parquet-go"
+description: "How to read and write Parquet files in Go with parquet-go, why one can come out bigger than the CSV, five places it bites with real runs, and the alternatives."
+sidebar:
+  label: "parquet-go"
+lib:
+  name: "parquet-go"
+  job: "work-with-excel-and-csv"
+  facts:
+    what: 'parquet-go is a "high-performance Go library to manipulate parquet files".'
+    source: "From its README. It is pre-v1, and it needs Go 1.26 or later."
+    repo: "https://github.com/parquet-go/parquet-go"
+    version: "v0.34.0"
+    released: "15 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Parquet is the file format people reach for when a CSV has got too big. So we took 200,000 made-up orders, wrote them as CSV (5.9 MB), then wrote the same orders as Parquet with parquet-go. The Parquet file was 6.2 MB. Bigger! With three little words added to the struct tags it dropped to 0.9 MB.
+
+</div>
+
+[parquet-go](https://github.com/parquet-go/parquet-go) reads and writes [Parquet](https://github.com/apache/parquet-format) files from Go structs. Parquet stores a table one column at a time instead of one row at a time, and data tools like it for that reason. You'll mostly meet it when somebody says "can you drop the export in a bucket as Parquet?"
+
+## Why it makes sense
+
+If a person is going to open the file in a spreadsheet, you don't want Parquet. Use [excelize](/libraries/excelize/) for `.xlsx`, or `encoding/csv` from the standard library for a plain table. Parquet is for the other reader: a program, or a data tool, that wants to scan a few columns of a lot of rows. The README's pitch is that [a common format means your tools can work together](https://github.com/parquet-go/parquet-go/blob/v0.34.0/README.md#motivation). We didn't run any other tool here, so that part is its claim, not ours.
+
+What you get is a typed file. Each column has a type, the schema travels inside the file, and the reader can ask for only the columns it wants. A CSV can't do any of that, and every program that reads one has to guess whether `007` was a number.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.34.0, from 15 December 2026, and the last push was 16 December. It's Apache-2.0, not archived, and no known security advisories. All of that is as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+One thing to know before you depend on it: the version starts with a zero. The README says the package is ["pre-v1, which gives maintainers the freedom to break backward compatibility"](https://github.com/parquet-go/parquet-go/blob/v0.34.0/README.md#compatibility-guarantees), and promises documentation when that happens. Pin the version.
+
+## A quick example
+
+We'll write three orders to a file, read them back, look at the schema that's now stored in the file, and then read just the `amount` column. Have a guess at what the schema looks like before you scroll.
+
+<Files guide="libraries-parquet-go" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-parquet-go" run="run" />
+
+The struct tags name the columns, `parquet.WriteFile` and `parquet.ReadFile` do the whole job, and your `Order` struct became a typed schema: `required int64 id`, `required binary customer (STRING)`, and so on. The last bit read the same file into a struct with only an `Amount` field, and it worked. (We only checked that the totals add up, not that it read less from disk.)
+
+## What's unusual about it
+
+**The defaults don't squash anything.** That's the 6.2 MB in the lede. The [tag reference](https://pkg.go.dev/github.com/parquet-go/parquet-go@v0.34.0#SchemaOf) lists `plain` as the default encoding, and going by the size, a column with no codec tag didn't get squashed at all. The tags are where the savings are. Here are the same 200,000 orders with each one switched on, alone and together:
+
+<Session guide="libraries-parquet-go" run="size" />
+
+`zstd` squeezes every column, and `dict` replaces repeated strings (500 customer names, 8 countries) with small numbers. `delta` stores ids as the difference from the last one. This data is made up on purpose, with every name repeating and the ids counting upwards, and real data will compress differently. But the lesson holds for yours too: write the tags, then look at the size.
+
+**A file is written once.** The README says it plainly: [Parquet files are immutable](https://github.com/parquet-go/parquet-go/blob/v0.34.0/README.md#evolving-parquet-schemas-parquetconvert), and to change one you read the rows, change them, and write a new file. That suits an export. It doesn't suit a table you'd like to `UPDATE`.
+
+**A writer holds a whole row group in memory.** A Parquet file is split into row groups, and the writer builds one entirely before it writes it out. That's the first bite below.
+
+## Where it bites
+
+<details>
+<summary>Fields without tags read back as zeros, and nothing complains</summary>
+
+You get handed a file somebody else wrote, with columns called `id` and `customer`. You write the struct the obvious Go way, `ID` and `Customer`, and skip the tags. Have a guess what `Read` gives you:
+
+<Session guide="libraries-parquet-go" run="names" />
+
+Two rows, both empty, and `err` is `nil`. With no tag, a column is [named after the Go field](https://github.com/parquet-go/parquet-go/blob/v0.34.0/schema.go#L538-L548), so you asked for columns `ID` and `Customer`, the file doesn't have them, and a missing column was filled in with zero values instead of being an error.
+
+You can ask the file what it has. The `missing` function in the program compares the schema your struct wants to the schema in the file, using `Schema().Lookup`, and it found both columns missing. Put it right after `OpenFile`, before the first row.
+
+<Files guide="libraries-parquet-go" dir="ws" files={['names/main.go']} />
+
+</details>
+
+<details>
+<summary>A zero time.Time comes back as 1754</summary>
+
+An order that hasn't shipped yet has a `time.Time` that was never set. Go's zero time is the first of January in year 1. Here it is written and read back three ways: untagged, tagged with `timestamp(microsecond)`, and as a `*time.Time` that's nil.
+
+<Session guide="libraries-parquet-go" run="zero" />
+
+The untagged one came back as 30 August 1754, and `IsZero()` says it isn't zero. A `time.Time` with no tag is [stored as an `int64` of nanoseconds](https://github.com/parquet-go/parquet-go/blob/v0.34.0/schema.go#L701-L702), and year 1 doesn't fit in that: Go's own docs say [`UnixNano` is undefined before 1678 or after 2262](https://pkg.go.dev/time#Time.UnixNano). We didn't trace the exact call, but that's the kind of answer a number that doesn't fit gives you.
+
+Microseconds have plenty of room and the zero time survived. A `*time.Time` is better still, because nil comes back nil. It's also how you tell "hasn't shipped" from "shipped at midnight".
+
+<Files guide="libraries-parquet-go" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>The writer's memory grows with the file</summary>
+
+This is the "ten million rows" case. Here's the same writer called in batches of 10,000, for a million rows, then two million, then two million again with `MaxRowsPerRowGroup(100_000)`. The program reports its own peak memory:
+
+<Session guide="libraries-parquet-go" run="big" />
+
+(One run each on a Linux arm64 VM, so yours will differ. The file is big because we left the tags off.) Peak memory went from 67 MB to 118 MB when we doubled the rows, and dropped to 21 MB with row groups of 100,000. [The default is unlimited](https://github.com/parquet-go/parquet-go/blob/v0.34.0/config.go#L635-L648), so unless you say otherwise the whole file is one row group, and the README warns that [the writer needs to buffer all pages before it can create the row group](https://github.com/parquet-go/parquet-go/blob/v0.34.0/README.md#c-using-on-disk-page-buffers).
+
+It's a trade-off. The README says that [larger row groups make bloom filters more effective](https://github.com/parquet-go/parquet-go/blob/v0.34.0/README.md#merging-row-groups-parquetmergerowgroups), and we didn't measure reads. But if you don't set a limit and the row count comes from a database, the size of your process comes from there too.
+
+<Files guide="libraries-parquet-go" dir="ws" files={['big/main.go']} />
+
+</details>
+
+<details>
+<summary>Read returns the last rows together with io.EOF</summary>
+
+Here are five rows, read three at a time. The first loop checks the error before it touches the rows, which is how most of us write it on the first try. The second looks at the rows first.
+
+<Session guide="libraries-parquet-go" run="eof" />
+
+The first loop never saw rows 4 and 5. `Read` [returns the number of rows read and `io.EOF`](https://pkg.go.dev/github.com/parquet-go/parquet-go@v0.34.0#GenericReader.Read) in the same call, which is allowed by the `io.Reader` rules in the [os and io lesson](/learn/os-io/). It's an easy way to lose the end of a file and never find out.
+
+<Files guide="libraries-parquet-go" dir="ws" files={['eof/main.go']} />
+
+</details>
+
+<details>
+<summary>A writer you forget to close leaves an empty file</summary>
+
+The README has a comment on this: [closing the writer is necessary to flush buffers and write the file footer](https://github.com/parquet-go/parquet-go/blob/v0.34.0/README.md?plain=1#L171). Here's what that looks like, once without `Close` and once with.
+
+<Session guide="libraries-parquet-go" run="close" />
+
+Without `Close`, nothing at all had reached the output, not even a half file, and `OpenFile` says `reading magic header of parquet file: EOF`. Check the error `Close` returns, too. It's where the footer gets written, so it's also where a full disk shows up.
+
+<Files guide="libraries-parquet-go" dir="ws" files={['close/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[gocsv](/libraries/gocsv/)** turns CSV rows into structs and back, with tags. It has [its own page here](/libraries/gocsv/). If the file has to be CSV, because someone else's tool wants CSV, start there.
+
+**[csvutil](/libraries/csvutil/)** does the same job on top of `encoding/csv` and says it's ["fast, idiomatic, and dependency free"](https://github.com/jszwec/csvutil/blob/v1.10.2/README.md). It has [its own page too](/libraries/csvutil/).
+
+**[Arrow](/libraries/arrow/)** is the official Apache implementation, and it includes [a Parquet package](https://pkg.go.dev/github.com/apache/arrow-go/v18/parquet) and one that [connects Arrow data directly to Parquet](https://pkg.go.dev/github.com/apache/arrow-go/v18/parquet/pqarrow). Choose it if your data is already in Arrow's in-memory columns, or the rest of your stack speaks Arrow. It works in Arrow arrays, tables and records rather than your own structs. We didn't run it here.
+
+**[excelize](/libraries/excelize/)** is the answer when a person has to open the result in Excel.
+
+## If an AI writes your parquet-go code
+
+An assistant will happily write a Parquet exporter that passes on ten test rows. Here's what to tell it up front:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Put a parquet:"name" tag on every struct field. A field without one reads back as zeros if the file's column has another name, with no error. Check the file's columns with Schema().Lookup after OpenFile.
+- Add compression and encoding tags (zstd, dict, delta) to columns that are large or repetitive. The defaults are plain and uncompressed.
+- Set parquet.MaxRowsPerRowGroup on writers whose row count isn't small. The default is a single row group held in memory.
+- Never store a possibly-zero time.Time in an untagged column. Use a *time.Time, or the timestamp(microsecond) tag.
+- When you call GenericReader.Read, process rows[:n] before looking at the error. It can return rows and io.EOF together.
+- Call Close on the writer, check its error, and only then close the file.
+```
+
+## The health check, in full
+
+parquet-go, with the three alternatives named above for comparison. The GitHub columns say "unknown" because the unauthenticated rate limit ran out partway through. We asked GitHub separately on 18 December: parquet-go is not archived, and its last push was 16 December. GitHub says the licence is Apache-2.0. The "MIT" in the table comes from two folders with licence files of their own, [encoding/thrift](https://github.com/parquet-go/parquet-go/blob/v0.34.0/encoding/thrift/LICENSE) and [bloom/xxhash](https://github.com/parquet-go/parquet-go/blob/v0.34.0/bloom/xxhash/LICENSE).
+
+<Session guide="libraries-parquet-go" run="health" />
+
+## Related on this site
+
+- [excelize](/libraries/excelize/), for when the file has to open in Excel
+- [gocsv](/libraries/gocsv/) and [csvutil](/libraries/csvutil/), for CSV rows as structs
+- [os and io](/learn/os-io/), for the `io.Reader` rule that `Read` follows
+- [time](/learn/time/), for `time.Time`, the zero value and what a timestamp can hold
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and parquet-go v0.34.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The orders are made up, and the size and memory numbers will be different for your data. We only read back files that parquet-go wrote. Reading them with another tool (Python, DuckDB, Spark) or with Arrow was not run here. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

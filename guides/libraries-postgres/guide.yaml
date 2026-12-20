@@ -1,0 +1,123 @@
+# Talk to Postgres from Go (/libraries/postgres/). Every program here talks to a REAL
+# PostgreSQL 17 server. The old databases page could only show connection errors, because
+# the runner image has no server. How a server gets here:
+#
+#   The session installs Debian's postgresql package (apt, network on, as root) and starts it
+#   with a `background: true` step. No runner change and no image rebuild.
+#
+# Options looked at, and why this one:
+#   - apt-get install postgresql in the session. CHOSEN. The runner image is Debian 13
+#     (trixie, arm64), which ships PostgreSQL 17, so the server is the real thing on the
+#     real architecture. The install takes about 20 seconds. `pg_ctlcluster 17 main start
+#     --foreground` as a background step is the whole start-up; `ready:` waits for
+#     "ready to accept connections". The extract kills it when the session ends. Cost: the
+#     minor version (17.x) is whatever Debian ships on the day, so the page prints
+#     `select version()` and does not hard-code it.
+#   - fergusstrange/embedded-postgres inside the program. Not chosen: it downloads
+#     Maven-hosted binaries at run time, refuses to run initdb as root (the runner is root,
+#     so it needs a runuser dance anyway), and puts server start-up code into every snippet
+#     a reader is meant to copy. The apt route keeps the snippets to "connect to DATABASE_URL".
+#   - A sidecar container in the extract (a docker network and a second image). Works, but
+#     it means a new extract feature plus a pinned postgres image; not needed.
+#   - Rebuilding the runner image with postgresql in it. Not needed; it would also re-run
+#     every cached program on the site (the extract hashes the Dockerfile).
+#
+# Layout: ws/ is one folder of small separate modules (the session starts in ws/ and each step
+# names its cwd), so the server is installed and started once:
+#   app/        the pick: pgx v5 pool, insert in a transaction, rows, no-rows
+#   std/        the same lookup through database/sql with pgx as the driver
+#   leak/ inject/ perrequest/   the gotchas, each a complete program
+#   ai-lookup/ ai-http/ ai-batch/ ai-vague/   what the assistant wrote in the four recordings
+#               (transcripts/, prompts/, start*/ are the recordings' inputs and outputs), run here.
+#               Recording spend: about US$0.26 in all, four kept recordings (US$0.10) and the rest discarded.
+# go.mod and go.sum are the ones pinned for /libraries/databases/ (pgx v5.13.0).
+name: users
+sessions:
+  run:
+    dir: ws
+    steps:
+      # 0-3: the server. The page shows 3 and names the rest in prose.
+      - cmd: apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql >/dev/null 2>&1 && ls /usr/lib/postgresql
+        timeout: 600
+      - cmd: pg_ctlcluster 17 main start --foreground
+        background: true
+        ready: ready to accept connections
+      - cmd: runuser -u postgres -- psql -c "CREATE ROLE app LOGIN PASSWORD 'secret'" -c "CREATE DATABASE app OWNER app"
+      - cmd: runuser -u postgres -- psql -tAc "select version()"
+      # 4-7: the pick
+      - cmd: go vet .
+        cwd: app
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: app
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: std
+      - cmd: PGPASSWORD=secret psql -h localhost -U app app -c 'SELECT id, email, name FROM users ORDER BY id'
+      # 8-10: gotchas
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: leak
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: inject
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: perrequest
+        varies: true
+      # 11-: what the assistant wrote (recordings in transcripts/), run against the server.
+      # ws/ai-*/ are copies of transcripts/<id>.files/, unchanged except that schema.sql is not copied.
+      # ai-lookup  = transcripts/lookup.files        (prompts/lookup.txt)
+      # ai-http    = transcripts/http-lookup.files   (prompts/http-lookup.txt)
+      # ai-batch   = transcripts/batch-and-list.files (prompts/batch-and-list.txt)
+      # ai-vague   = users/users.go cut out of the reply in transcripts/vague.json (prompts/vague.txt);
+      #              main.go is our harness around it.
+      - cmd: go mod tidy
+        cwd: ai-lookup
+      - cmd: cat go.mod
+        cwd: ai-lookup
+      - cmd: go vet .
+        cwd: ai-lookup
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run . grace@example.com
+        cwd: ai-lookup
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run . nobody@example.com
+        cwd: ai-lookup
+        expect: fail
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run . "x' OR 'a'='a"
+        cwd: ai-lookup
+        expect: fail
+      - cmd: go mod tidy
+        cwd: ai-http
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: ai-http
+        background: true
+        ready: listening on
+        varies: true
+      - cmd: curl -s -w ' %{http_code}\n' 'localhost:8080/users?email=grace@example.com'
+      - cmd: curl -s -w ' %{http_code}\n' 'localhost:8080/users?email=nobody@example.com'
+      - cmd: curl -s -w ' %{http_code}\n' "localhost:8080/users?email=x'%20OR%20'a'='a"
+      - cmd: go mod tidy
+        cwd: ai-batch
+      - cmd: go vet .
+        cwd: ai-batch
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run . someone
+        cwd: ai-batch
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run . someone
+        cwd: ai-batch
+        expect: fail
+      - cmd: go mod tidy
+        cwd: ai-vague
+      - cmd: go vet ./...
+        cwd: ai-vague
+      # The assistant was given no schema, so it guessed a created_at column the table does not have.
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: ai-vague
+      - cmd: PGPASSWORD=secret psql -h localhost -U app app -c 'ALTER TABLE users ADD COLUMN created_at timestamptz NOT NULL DEFAULT now()'
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: ai-vague
+        varies: true
+  # The shared health check (guides/libraries-health/README.md) for the modules this page names.
+  health:
+    dir: empty
+    overlay:
+      go.mod: ../libraries-health/health/go.mod
+      main.go: ../libraries-health/health/main.go
+    steps:
+      - cmd: go run . -strict github.com/jackc/pgx/v5@v5.13.0 github.com/lib/pq@v1.12.3 github.com/sqlc-dev/sqlc@v1.31.1
+        show: "$ go run ./health -strict github.com/jackc/pgx/v5@v5.13.0 github.com/lib/pq@v1.12.3 github.com/sqlc-dev/sqlc@v1.31.1"
+        varies: true

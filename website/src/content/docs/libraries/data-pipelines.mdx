@@ -1,0 +1,264 @@
+---
+title: "Go data pipelines: iter, slices and maps vs samber/lo, samber/mo and catena"
+description: "Filter, map, group and a bounded parallel map in Go, with iter, slices and maps first, then samber/lo, samber/mo and catena: runs, gotchas and allocations."
+sidebar:
+  label: "Data pipelines and iterators"
+library:
+  order: 9
+  group: "Work with data"
+  need: "Filter, map and group"
+  libs:
+    - { name: "iter, slices, maps", at: "the-standard-library-first-iter-slices-and-maps", about: "Built in. Sorting, collecting and lazy sequences." }
+    - { name: "samber/lo", at: "samberlo", about: "Map, filter, group and a hundred other helpers over slices and maps." }
+    - { name: "samber/mo", at: "sambermo-option-and-result", about: "Option and Result types, if you want that style in Go." }
+    - { name: "catena", at: "catena", about: "Chained data pipelines. This one is our own." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Filtering, grouping and mapping a slice in Go usually means a loop, and many people wonder whether a library of chains would be clearer. Here you'll do one small data job several ways: twelve orders, the revenue per country, the three largest paid orders, and a slow customer lookup for every paid order, at most four at a time. The first version uses only the standard library. The others use the libraries Go developers reach for when they want chains instead of loops: samber/lo, and catena, which is the site owner's library (said again where it comes up). samber/mo, for `Option` and `Result` types, gets a program of its own. A benchmark at the end measures what each style costs in allocations. Every library is at its newest release on 28 November 2026 (the versions are in the note at the end).
+
+<Remember>Write the loop. `slices`, `maps` and `iter` cover sorting, collecting and lazy sequences; a bounded parallel map is thirty lines or `errgroup.SetLimit`. A helper library earns its place by what it stops you getting wrong, not by saving lines, and every chain step that builds a slice allocates one.</Remember>
+
+## The job every version does
+
+`orders.go` holds the data and a stand-in for a remote service. Each lookup sleeps a few milliseconds (a different time per id, so calls finish out of order), honours its context, and counts how many calls are in flight at once with an atomic counter. `main.go` calls three functions that each version's `pipeline.go` supplies and prints the same report. Then it runs the lookups a second time with lookup 7 failing:
+
+<Files guide="libraries-data-pipelines" dir="shared" files={['orders.go', 'main.go']} />
+
+Watch the last two lines; that's where the versions differ. They show what a failure returns, and whether every goroutine has finished when the function returns. `runtime.NumGoroutine()` counts the goroutines still running; 1 is `main` alone.
+
+## The standard library first: iter, slices and maps
+
+Go 1.23 added range over functions and the `iter` package, and `slices` and `maps` gained functions that produce and consume iterators (`slices.Values`, `slices.Collect`, `slices.SortedFunc`, `maps.Keys`). What `iter` doesn't have is the adapters other languages ship with their iterators. Here's its whole API:
+
+<Session guide="libraries-data-pipelines" run="std" only={[5]} />
+
+Two types, `Pull` and `Pull2`. There is no `Filter`, `Map` or `Take` in the standard library, so a lazy pipeline needs a few lines of your own, as `filter` below shows. The [iterators lesson](/learn/iterators/#lazy-pipelines-filter-map-take) builds the set and explains the `yield` contract they rely on; [the slices and maps lesson](/learn/slices-maps/) covers the functions used here:
+
+<Files guide="libraries-data-pipelines" dir="std" files={['pipeline.go']} />
+<Session guide="libraries-data-pipelines" run="std" only={[0]} />
+
+- **The revenue report is a loop and a map**, then `slices.SortFunc`. A grouping loop is five lines in Go and needs no library.
+- **`largest` is lazy until `slices.SortedFunc`** collects what `filter` yields and sorts it.
+- **The lookups ran four at a time** (`most lookups in flight at once: 4`), and the results came back in the orders' order, because each goroutine writes to its own index of `out`.
+- **When lookup 7 failed**, `mapBounded` cancelled the context the other lookups were waiting on, waited for them (`wg.Wait`), and returned the error with no results. One goroutine was left: `main`.
+
+`mapBounded` is the part people get wrong when they write it from memory. The usual slips are forgetting to wait for the goroutines already started, writing to a shared slice with `append` from several goroutines, and leaving the token channel unbounded. The [worker pools and pipelines lesson](/learn/worker-pools-pipelines/#an-ordered-parallel-map-with-a-limit-and-a-context) builds the same function step by step. `errgroup` from golang.org/x/sync does the token channel and the first-error cancel for you with `SetLimit`; it's on the [x/sync page](/concurrency/x-sync/).
+
+### When the standard library is enough
+
+For slices of a few thousand values, a loop is the fastest version on this page, and every Go reader understands it without looking anything up. [The benchmark below](#what-a-chain-costs-allocations-measured) puts the loop at zero allocations and several times faster than any chain. `slices` and `maps` give you sorting, searching, collecting and sorted keys.
+
+Write a `filter` or `mapSeq` adapter when a pipeline really has to be lazy: a stream that doesn't fit in memory, or a producer that should stop early. A bounded parallel map is `errgroup.SetLimit` or the thirty lines above. The program has no dependencies at all ([the numbers](#dependencies)).
+
+## The pick: the standard library, and a library only for a reason you can name
+
+This page's pick is the standard library, and the community is split here more than in most categories. Some Go developers find `lo.Filter(xs, ...)` clearer than a loop and use it everywhere. Others keep to loops, because that's what Go code, the standard library's included, is written in. lo's own README says "5 to 10 helpers may overlap with those from the Go standard library, in packages `slices` and `maps`" and that it offers "many more valuable abstractions".
+
+The libraries below are sound code. Judge each by what it changes in your program:
+
+- lo changes how the code reads and what it allocates.
+- mo changes how errors and missing values are passed around.
+- catena adds lazy chains and bounded parallel stages.
+
+Each of those has a cost, measured below.
+
+## samber/lo
+
+lo is "a Lodash-style Go library based on Go 1.18+ Generics" with "dozens of handy methods to simplify common coding tasks" ([lo README, v1.53.0](https://github.com/samber/lo/blob/v1.53.0/README.md)). It is the most used library of its kind: on 28 November 2026 pkg.go.dev listed 5,011 known modules importing `github.com/samber/lo`, against 241 for `samber/mo` and 1 for catena ([pkg.go.dev "Imported by"](https://pkg.go.dev/github.com/samber/lo?tab=importedby)). Its README promises "This library is v1 and follows SemVer strictly." Its functions take a slice and return a new slice, and callbacks get the index as a second argument:
+
+<Files guide="libraries-data-pipelines" dir="lo" files={['pipeline.go']} />
+<Session guide="libraries-data-pipelines" run="lo" only={[0]} />
+
+`lo.GroupBy` builds a `map[string][]Order` and `lo.MapToSlice` walks it, so the revenue report is three calls where the loop was one. The answers match the standard library's. One line doesn't.
+
+### Gotcha: lo/parallel has no limit, no context and no error
+
+`most lookups in flight at once: 9`. The program asked for 4 and `lop.Map` ran all nine at once. Its signature has no room for a limit: `func Map[T, R any](collection []T, transform func(item T, index int) R) []R`, documented as "`transform` is called in parallel". Its body starts one goroutine per element and waits for all of them ([lo/parallel/slice.go, v1.53.0](https://github.com/samber/lo/blob/v1.53.0/parallel/slice.go)).
+
+There's no context to cancel the rest when one call fails, and no error return, so this program carries each error inside its result and checks them afterwards. With nine orders that's nine goroutines. With 100,000 ids it's 100,000 calls to the same service at the same moment. Use `lop` for CPU work on a slice of a known, small size. For calls to anything remote, use a bounded map (`errgroup.SetLimit`, the standard-library one above, or catena's below).
+
+### Gotcha: every step builds a slice, sized for the input
+
+Every lo call that returns a slice allocates a new one, so a chain allocates once per step. `lo.Filter` also sizes its result for the whole input: its first line is `result := make(Slice, 0, len(collection))` ([lo/slice.go, v1.53.0](https://github.com/samber/lo/blob/v1.53.0/slice.go)). Keeping one order out of twelve:
+
+<Files guide="libraries-data-pipelines" dir="snippet-lo-filter" files={['main.go']} run="lo-filter" />
+
+The result holds one order and keeps room for twelve. That's fast when most elements pass. It's wasteful when a filter keeps a few elements of a large slice and the result lives on. The benchmark measures what it adds up to.
+
+For lazy versions, lo has a package of its own, `github.com/samber/lo/it`, with `Filter`, `Map`, `Sum` and the rest over `iter.Seq` (built only with Go 1.23 or later, `//go:build go1.23` in [it/seq.go](https://github.com/samber/lo/blob/v1.53.0/it/seq.go)). The benchmark runs it too.
+
+### Gotcha: "no dependencies outside the Go standard library" compiles golang.org/x/text in
+
+The README says "This library has no dependencies outside the Go standard library." The program's build says otherwise:
+
+<Session guide="libraries-data-pipelines" run="lo" only={[5, 6]} />
+
+lo's `string.go` imports `golang.org/x/text/cases` and `golang.org/x/text/language` (for `Capitalize`, which calls `cases.Title`). Go compiles a package in whole, so every program that imports `lo` gets x/text, whether it converts a string or not.
+
+That would be a detail, except for the version. lo v1.53.0's `go.mod` requires x/text v0.22.0, and with nothing else in the build asking for a newer one, that's the version your program gets. This folder is the `lo/` program before upgrading:
+
+<Session guide="libraries-data-pipelines" run="lo-vuln" />
+
+`govulncheck` found two advisories in that x/text version (an infinite loop in `unicode/norm`, a panic in `secure/precis`), and said this program does not call the affected code. "Doesn't appear to call" is about this program only: code that normalises user input through `unicode/norm` would be affected. `go get golang.org/x/text@v0.44.0` cleared both, and the `lo/` folder on this page has that upgrade in its `go.mod`. If you add lo, do the same and run `govulncheck` after. The [health table](#health-as-of-the-run) for x/text v0.22.0 lists the same two advisories.
+
+## samber/mo: Option and Result
+
+mo "brings monads and popular FP abstractions to Go projects", "Inspired by" Scala, Rust and FP-TS, with `Option[T]`, `Result[T]`, `Either[A, B]`, `Future[T]`, `IO[T]` and `Task[T]` ([mo README, v1.17.0](https://github.com/samber/mo/blob/v1.17.0/README.md)). It isn't a pipeline library, but it's the one people add beside lo to make chains carry errors. Here it reads settings, with one good number, one bad one and one missing:
+
+<Files guide="libraries-data-pipelines" dir="mo" files={['main.go']} />
+<Session guide="libraries-data-pipelines" run="mo" only={[0]} />
+
+### Does it fit Go's error style?
+
+Plainly: it sits beside it, not in it. Go's own `Option` is the comma-ok pair (`v, ok := env[key]`) and its own `Result` is `(T, error)`. Every function in the standard library and in nearly every module returns those shapes. So code using mo converts at both ends: `mo.TupleToOption(v, ok)` and `mo.TupleToResult(strconv.Atoi(s))` going in, and `r.Get()`, which returns `(int, error)`, coming out.
+
+The output shows the rest. `OrElse(1)` turned a parse error into the value 1 with no trace of the error, which is exactly what a `Result` is meant to prevent if nobody checks. And `r.Error()` returns the error `strconv.Atoi` returned, unwrapped, so `errors.Is` and `errors.As` still work once you're back in Go's shape.
+
+A method cannot change the type a `Result` holds. `Result[T].Map` takes a `func(T) (T, error)`, so mapping an `int` result to a `string` one does not compile:
+
+<Files guide="libraries-data-pipelines" dir="snippet-mo-map" files={['main.go']} run="mo-map" />
+
+The program above uses the `result` sub-package's function instead: `result.Map(f)(r)`. Go 1.27's generic methods could now express a type-changing method, but mo's `go.mod` says `go 1.18` and its API predates them.
+
+### Gotcha: omitempty never omits an Option
+
+`both options none: {"timeout":null}`. `Timeout`, tagged `omitempty`, was written as `null`; `Retries`, tagged `omitzero`, was left out. `encoding/json`'s `omitempty` omits false, 0, nil pointers and empty strings, slices and maps ([encoding/json](https://pkg.go.dev/encoding/json#Marshal)). An `Option` is a struct, which `omitempty` never omits. `omitzero` (Go 1.24) calls the type's `IsZero` method, which mo defines. mo's own comment on `MarshalJSON` says the same: "current best workaround is to instead use `omitzero` tag with Go 1.24+" ([option.go, v1.17.0](https://github.com/samber/mo/blob/v1.17.0/option.go)). So if your API promised "missing means absent", it sends `null` instead until you change every tag.
+
+### Gotcha: the result package compiles testify into your program
+
+The settings program compiles six modules. Four of them are test libraries:
+
+<Session guide="libraries-data-pipelines" run="mo" only={[5, 6]} />
+
+`mo/result`'s `pipe.go` is an ordinary source file, not a `_test.go` one, and it imports `testing` and `github.com/stretchr/testify/assert` and declares a `TestPipeTypeTransformations` function ([result/pipe.go, v1.17.0](https://github.com/samber/mo/blob/v1.17.0/result/pipe.go)). So `testing`, testify, `go-spew`, `go-difflib` and `yaml.v3` are compiled into any program that imports `mo/result`. The same program, with the one `result.Map` call written by hand and the import gone:
+
+<Files guide="libraries-data-pipelines" dir="snippet-mo-core" files={['main.go']} run="mo-core" />
+
+Same output, from 4,410,646 bytes and two modules instead of 6,958,033 bytes and six. Import `mo` alone, or check `go list -deps` after adding a sub-package.
+
+## catena
+
+**Disclosure: catena is the site owner's library.** It is judged here by the same criteria, runs and health table as the others, and it is not this page's pick.
+
+catena describes itself as "Chained, fully typed, lazy pipelines for Go", built on `iter.Seq` and the generic methods new in Go 1.27, with a separate `catena/parallel` package for the stages that start goroutines ([catena README, v1.6.0](https://github.com/NerdMeNot/catena/blob/v1.6.0/README.md)). The Go 1.27 release notes: "Go 1.27 now supports generic methods: a method declaration may declare its own type parameters" ([Go 1.27 release notes](https://go.dev/doc/go1.27)). That's what lets a method chain change the element type halfway, `Seq[Order]` to `Seq[int]` with `.Map`. lo (package functions) and mo (methods that keep the type) can't do that. Here's the same job:
+
+<Files guide="libraries-data-pipelines" dir="catena" files={['pipeline.go']} />
+<Session guide="libraries-data-pipelines" run="catena" only={[0]} />
+
+- **`FoldedBy`** keeps one running total per country, and **`TopNBy`** keeps only three orders while it reads the rest. The answers match the loop's.
+- **`parallel.Map(ctx, 4, s.lookup)`** ran at most four lookups at once (`most lookups in flight at once: 4`) and returned the results in source order, like `mapBounded`. `s.lookup` is passed as it is: a method value with the `func(context.Context, int) (Customer, error)` shape the stage takes.
+- **With lookup 7 failing, `Collect` returned 4 customers and the error**: the results before the failure, then the error, where the standard-library version returned none. Its doc says it "gathers successful elements until the first error, returning the partial slice and that error". Stopping there cancels the lookups still running, and the last line shows none were left.
+
+### Gotcha: the module raises your go directive to 1.27
+
+The README warns: "Adding catena therefore raises your module's own `go` directive to 1.27, and everyone building your code — teammates and CI included — needs a 1.27 toolchain." In a module that said `go 1.24`:
+
+<Session guide="libraries-data-pipelines" run="catena-get" />
+
+`go get` changed the module's own `go` line without asking. So if you maintain a library that still supports older Go, you can't take catena as a dependency. lo and mo declare `go 1.18`.
+
+### Gotcha: a pipeline runs again for every terminal
+
+A catena pipeline, like any `iter.Seq`, is a function. Building it does nothing, and every terminal (`Count`, `Collect`, a `range` loop) runs the whole chain again, parallel calls included. The package doc says it in its first line on `Seq`: "A Seq is a function, so consuming it twice runs its producer twice" ([catena package doc](https://pkg.go.dev/github.com/NerdMeNot/catena@v1.6.0#Seq)). Counting the customers and then collecting them:
+
+<Files guide="libraries-data-pipelines" dir="snippet-catena-lazy" files={['main.go']} run="catena-lazy" />
+
+Nine lookups for `Count` and nine more for `Collect`: 18 calls to the service for one set of answers. Collect once into a slice, and count the slice. The README's own error example (`rows.Collect()`, `rows.CollectAll()`, `rows.Ignore().Collect()`) marks the three as "pick one" for that reason.
+
+The second half shows cancellation. Cancelling the caller's context when the lookup for order 5 started ended the stage with `context canceled`, fewer than nine customers, and no goroutines left behind. How many results arrived before the cancel depends on timing, so the program prints only that it was fewer than nine.
+
+### Gotcha: some operations are functions, not methods
+
+A method on `Seq[T any]` cannot require more of `T` than `any`, so the operations that need `comparable` or ordered elements are package functions. The package doc says so, and names the compiler message to expect: "If the compiler reports "has no field or method Distinct", this is why."
+
+<Files guide="libraries-data-pipelines" dir="snippet-catena-distinct" files={['main.go']} run="catena-distinct" />
+
+The spelling is `catena.Distinct(countries)`, or `countries.Then(catena.Distinct)` to keep the chain. It's a rule of Go 1.27's generic methods, not a choice of catena's. But if you expect every operation to be a method, you'll hit it on your first `Distinct`, `Sorted` or `Sum`.
+
+### catena against the criteria
+
+- **Maintenance and stability:** v1.6.0, released on 1 November 2026. It is v1 by its number, but young: its `CHANGELOG.md` dates the first release it still supports, v1.1.0, to 31 August 2026, and its `go.mod` retracts the earlier ones ("The v0.x tags were development checkpoints, and v1.0.0 was published from a tree this repository no longer contains"). Six releases between 31 August and 1 November 2026.
+- **Adoption:** 1 known importing module on pkg.go.dev on 28 November 2026. deps.dev had no OpenSSF Scorecard for the repository ([below](#health-as-of-the-run)).
+- **Dependency weight:** it compiles nothing outside itself. Its graph has one other module, `pgregory.net/rapid`, which its README says is "a test-only property-testing library".
+- **Documentation:** each operator's doc comment says what it buffers and whether it drains its input (the `⚠` notes on [`parallel.Map`](https://pkg.go.dev/github.com/NerdMeNot/catena@v1.6.0/parallel#Map): it "Consumes at most n elements beyond those yielded", and "one slow call at the head delays everything behind it (MapUnordered does not)").
+- **Licence:** Apache-2.0.
+
+The parallel stage is the strongest reason to look at it. It's bounded, ordered, cancelled on the first error and joined before it returns, which is what `lo/parallel` lacks. Its young age and its adoption (one known importing module) are the reasons to wait, and why the pick on this page stays with the standard library.
+
+## What a chain costs: allocations, measured
+
+Here's the same job written five ways over 10,000 orders: keep the paid ones, take their cents, sum them. The five are a plain loop, lo's slice functions, lo's lazy `it` package, the standard library's iterators with the hand-written `filter` and a `mapSeq` like it, and catena. Each benchmark checks the sum, so none of them can be optimised into doing nothing:
+
+<Files guide="libraries-data-pipelines" dir="bench" files={['bench_test.go']} />
+<Session guide="libraries-data-pipelines" run="bench" />
+
+The `ns/op` column is one run in the runner image (linux/arm64, 4 CPUs, other jobs on the same machine), and changes from run to run and machine to machine. Read only the orders of magnitude from it. The allocation columns do not depend on the machine:
+
+| | B/op | allocs/op |
+| --- | --- | --- |
+| Loop | 0 | 0 |
+| lo (Filter, Map, Sum) | 458,760 | 2 |
+| lo/it (lazy) | 192 | 7 |
+| iter, hand-written adapters | 0 | 0 |
+| catena | 96 | 4 |
+
+lo's two allocations are the two slices, `Filter`'s sized for all 10,000 orders, on every run of a job the loop does with none. In this run that made it the slowest by far, more than a hundred times the loop. The lazy versions allocate a few closures, not the data, but they're still slower than the loop: each element passes through a closure call per stage, which the compiler doesn't flatten. When each element costs more (a parse, a map lookup, a network call), the gap shrinks to nothing next to the work. Measure your own pipeline before choosing for speed; [the benchmarks lesson](/learn/benchmarks-profiles/) shows how.
+
+## Dependencies
+
+Each session ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts). The takeaway: lo and catena add little, and mo's weight is all in one package. For the standard library:
+
+<Session guide="libraries-data-pipelines" run="std" only={[1, 2, 3, 4]} />
+
+For catena, with the graph itself:
+
+<Session guide="libraries-data-pipelines" run="catena" only={[1, 2, 3, 4, 5]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| iter, slices, maps | 2,565,447 | 2 | 1 | 1 |
+| lo v1.53.0 (x/text v0.44.0) | 3,256,409 | 9 | 6 | 3 |
+| catena v1.6.0 | 2,729,327 | 5 | 3 | 2 |
+| mo v1.17.0, with `mo/result` | 6,958,033 | 21 | 12 | 6 |
+| mo v1.17.0, without `mo/result` | 4,410,646 | 21 | 12 | 2 |
+
+<Session guide="libraries-data-pipelines" run="lo" only={[1, 2, 3, 4]} title="lo" />
+<Session guide="libraries-data-pipelines" run="mo" only={[1, 2, 3, 4]} title="mo" />
+
+The mo rows are the settings program, not the orders one, so compare them with each other, not with the rows above. catena adds no module outside itself, and lo adds x/text. mo's own code is small; its `result` package is what adds 2.5 MB and four modules of test code.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for the modules this page uses, at the versions it uses (x/text at v0.44.0, as upgraded in `lo/`). `-strict` fails the run if one is deprecated, archived or has an advisory on the version used:
+
+<Session guide="libraries-data-pipelines" run="health" />
+
+Nothing to flag: all three libraries are v1, with no advisories on the versions used, and none is archived. deps.dev had no Scorecard for catena.
+
+Here's the x/text version lo itself requires, checked without `-strict` because this page names it only to warn against it:
+
+<Session guide="libraries-data-pipelines" run="health-text" />
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| Filter, map, group and sort a slice | A loop, with `slices` and `maps` |
+| A lazy pipeline over a stream or a large input | `iter.Seq` with a few adapters of your own ([the lesson](/learn/iterators/)) |
+| A bounded parallel map with cancellation | `errgroup.SetLimit` ([x/sync](/concurrency/x-sync/)) or a hand-written one |
+| Lodash-style helpers on slices, with the most users | lo, with x/text upgraded; `lo/it` for lazy forms; not `lo/parallel` for remote calls |
+| `Option` and `Result` types | Go's comma-ok and `(T, error)`; mo only where a team already writes that way, without `mo/result`, with `omitzero` tags |
+| Lazy chains with generic methods and bounded parallel stages, on Go 1.27 | catena (the site owner's), knowing its first supported release is from August 2026 |
+
+## Read more
+
+- [Iterators](/learn/iterators/), [the slices and maps packages](/learn/slices-maps/), [worker pools and pipelines](/learn/worker-pools-pipelines/), [benchmarks and profiles](/learn/benchmarks-profiles/), and [errgroup and the rest of x/sync](/concurrency/x-sync/).
+- [iter](https://pkg.go.dev/iter), [slices](https://pkg.go.dev/slices), [maps](https://pkg.go.dev/maps), the Go blog's [Range Over Function Types](https://go.dev/blog/range-functions), [lo](https://pkg.go.dev/github.com/samber/lo), [lo/it](https://pkg.go.dev/github.com/samber/lo/it), [mo](https://pkg.go.dev/github.com/samber/mo), [catena](https://pkg.go.dev/github.com/NerdMeNot/catena) and [catena/parallel](https://pkg.go.dev/github.com/NerdMeNot/catena/parallel).
+- [How this section picks libraries](/libraries/how-we-pick/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 in the site's runner image with Go 1.27.5, against the newest releases on proxy.golang.org on 28 November 2026: lo v1.53.0, mo v1.17.0, catena v1.6.0 and golang.org/x/text v0.44.0. The versions are pinned in each folder's `go.mod` and `go.sum`, and every output is from those runs. The benchmark timings, the govulncheck results and the health tables change between runs and are one run each. Quotations are from each project's README and source at the pinned tag, from the package docs at those versions, and from the Go 1.27 release notes. The "Imported by" counts are from pkg.go.dev on the same day. catena is the site owner's library; it was run and judged with the same programs and checks as the others. The health table is re-run weekly. A newer release may change a detail here; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

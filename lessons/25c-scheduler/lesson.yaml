@@ -1,0 +1,149 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "The scheduler: goroutines, threads and GOMAXPROCS"
+seo_title: "Go scheduler explained: goroutines vs OS threads, G M P, GOMAXPROCS, preemption, LockOSThread"
+part: "concurrency-depth"
+description: "How the Go scheduler runs goroutines on OS threads: G, M and P, GOMAXPROCS in containers, blocking syscalls, preemption, LockOSThread and stacks, run for real."
+output_varies:
+  - main.go
+  - blocking.go
+  - gomaxprocs-default.go
+  - gomaxprocs-set.go
+  - lockosthread.go
+  - schedtrace.go
+  - trace.go
+  - thousand.go
+  - one-p-counter.go
+layout: steps
+intro: >-
+  Go lets you start a thousand goroutines without a second thought, though your computer can only
+  run a few things at the same instant. This lesson shows who decides which one goes when, using
+  a kitchen with many orders and only a few stoves.
+coming_from:
+  python: >-
+    The Python version uses `asyncio`, and its thousand waits share one thread, much as
+    goroutines share a few. But in Go you don't write `await` or run an event loop. Any call
+    that waits just parks the goroutine. And goroutines run on several cores at once, where
+    `asyncio` runs one task at a time.
+  typescript: >-
+    You're used to one thread that switches only at `await`. Go runs goroutines on as many
+    threads as `GOMAXPROCS` allows, and it can switch anywhere, even in a loop with no
+    calls. So waiting is as cheap as a pending promise, and computing uses every core.
+  ruby: >-
+    Every `Thread.new` of yours is an OS thread, and the Ruby run shows a thousand of them.
+    Goroutines are scheduled by Go itself onto a few threads. You get to keep writing
+    Ruby-style blocking code (no callbacks, no `await`), and it runs on several cores at
+    once.
+  php: >-
+    Have a look at the PHP version: it needs a hand-written loop to resume each Fiber when
+    its timer is due. Go's runtime is that loop, built in. A goroutine that sleeps, waits on
+    a channel or reads from the network is parked, and resumed when it can go on, on any of
+    a few threads.
+  java: >-
+    You basically know this already, because goroutines are Go's virtual threads: lots of
+    them on a few carrier threads, parked when they block. The surprise is that the Go
+    scheduler also preempts a goroutine that computes for more than about 10ms. And there's
+    no other kind of thread to choose.
+  kotlin: >-
+    Think coroutines on `Dispatchers.Default`, as in the Kotlin run, and then delete
+    `suspend`. Any function can block, and the runtime parks the goroutine instead of the
+    thread. The other difference: a goroutine can be interrupted anywhere, with no
+    suspension point in sight.
+  csharp: >-
+    You know that `await Task.Delay` frees the thread (the C# run shows it) and that a
+    blocking call inside a task holds its pool thread. In Go you don't have to think about
+    which you wrote. There's no `async`: the goroutine is parked and the thread runs
+    another. Only system calls keep a thread.
+  c: >-
+    Each `pthread_create` gets you a kernel thread with its own fixed stack, and the C run
+    ends with 1,001 of them. Goroutines are scheduled in user space by the Go runtime, onto
+    a few kernel threads, with stacks that start small (typically around 2 KiB) and grow.
+  cpp: >-
+    A `std::jthread` is a kernel thread, so a thousand of them is a thousand threads.
+    Goroutines are much closer to C++20 coroutines driven by a work-stealing executor,
+    except somebody already wrote the executor and built it into the runtime. And you never
+    write `co_await` to be suspended.
+notes:
+  - >-
+    We put a thousand goroutines to sleep at once, then ask `/proc/self/status` (Linux) how
+    many OS threads the process has. A handful! The exact number depends on the run and the
+    machine.
+  - >-
+    That's because a sleeping goroutine holds no thread. The runtime parks it, and the
+    thread goes off and picks up another goroutine that's ready to run.
+  - >-
+    And the one-second sleeps overlap, so the whole program takes about a second and not a
+    thousand seconds.
+gotcha:
+  title: "GOMAXPROCS(1) does not make a shared counter safe"
+  kind: wrong
+  expected: "counter: 200000000"
+  looks_fine: >-
+    Here's a clever idea. With `GOMAXPROCS(1)` only one goroutine runs Go code at any
+    instant, so two goroutines can never be inside `counter++` at the same time. It's just
+    like a single-threaded event loop! Who needs a lock?
+  go_does: >-
+    You do. The scheduler preempts a goroutine that has run for about 10ms, at almost any
+    instruction, and `counter++` is a load, an add and a store. Stop a goroutine between the
+    load and the store and, when it comes back, it writes an old value over everything the
+    other goroutine counted in the meantime. Millions of updates are lost, a different
+    number each run.
+  why: >-
+    Since Go 1.14 preemption is asynchronous: a signal can stop a goroutine even in a loop
+    with no function calls. So one thread doesn't give you atomicity, only fewer chances to
+    see the bug, and `-race` reports the race whatever `GOMAXPROCS` is. Use `sync/atomic`
+    (as the fix does) or a `sync.Mutex`.
+  langs:
+    python:
+      status: runs
+      says: >-
+        These are two `threading` threads (with `asyncio` the answer would be exact, like
+        Node's), and they printed the full 2,000,000 on this run. The GIL lets one thread
+        run Python code at a time and switches only between bytecode instructions. But the
+        Python FAQ still lists `i = i+1` among the operations that are not atomic, so a
+        lost update is possible.
+    typescript:
+      status: runs
+      says: >-
+        Exactly 2,000,000. Node switches between the two async functions only at `await`, so
+        nothing can interrupt your `counter++`. Goroutines have no such points: the runtime
+        may switch anywhere.
+    ruby:
+      status: runs
+      says: >-
+        It printed the full 2,000,000 on this run. There are two Ruby threads, but only one
+        runs Ruby code at a time, and no switch happened to land between the read and the
+        write.
+    php:
+      status: runs
+      says: >-
+        Exactly 2,000,000. Fibers switch only at `Fiber::suspend()`, a point you chose, so
+        `$counter++` is never interrupted.
+    java:
+      status: runs
+      says: >-
+        Exactly 200,000,000, from two virtual threads on one carrier thread. Java's
+        scheduler doesn't time-slice virtual threads (JEP 444), so neither loop was
+        interrupted. Go's does preempt, and that's the whole difference.
+    kotlin:
+      status: runs
+      says: >-
+        Exactly 200,000,000. Both coroutines run on `runBlocking`'s one thread and switch
+        only at `yield()`, a suspension point you chose, so `counter++` is never cut in
+        half. Go has no such points: the runtime preempts a goroutine wherever it is.
+    csharp:
+      status: race
+      says: >-
+        Even pinned to one CPU, the OS switches threads at any instruction, including in the
+        middle of `counter++`. Some runs come out short and some exact. It's the same race,
+        and C# has no detector to tell you.
+    c:
+      status: race
+      mode: tsan
+      says: >-
+        The process is pinned to one CPU, and ThreadSanitizer reports the data race anyway.
+        Like Go's `-race`, it checks the ordering of accesses, not whether they overlapped.
+    cpp:
+      status: race
+      mode: tsan
+      says: >-
+        Same story as C: one CPU, and ThreadSanitizer still reports the race on `counter`.

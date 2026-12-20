@@ -1,0 +1,301 @@
+# I only use 10% of kubectl, so let's build that: how to build a Go command line tool well,
+# with a small kubectl as the thing we build, against a real Kubernetes control plane.
+#
+# Two Go modules, newest releases on 18 December 2026. go.sum files are committed (the `pin`
+# and `pinlibs` sessions write them).
+#   k/     dependencies: go.yaml.in/yaml/v3 v3.0.4, and for tests only
+#          github.com/rogpeppe/go-internal v1.16.0 (testscript)
+#   libs/  the same two commands written four ways, no cluster: stdlib flag, cobra v1.10.2,
+#          kong v1.17.0, urfave/cli/v3 v3.14.0 (the versions /libraries/cli-config/ uses)
+#
+# k/cluster/up.sh    downloads k3s v1.36.0+k3s1 (checksummed) and starts its API server,
+#                    controller manager and scheduler with --disable-agent: unprivileged, no
+#                    containers. k/cluster/kubelet/ is a pretend kubelet, the one simulated
+#                    part: it marks pods Running, serves made-up log lines through the real
+#                    API server, and reports the `emails` pod as crash-looping.
+# k/kube/            reads a kubeconfig.
+# Stages: k/v1 (ls, prints status.phase), v2 (ls, asks for a Table), v3 (os.Args by hand,
+# Client.Timeout), v4 (a FlagSet per command, ResponseHeaderTimeout), v5 (stdout and stderr,
+# exit codes, -o json, colour), v6 (watches, asks for logs too early), v7 (waits for Running;
+# dies when the server ends the watch), v8 (reconnects), cmd/k (the finished tool: config
+# layers, Ctrl-C, help, completion, version, tests).
+# k/demo/ holds the scripts that play "a colleague deploys" and "bash pressing Tab".
+#
+# `tour` needs the cluster, so it is one session with `memory:` for a container of its own, and
+# k3s is gone when the session is. `craft` needs no cluster. The page picks steps with `only`
+# (counted from 0).
+name: k
+sessions:
+  pin:
+    dir: k
+    pin: true
+    steps:
+      - cmd: go mod tidy
+  pinlibs:
+    dir: libs
+    pin: true
+    steps:
+      - cmd: go mod tidy
+  libs:
+    dir: libs
+    steps:
+      # 0
+      - cmd: for l in flag cobra kong urfave; do go build -o k-$l ./$l; done
+      # 1
+      - cmd: bash try.sh flag
+        expect: any
+      # 2
+      - cmd: bash try.sh cobra
+        expect: any
+      # 3
+      - cmd: bash try.sh kong
+        expect: any
+      # 4
+      - cmd: bash try.sh urfave
+        expect: any
+      # 5
+      - cmd: go list -m all | grep -E 'cobra|pflag|mousetrap|kong|urfave'
+      # 6
+      - cmd: wc -c k-flag k-cobra k-kong k-urfave
+        varies: true
+  tour:
+    dir: k
+    memory: 2g
+    steps:
+      # 0
+      - cmd: bash cluster/up.sh
+        timeout: 280
+        varies: true
+      # 1
+      - cmd: bash demo/tuesday.sh
+        show: "$ # a completely normal afternoon"
+        expect: fail
+        varies: true
+      # 2
+      - cmd: kubectl get pods
+        varies: true
+      # 3
+      - cmd: kubectl get pods -v=6
+        varies: true
+      # 4
+      - cmd: |-
+          sed -E 's/(data: .{12}).*/\1.../' ~/.kube/config
+        show: "$ cat ~/.kube/config    # with the long values trimmed"
+      # 5
+      - cmd: |
+          kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+          kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d > me.crt
+          kubectl config view --raw -o jsonpath='{.users[0].user.client-key-data}' | base64 -d > me.key
+        show: |-
+          $ kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+          $ kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d > me.crt
+          $ kubectl config view --raw -o jsonpath='{.users[0].user.client-key-data}' | base64 -d > me.key
+      # 6
+      - cmd: |
+          curl -s --cacert ca.crt --cert me.crt --key me.key \
+            https://127.0.0.1:6443/api/v1/namespaces/default/pods | head -n 16
+        show: |-
+          $ curl -s --cacert ca.crt --cert me.crt --key me.key \
+              https://127.0.0.1:6443/api/v1/namespaces/default/pods | head -n 16
+        varies: true
+      # 7
+      - cmd: go run ./v1
+        varies: true
+      # 8
+      - cmd: |
+          curl -s --cacert ca.crt --cert me.crt --key me.key \
+            'https://127.0.0.1:6443/api/v1/namespaces/default/pods?labelSelector=app=emails' \
+            | grep -E '"(phase|reason|restartCount)"'
+        show: |-
+          $ curl -s --cacert ca.crt --cert me.crt --key me.key \
+              'https://127.0.0.1:6443/api/v1/namespaces/default/pods?labelSelector=app=emails' \
+              | grep -E '"(phase|reason|restartCount)"'
+      # 9
+      - cmd: |
+          curl -s --cacert ca.crt --cert me.crt --key me.key \
+            -H 'Accept: application/json;as=Table;g=meta.k8s.io;v=v1' \
+            https://127.0.0.1:6443/api/v1/namespaces/default/pods | grep -m1 -A 4 '"emails-'
+        show: |-
+          $ curl -s --cacert ca.crt --cert me.crt --key me.key \
+              -H 'Accept: application/json;as=Table;g=meta.k8s.io;v=v1' \
+              https://127.0.0.1:6443/api/v1/namespaces/default/pods | grep -m1 -A 4 '"emails-'
+        varies: true
+      # 10
+      - cmd: go run ./v2
+        varies: true
+      # 11 (v3: arguments by hand)
+      - cmd: go build -o k ./v3
+      # 12
+      - cmd: ./k logs api
+        varies: true
+      # 13
+      - cmd: ./k logs api -f
+        expect: fail
+      # 14
+      - cmd: ./k logs --follow api
+        varies: true
+      # 15
+      - cmd: time ./k logs -f api
+        expect: fail
+        varies: true
+      # 16 (v4: a FlagSet per command)
+      - cmd: go build -o k ./v4
+      # 17
+      - cmd: ./k logs api -f
+        expect: fail
+      # 18
+      - cmd: ./k logs -h
+        expect: any
+      # 19
+      - cmd: ./k logs api > out.txt
+        varies: true
+      # 20
+      - cmd: cat out.txt
+        varies: true
+      # 21
+      - cmd: bash demo/deploy.sh 5 ./k logs -f api
+        varies: true
+      # 22 (v5: streams, exit codes, output)
+      - cmd: go build -o k ./v5
+      # 23
+      - cmd: ./k logs api > out.txt
+        varies: true
+      # 24
+      - cmd: cat out.txt
+        varies: true
+      # 25
+      - cmd: ./k ls | head -n 3
+        varies: true
+      # 26
+      - cmd: ./k ls -o json | head -n 9
+        varies: true
+      # 27
+      - cmd: ./k ls --color always | grep -E 'NAME|emails' | cat -v
+        varies: true
+      # 28
+      - cmd: ./k restart web; echo "exit status $?"
+        varies: true
+      # 29
+      - cmd: kubectl rollout status deployment web > /dev/null; until [ "$(kubectl get pods -l app=web -o name | wc -l)" -eq 2 ]; do sleep 1; done
+      # 30
+      - cmd: ./k restart nosuch; echo "exit status $?"
+      # 31
+      - cmd: ./k restart; echo "exit status $?"
+      # 32
+      - cmd: |-
+          if ./k restart nosuch 2> /dev/null; then echo "restarted"; else echo "k said no (status $?)"; fi
+      # 33
+      - cmd: |-
+          bash -c 'set -e; ./k restart nosuch 2> /dev/null; echo "deploying anyway"'; echo "the script stopped with status $?"
+      # 34
+      - cmd: bash demo/deploy.sh 5 ./k logs -f api
+        varies: true
+      # 35 (v6: watch)
+      - cmd: go build -o k ./v6
+      # 36
+      - cmd: bash demo/deploy.sh 5 ./k logs -f api
+        varies: true
+      # 37 (v7: only the running ones)
+      - cmd: go build -o k ./v7
+      # 38
+      - cmd: bash cluster/apiserver.sh --kube-apiserver-arg=min-request-timeout=15
+      # 39
+      - cmd: bash demo/hangup.sh
+        varies: true
+      # 40
+      - cmd: bash demo/deploy.sh 40 ./k logs -f api
+        varies: true
+      # 41 (v8: ask again)
+      - cmd: go build -o k ./v8
+      # 42
+      - cmd: bash demo/deploy.sh 40 ./k logs -f api
+        varies: true
+      # 43 (cmd/k: the finished tool)
+      - cmd: go build -o k ./cmd/k
+      # 44
+      - cmd: bash demo/deploy.sh 3 ./k logs -f api
+        varies: true
+      # 45
+      - cmd: ./k ls --timeout 1ms; echo "exit status $?"
+      # 46
+      - cmd: ./k config
+      # 47
+      - cmd: |-
+          mkdir -p ~/.config/k && printf 'namespace: staging\ntimeout: 30s\n' > ~/.config/k/config.yaml && cat ~/.config/k/config.yaml
+        show: |-
+          $ cat ~/.config/k/config.yaml
+      # 48
+      - cmd: ./k config
+      # 49
+      - cmd: ./k ls
+        varies: true
+      # 50
+      - cmd: K_NAMESPACE=prod ./k config
+        varies: true
+      # 51
+      - cmd: K_NAMESPACE=prod ./k ls
+        varies: true
+      # 52
+      - cmd: K_NAMESPACE=prod ./k ls -n default
+        varies: true
+      # 53
+      - cmd: ./k config -n default --timeout 5s
+      # 54
+      - cmd: |-
+          printf 'namespce: oops\n' > ~/.config/k/config.yaml; ./k ls; echo "exit status $?"; rm ~/.config/k/config.yaml
+        show: |-
+          $ cat ~/.config/k/config.yaml
+          namespce: oops
+          $ ./k ls; echo "exit status $?"
+      # 55
+      - cmd: k3s --version | head -n 1 && go version && go list -m go.yaml.in/yaml/v3
+  craft:
+    dir: k
+    steps:
+      # 0
+      - cmd: go build -o k ./cmd/k
+      # 1
+      - cmd: ./k help
+      # 2
+      - cmd: ./k logs -h
+      # 3
+      - cmd: ./k lgos; echo "exit status $?"
+      # 4
+      - cmd: ./k logs api -f; echo "exit status $?"
+      # 5
+      - cmd: ./k logs; echo "exit status $?"
+      # 6
+      - cmd: ./k ls --kubeconfig /nowhere; echo "exit status $?"
+      # 7
+      - cmd: ./k completion bash
+      # 8
+      - cmd: bash demo/complete.sh
+      # 9
+      - cmd: go test -v ./cmd/k 2>&1 | grep -E '^( *--- |ok|FAIL)'
+        varies: true
+      # 10
+      - cmd: cat cmd/k/testdata/ls-text.golden
+      # 11
+      - cmd: |-
+          rm -rf /tmp/regress && cp -r . /tmp/regress && cd /tmp/regress
+          sed -i 's/fmt.Fprintln(e.stderr, "following", name)/fmt.Fprintln(e.stdout, "following", name)/' cmd/k/api.go
+          go test ./cmd/k
+        show: |-
+          $ sed -i 's/fmt.Fprintln(e.stderr, "following", name)/fmt.Fprintln(e.stdout, "following", name)/' cmd/k/api.go
+          $ go test ./cmd/k
+        expect: fail
+        varies: true
+      # 12
+      - cmd: ./k version
+      # 13
+      - cmd: go build -ldflags "-X main.version=v0.3.0" -o k-release ./cmd/k && ./k-release version
+      # 14
+      - cmd: GOBIN=/tmp/bin go install ./cmd/k && go version -m /tmp/bin/k | head -n 4
+      # 15
+      - cmd: GOOS=darwin GOARCH=arm64 go build -o k-mac ./cmd/k && echo "built a macOS binary on Linux"
+      # 16
+      - cmd: wc -l kube/config.go cmd/k/*.go
+      # 17
+      - cmd: go list -m github.com/rogpeppe/go-internal
+      # 18
+      - cmd: test -z "$(gofmt -l .)" && go vet ./...

@@ -1,0 +1,139 @@
+---
+title: "Write fast JSON logs in Go with zerolog"
+description: "What zerolog adds to log/slog in Go, a quick example with its chained API and slog handler, three places it bites with real runs, and when slog or zap fits."
+sidebar:
+  label: "zerolog"
+lib:
+  name: "zerolog"
+  job: "logging-observability"
+  facts:
+    what: 'zerolog is a "Zero Allocation JSON Logger".'
+    source: "From its README, v1.35.1. Its only dependencies are golang.org/x/sys and two small terminal modules from mattn."
+    repo: "https://github.com/rs/zerolog"
+    version: "v1.35.1"
+    released: "20 Apr 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+It's 3am and the disk is full. Your code noticed, built a log line with the username and the reason, and carried on. You search the logs for that line and it isn't there. No error at build time, nothing from `go vet`, no panic. One method call was missing from the end of one chain, and zerolog quietly threw the whole line away. That's the best-known trap in zerolog, and it's a good way into how the library thinks.
+
+</div>
+
+[zerolog](https://github.com/rs/zerolog) is a logger that writes one JSON object per line. You build each line by chaining calls: a level, some typed fields, then a message. Its README says the chain "allows zerolog to write JSON (or CBOR) log events by avoiding allocations and reflection". The result is a logger that's very quick and very small.
+
+## Why it makes sense
+
+You might not need it. [`log/slog`](https://pkg.go.dev/log/slog) is in the standard library, it's structured, and it has a JSON handler. In the benchmark on [the comparison page](/libraries/logging-observability/#what-the-benchmark-shows), slog took about 940 nanoseconds to write one line with four fields. That's roughly a millisecond of CPU per second for a service writing a thousand lines a second. If that's you, stay on slog and read something else.
+
+zerolog earns its place when logging volume is high, or when a hot loop has to log without making garbage. In the same benchmark its own API wrote that line in about 300 nanoseconds with no allocations. One honest catch: when we put zerolog *under* slog's API, the run took about 1,040 nanoseconds, no faster than slog alone. The cost of slog's API is paid before the handler runs, so the speed lives in zerolog's own calls.
+
+It's also easy to leave. The chain syntax only exists in the files that log, and since v1.35.0 there's a [`slog.Handler`](https://pkg.go.dev/github.com/rs/zerolog#NewSlogHandler) in the main module, so code written against slog can use zerolog as its output.
+
+## Is anyone still looking after it?
+
+Yes, with a footnote. We used v1.35.1, released on 20 April 2026, and the repository was last pushed to on 14 December. It's MIT licensed, not archived, and deps.dev lists no advisories. The footnote: that last push is a fix, and the commits of the last few weeks (one of them a fix in the slog handler) sit on the main branch and haven't been released yet. If you hit something odd, check whether it's already fixed there. The numbers are as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This program logs a startup line, a request with a duration, an error, and then one line through the slog handler:
+
+<Files guide="libraries-logging-observability" dir="zerolog" files={['main.go']} />
+
+Each line is one chain. `logger.Info()` starts an event, `.Int("port", 8080)` adds a typed field, and `.Msg("server started")` finishes it and writes it. `With().Str("request_id", "r-42").Logger()` makes a child logger that adds that field to every line. We fixed the clock so the output is the same each time; in your own program, leave `TimestampFunc` alone.
+
+<Session guide="libraries-logging-observability" run="zerolog" only={[0]} />
+
+The `Debug` line didn't print because the logger's level is `Info`. And the last line went in through slog's API and came out as zerolog's JSON.
+
+## What's unusual about it
+
+**The chain does the work, and nothing is written until the end.** `Info()` hands you an event, each field call returns the same event, and `Msg` writes it. That's how zerolog avoids allocating: there's no slice of fields to build and throw away.
+
+**Child loggers are cheap, and they're how you attach context.** Make one per request with `With()`, pass it down, and every line carries the request ID without anyone retyping it.
+
+**It has a pretty printer for your terminal.** [`zerolog.ConsoleWriter`](https://pkg.go.dev/github.com/rs/zerolog#ConsoleWriter) turns the JSON into coloured, aligned lines for development. That's what the two mattn modules in the dependency list are for. It's slower, and meant for your laptop, not for production.
+
+## Where it bites
+
+Three things. All of them compile, and `go vet` prints nothing for any of them.
+
+<details>
+<summary>A chain without Msg is never written</summary>
+
+The README spells this one out: "the chain must have either the `Msg` or `Msgf` method call. If you forget to add either of these, the log will not occur and there is no compile time error to alert you of this" ([README, line 119](https://github.com/rs/zerolog/blob/v1.35.1/README.md?plain=1#L119)). Here it is happening, with `go vet` run afterwards:
+
+<Files guide="libraries-logging-observability" dir="snippet-zerolog-msg" files={['main.go']} run="zerolog-msg" />
+
+Bob's failed login was never written. `Send()` writes an event with no message, which is what happened to Cy. A missing `Msg` on an error path is exactly the 3am line from the top of this page. Search your code for `.Error()` chains that don't end in `Msg`, `Msgf` or `Send`, or let a linter do it.
+
+The same run shows that fields aren't de-duplicated. The last line has `"user"` twice in one JSON object, and what a reader does with that is up to the reader: [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259#section-4) calls the behaviour of software that receives such an object "unpredictable".
+
+</details>
+
+<details>
+<summary>The same duration is a different number in each logger</summary>
+
+You log a duration of 1.5 milliseconds. Here's what slog wrote for it (`took` is on the last line):
+
+<Session guide="libraries-logging-observability" run="slog" only={[0]} />
+
+slog wrote `1500000`, which is nanoseconds. In the zerolog run above, the same duration came out as `1.5`, because [`DurationFieldUnit` is `time.Millisecond`](https://github.com/rs/zerolog/blob/v1.35.1/globals.go#L125) unless you change it. (zap, on the comparison page, wrote `0.0015`.) If you move a service from one logger to another, or run two in one fleet, an alert on `took > 1000` quietly means something else. Set `zerolog.DurationFieldUnit` once at startup if you want it to match, and check your dashboards when you do.
+
+</details>
+
+<details>
+<summary>The slog handler writes groups as dotted keys</summary>
+
+Look again at the last line of the zerolog run in the example. We logged `slog.Group("http", "method", "GET")`. slog's own JSON handler would nest it as `"http":{"method":"GET"}`. zerolog's handler wrote `"http.method":"GET"`. It builds the key by [joining the group name and the key with a dot](https://github.com/rs/zerolog/blob/v1.35.1/slog.go#L165-L174). Many log tools handle both, but if yours parses one shape and your logs now contain the other, a search on `http.method` can quietly find nothing. Try it against your own log pipeline before you switch.
+
+</details>
+
+## What else is out there
+
+**[log/slog](/libraries/slog/)** is built in and is where most services should start. Same structured fields, one less dependency, and zerolog can sit underneath it later.
+
+**[zap](/libraries/zap/)** is the other fast logger. It has more built in: sampling, a level you can change while the program runs, and writing to several places. In the comparison page's benchmark, its API was slower than slog on that four-field line, so measure on your own lines before you pick on speed.
+
+**[OpenTelemetry](/libraries/opentelemetry/)** is for traces and metrics that follow a request across services, and it can carry logs too. It solves a different problem from a logger, and the two get used together.
+
+**[Prometheus](/libraries/prometheus/)** is counters and histograms on a `/metrics` endpoint. If what you want is "how many errors per minute", a counter is a better tool than grepping logs.
+
+**[pprof](/libraries/pprof/)** is built in, and it's the right tool when the question is where the time goes, not what happened.
+
+The [side-by-side comparison](/libraries/logging-observability/) runs all of them on the same job.
+
+## If an AI writes your zerolog code
+
+An assistant will happily write zerolog chains, and it can drop a `Msg` in code that reads fine in review. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Every zerolog chain must end in Msg, Msgf or Send. A chain without one is silently never written, and go vet does not report it.
+- Do not log the same key twice in one chain; zerolog writes both and does not de-duplicate.
+- zerolog writes a time.Duration in milliseconds. Set zerolog.DurationFieldUnit once in main if other services log nanoseconds.
+- If code calls zerolog through slog (zerolog.NewSlogHandler), expect dotted group keys like "http.method", not nested objects.
+```
+
+## The health check, in full
+
+This is the comparison page's shared check, which covers zerolog along with its siblings. It ran on 28 November, and the facts at the top of this page were re-checked on 18 December:
+
+<Session guide="libraries-logging-observability" run="health" />
+
+## Related on this site
+
+- [Logging and observability](/libraries/logging-observability/), for zerolog next to slog, zap, OpenTelemetry, Prometheus and pprof
+- [Log style for errors](/learn/error-log-style/), for what a good log line says
+- [Benchmarks and profiles](/learn/benchmarks-profiles/), for running a logging benchmark on your own lines
+- [Errors](/learn/errors/), for the `error` values you pass to `.Err()`
+
+<Aside type="note" title="How this page was checked">
+The runs on this page are from the comparison page's session, with Go 1.27.5 and zerolog v1.35.1 on Linux (arm64), recorded on 19 December 2026. Facts at the top were re-checked on 18 December 2026. The benchmark figures come from one run, and the health table changes between runs. Nothing here needed a server or an account. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

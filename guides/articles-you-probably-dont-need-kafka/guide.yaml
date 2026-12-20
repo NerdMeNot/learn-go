@@ -1,0 +1,329 @@
+# "You probably don't need Kafka": one signup form, and the email that has to go out
+# afterwards, built seven ways against a real PostgreSQL 17 and broken each time.
+#
+# app/ is one module.
+#   kit/                the boring part: Postgres, the HTTP server, the call to the provider,
+#                       and Die(), which SIGKILLs the program if it was started with DIE=1
+#   cmd/app-call        the email is a function call
+#   cmd/app-go          ... a goroutine
+#   cmd/app-chan        ... a buffered channel
+#   cmd/app-twowrites   ... a row in a table, written separately from the user (the bug)
+#   cmd/app-outbox      ... a row written in the same transaction as the user
+#   cmd/app-notify      ... the same, plus NOTIFY
+#   cmd/app-kafka       ... a message on a Kafka topic, written after the user
+#   cmd/worker          drains the outbox; flags pick how a row is claimed and by whom
+#   cmd/listener        a worker woken by LISTEN/NOTIFY
+#   cmd/gap             an event that a reader with a bookmark never sees
+#   cmd/produce, read   a Kafka producer and a consumer-group reader (franz-go)
+#   cmd/signup          fills in the signup form from the command line
+#   cmd/mail            a stand-in email provider (and dashboard) that counts what it's asked
+#
+# Sessions of one extract run share a container, so every session starts by dropping and
+# recreating its database (and the kafka one its broker).
+#
+# PostgreSQL is Debian's package, installed and started inside each session as in
+# guides/libraries-postgres/. There is a role and a database called root, so psql needs no flags.
+# The kafka session downloads Apache Kafka 4.3.2 (checked against its published SHA-512) and runs
+# one broker in KRaft mode on the JDK already in the runner image.
+name: signups
+sessions:
+  pin:
+    dir: app
+    pin: true
+    steps:
+      - cmd: go mod tidy && cat go.mod
+      - cmd: gofmt -l . && go vet ./...
+
+  call:
+    dir: app
+    steps:
+      # 0-2: Postgres, the schema and the programs. Not shown.
+      - &install
+        cmd: apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql >/dev/null 2>&1 && ls /usr/lib/postgresql
+        timeout: 600
+      - &start
+        cmd: pg_ctlcluster 17 main start --foreground
+        background: true
+        ready: ready to accept connections
+      - &build
+        cmd: |
+          runuser -u postgres -- createuser -s root 2>/dev/null
+          runuser -u postgres -- dropdb --if-exists --force root &&
+          runuser -u postgres -- createdb -O root root &&
+          psql -q -f schema.sql && go build -o bin/ ./cmd/...
+        timeout: 600
+      # 3-
+      - cmd: ./bin/app-call
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+      - cmd: ./bin/signup you@example.com
+      - cmd: psql -c 'SELECT * FROM users'
+
+  goroutine:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: ./bin/app-go
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+      - cmd: kill $(pidof app-go) && sleep 1
+        show: "$ kill $(pidof app-go)   # we fixed a typo. deploy!"
+      - cmd: ./bin/app-go
+        background: true
+        ready: listening
+      - cmd: ./bin/mail
+        background: true
+        ready: listening
+      - cmd: sleep 10 && curl -s localhost:4025/stats
+
+  channel:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: ./bin/app-chan
+        background: true
+        ready: listening
+      - cmd: ./bin/signup -n 15
+      - cmd: kill $(pidof app-chan) && sleep 1
+        show: "$ kill $(pidof app-chan)   # turn it off and on again"
+      - cmd: ./bin/app-chan
+        background: true
+        ready: listening
+      - cmd: ./bin/mail
+        background: true
+        ready: listening
+      - cmd: sleep 10 && curl -s localhost:4025/stats
+      - cmd: psql -c 'SELECT count(*) AS users FROM users'
+
+  twowrites:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: DIE=1 ./bin/app-twowrites
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+      - cmd: psql -c 'SELECT id, email FROM users' -c 'SELECT id, email, sent_at FROM outbox'
+      - cmd: ./bin/app-twowrites
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+
+  outbox:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: DIE=1 ./bin/app-outbox
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+      - cmd: psql -c 'SELECT id, email FROM users' -c 'SELECT id, email, sent_at FROM outbox'
+      - cmd: ./bin/app-outbox
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+      - cmd: psql -c 'SELECT id, email FROM users' -c 'SELECT id, email, sent_at FROM outbox'
+      - cmd: ./bin/mail
+        background: true
+        ready: listening
+      - cmd: ./bin/worker
+      - cmd: curl -s localhost:4025/stats
+
+  workers:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: ./bin/mail -delay 300ms
+        background: true
+        ready: listening
+      - cmd: |
+          psql -c "INSERT INTO outbox (email) SELECT 'person' || n || '@example.com' FROM generate_series(1, 30) AS n"
+      - cmd: TIMEFORMAT='took %0R seconds'; time ./bin/worker -workers 3 -claim select
+        show: "$ time ./bin/worker -workers 3 -claim select"
+        varies: true
+      - cmd: curl -s localhost:4025/stats
+        varies: true
+      - cmd: psql -c 'UPDATE outbox SET sent_at = NULL' && curl -s -X POST localhost:4025/reset
+        show: "$ psql -c 'UPDATE outbox SET sent_at = NULL'   # same 30 people, from the top"
+      - cmd: TIMEFORMAT='took %0R seconds'; time ./bin/worker -workers 3 -claim for-update
+        show: "$ time ./bin/worker -workers 3 -claim for-update"
+        varies: true
+      - cmd: curl -s localhost:4025/stats
+      - cmd: psql -c 'UPDATE outbox SET sent_at = NULL' && curl -s -X POST localhost:4025/reset
+        show: "$ psql -c 'UPDATE outbox SET sent_at = NULL'   # and again"
+      - cmd: TIMEFORMAT='took %0R seconds'; time ./bin/worker -workers 3 -claim skip-locked
+        show: "$ time ./bin/worker -workers 3 -claim skip-locked"
+        varies: true
+      - cmd: curl -s localhost:4025/stats
+
+  notify:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: ./bin/mail
+        background: true
+        ready: listening
+      - cmd: ./bin/app-notify
+        background: true
+        ready: listening
+      - cmd: ./bin/listener
+        background: true
+        ready: listening
+      - cmd: ./bin/signup ada@example.com
+      - cmd: sleep 1 && curl -s localhost:4025/stats | head -1
+      - cmd: kill $(pidof listener) && sleep 1
+        show: "$ kill $(pidof listener)   # deploying the worker..."
+      - cmd: ./bin/signup grace@example.com
+      - cmd: ./bin/listener
+        background: true
+        ready: listening
+      - cmd: sleep 15 && curl -s localhost:4025/stats | head -1
+      - cmd: psql -c 'SELECT email, sent_at IS NOT NULL AS sent FROM outbox ORDER BY id'
+      - cmd: kill $(pidof listener) && sleep 1
+        show: "$ kill $(pidof listener)"
+      - cmd: ./bin/listener -look-anyway
+        background: true
+        ready: listening
+      - cmd: sleep 2 && curl -s localhost:4025/stats | head -1
+
+  steal:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: ./bin/mail -delay 10ms
+        background: true
+        ready: listening
+      - cmd: |
+          psql -c "INSERT INTO outbox (email) SELECT 'person' || n || '@example.com' FROM generate_series(1, 200) AS n"
+      - cmd: ./bin/worker -job emails & ./bin/worker -job analytics & wait
+      - cmd: curl -s localhost:4025/stats | grep -e delivered -e dashboard
+        varies: true
+
+  fanout:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: ./bin/mail -delay 10ms
+        background: true
+        ready: listening
+      - cmd: |
+          psql -c "INSERT INTO outbox (email, for_whom)
+                   SELECT 'person' || n || '@example.com', reader
+                   FROM generate_series(1, 200) AS n,
+                        unnest(ARRAY['emails', 'analytics']) AS reader"
+      - cmd: ./bin/worker -job emails -mine & ./bin/worker -job analytics -mine & wait
+      - cmd: curl -s localhost:4025/stats | grep -e delivered -e dashboard
+
+  gap:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3
+      - cmd: ./bin/gap
+
+  kafka:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3: download and configure Kafka. Not shown.
+      - cmd: |
+          set -e
+          f=kafka_2.13-4.3.2.tgz
+          curl -sSfL --retry 5 -o /tmp/$f https://dlcdn.apache.org/kafka/4.3.2/$f || curl -sSfL --retry 5 -o /tmp/$f https://archive.apache.org/dist/kafka/4.3.2/$f
+          echo "c2063485f90312bba795052df3e49b8eea337adf97f1111b946c60771c7a2f088055d2ccc7221d72fe30bd6a3f7a58348f14e14240eaddfe60446ea1c033618b  /tmp/$f" | sha512sum -c -
+          rm -rf /opt/kafka /tmp/kraft-combined-logs
+          mkdir /opt/kafka && tar -xzf /tmp/$f -C /opt/kafka --strip-components=1
+          cfg=/opt/kafka/config/server.properties
+          printf '\ngroup.initial.rebalance.delay.ms=0\nauto.create.topics.enable=false\n' >> $cfg
+          /opt/kafka/bin/kafka-storage.sh format --standalone -t $(/opt/kafka/bin/kafka-storage.sh random-uuid) -c $cfg > /dev/null
+          echo ready
+        timeout: 600
+      - cmd: /opt/kafka/bin/kafka-server-start.sh /opt/kafka/config/server.properties
+        varies: true
+        background: true
+        ready: Kafka Server started
+      # 5-
+      - cmd: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic signups
+        show: "$ kafka-topics.sh --bootstrap-server localhost:9092 --create --topic signups"
+      - cmd: ./bin/produce ada@example.com grace@example.com linus@example.com
+      - cmd: ./bin/read emails
+      - cmd: ./bin/read emails
+      # 9
+      - cmd: ./bin/read analytics
+      - cmd: ./bin/produce barbara@example.com
+      - cmd: |
+          /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --all-groups 2>/dev/null |
+            awk 'NF { printf "%-10s %14s %15s %4s\n", $1, $4, $5, $6 }'
+        show: "$ kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --all-groups   # four of its columns"
+      # 12
+      - cmd: |
+          /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group analytics --topic signups --reset-offsets --to-earliest --execute
+        show: "$ kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group analytics --topic signups --reset-offsets --to-earliest --execute"
+      - cmd: ./bin/read analytics
+      - cmd: ./bin/read emails
+      # 15: the dual write, with Kafka
+      - cmd: DIE=1 ./bin/app-kafka
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+      - cmd: psql -c 'SELECT id, email FROM users'
+      - cmd: ./bin/read emails
+
+  comeback:
+    dir: app
+    steps:
+      - *install
+      - *start
+      - *build
+      # 3-
+      - cmd: ./bin/app-outbox
+        background: true
+        ready: listening
+      - cmd: ./bin/signup you@example.com
+      - cmd: ./bin/signup you@example.com
+      - cmd: kill $(pidof app-outbox) && sleep 1
+        show: "$ kill $(pidof app-outbox)   # deploy, for old times' sake"
+      - cmd: ./bin/app-outbox
+        background: true
+        ready: listening
+      - cmd: ./bin/mail
+        background: true
+        ready: listening
+      - cmd: ./bin/worker
+      - cmd: curl -s localhost:4025/stats
+
+  versions:
+    dir: app
+    steps:
+      - *install
+      - cmd: go version && /usr/lib/postgresql/17/bin/postgres --version && grep -e pgx/v5 -e 'franz-go ' go.mod

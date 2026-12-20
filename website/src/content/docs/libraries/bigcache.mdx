@@ -1,0 +1,139 @@
+---
+title: "Keep millions of cached entries out of the GC's way in Go with bigcache"
+description: "What bigcache does in Go, a quick example, three places it bites with real runs, and when otter, golang-lru or ristretto fits better."
+sidebar:
+  label: "bigcache"
+lib:
+  name: "bigcache"
+  job: "caching"
+  facts:
+    what: 'bigcache is a "fast, concurrent, evicting in-memory cache written to keep big number of entries without impact on performance".'
+    source: "From its README. It runs inside your program, so there's no server."
+    repo: "https://github.com/allegro/bigcache"
+    version: "v3.2.0"
+    released: "14 Aug 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Take the first example from bigcache's README, change nothing, and store nothing. The cache is empty. Your program is now holding 307 MiB of heap. That's not a leak, it's the default settings, and it tells you a lot about what this library is for: it makes one big decision up front so that Go's garbage collector has almost nothing to look at later.
+
+</div>
+
+[bigcache](https://github.com/allegro/bigcache) is an in-memory cache for a very large number of entries. Keys are strings and values are `[]byte`. Instead of a map full of pointers, it packs the entries into a few large byte slices, split into shards. The garbage collector has to scan every pointer your program holds, so a few big slices cost it far less than ten million small objects. That's the whole trick.
+
+## Why it makes sense
+
+You might not need it. A cache with a thousand entries, or a hundred thousand, doesn't bother the garbage collector, and a plain map with a mutex does the job. The [caching page](/libraries/caching/) builds that version first. bigcache starts to pay off when you have millions of entries, they're already bytes (serialised responses, protobuf messages), and you've *measured* GC pauses hurting you. If you haven't measured, the encoding on every `Set` and the copy on every `Get` will cost more than they save.
+
+If that's your situation, the library's README says it plainly: it "keeps entries on heap but omits GC for them", so "(de)serialization in front of the cache will be needed in most use cases". You write the encoding. The library doesn't.
+
+## Is anyone still looking after it?
+
+Yes. We used v3.2.0, released on 14 August 2026, and someone pushed to the repository on 14 December. It's Apache-2.0, not archived, and has no known security advisories as of 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Eight lookups for four users. `loadUser` stands in for a database call and counts how often it's asked. We give the cache 1 MB (`HardMaxCacheSize`) and sixteen shards, which is plenty for four tiny entries:
+
+<Files guide="libraries-caching" dir="bigcache" files={['main.go']} />
+<Files guide="libraries-caching" dir="shared" files={['users.go']} />
+
+<Session guide="libraries-caching" run="bigcache" only={[0]} />
+
+Four loads for four different users, and the repeats came from the cache. Two things in `main` are worth a look. A miss comes back as an error, `bigcache.ErrEntryNotFound`, so you test for it with `errors.Is` rather than checking a boolean. And everything you store goes through `[]byte(v)`: here that's a string, and in your service it would be `json.Marshal` or `proto.Marshal`.
+
+## What's unusual about it
+
+**Its limit is memory, not entries.** There's no "keep at most 1,000 items". `HardMaxCacheSize` is in megabytes, and `0`, the default, means no limit at all. When the space is full, new entries overwrite the oldest ones.
+
+**It forgets in first-in, first-out order.** It doesn't track which keys are popular. On the shared workload (a million requests, 100,000 possible keys, room for about 1,000 entries) bigcache's hit rate came out at 58.1%, against 68.5% for otter and 62.1% for golang-lru. The [caching page](/libraries/caching/#hit-rates-and-allocations-measured) has the whole table. You're trading hit rate for GC cost.
+
+**It doesn't handle hash collisions, and says so.** From the README: when two keys hash the same, "new item overwrites previously stored value". A `Get` for the older key returns not-found, not the wrong value (the [source](https://github.com/allegro/bigcache/blob/v3.2.0/shard.go#L62-L77) compares the stored key), so a collision costs you a miss. There's a `Collisions` counter in `Stats()` if you want to watch.
+
+## Where it bites
+
+Three things. All of them compile, and `go vet` has no opinion on any of them.
+
+<details>
+<summary>DefaultConfig takes 307 MiB before the first Set</summary>
+
+[`DefaultConfig`](https://github.com/allegro/bigcache/blob/v3.2.0/config.go#L57-L68) is 1,024 shards, room for 600,000 entries in the life window, and 500 bytes per entry. bigcache allocates for that when you call `New`, not when you fill it. We made an empty cache with the defaults, then another with a config sized for 10,000 entries of about 256 bytes:
+
+<Files guide="libraries-caching" dir="snippet-bigcache-memory" files={['main.go']} />
+<Session guide="libraries-caching" run="bigcache-memory" />
+
+307 MiB for nothing, and 2 MiB once we told it what to expect. The sized cache still grows if it needs to. So set `Shards`, `MaxEntriesInWindow` and `MaxEntrySize` to what your service actually expects, or a small container gets killed for memory it never used.
+
+</details>
+
+<details>
+<summary>LifeWindow doesn't stop Get from returning a dead entry</summary>
+
+You'd think "entries live ten minutes" means that after ten minutes `Get` says no. The README is more careful: after `LifeWindow` an entry "can be called dead but not deleted", and a background goroutine removes dead entries every `CleanWindow`. We turned the clean-up off, waited two and a half seconds on a one-second life, and asked:
+
+<Files guide="libraries-caching" dir="snippet-bigcache-expiry" files={['main.go']} />
+<Session guide="libraries-caching" run="bigcache-expiry" />
+
+`Get` handed back `user-1` with no error. `GetWithInfo` returned it too, but with `EntryStatus` set to `Expired`, which is the only place the library tells you. The third line is a second cache with `CleanWindow` at one second (what `DefaultConfig` uses): the entry was gone. The reason is in [`get`](https://github.com/allegro/bigcache/blob/v3.2.0/shard.go#L62-L81): it compares keys and returns the value, and never looks at the time.
+
+If a value must not be served after its deadline, call `GetWithInfo` and check the status, or put your own expiry time inside the value.
+
+</details>
+
+<details>
+<summary>Every Get copies the value, and it shows</summary>
+
+This one is the price of the design, so it isn't a surprise, but it's good to see the size of it. The same workload went through every cache on the [caching page](/libraries/caching/), one goroutine, 1,000-byte values:
+
+<Session guide="libraries-caching" run="compare" only={[1]} />
+
+bigcache made about two allocations and 599 bytes per request, the most of any row. The key becomes a string, and each `Get` copies the value out of the shard, so the caller can't see the cache's memory change under them. That copy is what keeps entries out of the garbage collector's way. If your values are small and your entry count is modest, you pay the copy and collect none of the benefit.
+
+</details>
+
+## What else is out there
+
+**[otter](/libraries/otter/)** has size limits, expiry, and one load when a hundred callers miss at once. It's generic, so values keep their own type and nothing gets serialised.
+
+**[golang-lru](/libraries/golang-lru/)** is a plain LRU. It drops whatever was used longest ago, with the fewest moving parts.
+
+**[ristretto](/libraries/ristretto/)** decides what's worth admitting at all, and is built for high contention. Writes are asynchronous, which means some are dropped.
+
+All three keep your values as ordinary Go objects, which is what makes them easy to use and what makes them visible to the garbage collector. If you have fifty million entries and that's your problem, bigcache is the one on this list built for it.
+
+## If an AI writes your bigcache code
+
+An assistant will copy the README's `bigcache.New(ctx, bigcache.DefaultConfig(10*time.Minute))` and it will work on the first try, which is how the 307 MiB gets into production. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never use bigcache.DefaultConfig unchanged. Set Shards, MaxEntriesInWindow and MaxEntrySize from the expected entry count and size.
+- bigcache does not stop Get from returning an entry after LifeWindow. If a value must not be served when expired, use GetWithInfo and check EntryStatus, or store an expiry time in the value.
+- Values are []byte: encode and decode in one place, and don't reach for bigcache when the cache is small or the values are not already bytes.
+```
+
+## The health check, in full
+
+This is the run recorded for the [caching page](/libraries/caching/#health-as-of-the-run) on 28 November 2026, with the other three libraries. The facts at the top of this page (version, release, licence, advisories and last push) were checked again on 18 December from proxy.golang.org, the GitHub API and deps.dev.
+
+<Session guide="libraries-caching" run="health" />
+
+bigcache had the most recent push of the four caches in that table, no advisories and a scorecard of 6.2. The scorecard measures project habits such as branch protection and code review, not the code.
+
+## Related on this site
+
+- [Caching](/libraries/caching/), for five caches on the same workload, with hit rates
+- [The garbage collector](/learn/garbage-collector/), for why a few big slices are cheaper to scan than millions of pointers
+- [Allocations and escape analysis](/learn/allocations-escape-analysis/), for what a copy on every read costs
+- [Maps](/learn/maps/), for the plain version
+
+<Aside type="note" title="How this page was checked">
+The programs and their outputs are the real runs recorded for the caching page on 19 December 2026 (Go 1.27.5, Linux arm64, bigcache v3.2.0). Nothing was re-run for this page. The version, dates, licence and advisory count were re-checked on 18 December 2026. The hit rate, allocation and health numbers are one run and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

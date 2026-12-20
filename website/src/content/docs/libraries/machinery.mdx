@@ -1,0 +1,182 @@
+---
+title: "Do work in the background in Go with Machinery"
+description: "What Machinery gives a Go service: a worker, a task queue on Redis, retries and chains, with real runs of three ways it loses or stalls a task."
+sidebar:
+  label: "Machinery"
+lib:
+  name: "Machinery"
+  job: "do-work-in-the-background"
+  facts:
+    what: 'Machinery is "an asynchronous task queue/job queue based on distributed message passing".'
+    source: "From its README, which recommends version 2. We ran it against Redis."
+    repo: "https://github.com/RichardKnop/machinery"
+    version: "v2.0.16"
+    released: "22 Aug 2025"
+    licence: "MPL-2.0"
+    advisories: "0"
+    pushed: "15 Nov 2025"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Send a task called `ad` to a Machinery worker that only knows `add`. You'd expect an error. What we got was silence. The worker decides it isn't its job and puts it back on the queue, then picks it up again. In two seconds it did that tens of thousands of times, and the task still said `PENDING`.
+
+</div>
+
+[Machinery](https://github.com/RichardKnop/machinery) is a task queue. You register an ordinary Go function under a name and run a worker program that waits for messages. Any other program can then send "run `add` with 2 and 3" and, if you want, wait for the answer. The messages travel through a broker (Redis, RabbitMQ, SQS or Google Pub/Sub, according to the README) and the answers are kept in a result backend. If you've used Celery in Python, groups, chords and chains will look familiar.
+
+## Why it makes sense
+
+For an email, a resized photo or a report, you want the web handler to say "got it" and move on. A goroutine can do that, until you deploy and it vanishes halfway through. A queue sits outside your process, so the work waits for a worker, and you can run as many workers on as many machines as you like. You also get delays, retries, and workflows where one task's answer feeds the next.
+
+You might not need it: for one program and a few jobs, a few goroutines will do ([worker pools](/learn/worker-pools-pipelines/)).
+
+## Is anyone still looking after it?
+
+It's quiet. We used v2.0.16, released on 22 August 2025, which is still the newest release. The last push was 15 November 2025, more than a year before we checked, and the newest commit on `master` is titled "fix-v1-redis-sentinel-custom-db (#848)". The repository isn't archived, the licence is MPL-2.0, the advisory check found none for this version, and GitHub reported 247 open issues and pull requests on 18 December. The [full check is at the bottom](#the-health-check-in-full).
+
+That matters for the problems below: the Redis broker and the worker on `master` are identical to v2.0.16, so nothing there has been fixed since.
+
+## A quick example
+
+A worker and the code that sends to it, in one file (two programs in a real project), against a real Redis. We send a plain `add`, a chain that adds and then multiplies, and a task that fails twice on purpose with `RetryCount: 3`.
+
+<Files guide="libraries-machinery" dir="ws" files={['app/main.go']} />
+
+<Session guide="libraries-machinery" run="run" only={[0, 2]} />
+
+`flaky` ran three times: `RetryCount: 3` means "try again up to three times if it fails", so the third attempt got through. The README says the gaps between retries [follow the Fibonacci sequence](https://github.com/RichardKnop/machinery#retry-tasks).
+
+In the chain, `add(1, 2)` gave 3, and Machinery appended that to the next task's arguments. So `times` ran with 10 and then 3, and we got 30.
+
+## What's unusual about it
+
+**Arguments are strings.** The sender doesn't call your function. It builds a `Signature` with a name (`"add"`) and a list of `Arg{Type: "int64", Value: 2}`, and the compiler can't help with any of that. The [list of types](https://github.com/RichardKnop/machinery#supported-types) is fixed, because everything goes through JSON.
+
+**You wire up three things yourself.** In v2 you hand `NewServer` a broker, a result backend and a lock. We used Redis for the first two and the `eager` lock, which doesn't lock anything. The README says v2 exists so you don't [have to import the dependencies of brokers you don't use](https://github.com/RichardKnop/machinery#v2). We asked Go what the crash program was made of:
+
+<Session guide="libraries-machinery" run="run" only={[13, 14]} />
+
+The AWS, Google, MongoDB and RabbitMQ packages are all still in the binary, because the [`config` package imports them](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/config/config.go#L9-L12) whichever broker you pick.
+
+**`Get` can wait forever.** `Get(sleep)` polls [with no limit](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/backends/result/async_result.go#L97-L108). Every program below uses `GetWithTimeout` instead.
+
+## Where it bites
+
+None of these four prints an error where you'd look for one.
+
+<details>
+<summary>An unknown task name is sent back to the queue, forever</summary>
+
+We send `ad` to a worker that knows `add`. Sending works, because [`SendTask` never checks the name](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/server.go#L150-L182). We wait two seconds:
+
+<Session guide="libraries-machinery" run="run" only={[4]} />
+
+The count changes on every run, but it's big. [When a Redis worker pops a task it doesn't have, it logs "Requeuing" and pushes the task straight back on the queue](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/brokers/redis/goredis.go#L328-L336). This is on purpose, since another worker might know the task, but a typo means no worker ever will. The task bounces forever and its state stays `PENDING`. (We counted the bounces with a logger of our own; the log lines are the only sign.)
+
+There's a field called `IgnoreWhenTaskNotRegistered` on the signature. With it, the worker throws the task away:
+
+<Session guide="libraries-machinery" run="run" only={[6]} />
+
+The bouncing stops, but the sender still sees `PENDING`.
+
+<Files guide="libraries-machinery" dir="ws" files={['typo/main.go']} />
+
+</details>
+
+<details>
+<summary>The wrong type is only found by the worker</summary>
+
+`add` takes two `int64`. We try `int`, and we try sending only one argument. Both are sent fine. Here's what comes back:
+
+<Session guide="libraries-machinery" run="run" only={[8]} />
+
+You find out only if you ask for the result. Those two were the lucky kind: Machinery [catches the panic](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/tasks/task.go#L108-L132) from the wrong call and marks the task `FAILURE`. The next one is worse.
+
+<Files guide="libraries-machinery" dir="ws" files={['types/main.go']} />
+
+</details>
+
+<details>
+<summary>One task with a bad argument value makes the worker lose other tasks</summary>
+
+Here the type name is right but the value is the string `"2"`. We send that task, then ten good ones, giving each two seconds:
+
+<Session guide="libraries-machinery" run="run" only={[10, 11]} />
+
+The bad task fails, which is fine. But some of the good ones after it never ran, and they aren't in the queue any more. Which ones, and how many, changes between runs.
+
+From reading the code, I think this is what happens. When the arguments can't be converted, [`Process` returns the error as well as marking the task failed](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/worker.go#L150-L157). The Redis broker's [`consume` loop gives up on the first error](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/brokers/redis/goredis.go#L273-L290), and the worker [starts it again](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/worker.go#L75-L90). That's why our error handler fired twice. But the goroutine from the first start [is still popping tasks off the queue](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/brokers/redis/goredis.go#L127-L146), and it passes them to a channel nobody is reading. I found no setting that changes it. The run matches, but I haven't proved each step.
+
+Build every signature in one function that takes real Go types, and restart the worker on a "Reflect task args error".
+
+<Files guide="libraries-machinery" dir="ws" files={['poison/main.go']} />
+
+</details>
+
+<details>
+<summary>kill -9 in the middle of a task, and the task is gone</summary>
+
+Ada signs up. The task sends a welcome email and then updates the CRM, which we fake with a five-second sleep. As soon as the worker says the email went out, we `kill -9` it:
+
+<Session guide="libraries-machinery" run="run" only={[15, 16, 17]} />
+
+Where's the task now, and what state does the backend think it's in?
+
+<Session guide="libraries-machinery" run="run" only={[18, 19]} />
+
+The queue is empty and the state is `STARTED`. A Redis worker [takes a task off the list with `BLPOP`](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/brokers/redis/goredis.go#L355) before it runs it, so Redis forgets it at once, while the backend still says someone is working on it. Starting a new worker doesn't help:
+
+<Session guide="libraries-machinery" run="run" only={[20, 21]} />
+
+Eight seconds, nothing ran, still `STARTED`. The CRM never got updated, and no one will ever try again.
+
+In the source, [the AMQP broker acknowledges a message after processing it](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/brokers/amqp/amqp.go#L333-L338), and [the SQS one deletes it afterwards](https://github.com/RichardKnop/machinery/blob/v2.0.16/v2/brokers/sqs/sqs.go#L249-L252), which suggests an unfinished task comes back there. We didn't run either. With Redis, plan for a lost task and a half-finished one. Our [kill -9 long read](/articles/job-queue-kill-9/) goes through the options.
+
+<Files guide="libraries-machinery" dir="ws" files={['crash/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[Asynq](/libraries/asynq/)** is also a task queue on Redis. Its README lists "guaranteed at least one execution", "automatic recovery of tasks in the event of a worker crash", scheduled tasks, and a web UI. It's still version 0, and its README says the API could change. We didn't run it.
+
+**[Temporal](/libraries/temporal/)** is for work that's a long story: do this, wait three days, do that, whatever crashes in between. Its README calls it "a distributed, scalable, durable, and highly available orchestration engine". It needs a separate Temporal server.
+
+**[Watermill](/libraries/watermill/)** is about messages more than jobs. Its README describes event-driven applications, and it can use Kafka, RabbitMQ, HTTP or PostgreSQL.
+**[River](/libraries/river/)** keeps its jobs in Postgres, so you can save a job in the same transaction as your data. It's built for jobs that must survive a crash.
+
+## If an AI writes your Machinery code
+
+These all compile, and none of them fail loudly, so your AI assistant can write them without a hitch:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Machinery task names and arg Type strings are checked only by the worker. Send tasks through one helper with typed Go parameters, and match the Type to the function (int64 for int64, not int).
+- Never use result.Get(). Use GetWithTimeout, because Get polls forever.
+- With the Redis broker an unregistered task name is requeued in a loop and never fails. Register every name the sender can use.
+- With the Redis broker a task is removed from Redis before it runs. A worker crash loses it and leaves the state STARTED, so make tasks safe to run again and re-send anything stuck.
+- A "Reflect task args error" in the worker means bad arguments were sent. Other queued tasks may be lost after it, so alert on it.
+```
+
+## The health check, in full
+
+Machinery, with the four libraries named above:
+
+<Session guide="libraries-machinery" run="health" />
+
+GitHub's rate limit left the last two columns empty, so for Machinery we asked GitHub directly on 18 December 2026: not archived, last push 15 November 2025, MPL-2.0.
+
+## Related on this site
+
+- [You kill -9 the worker mid-email. Did it go out twice, or never?](/articles/job-queue-kill-9/), for why every queue has this problem
+- [River](/libraries/river/), a queue on Postgres with the same kill -9 story told the other way round
+- [Go-Redis](/libraries/go-redis/), for talking to the same Redis from your own code
+- [Goroutines](/learn/goroutines/), for doing it in one process
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Machinery v2.0.16 on Linux (arm64), against Redis 8.0.2 from the Debian package. Every output is from a real run. RabbitMQ, SQS, Google Pub/Sub, MongoDB and DynamoDB were not run. The requeue count, the tasks lost in the third bite and the health table are each one run, and they change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

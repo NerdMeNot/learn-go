@@ -1,0 +1,118 @@
+---
+title: "Verify JWTs in Go with golang-jwt"
+description: "What golang-jwt v5 checks by default, which forged tokens still get through, and the parser settings that close the gap, with real runs and the alternatives."
+sidebar:
+  label: "golang-jwt"
+lib:
+  name: "golang-jwt"
+  job: "auth-tokens"
+  facts:
+    what: 'golang-jwt is a "go (or golang for search engine friendliness) implementation of JSON Web Tokens".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/golang-jwt/jwt"
+    version: "v5.4.0 (the runs on this page used v5.3.1)"
+    released: "30 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "4 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody hands your service a token with no expiry date, and a signature that checks out. Your code parses it, finds nothing wrong and lets it in. Next year it still works. Nobody forged anything, the library just did what you asked, and you didn't ask it to care about expiry. golang-jwt is happy to be strict, but you have to say so.
+
+</div>
+
+[golang-jwt](https://github.com/golang-jwt/jwt) reads and writes JWTs. A JWT is a signed bit of JSON in three base64 chunks: a header that says how it was signed, the claims (who issued it, who it's for, when it dies) and the signature. The library checks the signature and, if you tell it to, the claims. It does nothing else.
+
+## Why it makes sense
+
+The standard library has no JWT package, so if you take tokens from an identity provider or issue your own, you need something. golang-jwt is small, has no dependencies and has the API most Go examples and answers use.
+
+You might not need it. If the only job is "remember who's logged in", a server-side session with a random ID in a cookie is simpler and can be revoked, which a JWT can't be until it expires. And if you verify tokens against a provider's published key set, look at [jwx](/libraries/jwx/), which fetches and matches keys for you.
+
+## Is anyone still looking after it?
+
+Yes. It's the community fork of the original `dgrijalva/jwt-go`, whose maintenance [moved to a new team](https://github.com/golang-jwt/jwt/blob/v5.3.1/README.md) after the original author suggested it. The original's last release was in 2018 and its repository is archived. golang-jwt's newest is v5.4.0, from 30 November 2026, and someone pushed on 4 December. It's MIT licensed, not archived and has no known advisories on v5.3.1 or v5.4.0. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+v5.4.0 came out after the runs below were recorded. Its [release notes](https://github.com/golang-jwt/jwt/releases/tag/v5.4.0) say it rejects tokens with line breaks in any segment and treats `exp` of `0` in `MapClaims` as expired. Neither changes what you'll see here, but test your own tokens before you bump.
+
+## A quick example
+
+Let's issue six tokens: a good one, and five that shouldn't get in. They're `alg: none`, an HS256 token signed with the issuer's *public* key as the HMAC secret, an expired one, one with no `exp` and one meant for another audience. We check them with the default parser, then with a strict one:
+
+<Files guide="libraries-auth-tokens" dir="jwt" files={['main.go', 'go.mod']} />
+
+<Session guide="libraries-auth-tokens" run="jwt" only={[0]} />
+
+The default parser stopped the two classic forgeries by itself. `alg: none` is only accepted if you pass `jwt.UnsafeAllowNoneSignatureType` as the key, and the HS256 trick fails because the key function returned an RSA key and HMAC wants bytes. The expired token was refused too. But `no exp` and `other audience` got in, as `sub=user-42`. The strict parser, four options and a leeway, refused both.
+
+## What's unusual about it
+
+**The options are the whole security story.** The parser is just a bag of rules. `WithValidMethods`, `WithIssuer`, `WithAudience`, `WithExpirationRequired` and `WithLeeway` are the ones I'd always set, and leeway is for clock drift between machines.
+
+**Key types are checked for you.** A key function that returns an `*rsa.PublicKey` can't be used to verify an HMAC signature, and that's what stopped the forgery above. Handy, though the README itself says you should "take the extra step" of naming the algorithm.
+
+**Claims are a struct.** `jwt.RegisteredClaims` has the standard fields, and you can embed it in your own type to add `Role` or `TenantID`. A `MapClaims` works too, with fewer compile-time checks.
+
+## Where it bites
+
+Two things, both with real runs.
+
+<details>
+<summary>No exp and the wrong audience are accepted by default</summary>
+
+Look again at the run above. In the default parser's half, `no exp` and `other audience` were both *accepted*. That's by design. The [`WithExpirationRequired` doc](https://github.com/golang-jwt/jwt/blob/v5.3.1/parser_option.go#L59-L61) says "By default exp claim is optional", and the [validator](https://github.com/golang-jwt/jwt/blob/v5.3.1/validator.go#L130-L135) only looks at `aud` when you supplied an expected audience.
+
+So a token with no expiry lives forever, and a token your identity provider issued for the billing service works on yours. The strict parser's answers were `exp claim is required` and `token has invalid audience`. Set `WithIssuer`, `WithAudience` and `WithExpirationRequired` every time. They're one line each, and nothing warns you when they're missing.
+
+</details>
+
+<details>
+<summary>A key function that trusts the token's alg undoes the type check</summary>
+
+The type check from earlier only helps while the key function hands back a typed RSA key. Here's a service with one setting, "the verification key": an HMAC secret in tests and a PEM public key in production. The key function looks at the token's `alg` to decide which to return. An attacker has the public key, because it's public, and signs an HS256 token with its bytes:
+
+<Files guide="libraries-auth-tokens" dir="snippet-jwt-confusion" files={['main.go']} run="jwt-confusion" />
+
+The default parser accepted a token for `sub = admin`. This is the algorithm confusion attack that [Auth0 wrote up in 2015](https://auth0.com/blog/critical-vulnerabilities-in-json-web-token-libraries/), and the README links to it from its security notice. With `WithValidMethods([]string{"RS256"})` the parser refused the token before it called the key function at all. Name the algorithm in the parser, whatever your key function does.
+
+</details>
+
+## What else is out there
+
+**[jwx](/libraries/jwx/)** does JWTs plus the rest of the JOSE family: key sets (JWK), signing (JWS) and encryption (JWE). It's what you reach for when you verify against a provider's `jwks.json` or need encrypted tokens. It's a bigger dependency and its v4 needs a recent Go.
+
+**[golang.org/x/oauth2](/libraries/x-oauth2/)** isn't a JWT verifier at all. It's the Go team's OAuth2 client: it gets tokens, caches them and refreshes them. If your service is the one *calling* an API, you want this. If it's the one *checking* tokens, you want one of the other two.
+
+The [comparison page](/libraries/auth-tokens/) runs all three side by side on the same tokens.
+
+## If an AI writes your golang-jwt code
+
+An assistant will write `jwt.Parse(token, keyFunc)` and the tutorial-style code that goes with it. That's the default parser, so it will accept tokens with no `exp` and any audience. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Build every golang-jwt parser with jwt.NewParser(WithValidMethods, WithIssuer, WithAudience, WithExpirationRequired). The defaults accept a token with no exp and any aud.
+- A key function must return one typed key and must not choose the key from t.Method.Alg(). Name the allowed algorithm in WithValidMethods.
+- Import github.com/golang-jwt/jwt/v5. Never github.com/dgrijalva/jwt-go, which is archived and has advisories.
+```
+
+## The health check, in full
+
+golang-jwt, with jwx and x/oauth2 from the comparison page. The run was recorded on 29 November 2026, so it shows v5.3.1 as the newest. By 18 December the proxy lists v5.4.0, and the advisory count for both is still 0.
+
+<Session guide="libraries-auth-tokens" run="health" />
+
+## Related on this site
+
+- [JWTs and OAuth2](/libraries/auth-tokens/), for jwx and x/oauth2 run on the same tokens
+- [Security](/libraries/security/), for random secrets, TLS, password hashing and govulncheck
+- [net/http](/learn/net-http/), for the handlers and middleware that sit around a token check
+
+<Aside type="note" title="How this page was checked">
+The programs are the ones on the [comparison page](/libraries/auth-tokens/), run on 19 December 2026 with Go 1.27.5 and golang-jwt v5.3.1 on Linux (arm64), and every output is from those runs. Version, date and advisory facts were checked again on 18 December 2026. The health table is one run and changes between runs. v5.4.0 was not run here. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

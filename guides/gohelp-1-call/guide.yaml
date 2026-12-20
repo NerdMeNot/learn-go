@@ -1,0 +1,504 @@
+# gohelp, page 1: your first model call. Every session runs the same project, work/:
+#
+#   work/gohelp/       the snapshot at the end of page 1, a copy of guides/gohelp/step1 (module "gohelp")
+#   work/fakeclaude/   a copy of guides/gohelp/fakeclaude: the stand-in for api.anthropic.com (module "fakeclaude")
+#
+# Both copies are byte-for-byte what the spine holds; nothing in them is changed for this page.
+#
+#   variants/          files a session swaps in (`overlay:`) to show a "break it first" version:
+#     blocking/ask.go       cmd/gohelp/ask.go as a single blocking call
+#     rawstream/main.go     a new program, cmd/rawstream: the reply as the server sends it (not part of gohelp)
+#     timeout/ask.go        ask.go plus the one line every Go service has: http.Client{Timeout: 1s}
+#     ignore-errors/stream.go   the stream parser without the `error` event and without the message_stop check
+#     hammer/ask.go         ask.go with retries that do not wait
+#     sleep/ask.go          ask.go with a wait that is a time.Sleep, deaf to Ctrl-C
+#     cost/usage.go         Cost and Summary that price input and output only
+#     things/main.go        a new program, cmd/things: a POST that creates something (not part of gohelp)
+#   scenarios/cost.json     a fakeclaude script with made-up token counts, cache reads included
+#
+# bifrost/   (page 1, "Two things you could reach for instead": the sessions named bf-*)
+#   Bifrost is an open-source LLM gateway (github.com/maximhq/bifrost), pinned to transports/v2.9.1 and
+#   core v1.20.0. Its 160 MB binary is NOT in this folder (the extract embeds every file here). Fetch it once, with
+#   network, then run the bf-* sessions offline:
+#       bifrost/fetch.sh                                  # binary + modules + price sheets into guides/.bifrost/ (git-ignored)
+#       cd website && bun ../guides/gohelp-1-call/bifrost/run-sessions.ts
+#   The second command runs the bf-* sessions in the runner image with `--network none`, the fetched files mounted at
+#   /opt/bifrost, and writes their results into the run cache under the same keys `bun run extract` uses, so the extract
+#   then finds them cached. (A plain `bun run extract` cannot run them: its container has no /opt/bifrost.)
+#   config/*.json         the Bifrost configs the sessions use      backup.json   a fakeclaude script with made-up usage
+#   bench/main.go         a program that times calls               lib/           Bifrost as a library
+#   scripts/chunks.py     says when pieces of a stream arrive
+#
+# There is no API key and no call to any model or to api.anthropic.com. Every session points gohelp at
+# fakeclaude with ANTHROPIC_BASE_URL (hidden from the page with `show:`); fakeclaude accepts any non-empty key.
+name: gohelp
+sessions:
+  init:
+    dir: empty
+    steps:
+      - cmd: mkdir gohelp && cd gohelp && go mod init gohelp && cat go.mod
+        show: |-
+          $ mkdir gohelp && cd gohelp
+          $ go mod init gohelp
+          $ cat go.mod
+  opening:
+    dir: work
+    overlay:
+      gohelp/cmd/gohelp/ask.go: variants/timeout/ask.go
+      snapshot/ask.go: work/gohelp/cmd/gohelp/ask.go
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario builtin:slow
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "write me a long answer"
+        show: '$ gohelp ask "write me a long answer"'
+        expect: fail
+        varies: true
+      - cmd: diff -u -L finished-ask.go -L ask.go-with-the-line snapshot/ask.go gohelp/cmd/gohelp/ask.go
+        show: '$ diff -u finished-ask.go ask.go-with-the-line'
+        expect: fail
+  blocking:
+    dir: work
+    overlay:
+      gohelp/cmd/gohelp/ask.go: variants/blocking/ask.go
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario builtin:slow -log fake.log
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "write me a long answer"
+        show: '$ gohelp ask "write me a long answer"'
+      - cmd: cat fake.log
+        show: '$ cat fake.log'
+  wire:
+    dir: work
+    overlay:
+      gohelp/cmd/rawstream/main.go: variants/rawstream/main.go
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/rawstream
+      - cmd: fakeclaude -scenario builtin:hello
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key rawstream
+        show: '$ go run ./cmd/rawstream'
+  streaming:
+    dir: work
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario builtin:hello
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "what is a goroutine?"
+        show: '$ gohelp ask "what is a goroutine?"'
+      - cmd: fakeclaude -addr 127.0.0.1:8081 -scenario builtin:midstream
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8081 ANTHROPIC_API_KEY=stand-in-key gohelp ask "tell me something"; echo "[exit $?]"
+        show: |-
+          $ gohelp ask "tell me something"
+          $ echo $?
+  streaming-bad:
+    dir: work
+    overlay:
+      gohelp/internal/claude/stream.go: variants/ignore-errors/stream.go
+      snapshot/stream.go: work/gohelp/internal/claude/stream.go
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario builtin:midstream
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "tell me something"; echo "[exit $?]"
+        show: |-
+          $ gohelp ask "tell me something"
+          $ echo $?
+      - cmd: diff -u -L first-version -L finished gohelp/internal/claude/stream.go snapshot/stream.go
+        show: '$ diff -u first-version/stream.go finished/stream.go'
+        expect: fail
+      - cmd: go test -count=1 -run TestErrorEventAfterTextIsAnErrorAndIsNotRetried ./internal/claude/
+        cwd: gohelp
+        show: '$ go test -run TestErrorEventAfterTextIsAnErrorAndIsNotRetried ./internal/claude/'
+        expect: fail
+  idle:
+    dir: work
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario builtin:slow
+        background: true
+        ready: fakeclaude listening on
+      - cmd: fakeclaude -addr 127.0.0.1:8081 -scenario builtin:stall
+        background: true
+        ready: fakeclaude listening on
+      - cmd: fakeclaude -addr 127.0.0.1:8082 -scenario builtin:slow-headers
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask -idle 1s "write me a long answer"
+        show: '$ gohelp ask -idle 1s "write me a long answer"'
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8081 ANTHROPIC_API_KEY=stand-in-key gohelp ask -idle 1s -tries 1 "tell me something"
+        show: '$ gohelp ask -idle 1s -tries 1 "tell me something"'
+        expect: fail
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8082 ANTHROPIC_API_KEY=stand-in-key gohelp ask -header 1s -tries 1 "hello?"
+        show: '$ gohelp ask -header 1s -tries 1 "hello?"'
+        expect: fail
+  hammer:
+    dir: work
+    overlay:
+      gohelp/cmd/gohelp/ask.go: variants/hammer/ask.go
+      snapshot/ask.go: work/gohelp/cmd/gohelp/ask.go
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/gohelp-hammer ./cmd/gohelp
+      - cmd: cp snapshot/ask.go gohelp/cmd/gohelp/ask.go && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -script '429:2!,ok' -log fake.log
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp-hammer ask "are you there?"
+        show: '$ gohelp-hammer ask "are you there?"'
+        expect: fail
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "are you there?"
+        show: '$ gohelp ask "are you there?"'
+      - cmd: cat fake.log
+        show: '$ cat fake.log'
+  retries:
+    dir: work
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -script 429:1,529,ok,spend,500no,midstream,early,ok -log fake.log
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "are you there?"
+        show: '$ gohelp ask "are you there?"'
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "are you there?"
+        show: '$ gohelp ask "are you there?"'
+        expect: fail
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "are you there?"
+        show: '$ gohelp ask "are you there?"'
+        expect: fail
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "are you there?"
+        show: '$ gohelp ask "are you there?"'
+        expect: fail
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "are you there?"
+        show: '$ gohelp ask "are you there?"'
+      - cmd: cat fake.log
+        show: '$ cat fake.log'
+  double:
+    dir: work
+    overlay:
+      gohelp/cmd/things/main.go: variants/things/main.go
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/things
+      - cmd: fakeclaude -script lose,ok,lose -log fake.log
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 things
+        show: '$ go run ./cmd/things'
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 things -key report-1
+        show: '$ go run ./cmd/things -key report-1'
+      - cmd: cat fake.log
+        show: '$ cat fake.log'
+  cancelling:
+    dir: work
+    overlay:
+      gohelp/cmd/gohelp/ask.go: variants/sleep/ask.go
+      snapshot/ask.go: work/gohelp/cmd/gohelp/ask.go
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/gohelp-sleep ./cmd/gohelp
+      - cmd: cp snapshot/ask.go gohelp/cmd/gohelp/ask.go && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario builtin:slow -log fake.log
+        background: true
+        ready: fakeclaude listening on
+      - cmd: fakeclaude -addr 127.0.0.1:8081 -script 429:3,ok
+        background: true
+        ready: fakeclaude listening on
+      - cmd: fakeclaude -addr 127.0.0.1:8082 -script 429:3,ok
+        background: true
+        ready: fakeclaude listening on
+      - cmd: |-
+          s=$(date +%s.%N)
+          ANTHROPIC_BASE_URL=http://127.0.0.1:8081 ANTHROPIC_API_KEY=stand-in-key timeout --preserve-status -s INT 1 gohelp-sleep ask "are you there?"
+          echo "[exit $? after $(echo "$s $(date +%s.%N)" | awk '{printf "%.0f", $2-$1}')s]"
+        show: '$ gohelp-sleep ask "are you there?"    # and press Ctrl-C after a second'
+      - cmd: |-
+          s=$(date +%s.%N)
+          ANTHROPIC_BASE_URL=http://127.0.0.1:8082 ANTHROPIC_API_KEY=stand-in-key timeout --preserve-status -s INT 1 gohelp ask "are you there?"
+          echo "[exit $? after $(echo "$s $(date +%s.%N)" | awk '{printf "%.0f", $2-$1}')s]"
+        show: '$ gohelp ask "are you there?"    # and press Ctrl-C after a second'
+      - cmd: |-
+          ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key timeout --preserve-status -s INT 1 gohelp ask "write me a long answer"
+          echo "[exit $?]"
+        show: '$ gohelp ask "write me a long answer"    # and press Ctrl-C after a second'
+        varies: true
+      - cmd: sleep 1 && cat fake.log
+        show: '$ cat fake.log'
+  costs:
+    dir: work
+    overlay:
+      gohelp/internal/claude/usage.go: variants/cost/usage.go
+      snapshot/usage.go: work/gohelp/internal/claude/usage.go
+      scenarios/cost.json: scenarios/cost.json
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/gohelp-first ./cmd/gohelp
+      - cmd: cp snapshot/usage.go gohelp/internal/claude/usage.go && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario scenarios/cost.json
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp-first ask "what is a goroutine?"
+        show: '$ gohelp-first ask "what is a goroutine?"'
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "what is a goroutine?"
+        show: '$ gohelp ask "what is a goroutine?"'
+  costs-test:
+    dir: work
+    overlay:
+      gohelp/internal/claude/usage.go: variants/cost/usage.go
+    steps:
+      - cmd: go test -count=1 -run TestCostPricesAllFourKindsOfToken ./internal/claude/
+        cwd: gohelp
+        show: '$ go test -run TestCostPricesAllFourKindsOfToken ./internal/claude/'
+        expect: fail
+  finish:
+    dir: work
+    steps:
+      - cmd: 'gofmt -l . && echo "gofmt: nothing to fix"'
+        cwd: gohelp
+        show: '$ gofmt -l .'
+      - cmd: 'go vet ./... && echo "vet: clean"'
+        cwd: gohelp
+        show: '$ go vet ./...'
+      - cmd: CGO_ENABLED=1 go test -race -count=1 ./...
+        cwd: gohelp
+        show: '$ go test -race ./...'
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp
+      - cmd: fakeclaude -scenario builtin:hello
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key gohelp ask "what is a goroutine?"
+        show: '$ gohelp ask "what is a goroutine?"'
+  sdk:
+    dir: work
+    steps:
+      - cmd: go build -C fakeclaude -o /usr/local/bin/ . && go build -C sdk -o /usr/local/bin/ ./ask ./long
+      - cmd: fakeclaude -script 429:1,529,ok,spend -log fake.log
+        background: true
+        ready: fakeclaude listening on
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key ask
+        show: '$ go run ./ask'
+      - cmd: ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=stand-in-key ask
+        show: '$ go run ./ask'
+        expect: fail
+      - cmd: cat fake.log
+        show: '$ cat fake.log'
+  sdk-long:
+    dir: work
+    steps:
+      - cmd: go build -C sdk -o /usr/local/bin/ ./long
+      - cmd: ANTHROPIC_API_KEY=stand-in-key long
+        show: '$ go run ./long'
+  sdk-version:
+    dir: work
+    steps:
+      - cmd: go list -m github.com/anthropics/anthropic-sdk-go/v2
+        cwd: sdk
+      - cmd: go doc github.com/anthropics/anthropic-sdk-go/v2.Usage
+        cwd: sdk
+  versions:
+    dir: empty
+    steps:
+      - cmd: go version
+  bf-start:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/basic.json: bifrost/config/basic.json
+    steps:
+      - cmd: "curl -sS -m 3 -o /dev/null https://getbifrost.ai; echo \"[curl exit $?]\""
+        show: "$ curl https://getbifrost.ai"
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -scenario builtin:hello -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/basic.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+        show: "$ bifrost-http -app-dir ./bfdata -port 8080"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask \"what is a goroutine?\""
+        show: "$ ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic gohelp ask \"what is a goroutine?\""
+      - cmd: "cat fake.log"
+        show: "$ cat fake.log        # what fakeclaude saw"
+  bf-stream:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/basic.json: bifrost/config/basic.json
+      bf/chunks.py: bifrost/scripts/chunks.py
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -scenario builtin:slow -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "fakeclaude -addr 127.0.0.1:8082 -scenario builtin:slow -log fake2.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/basic.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8082 ANTHROPIC_API_KEY=stand-in-key gohelp ask \"write me a long answer\" 2>/dev/null | python3 -u bf/chunks.py"
+        show: "$ gohelp ask \"write me a long answer\"        # straight to fakeclaude"
+        varies: true
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask \"write me a long answer\" 2>/dev/null | python3 -u bf/chunks.py"
+        show: "$ gohelp ask \"write me a long answer\"        # through Bifrost"
+        varies: true
+  bf-errors:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/basic.json: bifrost/config/basic.json
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp"
+      - cmd: "echo $$ > fake.pid; exec fakeclaude -addr 127.0.0.1:8081 -scenario builtin:midstream -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/basic.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask \"tell me something\"; echo \"[exit $?]\""
+        show: "$ gohelp ask \"tell me something\"; echo $?"
+      - cmd: "kill $(cat fake.pid); sleep 0.3; rm -f fake.log"
+      - cmd: "echo $$ > fake.pid; exec fakeclaude -addr 127.0.0.1:8081 -scenario builtin:stall -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask -idle 1s -tries 1 \"tell me something\"; echo \"[exit $?]\""
+        show: "$ gohelp ask -idle 1s -tries 1 \"tell me something\"; echo $?"
+  bf-retry:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/basic.json: bifrost/config/basic.json
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -script 429:1,ok -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/basic.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask \"are you there?\""
+        show: "$ gohelp ask \"are you there?\""
+      - cmd: "cat fake.log"
+        show: "$ cat fake.log"
+  bf-spend:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/basic.json: bifrost/config/basic.json
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -script spend,spend,spend,spend,spend,spend -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "fakeclaude -addr 127.0.0.1:8083 -script spend,spend,spend,spend,spend,spend -log direct.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/basic.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8083 ANTHROPIC_API_KEY=stand-in-key gohelp ask \"are you there?\""
+        show: "$ gohelp ask \"are you there?\"        # straight to fakeclaude"
+        expect: fail
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask \"are you there?\""
+        show: "$ gohelp ask \"are you there?\"        # through Bifrost"
+        expect: fail
+      - cmd: "echo \"straight: $(grep -c -- \"->\" direct.log) requests. Through Bifrost: $(grep -c -- \"->\" fake.log) requests.\""
+        show: "$ grep -c -- \"->\" direct.log fake.log"
+  bf-retry-x:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/retries.json: bifrost/config/retries.json
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -script 529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529,529 -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/retries.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+      - cmd: "s=$(date +%s); ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask \"are you there?\" 2>&1 | tail -n 2; echo \"[took $(( $(date +%s) - s ))s]\""
+        show: "$ gohelp ask \"are you there?\""
+        varies: true
+      - cmd: "echo \"fakeclaude saw $(grep -c -- \"->\" fake.log) requests for that one ask\""
+        show: "$ grep -c -- \"->\" fake.log"
+  bf-failover:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/failover.json: bifrost/config/failover.json
+      bf/backup.json: bifrost/backup.json
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/gohelp"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -script 529,529,529,529,529,529 -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "fakeclaude -addr 127.0.0.1:8082 -scenario bf/backup.json -record rec -log backup.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/failover.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/anthropic ANTHROPIC_API_KEY=stand-in-key gohelp ask \"what is a goroutine?\""
+        show: "$ gohelp ask \"what is a goroutine?\""
+      - cmd: "echo \"primary:\"; cat fake.log; echo \"backup:\"; cat backup.log; echo \"asked of the backup: $(grep -o '\"model\": *\"[^\"]*\"' rec/1.json | head -n 1)\""
+        show: "$ cat fake.log backup.log"
+      - cmd: "curl -s -D - -o /dev/null -X POST http://127.0.0.1:8080/anthropic/v1/messages -H 'content-type: application/json' -H 'anthropic-version: 2026-10-21' -H 'x-api-key: stand-in-key' -d '{\"model\":\"claude-sonnet-5-5\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}' | tr -d '\\r' | grep -i -E '^(HTTP|x-bifrost-(provider|resolved-model|routing-info-is-fallback|routing-info-primary-provider|fallback-index))'"
+        show: "$ curl -i http://127.0.0.1:8080/anthropic/v1/messages   # then keep the x-bifrost-* headers"
+  bf-latency:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/basic.json: bifrost/config/basic.json
+      gohelp/cmd/bfbench/main.go: bifrost/bench/main.go
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ . && go build -C gohelp -o /usr/local/bin/ ./cmd/bfbench"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -scenario builtin:hello -gap 0s -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "mkdir -p bfdata && cp bf/basic.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+      - cmd: "bfbench 1000 http://127.0.0.1:8081/v1/messages http://127.0.0.1:8080/anthropic/v1/messages"
+        show: "$ bfbench 1000 FAKECLAUDE/v1/messages BIFROST/anthropic/v1/messages"
+        varies: true
+  bf-lib:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/basic.json: bifrost/config/basic.json
+      bf/lib/go.mod: bifrost/lib/go.mod
+      bf/lib/go.sum: bifrost/lib/go.sum
+      bf/lib/main.go: bifrost/lib/main.go
+    steps:
+      - cmd: "go build -C fakeclaude -o /usr/local/bin/ ."
+      - cmd: "GOMODCACHE=/opt/bifrost/modcache GOFLAGS=-mod=mod GOPROXY=off go build -o /usr/local/bin/bifrostlib ."
+        cwd: bf/lib
+        show: "$ go build"
+      - cmd: "fakeclaude -addr 127.0.0.1:8081 -scenario builtin:hello -log fake.log"
+        background: true
+        ready: "fakeclaude listening on"
+      - cmd: "ANTHROPIC_BASE_URL=http://127.0.0.1:8081 ANTHROPIC_API_KEY=stand-in-key bifrostlib"
+        show: "$ go run ."
+      - cmd: "cat fake.log"
+        show: "$ cat fake.log"
+  bf-mcp:
+    external: true   # needs Bifrost: see bifrost/run-sessions.ts
+    dir: work
+    overlay:
+      bf/mcp.json: bifrost/config/mcp.json
+    steps:
+      - cmd: go build -C /opt/gohelp/step3 -o /usr/local/bin/ ./cmd/godoc-mcp
+        show: "$ go build ./cmd/godoc-mcp"
+      - cmd: "mkdir -p bfdata && cp bf/mcp.json bfdata/config.json && /opt/bifrost/bifrost-http -app-dir bfdata -port 8080 -host 127.0.0.1 -log-style pretty 2>&1 | grep --line-buffered -E ' ERR |plugin status|successfully started'"
+        background: true
+        ready: "successfully started bifrost"
+        show: "$ bifrost-http -app-dir ./bfdata -port 8080"
+      - cmd: "curl -s -X POST http://127.0.0.1:8080/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}' | python3 -c 'import json,sys; [print(t[\"name\"], \"-\", t[\"description\"][:60]) for t in json.load(sys.stdin)[\"result\"][\"tools\"]]'"
+        show: "$ curl http://127.0.0.1:8080/mcp   # tools/list"
+      - cmd: "curl -s -X POST http://127.0.0.1:8080/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"godoc-go_doc\",\"arguments\":{\"symbol\":\"strings.Builder.WriteString\"}}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"result\"][\"content\"][0][\"text\"])'"
+        show: "$ curl http://127.0.0.1:8080/mcp   # tools/call go_doc strings.Builder.WriteString"

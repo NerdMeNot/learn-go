@@ -1,0 +1,156 @@
+---
+title: "Build a command-line tool with Cobra"
+description: "What Cobra adds to Go's flag package, a quick example with subcommands, three places it bites with real runs, and when urfave/cli or Kong fits better."
+sidebar:
+  label: "Cobra"
+lib:
+  name: "Cobra"
+  job: "cli-config"
+  facts:
+    what: 'Cobra is "a library for creating powerful modern CLI applications".'
+    source: "From its README. Its flags come from spf13/pflag."
+    repo: "https://github.com/spf13/cobra"
+    version: "v1.10.2"
+    released: "3 Dec 2025"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your deploy script says `ship db migrate && deploy`, which means "update the database, and if that worked, deploy". One day somebody types `migrat`. Cobra has never heard of `migrat`, so it prints some help and tells the shell that everything went great. So the deploy goes ahead, against a database nobody updated. It's a two-line fix, once you know.
+
+</div>
+
+[Cobra](https://github.com/spf13/cobra) is for building command-line tools with subcommands. You know how `git` has `git commit` and `git push`? That. You describe each command (its name, its flags, the function to run), hang them off each other like a family tree, and Cobra works out which one the person meant.
+
+## Why it makes sense
+
+If your tool does one thing and takes a couple of flags, you don't need this. Go's [`flag`](https://pkg.go.dev/flag) package is fine, even for two or three subcommands with a `flag.FlagSet` each.
+
+But tools grow. One day you're hand-writing a help screen, copying the same flag into six places, and somebody on your team says "it'd be cool if it had tab completion". Cobra gives you all of that for free, and it works the way people expect, because lots of the Go tools they already use [are built on it](https://github.com/spf13/cobra/blob/v1.10.2/README.md).
+
+The catch is that you hand over some control. Cobra decides when your code runs and what happens when it fails, and all three of the nasty surprises further down come from that.
+
+## Is anyone still looking after it?
+
+Yes, though nobody's in a hurry. The newest release is v1.10.2, from 3 December 2025, just over a year old, and that's what we used. People are still pushing to it (most recently 12 December 2026). Apache 2.0, not archived, no known security advisories, as of 17 December. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Let's make a little deploy tool. It can `deploy` and it can tell you the `status`, and both of them should understand `--env`. Whole program:
+
+<Files guide="libraries-cobra" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+Notice that `--env` is only written once, on `root`. Putting it in `PersistentFlags()` means "and all my children get this too".
+
+Let's build it and play with it. I'm going to make a typo on purpose:
+
+<Session guide="libraries-cobra" run="run" />
+
+We didn't write that help screen. We didn't write the `completion` command. We definitely didn't write "Did you mean this?". And the typo exited with status 1, which is how a program tells the shell "that went wrong". Remember that bit, because it turns out it's only true at the top level.
+
+## What's unusual about it
+
+**Flags can be private or inherited.** [`Flags()`](https://pkg.go.dev/github.com/spf13/cobra@v1.10.2#Command.Flags) means this command only. [`PersistentFlags()`](https://pkg.go.dev/github.com/spf13/cobra@v1.10.2#Command.PersistentFlags) means this command and everything underneath it.
+
+**You don't count arguments yourself.** Put `Args: cobra.ExactArgs(1)` on `deploy` and your function will never be called with zero services, or two. There are [ready-made ones for the usual cases](https://pkg.go.dev/github.com/spf13/cobra@v1.10.2#PositionalArgs), and you can write your own.
+
+**Cobra prints your errors for you.** Every command can have a `Run` or a `RunE`, and the E is for error. Use `RunE`, return the error like you would anywhere else in Go, and Cobra prints `Error:` and your message. That's why the `main` above has an `os.Exit(1)` and no `Println`.
+
+## Where it bites
+
+I find all three of these slightly alarming.
+
+<details>
+<summary>A misspelled subcommand prints help and exits 0</summary>
+
+This is the one from the top of the page. There's a `db` command, and its only job is to be the folder that `migrate` lives in. Watch what happens when we can't spell:
+
+<Session guide="libraries-cobra" run="typo" />
+
+Look at that last line. That `echo` only runs if the command before it *succeeded*. So as far as the shell is concerned, we just migrated our database.
+
+The reason is a little bit funny. Cobra only checks for misspelled subcommands [at the very top of the tree](https://github.com/spf13/cobra/blob/v1.10.2/args.go#L27-L40). One level down, it assumes `migrat` is something you wanted to pass *to* `db`. Then it notices `db` has no code to run, so it [prints the help and reports success](https://github.com/spf13/cobra/blob/v1.10.2/command.go#L955-L957). And it does that before it validates any arguments, so adding `Args: cobra.NoArgs` on its own won't save you.
+
+You need two lines: `NoArgs` to say "I don't take any words", and a `RunE` so Cobra gets far enough to check. Same tool, with both added to `db`:
+
+<Session guide="libraries-cobra" run="typo-fixed" />
+
+Now it fails, and because it fails, the deploy doesn't happen.
+
+<Files guide="libraries-cobra" dir="ws" files={['typo-fixed/main.go']} />
+
+</details>
+
+<details>
+<summary>A hook on a subcommand switches off the hook on the root</summary>
+
+You're a responsible person, so you add a safety check to the root command: nothing touches production unless you pass `--yes`. Every command inherits it. Lovely. Months later, someone wants the `db` commands to print which database they're talking to, so they give `db` a little `PersistentPreRun` of its own. Totally innocent.
+
+Here are two commands, first with Cobra as it comes and then with one setting changed:
+
+<Session guide="libraries-cobra" run="hooks" />
+
+`deploy` was stopped. `db reset` **dropped the tables**. By default Cobra looks upwards for a hook and [runs only the first one it finds](https://github.com/spf13/cobra/blob/v1.10.2/command.go#L972-L997). It found the one that prints the database name, was satisfied, and never got as far as the safety check.
+
+The fix is one line. Set [`cobra.EnableTraverseRunHooks = true`](https://pkg.go.dev/github.com/spf13/cobra@v1.10.2#pkg-variables) before you execute anything, and it runs all of them, from the top down.
+
+<Files guide="libraries-cobra" dir="ws" files={['hooks/main.go']} />
+
+</details>
+
+<details>
+<summary>With Run, a failure exits 0. With RunE, it prints the manual</summary>
+
+An upload fails because the file isn't there. We wrote it three ways: once with `Run`, once with `RunE`, and once with `RunE` plus `SilenceUsage: true`.
+
+<Session guide="libraries-cobra" run="upload" />
+
+The first one printed an error and then told the shell it was fine. It had no choice, because `Run` has no way to return an error.
+
+The second one fails properly, and then prints the entire instruction manual, as if you'd typed the command wrong. You didn't! The file was missing. In a real tool with fifteen flags, the actual error scrolls off the top of your screen. `SilenceUsage` turns that off, and if you set it on the root command [it applies to all of them](https://github.com/spf13/cobra/blob/v1.10.2/command.go#L1163-L1167).
+
+<Files guide="libraries-cobra" dir="ws" files={['upload/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[flag on its own](/libraries/flag/)** is great for a tool with a handful of flags, or for that internal script that has slowly become a program.
+
+**[urfave/cli](/libraries/urfave-cli/)** does the same job as Cobra, but you write all your commands and flags as one nested value, so you can read the whole tool top to bottom. Its v3 has no dependencies outside the standard library. If that sounds nicer to you, try it first.
+
+**[Kong](/libraries/kong/)** is for people who'd rather write a Go struct with some tags on it and get their flags back as fields.
+
+## If an AI writes your Cobra code
+
+You would approve all three of those bugs in code review. I would too. So tell your assistant about them:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Every Cobra command that only groups subcommands gets Args: cobra.NoArgs and a RunE that returns cmd.Help(). Otherwise a misspelled subcommand exits 0.
+- Set cobra.EnableTraverseRunHooks = true. Without it, a child's PersistentPreRun replaces the parent's.
+- Use RunE and return errors. Never print an error inside Run and return. Set SilenceUsage: true on the root command.
+```
+
+## The health check, in full
+
+Cobra, with the two libraries named above for comparison:
+
+<Session guide="libraries-cobra" run="health" />
+
+## Related on this site
+
+- [Command line and configuration](/libraries/cli-config/), for the same tool written with each of the libraries above
+- [os and io](/learn/os-io/), for arguments, files and exit codes without a library
+- [Errors](/learn/errors/), for what `RunE` is asking you to return
+- [Graceful shutdown](/learn/shutdown-structured/), for a command that has to stop cleanly on Ctrl-C
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Cobra v1.10.2 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The database, the deploys and the dropped tables are print statements. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

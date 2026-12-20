@@ -1,0 +1,138 @@
+---
+title: "Serve an Express-style HTTP API in Go with Fiber"
+description: "What Fiber is in Go, why it isn't net/http, a quick API example with real output, where kept strings and extra modules bite, and when chi or Gin fits better."
+sidebar:
+  label: "Fiber"
+lib:
+  name: "Fiber"
+  job: "serve-an-http-api"
+  facts:
+    what: 'Fiber is "an Express inspired web framework built on top of Fasthttp".'
+    source: "From its README. The example program compiles in 17 modules, counting itself, among them fasthttp, which is a separate HTTP implementation."
+    repo: "https://github.com/gofiber/fiber"
+    version: "v3.7.0 (v3.8.0 is newer and was not run here)"
+    released: "9 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a tiny server that keeps a list of everyone who visits. Alice, Bob and Carol each say hello, and you print the list. It says `alice car carol`. Nothing crashed, nothing was logged, and Bob has quietly lost two letters. That's not a bug in Fiber. It's a trade Fiber made on purpose, and you should know about it before you pick it.
+
+</div>
+
+[Fiber](https://github.com/gofiber/fiber) is a web framework for people who like how Express feels in Node.js: `app.Get("/books/:id", ...)`, a context object, handlers that return an error. Underneath, though, it doesn't use `net/http` at all. It sits on [fasthttp](/libraries/fasthttp/), a separate HTTP server written to allocate as little as possible. That one choice explains almost everything on this page.
+
+## Why it makes sense
+
+If you're coming from Express, Fiber's handlers will feel like home, and the framework hands you plenty: JSON in and out, request binding, and a long list of built-in middleware. fasthttp's pitch is speed under heavy load, with a steady, low response time.
+
+Now the other side, and fasthttp's own README makes it first: "fasthttp might not be for you!" It says that unless your server needs to handle thousands of small requests per second, "`net/http` is much better as it's easier to use and can handle more cases".
+
+So when would you skip Fiber? When a service talks to a database, the database is usually the slow part, not the HTTP layer. Since Go 1.22 the standard library's [`ServeMux`](https://pkg.go.dev/net/http#ServeMux) handles methods and wildcards, and most `net/http` code and middleware you'll find online assumes you're using it. Fiber's README does say it adapts common `net/http` handler shapes on the router, but a whole middleware chain from that ecosystem goes through its [adaptor](https://docs.gofiber.io/middleware/adaptor/).
+
+## Is anyone still looking after it?
+
+Yes, busily. The runs below use v3.7.0, released on 9 November 2026. As of 18 December there's a v3.8.0 (14 December), which wasn't run here, so check its release notes before you copy the numbers. The repository got a push on the morning of 18 December. It's MIT licensed, not archived, and deps.dev lists no advisories for v3.7.0 or v3.8.0. [The full table is at the bottom](#the-health-check-in-full).
+
+One more date matters. Fiber's README says that because of its use of `unsafe`, it "may not always be compatible with the latest Go version", and that v3 "has been tested with Go version 1.26 or higher". Our runner has Go 1.27.5 and it worked, but upgrade Go and Fiber on purpose, together.
+
+## A quick example
+
+Here's a small books API: look one up, add one. The routes are all in `main`, and the nine requests come from a shared client that prints what came back.
+
+<Files guide="libraries-web" dir="fiber" files={['main.go']} />
+
+Read `routes` first. A handler takes a `fiber.Ctx` and returns an `error`, so every path ends in a `return`. `c.Bind().JSON(&in)` reads the body, `c.JSON(b)` writes one. Then look at `main`: a Fiber app isn't an `http.Handler`, so it can't go into `http.ListenAndServe`, or `httptest.NewServer`. It gets a listener of its own, and the client talks to it over real TCP.
+
+<Session guide="libraries-web" run="fiber" only={[0]} />
+
+Most of this you'd guess. Two rows are worth a second look. `DELETE /books/1` got a `405` with `Allow: GET, HEAD`, which is a nicer answer than a bare 404. And `GET /books/1/`, with an extra slash on the end, reached the handler and returned the book, because Fiber's [`StrictRouting`](https://github.com/gofiber/fiber/blob/v3.7.0/app.go) is off by default. Is that a bite? Only if something else in your stack assumes `/books/1/` and `/books/1` are different pages.
+
+## What's unusual about it
+
+**Values from the context are on loan.** The README puts it in bold: what comes back from `fiber.Ctx` is "not immutable by default" and "will be reused across requests". Fiber doesn't allocate a new string for each parameter. It points you at bytes it'll use again. That's the zero-allocation promise, and the first bite below shows its price.
+
+**The handler gets the context by value and returns an error.** In v3 you write `func(c fiber.Ctx) error`, and a route like `/books/:id` reads its parameter with `c.Params("id")`. Errors you return go to Fiber, so every path of a handler ends in a `return`.
+
+**A lot comes with it, and you choose what to turn on.** The README lists the built-in middleware, including that adaptor for `net/http` code, in a table. Reach for them when you need them. The rest costs you nothing.
+
+## Where it bites
+
+Two things, both of which compile and pass `go vet`.
+
+<details>
+<summary>A string you keep after the handler returns can change</summary>
+
+This is the list from the top of the page. The program below keeps the `name` parameter of three requests twice: once exactly as Fiber returned it, and once copied with `strings.Clone`. Then it runs the same thing again with `Immutable: true`.
+
+<Files guide="libraries-web" dir="snippet-fiber-reuse" files={['main.go']} run="fiber-reuse" />
+
+The line "kept" is wrong. Bob has become `car`, a leftover from some other request's bytes, and no error told you. The copies are right. Which bytes you get depends on when fasthttp reuses its buffer, so that line changes from run to run, and this is one run of it.
+
+The [README](https://github.com/gofiber/fiber/blob/v3.7.0/README.md#L136) says to use context values only inside the handler. That means anything you hand to a goroutine, a cache or a slice that outlives the request needs a copy first. Or you can set [`Immutable: true`](https://github.com/gofiber/fiber/blob/v3.7.0/app.go), which copies everything for you and, in the docs' words, "relinquishes the 0-allocation promise". At that point you've given up some of what you came for, so it's worth asking whether you wanted this library.
+
+In `net/http` this mistake can't happen, because a `string` from a request is never overwritten later.
+
+</details>
+
+<details>
+<summary>The build is bigger than a router needs</summary>
+
+A router that sits on a whole other HTTP stack brings that stack with it. We built the same books program and counted. The first line is the program's size in bytes, and the rest are three counts of modules (the first for the whole requirement graph):
+
+<Session guide="libraries-web" run="fiber" only={[1, 2, 3, 4]} />
+
+Those 17 modules compiled into the program are:
+
+<Session guide="libraries-web" run="fiber" only={[5]} />
+
+Most of them are fasthttp and what it builds on: `klauspost/compress` and `go-brrr` for compression, `tinylib/msgp` for MessagePack, and `gofiber/schema` and `gofiber/utils` for Fiber itself. Is 17 a lot? Compare it with the [chi](/libraries/chi/) and [Gin](/libraries/gin/) pages: chi compiles in 2 modules and Gin 20. None of this is a defect, only a cost. If you meant to use gzip and MessagePack anyway, it's free.
+
+</details>
+
+I looked for a gotcha around routing and the 404 and 405 answers. Those matched what I'd expect, so I left them out.
+
+## What else is out there
+
+**[net/http on its own](/learn/net-http/)** is where to start. Since Go 1.22 it matches methods and path wildcards, and your handlers stay portable.
+
+**[chi](/libraries/chi/)** adds middleware and route groups to plain `net/http`, and its handlers stay ordinary. It's the cheap one to change your mind about later.
+
+**[Echo](/libraries/echo/)** is a tidy framework with binding, errors and middleware included, and it stays on `net/http`.
+
+**[Gin](/libraries/gin/)** is the one you'll see most in other people's code, with a big ecosystem, and it's the heaviest to depend on.
+
+Separately, if you want fasthttp without the framework, there's [a page on it](/libraries/fasthttp/).
+
+## If an AI writes your Fiber code
+
+An assistant knows Fiber well and may happily store a value from `c.Params`, `c.Body()` or a header in a map. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In Fiber, any string or []byte from fiber.Ctx (Params, Query, Body, Get) is only valid inside the handler. Copy it (strings.Clone, bytes.Clone) before storing it or passing it to a goroutine.
+- Fiber apps are not http.Handler. Do not pass one to http.ListenAndServe or httptest; use app.Listener or the adaptor.
+- Before adding a net/http middleware package to a Fiber app, check whether Fiber has its own, and use the adaptor only if not.
+```
+
+## The health check, in full
+
+This is the shared check from the comparison page, run on 28 November 2026 for Fiber v3.7.0, fasthttp v1.78.0 and the other three. It's one run and changes between runs. Today (18 December) Fiber's newest is v3.8.0 and fasthttp's is v1.83.0, from proxy.golang.org.
+
+<Session guide="libraries-web" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for handlers, servers and clients from the start
+- [Strings, bytes and runes](/learn/strings-bytes-runes/), for why a string you keep must be a copy
+- [Goroutines](/learn/goroutines/), for what happens when a handler hands a value to another one
+
+<Aside type="note" title="How this page was checked">
+The programs and outputs are from the comparison page's recorded runs on 19 December 2026 with Go 1.27.5 and Fiber v3.7.0 on Linux (arm64); nothing new was run for this page. Dates, licence and advisories were read on 18 December 2026 from proxy.golang.org, GitHub and deps.dev. The kept-strings line and the health table change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

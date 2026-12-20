@@ -1,0 +1,176 @@
+---
+title: "Run work on a pool of goroutines in Go with ants"
+description: "What ants adds to plain goroutines, a quick example with a pool of three, four places it bites with real runs (panics, nesting, size 0), and the alternatives."
+sidebar:
+  label: "ants"
+lib:
+  name: "ants"
+  job: "run-work-on-a-pool-of-goroutines"
+  facts:
+    what: 'ants is "a goroutine pool for Go".'
+    source: "From its README. Besides the standard library it needs golang.org/x/sync (for its MultiPool); testify is only used by its tests."
+    repo: "https://github.com/panjf2000/ants"
+    version: "v2.12.1"
+    released: "25 May 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "19 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a way to make a Go program hang forever: have one task panic. A goroutine pool catches the panic for you, writes it to stderr and carries on, which sounds kind until you find out who was waiting for that task.
+
+</div>
+
+[ants](https://github.com/panjf2000/ants) is a goroutine pool. You say how many workers you want, say three, and hand it jobs. It never runs more than three at a time, and when a job finishes, that goroutine doesn't exit: it waits around for the next job.
+
+## Why it makes sense
+
+Goroutines are cheap, so most programs never need a pool. Ten thousand `go func()` calls are fine if each one adds up some numbers. They stop being fine when each one calls a service that falls over at fifty connections. Then you want "at most three at a time", and somebody has to keep count.
+
+The standard library can do it with a buffered channel. Here's the same ten jobs, three at a time, with no library at all:
+
+<Files guide="libraries-ants" dir="ws" files={['stdlib/main.go']} />
+
+<Session guide="libraries-ants" run="stdlib" />
+
+That's about as much code as the ants version below, and `errgroup` has a [`SetLimit`](/concurrency/x-sync/#setlimit-a-bounded-worker-pool-in-one-line) too. If limiting concurrency is all you need, you may be done.
+
+What ants adds is the "waits around for the next job" part. Its README says it recycles "a massive number of goroutines", and that it is "efficient in memory usage and it may even achieve higher performance than unlimited goroutines". That could well be true for millions of tiny jobs. I didn't measure it, and this page is about behaviour, not speed. If you're not sure you have that problem, you probably don't. It also lets you resize a running pool (`Tune`), which a channel can't.
+
+## Is anyone still looking after it?
+
+Looks like it. We used v2.12.1, released on 25 May 2026, and the last push to the repository was on 19 September. That's three months before this check, so it's been quiet, but nothing here suggests it's been dropped. MIT, not archived, no known security advisories. (As of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Ten jobs, a pool of three. Each job sleeps for a moment and writes its answer into its own slot of a slice. We keep track of the most jobs that were ever running at the same time:
+
+<Files guide="libraries-ants" dir="ws" files={['app/main.go', 'go.mod']} />
+
+(The extra `golang.org/x/sync` line in `go.mod` is `go mod tidy` adding what ants needs.)
+
+Before you run it, here's a question. When `wg.Wait()` returns, all ten jobs are finished. What do you think `pool.Running()` says?
+
+<Session guide="libraries-ants" run="run" />
+
+Three, and `Free()` is 0! Nothing is running, so where did the three come from? Those are the workers, waiting for a job. By default the pool sweeps up idle ones every second ([`ExpiryDuration`](https://github.com/panjf2000/ants/blob/v2.12.1/ants.go#L215-L219)), and the second line is two seconds later. So `Running()` means "goroutines the pool owns", not "jobs in progress". Don't use it to tell if you're finished.
+
+Also notice what's missing: the pool has no `Wait`. That's your `sync.WaitGroup`, and the results are your slice.
+
+## What's unusual about it
+
+**`Submit` is the waiting room.** There's no queue of jobs inside the pool. If all three workers are busy, `Submit` just doesn't return until one is free. It's a waiter who won't leave the counter until a cook takes the plate. The [source](https://github.com/panjf2000/ants/blob/v2.12.1/ants.go#L537-L539) is a `cond.Wait()`. It slows down a loop that's producing work too fast, which is handy, or a bad surprise. `WithMaxBlockingTasks` caps how many callers can stand there, and `WithNonblocking(true)` makes `Submit` return an error instead of waiting.
+
+**Jobs are `func()`, with nothing coming back.** No result, no error. A job that can fail has to write the failure somewhere itself.
+
+**There's a pool you didn't make.** Importing ants creates one, and the package-level `ants.Submit` uses it. Its size is [`math.MaxInt32`](https://github.com/panjf2000/ants/blob/v2.12.1/ants.go#L47-L48), so it limits nothing, but it does recycle goroutines.
+
+**Panics are caught.** The worker has a [`recover`](https://github.com/panjf2000/ants/blob/v2.12.1/worker.go#L57-L63) in it. By default it logs the panic with a stack trace and keeps going. `WithPanicHandler` lets you do something else.
+
+**There are other shapes I didn't run.** `NewPoolWithFuncGeneric` is a pool where every job runs the same function on a different argument, and `MultiPool` spreads work over several pools. They're in the [docs](https://pkg.go.dev/github.com/panjf2000/ants/v2@v2.12.1), and I'm not going to say how they behave.
+
+## Where it bites
+
+Four things, and all of them compile and pass `go vet`. The first is the one from the top of the page.
+
+<details>
+<summary>A panicking task makes Wait hang</summary>
+
+Three jobs, one of which hits a corrupt file. Each one calls `wg.Done()` when it finishes. What would you expect from a program where a goroutine panics? And what happened?
+
+<Session guide="libraries-ants" run="panic" />
+
+A plain `go func()` that panics [takes the whole program down](https://go.dev/ref/spec#Handling_panics). Here the log line says "worker exits from panic" and the program carried on. `a.jpg` and `c.jpg` finished, but `corrupt.jpg` panicked inside `resize`, so it never reached `wg.Done()`. The last line says `workers running: 0`, so the worker that panicked is gone too.
+
+A crash gets noticed. A program that's running and doing nothing gets noticed when someone asks why the nightly job didn't finish.
+
+The fix is `defer wg.Done()` at the top of every task, so it runs on the way out of a panic too. To *count* panics rather than read about them in a log, there's `WithPanicHandler`.
+
+<Files guide="libraries-ants" dir="ws" files={['panic/main.go']} />
+
+</details>
+
+<details>
+<summary>A task that submits to its own pool can wait forever</summary>
+
+You're fetching a page, and the page needs an image, so the page task submits an image task to the same pool and waits for it. The pool has one worker, which is the page task. So the image task waits for a free worker, and the page task waits for the image. Here it is, and then again with `WithNonblocking(true)`:
+
+<Session guide="libraries-ants" run="nested" />
+
+The first one never finishes, and nothing is logged. We gave up after a second and asked the pool: one worker running, one `Submit` waiting. With a pool of fifty it only happens when fifty page tasks are running at once, which is to say under load.
+
+ants knows about this. The [doc comment on `Submit`](https://github.com/panjf2000/ants/blob/v2.12.1/pool.go#L31-L36) says you'll be blocked and that to avoid it you should use `WithNonblocking(true)`. That works, as the second run shows: `ErrPoolOverload` straight away. But the image task isn't running now, and what to do about it is up to you: run it inline in the page task, or use a second pool for the inner work.
+
+<Files guide="libraries-ants" dir="ws" files={['nested/main.go']} />
+
+</details>
+
+<details>
+<summary>A pool size of 0 is a pool with no limit</summary>
+
+Pool size comes from an environment variable, and somebody forgets to set it. What does `NewPool(0)` do with twenty jobs? Zero workers could never run anything, so maybe an error. Same program, with and without the variable:
+
+<Session guide="libraries-ants" run="sizezero" />
+
+No error. `Cap()` says -1, and all twenty jobs ran at once. In the [source](https://github.com/panjf2000/ants/blob/v2.12.1/ants.go#L207-L210), anything that's zero or less becomes -1, which means "limitless". A comment on the pool's capacity field says a negative value means limitless, but `NewPool`'s own doc comment, where you'd look, says nothing about the size. So the safe version of this program checks the number before it asks for a pool, and treats 0 as a mistake.
+
+<Files guide="libraries-ants" dir="ws" files={['sizezero/main.go']} />
+
+</details>
+
+<details>
+<summary>Release doesn't wait for the jobs that are running</summary>
+
+At shutdown, you call `Release`. Six jobs, a pool of three. Once the loop is done, the first three have finished and the other three are mid-job. Then we do the same again with `ReleaseTimeout`:
+
+<Session guide="libraries-ants" run="release" />
+
+`Release` closes the pool and returns. Three jobs were still running, and at the end of `main` they'd be cut off. Anything you `Submit` afterwards gets `ErrPoolClosed`, which is fair. `ReleaseTimeout` is "like Release but with a timeout, it waits all workers to exit", and all six had finished by the time it returned. If the timeout runs out you get `ErrTimeout`, so check what it returns.
+
+<Files guide="libraries-ants" dir="ws" files={['release/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[pond](/libraries/pond/)** (v2.7.3, October 2026) is for when your tasks have an answer. Its README shows `SubmitErr` for tasks that return an error, `NewResultPool` for tasks that return a value, and `task.Wait()` to get them back. It stops with `StopAndWait`, and its README lists panic recovery, where panics "are captured and returned as errors". It also has a task queue, which ants doesn't.
+
+**[conc](/libraries/conc/)** is for when you want a panic to reach whoever started the work. Its README says that ignoring panics is a bad idea and that just logging them isn't great either, and in conc [any call to `Wait()` will panic if any of the spawned goroutines panicked](https://github.com/sourcegraph/conc#goal-2-handle-panics-gracefully), with the child's stack trace attached. It also has `pool.New().WithMaxGoroutines(n)` for the "three at a time" job, plus helpers like `iter.Map` for working through a slice. Its newest tagged release is v0.3.0 from February 2023, and the repository was last pushed to in November 2026.
+
+**[workerpool](/libraries/workerpool/)** (v1.3.0, October 2026) does the opposite of what ants does on a full pool. Its README: it "limits the concurrency of task execution, not the number of tasks queued" and "never blocks submitting tasks, no matter how many tasks are queued". It fits when you'd rather the producer wasn't held up, and the memory the queue takes is then yours to watch.
+
+In short: ants for goroutine reuse and a producer that slows down when the pool is full, pond for answers back, conc for panics that reach the caller, workerpool for an unbounded queue, and the channel from earlier for none of them.
+
+## If an AI writes your ants code
+
+An assistant will write `pool.Submit(func() { work(); wg.Done() })` all day, and each of these four compiles. Unless you tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In every task submitted to an ants pool, start with defer wg.Done() (or whatever signals completion). ants recovers panics, so a skipped Done makes Wait hang instead of crashing.
+- Never Submit to the pool you are running in and then wait for that task. A full pool blocks Submit forever. Use a second pool, or run the inner work inline.
+- Validate the pool size before ants.NewPool. A size of 0 or less means no limit at all, with no error.
+- ants has no Wait. Use a sync.WaitGroup, or pool.ReleaseTimeout(d) at shutdown and check its error. Release() returns while tasks are still running.
+```
+
+## The health check, in full
+
+ants, with the three libraries named above for comparison:
+
+<Session guide="libraries-ants" run="health" />
+
+## Related on this site
+
+- [Worker pools and pipelines](/learn/worker-pools-pipelines/), for building a pool out of channels yourself
+- [x/sync](/concurrency/x-sync/), for `errgroup.SetLimit` and `semaphore`
+- [defer, panic and recover](/learn/defer-panic-recover/), for why a deferred `wg.Done()` still runs when a task panics
+- [Deadlocks and leaks](/learn/deadlocks-leaks/), for programs that wait forever
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and ants v2.12.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. The README's claim about performance was not tested, and neither were `PoolWithFunc`, `MultiPool` or `WithPanicHandler`. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

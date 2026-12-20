@@ -1,0 +1,168 @@
+---
+title: "Put a gateway in front of your models in Go with Higress"
+description: "Higress's AI Proxy plugin run offline: one OpenAI-style request sent to three providers, four places it bites, what we couldn't run, and the alternatives."
+sidebar:
+  label: "Higress"
+lib:
+  name: "Higress"
+  job: "put-a-gateway-in-front-of-your-models"
+  facts:
+    what: 'Higress is "a cloud-native API gateway based on Istio and Envoy, which can be extended with Wasm plugins written in Go/Rust/JS".'
+    source: "From its README. The gateway itself is Envoy plus a control plane, and it didn't run here. This page ran its AI Proxy plugin, which is Go."
+    repo: "https://github.com/higress-group/higress"
+    version: "v2.2.8"
+    released: "30 Nov 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "10 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your code sends an OpenAI-shaped request to a gateway. Change one word in the gateway's config, `openai` to `claude`, and the same request arrives at Anthropic in Anthropic's shape: a different host, a different path, a different key in a different header, your system prompt moved to a different field. Nobody touched the caller. We watched that happen three times in a row. We also have to tell you up front that we never started Higress itself.
+
+</div>
+
+[Higress](https://github.com/higress-group/higress) is an API gateway that started at Alibaba and is now a CNCF project, according to its README. The traffic is carried by Envoy, a C++ proxy. Higress is the part that tells Envoy what to do, plus a set of plugins that run inside it. For AI traffic the plugin you care about is called AI Proxy, and it's written in Go.
+
+## Why it makes sense
+
+If one app talks to one provider, you don't need a gateway. Go's standard library has [`httputil.ReverseProxy`](https://pkg.go.dev/net/http/httputil#ReverseProxy) for the day you want to rewrite a header or two, and that's about fifty lines.
+
+It starts to make sense when many apps, written by many people, need to reach several providers, and you'd like the keys, the rate limits and the logging in one place instead of in every service. The README's own list of what the gateway adds is ["AI observability, multi-model load balancing, token rate limiting, and caching"](https://github.com/higress-group/higress/blob/v2.2.8/README.md).
+
+It's also a big thing. Higress is a general gateway and a Kubernetes ingress controller that happens to have AI features, and the README's quick start is an all-in-one Docker image. If all you want is a small server in front of your models, look at the other end of the list below first.
+
+## Is anyone still looking after it?
+
+Yes. We used v2.2.8, released 30 November 2026. The last push was 10 December. It's Apache-2.0, not archived, and deps.dev lists no advisories for that version. We ran this on 18 December, and [the full check is at the bottom](#the-health-check-in-full). Two things to know: the repository moved from `alibaba/higress` to `higress-group/higress` (the Go module path is still `github.com/alibaba/higress/v2`), and the advisory count covers the Go module, not Envoy.
+
+## A quick example
+
+Here's what we couldn't do. The README's quick start is `docker run` with the all-in-one image, and the runner we use for every page has no Docker inside. So the gateway, the console and Envoy are all **not run here**.
+
+What we could run is the AI Proxy plugin. Higress builds it to WebAssembly (`GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared`, see [its Makefile](https://github.com/higress-group/higress/blob/v2.2.8/plugins/wasm-go/extensions/ai-proxy/Makefile#L6-L7)) and Envoy loads it. Higress also ships [a test kit](https://github.com/higress-group/wasm-go/blob/v1.2.1/pkg/test/README.md) that plays the part of Envoy: you give it a plugin config, you feed it a request, and you read what the plugin did. It runs each test twice, once as plain Go and once with the plugin compiled to WebAssembly and loaded into wazero, a WebAssembly runtime written in Go. We print from the WebAssembly run.
+
+So this is the real plugin code at v2.2.8, with a pretend Envoy and no network. Nothing here talks to OpenAI, Anthropic or Alibaba, and the tokens are made up. Guess first: we send the same question to three providers. What do you think changes?
+
+<Files guide="libraries-higress" dir="ws" files={['probe/route_test.go', 'probe/helper_test.go']} />
+
+<Session guide="libraries-higress" run="run" only={[0, 1, 2]} />
+
+The OpenAI one is boring, which is the point. The Qwen one changed the host and the path. The Claude one changed more. Anthropic wants `x-api-key`, so the `authorization` header is gone and a new one is there. It wants a version header. The system message came out of `messages` and became a top-level `system`. And `gpt-4o` became `claude-haiku-5-5`, because we wrote a `modelMapping` for it in the config.
+
+The caller keeps one format, and the config decides who's on the other end.
+
+## What's unusual about it
+
+**Your plugin is a Go program that never runs as one.** It's `package main`, it's compiled to WebAssembly, and Envoy loads it. The upside is that you can write and test gateway behaviour in plain Go. The downside is that you can't `go get` Higress and call it. The plugin isn't importable, which is why every run on this page downloads the source and runs a test inside it.
+
+**It protects you from a body with two `model` keys.** JSON allows a key twice, and parsers disagree about which one wins. If the plugin looked at the first and the provider at the last, the model you mapped and the model that answered could differ. The plugin [refuses such a body](https://github.com/higress-group/higress/blob/v2.2.8/plugins/wasm-go/extensions/ai-proxy/main.go#L372-L379) before doing anything else:
+
+<Session guide="libraries-higress" run="run" only={[7]} />
+
+## Where it bites
+
+These come from reading the plugin and then reproducing what we found. One of them needs a real gateway to settle, as we'll say.
+
+<details>
+<summary>A caller who doesn't set max_tokens gets 4096</summary>
+
+Anthropic's API requires `max_tokens`, and OpenAI's doesn't, so a lot of code written for OpenAI never sets it. When the provider is Claude, the plugin has to put a number in. It [puts 4096](https://github.com/higress-group/higress/blob/v2.2.8/plugins/wasm-go/extensions/ai-proxy/provider/claude.go#L475-L476). The second request below does set one, so you can see the plugin leave it alone. For the third part we handed the plugin a pretend answer from Claude that ran into the limit. That answer is made up by us, and the conversion is the plugin's.
+
+<Session guide="libraries-higress" run="run" only={[3]} />
+
+Nothing broke here. The answer simply stops at "Canberr", and `finish_reason` says `length`. If your code never looks at `finish_reason`, you'll find out from a user. Set `max_tokens` in the caller, or accept 4096 on purpose.
+
+<Files guide="libraries-higress" dir="ws" files={['probe/maxtokens_test.go']} />
+
+</details>
+
+<details>
+<summary>A path it doesn't recognise is forwarded, with your key on it</summary>
+
+The plugin decides what a request is by [the end of its path](https://github.com/higress-group/higress/blob/v2.2.8/plugins/wasm-go/extensions/ai-proxy/main.go#L822-L838). So what if the end is slightly wrong? A trailing slash is an easy mistake when a client library glues a base URL to a path. We send the same Claude request twice.
+
+<Session guide="libraries-higress" run="run" only={[4]} />
+
+The second one isn't rejected. The plugin [logs a warning](https://github.com/higress-group/higress/blob/v2.2.8/plugins/wasm-go/extensions/ai-proxy/main.go#L275-L279) that it won't touch the path or the body, and still swaps the host and attaches the provider's key. So an OpenAI-shaped body is headed for Anthropic's address with a real credential on it. We didn't send it anywhere, so we can't tell you what Anthropic says back. We'd expect an error, but we didn't see one.
+
+<Files guide="libraries-higress" dir="ws" files={['probe/oddpath_test.go']} />
+
+</details>
+
+<details>
+<summary>The caller's own key stays on the outgoing request</summary>
+
+The plugin replaces the caller's `Authorization` header with the provider's token. You'd reasonably expect the caller's key to be gone. Here are the outgoing headers whose value still contains it:
+
+<Session guide="libraries-higress" run="run" only={[5]} />
+
+It's `x-hi-original-auth`. This is on purpose: [a long comment in the source](https://github.com/higress-group/higress/blob/v2.2.8/plugins/wasm-go/extensions/ai-proxy/main.go#L157-L198) explains that Higress keeps the caller's credential so a request that gets redirected inside the gateway can be authenticated again. Our test host only shows what the plugin leaves behind. What we **couldn't** check is whether Envoy strips that header before the request leaves for the provider, and we didn't find anything else in the repository that does. So before you rely on it, point a route at an echo server and look at the headers it receives.
+
+<Files guide="libraries-higress" dir="ws" files={['probe/leftovers_test.go']} />
+
+</details>
+
+<details>
+<summary>A model nobody mapped goes through as typed</summary>
+
+`modelMapping` is the only thing that translates a model name. We mapped `gpt-4o` and asked for `gpt-4o-mini`:
+
+<Session guide="libraries-higress" run="run" only={[6]} />
+
+Claude is sent `gpt-4o-mini`. There's no error and no default, and the gateway doesn't know that name means nothing to Anthropic. The README says the mapping [supports prefix matching and a `*` fallback](https://github.com/higress-group/higress/blob/v2.2.8/plugins/wasm-go/extensions/ai-proxy/README_EN.md), so if you want a catch-all you write one.
+
+<Files guide="libraries-higress" dir="ws" files={['probe/unmapped_test.go']} />
+
+</details>
+
+What we looked at and **didn't run**: token failover (it relies on health checks the test host doesn't make), rate limiting, the console, MCP hosting, and anything about Envoy itself.
+
+## What else is out there
+
+These are for the same job, with different sizes and homes.
+
+**[Bifrost](/libraries/bifrost/)** is a single Go server you run next to your app. Pick it if you want a gateway without Kubernetes or Envoy.
+
+**[Envoy AI Gateway](/libraries/envoy-ai-gateway/)** is Envoy-based like Higress, and written in Go. The project has been renamed Agent Router (its README says "Formerly Envoy AI Gateway", with the Go module path unchanged). Pick it if you're already on Kubernetes and want AI traffic managed like the rest of your traffic. It also has `aigw run`, a standalone mode for a laptop.
+
+**[one-api](/libraries/one-api/)** is a self-hosted key manager that gives out its own keys and routes to many providers. It's MIT licensed. Its newest tag is v0.6.10 from December 2024 and its last push was 9 January 2026, so check that it does what you need today.
+
+**[new-api](/libraries/new-api/)** is a self-hosted hub with users, quotas and conversion between API formats. It's actively pushed, and it's AGPL-3.0, so read that licence before you build a product on it.
+
+deps.dev lists advisories against the newest tag of both one-api (four) and new-api (twelve), which you'll see in the table below. A tag can be older than the code on `main`, so check what you'd actually deploy.
+
+## If an AI writes your Higress code
+
+An assistant will happily write you a plugin config. It can't see what the plugin does with the request, and neither could we until we ran it, so tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- For a Claude provider, set max_tokens in every caller. The AI Proxy plugin fills in 4096 when it's missing.
+- List every model name callers use in modelMapping. An unmapped name is passed to the provider unchanged.
+- AI Proxy only recognises a request by the end of its path. Check base URLs for trailing slashes: an unrecognised path is forwarded with the provider's key attached.
+- The plugin leaves the caller's own credential in the x-hi-original-auth request header. Check what reaches the provider before depending on it being removed.
+- Test plugin behaviour with the wasm-go test kit (pkg/test) before deploying it. The plugin is package main, so the test lives in the plugin's folder.
+```
+
+## The health check, in full
+
+Higress, with the four libraries named above for comparison. The GitHub columns are filled in this run. The table is one run, and it exits with an error because two of the libraries listed have advisories:
+
+<Session guide="libraries-higress" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the kind of request and response the plugin is rewriting
+- [encoding/json](/learn/encoding-json/), for why a body with two `model` keys is a problem
+- [Testing](/learn/testing/), for the habit behind testing a plugin without its server
+- [Bifrost](/libraries/bifrost/), the same job as a single Go server
+- [HTTP clients and resilience](/libraries/http-clients/), for retries and timeouts without a gateway
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Higress v2.2.8 (source downloaded from the tag and checked against a sha256), its wasm-go test kit v1.2.1 and Go 1.27.5 on Linux (arm64). Every output is from a real run of the plugin in the test kit, with no network calls, no accounts and made-up tokens. The Higress gateway, Envoy, the console and any real model provider were **not run**. The answer from Claude in the max_tokens example is a stand-in we wrote. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

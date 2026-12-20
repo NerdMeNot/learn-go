@@ -1,0 +1,151 @@
+---
+title: "Validate request structs in Go with validator"
+description: "Check Go request structs with go-playground/validator tags: a quick example, four real gotchas (zero values, dive, a tag typo panic), and what else to try."
+sidebar:
+  label: "validator"
+lib:
+  name: "validator"
+  job: "validation"
+  facts:
+    what: 'validator "implements value validations for structs and individual fields based on tags".'
+    source: "From its README at v10.30.6. The module path is github.com/go-playground/validator/v10."
+    repo: "https://github.com/go-playground/validator"
+    version: "v10.30.6"
+    released: "29 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your order form has a quantity field, tagged `validate:"required,gte=0"`. A customer orders a quantity of zero, which is a perfectly fine thing to put in a quantity box, and your server says the field is required. They did fill it in! The tag isn't broken. `required` just means something other than what you read it as, and that's the first of several small surprises in the most-used validation library in Go.
+
+</div>
+
+[validator](https://github.com/go-playground/validator) checks a struct against rules you write as tags next to each field: `validate:"required,email"`, `validate:"min=1,max=50"`. You decode the request into the struct, call `Struct` on it, and get back a list of everything that was wrong.
+
+## Why it makes sense
+
+Go has no validation package in the standard library, and for a single type with a few rules you don't need one. A constructor that checks its arguments and returns `errors.Join` of every problem does the job, and it's the only approach that makes an invalid value impossible to build. The [comparison page](/libraries/validation/#the-standard-library-first-check-in-the-constructor) shows that version running.
+
+It gets tedious when you have thirty request structs and most rules are "required", "at most 50 characters" and "is an email". That's what validator is for. The rules sit right beside the fields, there are built-in rules for formats such as emails, URLs and UUIDs, and a `dive` tag reaches into slices and maps. Most Go developers have read this tag language before, which counts for something when a new person joins the team: on 29 November 2026, pkg.go.dev listed 22,871 known modules [importing it](https://pkg.go.dev/github.com/go-playground/validator/v10?tab=importedby).
+
+It sits in front of a constructor and doesn't replace one. If a rule is part of what makes a type valid, keep it in the constructor too.
+
+## Is anyone still looking after it?
+
+Yes. We used v10.30.6, released on 29 October 2026, and someone pushed to the repository on 17 December. It's MIT licensed, not archived, and has no known advisories for that version. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+A signup has an email, a name of 1 to 50 characters, an age from 13 to 130 and up to five short tags. Here are the rules as tags, with the whole program around them:
+
+<Files guide="libraries-validation" dir="validator" files={['main.go', 'go.mod']} />
+
+`demo.go` is the file that holds five request bodies and prints what the check said about each. It's shared with the other versions of this program on the comparison page:
+
+<Files guide="libraries-validation" dir="shared" files={['demo.go']} />
+
+And this is what the five bodies produce:
+
+<Session guide="libraries-validation" run="validator" only={[0]} />
+
+The tags found the same problems a hand-written constructor would, so the checking works. The messages are another matter. `Key: 'Signup.Email' Error:Field validation for 'Email' failed on the 'email' tag` names a Go struct and a Go field, where the client sent a JSON field called `email`. That text is for your logs, not for the person who typed `ada-at-example.com`. Body 5 never reached the validator at all: `encoding/json` refused a string where the age should be a number.
+
+## What's unusual about it
+
+**The errors are data, and the sentences are yours to write.** `validate.Struct` returns `validator.ValidationErrors`, a slice of `FieldError`. Each one carries the tag that failed (`Tag()`), its parameter (`Param()`, the `50` in `max=50`) and the path to the field. Register a function with `RegisterTagNameFunc` so paths use the JSON names, then write a small `switch` on the tag:
+
+<Files guide="libraries-validation" dir="snippet-v-messages" files={['main.go']} run="v-messages" />
+
+Now the same failures read `tags[1]: must not be empty` and `age: must be between 13 and 130, got 200`, which you can send to a client as they are. The library also has a translations package for many languages. For one language, the `switch` is shorter.
+
+**One instance is meant to be shared.** The package doc says the validator is "designed to be thread-safe and used as a singleton instance", because it works out your struct's tags once and caches them. That sounds like a detail until you meet [the first bite below](#where-it-bites).
+
+**You get a lot of modules for five rules.** The program above uses `required`, `email`, `min`, `max`, `gte` and `lte`, and these modules are compiled into it:
+
+<Session guide="libraries-validation" run="validator" only={[5]} />
+
+Every built-in rule is registered in one place, so the code for file types, URNs, hashing and locales comes along. The binary is 7.8 MB, against 4.2 MB for the constructor version. That's fine for a server. It matters more if you're building a small command line tool.
+
+## Where it bites
+
+Three things that compile, pass `go vet` and look right in a pull request.
+
+<details>
+<summary>The tags don't mean what they look like</summary>
+
+This program checks four things at once. Read each label, then the output:
+
+<Files guide="libraries-validation" dir="snippet-v-gotchas" files={['main.go']} run="v-gotchas" />
+
+- **`required` means "not the zero value".** A quantity of 0 failed, and so would a `false` flag or a balance of 0. The package doc says: "For numbers ensures value is not zero." A `*int` fixes it: `&zero` passed and `nil` failed, so a pointer is how you tell "missing" from "zero".
+- **Without `dive`, the elements of a slice aren't checked.** The `Cart` with `min=1` on its lines let a line with no SKU through. `CartDive` adds `dive`, and the same line fails at `CartDive.Lines[0].SKU`.
+- **Tags run left to right, so `omitempty` goes first.** `email,omitempty` rejected an empty email, and `omitempty,email` accepted it.
+- **Unexported fields are skipped.** `email string` tagged `required,email` accepted `"not-an-email"`, and nothing warned about it.
+
+</details>
+
+<details>
+<summary>Making a new validator for every request costs 260 allocations</summary>
+
+It's an easy mistake: you need to validate something, so you write `validator.New()` right there in the handler. It compiles, and every test passes. Here's what that costs, measured with [`testing.AllocsPerRun`](https://pkg.go.dev/testing#AllocsPerRun) on the signup struct:
+
+<Files guide="libraries-validation" dir="snippet-v-allocs" files={['main.go']} run="v-allocs" />
+
+That's 260 allocations against 9, on every request, because each new instance throws away what the last one learned about your struct. Make it a package-level variable, as the main program does. Register custom rules and the tag-name function before the first use, because the doc marks those registration methods "not thread-safe".
+
+</details>
+
+<details>
+<summary>A misspelt tag panics on the first request, not at start-up</summary>
+
+A tag is just a string, so the compiler can't tell `emial` from `email`. The validator reads a type's tags the first time it sees a value of that type:
+
+<Files guide="libraries-validation" dir="snippet-v-badtag" files={['main.go']} run="v-badtag" />
+
+In a server, "the first time" is the first request with that body, so a user finds the typo before you do. The panic comes from [`parseFieldTagsRecursive`](https://github.com/go-playground/validator/blob/v10.30.6/cache.go#L311). `go vet` doesn't catch it, since its `structtag` check looks at the shape of a tag and not at what a `validate` tag says. A test that calls `validate.Struct` once on a zero value of every request type turns the panic into a failing test.
+
+</details>
+
+## What else is out there
+
+**[ozzo-validation](/libraries/ozzo-validation/)** writes the rules as ordinary Go code in a `Validate` method, with no tags. The compiler checks the rule names, so a typo can't panic later. Its errors come back as a map keyed by field name, and its core package imports only the standard library.
+
+**[JSON Schema](/libraries/json-schema/)** is for when the rules have to be shared with a frontend, another service or your API docs. The libraries are [invopop/jsonschema](https://github.com/invopop/jsonschema), which writes a schema from your struct, and [santhosh-tekuri/jsonschema](/libraries/json-schema/), which checks a document against it. It's also the one approach on the comparison page that told a missing age from an age of zero, because it reads the JSON before Go's zero values exist.
+
+**[A constructor and nothing else](/libraries/validation/#the-standard-library-first-check-in-the-constructor)** needs no dependency at all. All three, run on the same five bodies, are on the [comparison page](/libraries/validation/).
+
+## If an AI writes your validator code
+
+Your assistant has seen a great many `validate:"..."` tags, and it'll write all of them without a squint. These lines come from the bites above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Create one *validator.Validate at package level. Never call validator.New() inside a handler.
+- required rejects 0, "" and false. Use a pointer (*int, *bool) when zero is a valid value and missing must be an error.
+- Put omitempty first in a tag, add dive for slices of structs, and do not tag unexported fields: they are skipped.
+- Add a test that calls validate.Struct once on every request type, so a misspelt tag fails a test instead of the first request.
+- Turn validator.ValidationErrors into your own messages with FieldError.Tag() and Param(). Do not send err.Error() to clients.
+```
+
+## The health check, in full
+
+validator, with the other libraries from the comparison page (the run is from 28 November, and the facts at the top are from 18 December):
+
+<Session guide="libraries-validation" run="health" />
+
+## Related on this site
+
+- [Validation libraries compared](/libraries/validation/), for this library, ozzo-validation and JSON Schema on the same five request bodies
+- [Constructors and options](/learn/constructors-options/), for the rules a type should check about itself
+- [JSON](/learn/encoding-json/), for what `encoding/json` refuses before any validator runs
+- [net/http](/learn/net-http/), for the handlers these checks sit behind
+
+<Aside type="note" title="How this page was checked">
+Every program and output on this page is from the comparison page's runs on 19 December 2026, with Go 1.27.5 and validator v10.30.6 on Linux (arm64). Nothing new was run for this page. The version, release date, licence, advisories and last push were checked again on 18 December 2026. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,326 @@
+{
+ "id": "profiling-in-depth",
+ "title": "Profiling in depth: pprof and the tracer",
+ "seo_title": "Go pprof in depth: CPU, heap, goroutine, block and mutex profiles, -top -list -peek, -base, go tool trace, FlightRecorder",
+ "part": "performance",
+ "description": "Go profiling in depth: CPU, heap, goroutine, block and mutex profiles, pprof -top, -list and -peek, -base diffs, traces and the flight recorder.",
+ "layout": "steps",
+ "intro": "Your program is slow, or it's eating memory, and you've got a theory about why. Before you spend an afternoon on the theory, you can ask the program itself. Go comes with the tools for that, and here you'll learn which question to ask and how to read the answer.",
+ "coming_from": {
+  "python": "You've got `cProfile`, and in the run it finds `is_prime`. But it traces every call, which slows the program down. Go's CPU profiler samples the stack 100 times a second, so it can stay on in production, and `go tool pprof` does the job of `pstats`.",
+  "typescript": "If you've used `node --cpu-prof`, or driven V8's sampling profiler through the inspector, this is the same idea. (In this run V8's profile put the samples on `countPrimes`, the caller, rather than on `isPrime`.) Go's version is `runtime/pprof`, and where you'd open DevTools, `go tool pprof` reads the file in the terminal.",
+  "ruby": "You're used to reaching for a gem, stackprof or vernier, because Ruby's standard library has no profiler (the run falls back to a clock). Go's sampling profiler and its reader ship with the toolchain, with CPU, heap, goroutine, block and mutex profiles built in.",
+  "php": "No extension to install this time. Where PHP needs Xdebug or SPX to profile (the run makes do with `hrtime`), Go's profilers are part of the runtime: `pprof.StartCPUProfile` in the program, or one flag on `go test`, and `go tool pprof` reads the result.",
+  "java": "You're spoiled by JFR, which ships with the JDK (the run records itself and finds `isPrime` from `jdk.ExecutionSample` events). Go's pprof covers the same ground with less: a few profile types and a text reader, with `runtime/trace` standing in for JFR's timeline.",
+  "kotlin": "Where you'd reach for JFR (as the run does) or async-profiler, Go has `runtime/pprof` to record and `go tool pprof` to look, both in the toolchain. There's no agent to attach, so you turn profiling on in the code or through `go test` flags.",
+  "csharp": "In .NET you'd install `dotnet-trace` or `dotnet-counters` and attach from outside (the run falls back to a `Stopwatch`). A Go program just writes its own profiles with `runtime/pprof`, and `go tool pprof` reads them.",
+  "c": "No `-pg` build for `gprof`, and nothing outside the language like `perf`. Go's sampling CPU profiler is in every binary's runtime, and `go tool pprof` is the reader, with `-list` for time per source line.",
+  "cpp": "You know this from `perf`, gprof or callgrind, except those are separate tools you run beside the program. Go's runtime has the sampling profiler built in. `go tool pprof` reads its output, and `-list` shows time per source line like `perf annotate` does."
+ },
+ "notes": [
+  "`pprof.StartCPUProfile` is the record button: it samples the running goroutines 100 times a second. `StopCPUProfile` writes the samples to the file.",
+  "Then the program runs `go tool pprof -top` on its own profile, just as you would in a terminal, and prints the top row. It's `isPrime`, inlined into `countPrimes`, holding nearly every sample.",
+  "Sampling is statistical, so the exact percentages change between runs. With a hot spot this obvious, the top row doesn't."
+ ],
+ "gotcha": {
+  "title": "The block and mutex profiles are empty: nothing switched them on",
+  "kind": "wrong",
+  "expected": "mutex profile has samples: yes\nblock profile has samples: yes",
+  "looks_fine": "We make a goroutine wait 50ms for a lock, on purpose, so of course the mutex and block profiles will show it. It even works in tests: `go test -mutexprofile` and `-blockprofile` give you full profiles without any setup.",
+  "go_does": "They're both empty. In a program, both profiles are off by default, and the runtime records nothing until you call `runtime.SetMutexProfileFraction` and `runtime.SetBlockProfileRate`. So the profiles exist, they have the right names, and there's nothing in them. `go test` sets both rates to 1 for you when you give it the profile flags, which is how the test lulled you.",
+  "why": "Recording every wait costs time, so Go makes you choose a sampling rate. Set both early in `main`, before the waits you want to see. The fix uses 1, which records everything, and a server would sample.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime/pprof\"\n\t\"sync\"\n\t\"time\"\n)\n\nfunc yes(ok bool) string {\n\tif ok {\n\t\treturn \"yes\"\n\t}\n\treturn \"no\"\n}\n\nfunc main() {\n\tvar mu sync.Mutex\n\tvar wg sync.WaitGroup\n\tmu.Lock()\n\twg.Go(func() {\n\t\tmu.Lock() // waits about 50ms for main to unlock\n\t\tmu.Unlock()\n\t})\n\ttime.Sleep(50 * time.Millisecond)\n\tmu.Unlock()\n\twg.Wait()\n\n\t// Later, an operator asks for the contention profiles.\n\tfmt.Println(\"mutex profile has samples:\", yes(pprof.Lookup(\"mutex\").Count() > 0))\n\tfmt.Println(\"block profile has samples:\", yes(pprof.Lookup(\"block\").Count() > 0))\n}\n",
+   "cmd": "$ go run .",
+   "out": "mutex profile has samples: no\nblock profile has samples: no\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/pprof\"\n\t\"sync\"\n\t\"time\"\n)\n\nfunc yes(ok bool) string {\n\tif ok {\n\t\treturn \"yes\"\n\t}\n\treturn \"no\"\n}\n\nfunc main() {\n\t// Both profiles are off until a rate is set. 1 records every event, fine for a demo; a\n\t// server would sample, say SetMutexProfileFraction(100) and SetBlockProfileRate(10_000).\n\truntime.SetMutexProfileFraction(1)\n\truntime.SetBlockProfileRate(1)\n\n\tvar mu sync.Mutex\n\tvar wg sync.WaitGroup\n\tmu.Lock()\n\twg.Go(func() {\n\t\tmu.Lock() // waits about 50ms for main to unlock\n\t\tmu.Unlock()\n\t})\n\ttime.Sleep(50 * time.Millisecond)\n\tmu.Unlock()\n\twg.Wait()\n\n\tfmt.Println(\"mutex profile has samples:\", yes(pprof.Lookup(\"mutex\").Count() > 0))\n\tfmt.Println(\"block profile has samples:\", yes(pprof.Lookup(\"block\").Count() > 0))\n}\n",
+   "cmd": "$ go run .",
+   "out": "mutex profile has samples: yes\nblock profile has samples: yes\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "wrong",
+    "says": "You don't get a contention profile at all, and the nearest tool didn't help. In this run, Python 3.13's cProfile listed the call to `acquire` with no time at all, so the 50ms wait didn't show either.",
+    "code": "import cProfile\nimport pstats\nimport threading\nimport time\n\n# Python has no contention profile. cProfile times calls with the wall clock, so the\n# closest thing is the time it records for the call to acquire.\nlock = threading.Lock()\nlock.acquire()\nthreading.Timer(0.05, lock.release).start()  # another thread lets go after 50ms\n\nprofiler = cProfile.Profile()\nprofiler.enable()\nlock.acquire()  # waits about 50ms\nprofiler.disable()\n\nwaited = sum(s[2] for key, s in pstats.Stats(profiler).stats.items() if \"acquire\" in key[2])\nprint(\"the 50ms wait shows in the profile:\", waited > 0.03)\n",
+    "cmd": "$ python3 main.py",
+    "out": "the 50ms wait shows in the profile: False\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "none",
+    "says": "There's no lock for your JavaScript to wait on. A CPU profile of Node shows the time an `await` waits as idle."
+   },
+   "ruby": {
+    "status": "none",
+    "says": "Nothing to switch on, and so nothing to forget: Ruby's standard library has no profiler. Gems such as stackprof each have their own modes."
+   },
+   "php": {
+    "status": "none",
+    "says": "PHP scripts run on one thread, so there's no lock contention to profile."
+   },
+   "java": {
+    "status": "runs",
+    "says": "You wouldn't have hit this. JFR's default settings record `jdk.JavaMonitorEnter` for waits over 20 ms, so the contended `synchronized` block is recorded without any setup.",
+    "code": "import java.nio.file.Files;\nimport java.nio.file.Path;\nimport jdk.jfr.Configuration;\nimport jdk.jfr.Recording;\nimport jdk.jfr.consumer.RecordingFile;\n\n// JFR's default settings record jdk.JavaMonitorEnter, a thread waiting to enter a\n// synchronized block, for any wait over 20 ms. Nothing else needs switching on.\npublic class Main {\n    static final Object lock = new Object();\n\n    public static void main(String[] args) throws Exception {\n        Path file = Files.createTempFile(\"locks\", \".jfr\");\n        try (Recording r = new Recording(Configuration.getConfiguration(\"default\"))) {\n            r.start();\n            Thread other;\n            synchronized (lock) {\n                other = Thread.ofPlatform().start(() -> { synchronized (lock) { } }); // waits for us\n                Thread.sleep(50);\n            }\n            other.join();\n            r.stop();\n            r.dump(file);\n        }\n        long waits = RecordingFile.readAllEvents(file).stream()\n                .filter(e -> e.getEventType().getName().equals(\"jdk.JavaMonitorEnter\")).count();\n        System.out.println(\"lock waits recorded: \" + (waits > 0 ? \"yes\" : \"no\"));\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "lock waits recorded: yes\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "Same as Java: the JVM's default JFR settings record the wait to enter a `synchronized` block.",
+    "code": "import java.nio.file.Files\nimport jdk.jfr.Configuration\nimport jdk.jfr.Recording\nimport jdk.jfr.consumer.RecordingFile\n\n// JFR's default settings record jdk.JavaMonitorEnter, a thread waiting to enter a\n// synchronized block, for any wait over 20 ms. Nothing else needs switching on.\nval lock = Any()\n\nfun main() {\n    val file = Files.createTempFile(\"locks\", \".jfr\")\n    Recording(Configuration.getConfiguration(\"default\")).use { r ->\n        r.start()\n        val other: Thread\n        synchronized(lock) {\n            other = Thread.ofPlatform().start { synchronized(lock) { } } // waits for us\n            Thread.sleep(50)\n        }\n        other.join()\n        r.stop()\n        r.dump(file)\n    }\n    val waits = RecordingFile.readAllEvents(file).count { it.eventType.name == \"jdk.JavaMonitorEnter\" }\n    println(\"lock waits recorded: ${if (waits > 0) \"yes\" else \"no\"}\")\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "lock waits recorded: yes\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "none",
+    "says": ".NET's contention events come through `dotnet-trace` or an `EventListener`, a separate tool or setup, so there's no built-in profile to find empty."
+   },
+   "c": {
+    "status": "none",
+    "says": "There's no lock profiler in the language. You'd run something like `perf lock` or Valgrind's DRD from outside."
+   },
+   "cpp": {
+    "status": "none",
+    "says": "As in C: you measure lock contention with outside tools. The program doesn't keep a profile of it."
+   }
+  }
+ },
+ "test_flags": {
+  "tests": [
+   "-blockprofile=block.out",
+   "-mutexprofile=mutex.out"
+  ]
+ },
+ "output_varies": [
+  "main.ts",
+  "first-profile.go",
+  "cpu-views.go",
+  "cpu-lines.go",
+  "heap-views.go",
+  "block-mutex.go",
+  "trace-sync.go",
+  "flight.go",
+  "tests"
+ ],
+ "order": 53,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime/pprof\"\n\t\"strconv\"\n\t\"strings\"\n)\n\nfunc isPrime(n int) bool {\n\tfor d := 2; d*d <= n; d++ {\n\t\tif n%d == 0 {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn n >= 2\n}\n\nfunc countPrimes(limit int) int {\n\tcount := 0\n\tfor n := range limit {\n\t\tif isPrime(n) {\n\t\t\tcount++\n\t\t}\n\t}\n\treturn count\n}\n\nfunc main() {\n\tf, err := os.Create(\"cpu.pprof\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tpprof.StartCPUProfile(f) // sample the program 100 times a second from here...\n\tprimes := countPrimes(6_000_000)\n\tpprof.StopCPUProfile() // ...to here\n\tf.Close()\n\tfmt.Println(\"primes below 6,000,000:\", primes)\n\n\t// The same as `go tool pprof -top cpu.pprof` in a terminal: the first row is the\n\t// function the most samples landed in.\n\tout, err := exec.Command(\"go\", \"tool\", \"pprof\", \"-top\", \"cpu.pprof\").Output()\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfor line := range strings.Lines(string(out)) {\n\t\tfields := strings.Fields(line)\n\t\tif len(fields) >= 6 && strings.HasSuffix(fields[1], \"%\") {\n\t\t\tshare, _ := strconv.ParseFloat(strings.TrimSuffix(fields[1], \"%\"), 64)\n\t\t\tfmt.Println(\"hottest function:\", fields[5])\n\t\t\tfmt.Println(\"more than 80% of the samples:\", share > 80)\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "primes below 6,000,000: 412849\nhottest function: main.isPrime\nmore than 80% of the samples: true\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import cProfile\nimport pstats\n\n\ndef is_prime(n):\n    d = 2\n    while d * d <= n:\n        if n % d == 0:\n            return False\n        d += 1\n    return n >= 2\n\n\ndef count_primes(limit):\n    return sum(1 for n in range(limit) if is_prime(n))\n\n\nprofiler = cProfile.Profile()  # deterministic: it records every call, not samples\nprofiler.enable()\nprimes = count_primes(300_000)\nprofiler.disable()\nprint(\"primes below 300,000:\", primes)\n\nstats = pstats.Stats(profiler).stats  # (file, line, name) -> (calls, ..., own time, total time, callers)\ntotal = sum(s[2] for s in stats.values())\nname, own = max(((key[2], s[2]) for key, s in stats.items()), key=lambda x: x[1])\nprint(\"hottest function:\", name)\nprint(\"more than 80% of the time:\", own / total > 0.8)\n",
+   "cmd": "$ python3 main.py",
+   "out": "primes below 300,000: 25997\nhottest function: is_prime\nmore than 80% of the time: True\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// Node's inspector module drives V8's sampling CPU profiler from inside the program\n// (`node --cpu-prof` does the same from the command line).\nimport { Session } from \"node:inspector/promises\";\n\nfunction isPrime(n: number): boolean {\n  for (let d = 2; d * d <= n; d++) if (n % d === 0) return false;\n  return n >= 2;\n}\n\nfunction countPrimes(limit: number): number {\n  let count = 0;\n  for (let n = 0; n < limit; n++) if (isPrime(n)) count++;\n  return count;\n}\n\nasync function main() {\n  const session = new Session();\n  session.connect();\n  await session.post(\"Profiler.enable\");\n  await session.post(\"Profiler.start\");\n  const primes = countPrimes(6_000_000);\n  const { profile } = await session.post(\"Profiler.stop\");\n  console.log(\"primes below 6,000,000:\", primes);\n\n  const hits = new Map<string, number>(); // samples per function, the function itself only\n  for (const node of profile.nodes) {\n    const name = node.callFrame.functionName || \"(anonymous)\";\n    hits.set(name, (hits.get(name) ?? 0) + (node.hitCount ?? 0));\n  }\n  const total = [...hits.values()].reduce((a, b) => a + b, 0);\n  const [name, n] = [...hits].sort((a, b) => b[1] - a[1])[0];\n  console.log(\"hottest function:\", name);\n  console.log(\"more than 80% of the samples:\", n / total > 0.8);\n}\n\nmain();\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "primes below 6,000,000: 412849\nhottest function: countPrimes\nmore than 80% of the samples: true\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "# Ruby's standard library has no profiler; stackprof and vernier are gems. A clock around\n# each part of the work is what is left.\ndef prime?(n)\n  d = 2\n  while d * d <= n\n    return false if (n % d).zero?\n    d += 1\n  end\n  n >= 2\nend\n\ndef count_primes(limit) = (0...limit).count { |n| prime?(n) }\n\ndef timed\n  start = Process.clock_gettime(Process::CLOCK_MONOTONIC)\n  result = yield\n  [result, Process.clock_gettime(Process::CLOCK_MONOTONIC) - start]\nend\n\nprimes, counting = timed { count_primes(300_000) }\ntext, printing = timed { \"primes below 300,000: #{primes}\" }\nputs text\nputs \"counting took more than 80% of the time: #{counting / (counting + printing) > 0.8}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "primes below 300,000: 25997\ncounting took more than 80% of the time: true\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP ships no profiler; Xdebug and SPX are extensions you install. A clock around each part\n// of the work is what is left.\nfunction isPrime(int $n): bool\n{\n    for ($d = 2; $d * $d <= $n; $d++) {\n        if ($n % $d === 0) {\n            return false;\n        }\n    }\n    return $n >= 2;\n}\n\nfunction countPrimes(int $limit): int\n{\n    $count = 0;\n    for ($n = 0; $n < $limit; $n++) {\n        if (isPrime($n)) {\n            $count++;\n        }\n    }\n    return $count;\n}\n\n$start = hrtime(true);\n$primes = countPrimes(300_000);\n$counting = hrtime(true) - $start;\n$start = hrtime(true);\n$text = \"primes below 300,000: $primes\\n\";\n$printing = hrtime(true) - $start;\necho $text;\necho \"counting took more than 80% of the time: \", var_export($counting / ($counting + $printing) > 0.8, true), \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "primes below 300,000: 25997\ncounting took more than 80% of the time: true\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.nio.file.Files;\nimport java.nio.file.Path;\nimport java.util.HashMap;\nimport java.util.Map;\nimport jdk.jfr.Configuration;\nimport jdk.jfr.Recording;\nimport jdk.jfr.consumer.RecordedEvent;\nimport jdk.jfr.consumer.RecordingFile;\n\n// JDK Flight Recorder ships with the JDK. Its \"profile\" settings sample every thread's stack\n// as jdk.ExecutionSample events; the program records itself and reads the file back.\npublic class Main {\n    static boolean isPrime(int n) {\n        for (int d = 2; d * d <= n; d++) if (n % d == 0) return false;\n        return n >= 2;\n    }\n\n    static int countPrimes(int limit) {\n        int count = 0;\n        for (int n = 0; n < limit; n++) if (isPrime(n)) count++;\n        return count;\n    }\n\n    public static void main(String[] args) throws Exception {\n        Path file = Files.createTempFile(\"cpu\", \".jfr\");\n        int primes;\n        try (Recording r = new Recording(Configuration.getConfiguration(\"profile\"))) {\n            r.start();\n            primes = countPrimes(12_000_000);\n            r.stop();\n            r.dump(file);\n        }\n        System.out.println(\"primes below 12,000,000: \" + primes);\n\n        Map<String, Integer> top = new HashMap<>(); // samples per top-of-stack method\n        int total = 0;\n        for (RecordedEvent e : RecordingFile.readAllEvents(file)) {\n            if (!e.getEventType().getName().equals(\"jdk.ExecutionSample\") || e.getStackTrace() == null) continue;\n            String name = e.getStackTrace().getFrames().get(0).getMethod().getName();\n            top.merge(name, 1, Integer::sum);\n            total++;\n        }\n        var hottest = top.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow();\n        System.out.println(\"hottest function: \" + hottest.getKey());\n        System.out.println(\"more than 80% of the samples: \" + (hottest.getValue() > 0.8 * total));\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "primes below 12,000,000: 788060\nhottest function: isPrime\nmore than 80% of the samples: true\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import java.nio.file.Files\nimport jdk.jfr.Configuration\nimport jdk.jfr.Recording\nimport jdk.jfr.consumer.RecordingFile\n\n// Kotlin on the JVM uses JDK Flight Recorder: the \"profile\" settings sample stacks as\n// jdk.ExecutionSample events; the program records itself and reads the file back.\nfun isPrime(n: Int): Boolean {\n    var d = 2\n    while (d * d <= n) {\n        if (n % d == 0) return false\n        d++\n    }\n    return n >= 2\n}\n\nfun countPrimes(limit: Int): Int = (0 until limit).count { isPrime(it) }\n\nfun main() {\n    val file = Files.createTempFile(\"cpu\", \".jfr\")\n    val primes: Int\n    Recording(Configuration.getConfiguration(\"profile\")).use { r ->\n        r.start()\n        primes = countPrimes(12_000_000)\n        r.stop()\n        r.dump(file)\n    }\n    println(\"primes below 12,000,000: $primes\")\n\n    val tops = RecordingFile.readAllEvents(file)\n        .filter { it.eventType.name == \"jdk.ExecutionSample\" && it.stackTrace != null }\n        .map { it.stackTrace.frames[0].method.name }\n    val (name, n) = tops.groupingBy { it }.eachCount().maxBy { it.value }\n    println(\"hottest function: $name\")\n    println(\"more than 80% of the samples: ${n > 0.8 * tops.size}\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "primes below 12,000,000: 788060\nhottest function: isPrime\nmore than 80% of the samples: true\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Diagnostics;\n\n// .NET's profilers (dotnet-trace, dotnet-counters, Visual Studio's) run outside the program\n// and are installed separately. A Stopwatch around each part of the work is what is left.\nstatic bool IsPrime(int n)\n{\n    for (int d = 2; d * d <= n; d++) if (n % d == 0) return false;\n    return n >= 2;\n}\n\nstatic int CountPrimes(int limit)\n{\n    int count = 0;\n    for (int n = 0; n < limit; n++) if (IsPrime(n)) count++;\n    return count;\n}\n\nvar sw = Stopwatch.StartNew();\nint primes = CountPrimes(3_000_000);\nvar counting = sw.Elapsed;\nsw.Restart();\nstring text = $\"primes below 3,000,000: {primes}\";\nvar printing = sw.Elapsed;\nConsole.WriteLine(text);\nConsole.WriteLine($\"counting took more than 80% of the time: {counting / (counting + printing) > 0.8}\");\n",
+   "cmd": "$ dotnet run",
+   "out": "primes below 3,000,000: 216816\ncounting took more than 80% of the time: True\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n#include <time.h>\n\n// gprof needs the program built with -pg, and perf is a Linux tool of its own; neither is\n// part of this build. A clock around each part of the work is what is left.\nstatic int is_prime(int n) {\n    for (int d = 2; d * d <= n; d++)\n        if (n % d == 0) return 0;\n    return n >= 2;\n}\n\nstatic int count_primes(int limit) {\n    int count = 0;\n    for (int n = 0; n < limit; n++) count += is_prime(n);\n    return count;\n}\n\nstatic double seconds(void) {\n    struct timespec t;\n    clock_gettime(CLOCK_MONOTONIC, &t);\n    return t.tv_sec + t.tv_nsec / 1e9;\n}\n\nint main(void) {\n    double start = seconds();\n    int primes = count_primes(3000000);\n    double counting = seconds() - start;\n    start = seconds();\n    char text[64];\n    snprintf(text, sizeof text, \"primes below 3,000,000: %d\", primes);\n    double printing = seconds() - start;\n    puts(text);\n    printf(\"counting took more than 80%% of the time: %s\\n\", counting / (counting + printing) > 0.8 ? \"true\" : \"false\");\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "primes below 3,000,000: 216816\ncounting took more than 80% of the time: true\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <chrono>\n#include <format>\n#include <iostream>\n\n// perf, gprof (with -pg) and Valgrind's callgrind are separate tools, not part of this\n// build. A clock around each part of the work is what is left.\nstatic bool is_prime(int n) {\n    for (int d = 2; d * d <= n; d++)\n        if (n % d == 0) return false;\n    return n >= 2;\n}\n\nstatic int count_primes(int limit) {\n    int count = 0;\n    for (int n = 0; n < limit; n++) count += is_prime(n);\n    return count;\n}\n\nint main() {\n    using clock = std::chrono::steady_clock;\n    auto start = clock::now();\n    int primes = count_primes(3'000'000);\n    std::chrono::duration<double> counting = clock::now() - start;\n    start = clock::now();\n    std::string text = std::format(\"primes below 3,000,000: {}\", primes);\n    std::chrono::duration<double> printing = clock::now() - start;\n    std::cout << text << '\\n';\n    std::cout << \"counting took more than 80% of the time: \" << std::boolalpha\n              << (counting / (counting + printing) > 0.8) << '\\n';\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "primes below 3,000,000: 216816\ncounting took more than 80% of the time: true\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "block-mutex.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime\"\n\t\"runtime/pprof\"\n\t\"sync\"\n\t\"time\"\n)\n\nvar mu sync.Mutex\n\n// holdLock keeps the lock for d: everyone else waits.\nfunc holdLock(d time.Duration) {\n\tmu.Lock()\n\ttime.Sleep(d)\n\tmu.Unlock()\n}\n\nfunc waitForResult(results chan int) int { return <-results }\n\nfunc main() {\n\truntime.SetBlockProfileRate(1)     // record every blocking event\n\truntime.SetMutexProfileFraction(1) // record every contended unlock\n\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() { holdLock(20 * time.Millisecond) })\n\t}\n\tresults := make(chan int)\n\tgo func() { time.Sleep(50 * time.Millisecond); results <- 1 }()\n\twaitForResult(results)\n\twg.Wait()\n\n\tfor _, name := range []string{\"block\", \"mutex\"} {\n\t\tf, _ := os.Create(name + \".pprof\")\n\t\tpprof.Lookup(name).WriteTo(f, 0)\n\t\tf.Close()\n\t\tfmt.Printf(\"$ go tool pprof -top %s.pprof\\n\", name)\n\t\tout, err := exec.Command(\"go\", \"tool\", \"pprof\", \"-top\", name+\".pprof\").CombinedOutput()\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tfmt.Print(string(out))\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "$ go tool pprof -top block.pprof\nFile: example\nBuild ID: a4e48e8052cfaf8ce20bd43d1312e4dffd1379bf\nType: delay\nTime: 2026-11-29 06:11:49 UTC\nShowing nodes accounting for 202.82ms, 100% of 202.82ms total\n      flat  flat%   sum%        cum   cum%\n  121.84ms 60.08% 60.08%   121.84ms 60.08%  sync.(*Mutex).Lock (inline)\n   50.66ms 24.98% 85.05%    50.66ms 24.98%  runtime.chanrecv1\n   30.31ms 14.95%   100%    30.31ms 14.95%  sync.(*WaitGroup).Wait\n         0     0%   100%   121.84ms 60.08%  main.holdLock\n         0     0%   100%    80.97ms 39.92%  main.main\n         0     0%   100%   121.84ms 60.08%  main.main.func1\n         0     0%   100%    50.66ms 24.98%  main.waitForResult (inline)\n         0     0%   100%    80.97ms 39.92%  runtime.main\n         0     0%   100%   121.84ms 60.08%  sync.(*WaitGroup).Go.func1\n$ go tool pprof -top mutex.pprof\nFile: example\nBuild ID: a4e48e8052cfaf8ce20bd43d1312e4dffd1379bf\nType: delay\nTime: 2026-11-29 06:11:49 UTC\nShowing nodes accounting for 131.52ms, 100% of 131.52ms total\n      flat  flat%   sum%        cum   cum%\n  131.52ms   100%   100%   131.52ms   100%  sync.(*Mutex).Unlock (inline)\n         0     0%   100%   131.52ms   100%  main.holdLock\n         0     0%   100%   131.52ms   100%  main.main.func1\n         0     0%   100%   131.52ms   100%  sync.(*WaitGroup).Go.func1\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "block-off.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime/pprof\"\n\t\"sync\"\n\t\"time\"\n)\n\nfunc yes(ok bool) string {\n\tif ok {\n\t\treturn \"yes\"\n\t}\n\treturn \"no\"\n}\n\nfunc main() {\n\tvar mu sync.Mutex\n\tvar wg sync.WaitGroup\n\tmu.Lock()\n\twg.Go(func() {\n\t\tmu.Lock() // waits about 50ms for main to unlock\n\t\tmu.Unlock()\n\t})\n\ttime.Sleep(50 * time.Millisecond)\n\tmu.Unlock()\n\twg.Wait()\n\n\t// Later, an operator asks for the contention profiles.\n\tfmt.Println(\"mutex profile has samples:\", yes(pprof.Lookup(\"mutex\").Count() > 0))\n\tfmt.Println(\"block profile has samples:\", yes(pprof.Lookup(\"block\").Count() > 0))\n}\n",
+   "cmd": "$ go run .",
+   "out": "mutex profile has samples: no\nblock profile has samples: no\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cpu-lines.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime/pprof\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// checksum is where the time goes. Two functions call it.\nfunc checksum(b []byte) uint32 {\n\th := uint32(2166136261)\n\tfor _, c := range b {\n\t\th ^= uint32(c)\n\t\th *= 16777619\n\t}\n\treturn h\n}\n\n// handle does little itself: it hands the request to others.\nfunc handle(req []byte) uint32 {\n\tfields := strings.Fields(string(req[:64]))\n\treturn checksum(req) + uint32(len(strconv.Itoa(len(fields))))\n}\n\n// audit checks every request again.\nfunc audit(reqs [][]byte) (sum uint32) {\n\tfor _, r := range reqs {\n\t\tsum += checksum(r)\n\t}\n\treturn sum\n}\n\nfunc pprofCmd(args ...string) {\n\tfmt.Println(\"$ go tool pprof\", strings.Join(args, \" \"))\n\tout, err := exec.Command(\"go\", append([]string{\"tool\", \"pprof\"}, args...)...).CombinedOutput()\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Print(string(out))\n}\n\nfunc main() {\n\treqs := make([][]byte, 200)\n\tfor i := range reqs {\n\t\treqs[i] = []byte(strings.Repeat(fmt.Sprintf(\"GET /item/%d \", i), 4000))\n\t}\n\tf, _ := os.Create(\"cpu.pprof\")\n\tpprof.StartCPUProfile(f)\n\tvar sum uint32\n\tfor range 25 {\n\t\tfor _, r := range reqs {\n\t\t\tsum += handle(r)\n\t\t}\n\t\tsum += audit(reqs)\n\t}\n\tpprof.StopCPUProfile()\n\tf.Close()\n\tfmt.Println(\"sum:\", sum)\n\n\tpprofCmd(\"-peek\", \"main.checksum$\", \"cpu.pprof\")\n\tpprofCmd(\"-list\", \"main.checksum$\", \"cpu.pprof\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "sum: 1899811744\n$ go tool pprof -peek main.checksum$ cpu.pprof\nFile: example\nBuild ID: 605be4707f2622ce581d8da942905e4387419052\nType: cpu\nTime: 2026-12-18 20:00:33 UTC\nDuration: 507.32ms, Total samples = 510ms (100.53%)\nShowing nodes accounting for 510ms, 100% of 510ms total\n----------------------------------------------------------+-------------\n      flat  flat%   sum%        cum   cum%   calls calls% + context \t \t \n----------------------------------------------------------+-------------\n                                             260ms 50.98% |   main.audit (inline)\n                                             250ms 49.02% |   main.handle (inline)\n     510ms   100%   100%      510ms   100%                | main.checksum\n----------------------------------------------------------+-------------\n$ go tool pprof -list main.checksum$ cpu.pprof\nTotal: 510ms\nROUTINE ======================== main.checksum in /home/you/example/main.go\n     510ms      510ms (flat, cum)   100% of Total\n         .          .     13:func checksum(b []byte) uint32 {\n         .          .     14:\th := uint32(2166136261)\n     440ms      440ms     15:\tfor _, c := range b {\n      10ms       10ms     16:\t\th ^= uint32(c)\n      60ms       60ms     17:\t\th *= 16777619\n         .          .     18:\t}\n         .          .     19:\treturn h\n         .          .     20:}\n         .          .     21:\n         .          .     22:// handle does little itself: it hands the request to others.\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "cpu-views.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime/pprof\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// checksum is where the time goes. Two functions call it.\nfunc checksum(b []byte) uint32 {\n\th := uint32(2166136261)\n\tfor _, c := range b {\n\t\th ^= uint32(c)\n\t\th *= 16777619\n\t}\n\treturn h\n}\n\n// handle does little itself: it hands the request to others.\nfunc handle(req []byte) uint32 {\n\tfields := strings.Fields(string(req[:64]))\n\treturn checksum(req) + uint32(len(strconv.Itoa(len(fields))))\n}\n\n// audit checks every request again.\nfunc audit(reqs [][]byte) (sum uint32) {\n\tfor _, r := range reqs {\n\t\tsum += checksum(r)\n\t}\n\treturn sum\n}\n\nfunc pprofCmd(args ...string) {\n\tfmt.Println(\"$ go tool pprof\", strings.Join(args, \" \"))\n\tout, err := exec.Command(\"go\", append([]string{\"tool\", \"pprof\"}, args...)...).CombinedOutput()\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Print(string(out))\n}\n\nfunc main() {\n\treqs := make([][]byte, 200)\n\tfor i := range reqs {\n\t\treqs[i] = []byte(strings.Repeat(fmt.Sprintf(\"GET /item/%d \", i), 4000))\n\t}\n\tf, _ := os.Create(\"cpu.pprof\")\n\tpprof.StartCPUProfile(f)\n\tvar sum uint32\n\tfor range 25 {\n\t\tfor _, r := range reqs {\n\t\t\tsum += handle(r)\n\t\t}\n\t\tsum += audit(reqs)\n\t}\n\tpprof.StopCPUProfile()\n\tf.Close()\n\tfmt.Println(\"sum:\", sum)\n\n\tpprofCmd(\"-top\", \"-nodecount=6\", \"cpu.pprof\")\n\tpprofCmd(\"-top\", \"-cum\", \"-nodecount=6\", \"cpu.pprof\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "sum: 1899811744\n$ go tool pprof -top -nodecount=6 cpu.pprof\nFile: example\nBuild ID: fde49c94c3dd40f8d5ed6379b87ceb634d8d7872\nType: cpu\nTime: 2026-12-18 20:00:35 UTC\nDuration: 505.66ms, Total samples = 510ms (100.86%)\nShowing nodes accounting for 510ms, 100% of 510ms total\n      flat  flat%   sum%        cum   cum%\n     510ms   100%   100%      510ms   100%  main.checksum (inline)\n         0     0%   100%      250ms 49.02%  main.audit (inline)\n         0     0%   100%      260ms 50.98%  main.handle\n         0     0%   100%      510ms   100%  main.main\n         0     0%   100%      510ms   100%  runtime.main\n$ go tool pprof -top -cum -nodecount=6 cpu.pprof\nFile: example\nBuild ID: fde49c94c3dd40f8d5ed6379b87ceb634d8d7872\nType: cpu\nTime: 2026-12-18 20:00:35 UTC\nDuration: 505.66ms, Total samples = 510ms (100.86%)\nShowing nodes accounting for 510ms, 100% of 510ms total\n      flat  flat%   sum%        cum   cum%\n     510ms   100%   100%      510ms   100%  main.checksum (inline)\n         0     0%   100%      510ms   100%  main.main\n         0     0%   100%      510ms   100%  runtime.main\n         0     0%   100%      260ms 50.98%  main.handle\n         0     0%   100%      250ms 49.02%  main.audit (inline)\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "first-profile.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime/pprof\"\n)\n\nfunc isPrime(n int) bool {\n\tfor d := 2; d*d <= n; d++ {\n\t\tif n%d == 0 {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn n >= 2\n}\n\nfunc main() {\n\tf, _ := os.Create(\"cpu.pprof\")\n\tpprof.StartCPUProfile(f) // start recording\n\tprimes := 0\n\tfor n := range 6_000_000 {\n\t\tif isPrime(n) {\n\t\t\tprimes++\n\t\t}\n\t}\n\tpprof.StopCPUProfile() // stop, and finish the file\n\tf.Close()\n\tfmt.Println(\"primes:\", primes)\n\n\t// The same as typing this in a terminal:\n\tfmt.Println(\"$ go tool pprof -top -nodecount=3 cpu.pprof\")\n\tout, _ := exec.Command(\"go\", \"tool\", \"pprof\", \"-top\", \"-nodecount=3\", \"cpu.pprof\").CombinedOutput()\n\tfmt.Print(string(out))\n}\n",
+   "cmd": "$ go run .",
+   "out": "primes: 412849\n$ go tool pprof -top -nodecount=3 cpu.pprof\nFile: example\nBuild ID: bf2d382b5b95c609254d7b32598172f56c381ba8\nType: cpu\nTime: 2026-12-18 20:00:37 UTC\nDuration: 419.48ms, Total samples = 420ms (100.12%)\nShowing nodes accounting for 420ms, 100% of 420ms total\n      flat  flat%   sum%        cum   cum%\n     400ms 95.24% 95.24%      400ms 95.24%  main.isPrime (inline)\n      20ms  4.76%   100%      420ms   100%  main.main\n         0     0%   100%      420ms   100%  runtime.main\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "flight.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime/trace\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n)\n\nvar mu sync.Mutex\n\n// serve handles one request. Request 7 finds the lock held for a long time.\nfunc serve(id int) {\n\tif id == 7 {\n\t\tgo func() { mu.Lock(); time.Sleep(80 * time.Millisecond); mu.Unlock() }()\n\t\ttime.Sleep(time.Millisecond)\n\t}\n\tmu.Lock()\n\ttime.Sleep(2 * time.Millisecond) // the real work\n\tmu.Unlock()\n}\n\nfunc main() {\n\t// Keep the last second or so of trace in memory, never more than about 4 MiB.\n\tfr := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: time.Second, MaxBytes: 4 << 20})\n\tif err := fr.Start(); err != nil {\n\t\tpanic(err)\n\t}\n\tdefer fr.Stop()\n\n\tsnapshots := 0\n\tfor id := range 10 {\n\t\tstart := time.Now()\n\t\tserve(id)\n\t\tif time.Since(start) > 50*time.Millisecond && snapshots == 0 {\n\t\t\tf, _ := os.Create(\"slow.trace\")\n\t\t\tn, err := fr.WriteTo(f) // the recent past, written only now that it matters\n\t\t\tf.Close()\n\t\t\tif err != nil {\n\t\t\t\tpanic(err)\n\t\t\t}\n\t\t\tsnapshots++\n\t\t\tfmt.Printf(\"request %d was slow: snapshot written, more than 0 bytes: %v\\n\", id, n > 0)\n\t\t}\n\t}\n\tfmt.Println(\"snapshots written:\", snapshots)\n\n\t// What the snapshot says about waiting: go tool trace -pprof=sync, then pprof -top.\n\tprofile, err := exec.Command(\"go\", \"tool\", \"trace\", \"-pprof=sync\", \"slow.trace\").Output()\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tos.WriteFile(\"sync.pprof\", profile, 0o644)\n\tout, _ := exec.Command(\"go\", \"tool\", \"pprof\", \"-top\", \"sync.pprof\").CombinedOutput()\n\tfor line := range strings.Lines(string(out)) {\n\t\tif strings.Contains(line, \"main.\") || strings.Contains(line, \"sync.\") || strings.Contains(line, \"flat%\") {\n\t\t\tfmt.Print(line)\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "request 7 was slow: snapshot written, more than 0 bytes: true\nsnapshots written: 1\n      flat  flat%   sum%        cum   cum%\n   82.27ms 45.11%   100%    82.27ms 45.11%  sync.(*Mutex).Lock\n         0     0%   100%    82.27ms 45.11%  main.main\n         0     0%   100%    82.27ms 45.11%  main.serve\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "goroutine-profile.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"runtime/pprof\"\n\t\"sync\"\n\t\"time\"\n)\n\nfunc waitForJob(jobs chan int) { <-jobs }\n\nfunc waitForLock(mu *sync.Mutex) {\n\tmu.Lock()\n\tmu.Unlock()\n}\n\nfunc main() {\n\tjobs := make(chan int)\n\tvar mu sync.Mutex\n\tmu.Lock()\n\tfor range 3 {\n\t\tgo waitForJob(jobs)\n\t}\n\tfor range 2 {\n\t\tgo waitForLock(&mu)\n\t}\n\ttime.Sleep(50 * time.Millisecond) // let all five reach their wait\n\n\tp := pprof.Lookup(\"goroutine\")\n\tfmt.Println(\"goroutines:\", p.Count())\n\tp.WriteTo(os.Stdout, 1) // debug=1: one entry per distinct stack, with a count\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines: 6\ngoroutine profile: total 6\n3 @ 0x88198 0x220a0 0x21c24 0xdc034 0x8dfb4\n#\t0xdc033\tmain.waitForJob+0x23\t/home/you/example/main.go:11\n\n2 @ 0x88198 0x68094 0x68075 0x89268 0x92a94 0xdbd5c 0xdbd09 0xdbd0d 0x8dfb4\n#\t0x89267\tinternal/sync.runtime_SemacquireMutex+0x27\t/usr/local/go/src/runtime/sema.go:95\n#\t0x92a93\tinternal/sync.(*Mutex).lockSlow+0x173\t\t/usr/local/go/src/internal/sync/mutex.go:149\n#\t0xdbd5b\tinternal/sync.(*Mutex).Lock+0x6b\t\t/usr/local/go/src/internal/sync/mutex.go:70\n#\t0xdbd08\tsync.(*Mutex).Lock+0x18\t\t\t\t/usr/local/go/src/sync/mutex.go:46\n#\t0xdbd0c\tmain.waitForLock+0x1c\t\t\t\t/home/you/example/main.go:14\n\n1 @ 0x4cc4c 0x874c4 0xce6a4 0xce350 0xcbbb4 0xdbfb4 0x56320 0x8dfb4\n#\t0xce6a3\truntime/pprof.writeRuntimeProfile+0xb3\t/usr/local/go/src/runtime/pprof/pprof.go:848\n#\t0xce34f\truntime/pprof.writeGoroutine+0x4f\t/usr/local/go/src/runtime/pprof/pprof.go:781\n#\t0xcbbb3\truntime/pprof.(*Profile).WriteTo+0x143\t/usr/local/go/src/runtime/pprof/pprof.go:405\n#\t0xdbfb3\tmain.main+0x1f3\t\t\t\t/home/you/example/main.go:32\n#\t0x5631f\truntime.main+0x37f\t\t\t/usr/local/go/src/runtime/proc.go:302\n\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "heap-views.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime\"\n\t\"runtime/pprof\"\n\t\"strings\"\n)\n\nvar cache = map[int]string{}\n\n// remember keeps 1 KiB per call, for good.\nfunc remember(id int) { cache[id] = strings.Repeat(\"r\", 1024) }\n\n// render builds 64 KiB per call and keeps none of it.\nfunc render(id int) int { return len(strings.Repeat(\"x\", 64*1024)) + id }\n\nfunc writeHeap(name string) {\n\truntime.GC() // a heap profile shows the heap as of the last finished GC\n\tf, _ := os.Create(name)\n\tpprof.WriteHeapProfile(f)\n\tf.Close()\n}\n\n// pprofTop shows only samples with remember or render on the stack, with percentages\n// of those: the profile also holds the allocations of writing the profile itself.\nfunc pprofTop(args ...string) {\n\targs = append([]string{\"-top\", \"-nodecount=5\", \"-focus=main.(remember|render)\", \"-relative_percentages\"}, args...)\n\tfmt.Println(\"$ go tool pprof\", strings.Join(args, \" \"))\n\tout, err := exec.Command(\"go\", append([]string{\"tool\", \"pprof\"}, args...)...).CombinedOutput()\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Print(string(out))\n}\n\nfunc main() {\n\truntime.MemProfileRate = 1 // record every allocation, not one per 512 KiB\n\tfor i := range 100 {\n\t\tremember(i)\n\t\trender(i)\n\t}\n\twriteHeap(\"before.pprof\")\n\tfor i := 100; i < 300; i++ {\n\t\tremember(i)\n\t\trender(i)\n\t}\n\twriteHeap(\"after.pprof\")\n\n\tpprofTop(\"-sample_index=alloc_space\", \"after.pprof\")\n\tpprofTop(\"-sample_index=inuse_space\", \"after.pprof\")\n\tpprofTop(\"-sample_index=inuse_space\", \"-base=before.pprof\", \"after.pprof\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "$ go tool pprof -top -nodecount=5 -focus=main.(remember|render) -relative_percentages -sample_index=alloc_space after.pprof\nFile: example\nBuild ID: 331fbf82fe3cbfe10366f54434875853631ab3b6\nType: alloc_space\nTime: 2026-12-18 20:00:38 UTC\nActive filters:\n   focus=main.(remember|render)\nShowing nodes accounting for 19.07MB, 100% of 19.07MB total\nShowing top 5 nodes out of 8\n      flat  flat%   sum%        cum   cum%\n   19.04MB 99.86% 99.86%    19.04MB 99.86%  internal/bytealg.MakeNoZero\n    0.03MB  0.14%   100%     0.32MB  1.67%  main.remember (inline)\n         0     0%   100%    19.07MB   100%  main.main\n         0     0%   100%    18.75MB 98.33%  main.render (inline)\n         0     0%   100%    19.07MB   100%  runtime.main\n$ go tool pprof -top -nodecount=5 -focus=main.(remember|render) -relative_percentages -sample_index=inuse_space after.pprof\nFile: example\nBuild ID: 331fbf82fe3cbfe10366f54434875853631ab3b6\nType: inuse_space\nTime: 2026-12-18 20:00:38 UTC\nActive filters:\n   focus=main.(remember|render)\nShowing nodes accounting for 313.29kB, 100% of 313.29kB total\nShowing top 5 nodes out of 7\n      flat  flat%   sum%        cum   cum%\n     300kB 95.76% 95.76%      300kB 95.76%  internal/bytealg.MakeNoZero\n   13.29kB  4.24%   100%   313.29kB   100%  main.remember (inline)\n         0     0%   100%   313.29kB   100%  main.main\n         0     0%   100%   313.29kB   100%  runtime.main\n         0     0%   100%      300kB 95.76%  strings.(*Builder).Grow\n$ go tool pprof -top -nodecount=5 -focus=main.(remember|render) -relative_percentages -sample_index=inuse_space -base=before.pprof after.pprof\nFile: example\nBuild ID: 331fbf82fe3cbfe10366f54434875853631ab3b6\nType: inuse_space\nTime: 2026-12-18 20:00:38 UTC\nActive filters:\n   focus=main.(remember|render)\nShowing nodes accounting for 209.88kB, 96.86% of 216.69kB total\nShowing top 5 nodes out of 7\n      flat  flat%   sum%        cum   cum%\n     200kB 92.30% 92.30%      200kB 92.30%  internal/bytealg.MakeNoZero\n    9.88kB  4.56% 96.86%   209.88kB 96.86%  main.remember (inline)\n         0     0% 96.86%   209.88kB 96.86%  main.main\n         0     0% 96.86%   209.88kB 96.86%  runtime.main\n         0     0% 96.86%      200kB 92.30%  strings.(*Builder).Grow\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "labels.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"runtime/pprof\"\n)\n\nfunc main() {\n\tresults := make(chan int)\n\tfor _, id := range []string{\"17\", \"42\"} {\n\t\tlabels := pprof.Labels(\"handler\", \"checkout\", \"request\", id)\n\t\tgo pprof.Do(context.Background(), labels, func(context.Context) {\n\t\t\tresults <- 1 // nobody ever receives: this goroutine is stuck\n\t\t})\n\t}\n\tpprof.Do(context.Background(), pprof.Labels(\"job\", \"main\"), func(context.Context) {\n\t\tselect {}\n\t})\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [select (no cases)] {job: main}:\nmain.main.func2({0x············?, 0x············?})\n\t/home/you/example/main.go:17 +0x1c\nruntime/pprof.Do({0x············?, 0x············?}, {{0x············?, 0x············?, 0x············?}}, 0x············)\n\t/usr/local/go/src/runtime/pprof/runtime.go:57 +0x78\nmain.main()\n\t/home/you/example/main.go:16 +0x1e8\n\ngoroutine 7 [chan send] {handler: checkout, request: 17}:\nmain.main.func1({0x············?, 0x············?})\n\t/home/you/example/main.go:13 +0x28\nruntime/pprof.Do({0x············?, 0x············?}, {{0x············?, 0x0?, 0x0?}}, 0x············)\n\t/usr/local/go/src/runtime/pprof/runtime.go:57 +0x78\ncreated by main.main in goroutine 1\n\t/home/you/example/main.go:12 +0x68\n\ngoroutine 8 [chan send] {handler: checkout, request: 42}:\nmain.main.func1({0x············?, 0x············?})\n\t/home/you/example/main.go:13 +0x28\nruntime/pprof.Do({0x············?, 0x············?}, {{0x············?, 0x0?, 0x0?}}, 0x············)\n\t/usr/local/go/src/runtime/pprof/runtime.go:57 +0x78\ncreated by main.main in goroutine 1\n\t/home/you/example/main.go:12 +0x68\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "lookup-typo.panic.go": {
+   "code": "package main\n\nimport (\n\t\"os\"\n\t\"runtime/pprof\"\n)\n\nfunc main() {\n\t// The profile is called \"goroutine\". Lookup returns nil for a name it doesn't know.\n\tpprof.Lookup(\"goroutines\").WriteTo(os.Stdout, 1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x8 pc=0xcb708]\n\ngoroutine 1 [running]:\nruntime/pprof.(*Profile).WriteTo(0xe0c51?, {0x············?, 0x············?}, 0x············?)\n\t/usr/local/go/src/runtime/pprof/pprof.go:401 +0x28\nmain.main()\n\t/home/you/example/main.go:10 +0x40\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "start-file.fail.go": {
+   "code": "package main\n\nimport \"runtime/pprof\"\n\nfunc main() {\n\tpprof.StartCPUProfile(\"cpu.pprof\") // it wants somewhere to write, not a file name\n\tdefer pprof.StopCPUProfile()\n}\n",
+   "error": "# example\n./main.go:6:24: cannot use \"cpu.pprof\" (constant of type string) as io.Writer value in argument to pprof.StartCPUProfile: string does not implement io.Writer (missing method Write)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "trace-sync.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime/trace\"\n\t\"sync\"\n\t\"time\"\n)\n\nvar mu sync.Mutex\n\nfunc holdLock(d time.Duration) {\n\tmu.Lock()\n\ttime.Sleep(d)\n\tmu.Unlock()\n}\n\nfunc main() {\n\t// No SetBlockProfileRate, no SetMutexProfileFraction: the trace records every wait anyway.\n\tf, _ := os.Create(\"trace.out\")\n\ttrace.Start(f)\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() { holdLock(20 * time.Millisecond) })\n\t}\n\twg.Wait()\n\ttrace.Stop()\n\tf.Close()\n\n\t// The same as, in a terminal:\n\t//   go tool trace -pprof=sync trace.out > sync.pprof\n\t//   go tool pprof -top sync.pprof\n\tprofile, err := exec.Command(\"go\", \"tool\", \"trace\", \"-pprof=sync\", \"trace.out\").Output()\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tos.WriteFile(\"sync.pprof\", profile, 0o644)\n\tout, err := exec.Command(\"go\", \"tool\", \"pprof\", \"-top\", \"sync.pprof\").CombinedOutput()\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Print(string(out))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Main binary filename not available.\nType: delay\nShowing nodes accounting for 201.50ms, 100% of 201.50ms total\n      flat  flat%   sum%        cum   cum%\n  120.86ms 59.98% 59.98%   120.86ms 59.98%  sync.(*Mutex).Lock\n   80.65ms 40.02%   100%    80.65ms 40.02%  sync.(*WaitGroup).Wait\n         0     0%   100%   120.86ms 59.98%  main.holdLock\n         0     0%   100%    80.65ms 40.02%  main.main\n         0     0%   100%   120.86ms 59.98%  main.main.func1\n         0     0%   100%   120.86ms 59.98%  sync.(*WaitGroup).Go.func1\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "tests": {
+   "code": "package queue\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"testing\"\n)\n\n// TestMain runs the tests, then does what a second terminal command would: go tool pprof\n// -top on each profile the flags asked for. (go test writes them when m.Run returns.)\nfunc TestMain(m *testing.M) {\n\tcode := m.Run()\n\tfor _, name := range []string{\"test.blockprofile\", \"test.mutexprofile\"} {\n\t\tif p := flag.Lookup(name).Value.String(); p != \"\" {\n\t\t\tfmt.Println(\"$ go tool pprof -top -nodecount=5\", p)\n\t\t\tcmd := exec.Command(\"go\", \"tool\", \"pprof\", \"-top\", \"-nodecount=5\", p)\n\t\t\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\t\t\tif err := cmd.Run(); err != nil {\n\t\t\t\tpanic(err)\n\t\t\t}\n\t\t}\n\t}\n\tos.Exit(code)\n}\n",
+   "cmd": "$ go test -blockprofile=block.out -mutexprofile=mutex.out",
+   "out": "PASS\n$ go tool pprof -top -nodecount=5 block.out\nFile: example.test\nBuild ID: 6b6bfc30614589539cf5556cdcc1c56ffdbfea44\nType: delay\nTime: 2026-11-29 06:11:46 UTC\nShowing nodes accounting for 58.87ms, 100% of 58.87ms total\nDropped 5 nodes (cum <= 0.29ms)\nShowing top 5 nodes out of 16\n      flat  flat%   sum%        cum   cum%\n   26.82ms 45.56% 45.56%    26.82ms 45.56%  sync.(*Mutex).Lock (inline)\n   16.09ms 27.33% 72.89%    16.09ms 27.33%  runtime.chanrecv1\n   15.96ms 27.11%   100%    15.96ms 27.11%  sync.(*WaitGroup).Wait\n         0     0%   100%    26.83ms 45.57%  example.(*Queue).Push\n         0     0%   100%    16.08ms 27.32%  example.TestMain\n$ go tool pprof -top -nodecount=5 mutex.out\nFile: example.test\nBuild ID: 6b6bfc30614589539cf5556cdcc1c56ffdbfea44\nType: delay\nTime: 2026-11-29 06:11:46 UTC\nShowing nodes accounting for 27431.56us, 100% of 27431.56us total\nDropped 17 nodes (cum <= 137.16us)\nShowing top 5 nodes out of 17\n      flat  flat%   sum%        cum   cum%\n24447.73us 89.12% 89.12% 25990.14us 94.75%  sync.(*Mutex).Unlock\n 2983.83us 10.88%   100%  2983.83us 10.88%  runtime.unlock (inline)\n         0     0%   100% 26905.67us 98.08%  example.(*Queue).Push\n         0     0%   100% 26905.67us 98.08%  example.TestPushFromManyGoroutines.func1\n         0     0%   100%   893.62us  3.26%  internal/sync.(*Mutex).Lock (inline)\nok  \texample\t0.617s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "queue.go",
+     "code": "package queue\n\nimport \"sync\"\n\n// Queue is a slice behind one lock: every Push and Pop waits its turn.\ntype Queue struct {\n\tmu    sync.Mutex\n\titems []int\n}\n\nfunc (q *Queue) Push(v int) {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\tq.items = append(q.items, v)\n}\n\nfunc (q *Queue) Len() int {\n\tq.mu.Lock()\n\tdefer q.mu.Unlock()\n\treturn len(q.items)\n}\n"
+    },
+    {
+     "name": "pprof_test.go",
+     "code": "package queue\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"testing\"\n)\n\n// TestMain runs the tests, then does what a second terminal command would: go tool pprof\n// -top on each profile the flags asked for. (go test writes them when m.Run returns.)\nfunc TestMain(m *testing.M) {\n\tcode := m.Run()\n\tfor _, name := range []string{\"test.blockprofile\", \"test.mutexprofile\"} {\n\t\tif p := flag.Lookup(name).Value.String(); p != \"\" {\n\t\t\tfmt.Println(\"$ go tool pprof -top -nodecount=5\", p)\n\t\t\tcmd := exec.Command(\"go\", \"tool\", \"pprof\", \"-top\", \"-nodecount=5\", p)\n\t\t\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\t\t\tif err := cmd.Run(); err != nil {\n\t\t\t\tpanic(err)\n\t\t\t}\n\t\t}\n\t}\n\tos.Exit(code)\n}\n"
+    },
+    {
+     "name": "queue_test.go",
+     "code": "package queue\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestPushFromManyGoroutines(t *testing.T) {\n\tvar q Queue\n\tvar wg sync.WaitGroup\n\tfor range 8 {\n\t\twg.Go(func() {\n\t\t\tfor i := range 20_000 {\n\t\t\t\tq.Push(i)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tif q.Len() != 8*20_000 {\n\t\tt.Fatalf(\"Len = %d\", q.Len())\n\t}\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "contention": {
+   "starter": "package profiling\n\n// EnableContention switches on the block and mutex profiles, recording every event, and\n// returns a function that turns both off again (the mutex fraction back to what it was).\nfunc EnableContention() (restore func()) {\n\tpanic(\"TODO: runtime.SetBlockProfileRate(1); SetMutexProfileFraction(1) returns the old fraction\")\n}\n",
+   "test": "package profiling\n\nimport (\n\t\"runtime\"\n\t\"runtime/pprof\"\n\t\"sync\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc contend() {\n\tvar mu sync.Mutex\n\tvar wg sync.WaitGroup\n\tmu.Lock()\n\twg.Go(func() { mu.Lock(); mu.Unlock() })\n\ttime.Sleep(20 * time.Millisecond)\n\tmu.Unlock()\n\twg.Wait()\n}\n\nfunc TestEnableContention(t *testing.T) {\n\trestore := EnableContention()\n\tif got := runtime.SetMutexProfileFraction(-1); got != 1 { // -1 only reads it\n\t\tt.Errorf(\"mutex profile fraction = %d, want 1\", got)\n\t}\n\tcontend()\n\tif pprof.Lookup(\"mutex\").Count() == 0 || pprof.Lookup(\"block\").Count() == 0 {\n\t\tt.Error(\"a contended lock left the mutex or block profile empty\")\n\t}\n\trestore()\n\tif got := runtime.SetMutexProfileFraction(-1); got != 0 {\n\t\tt.Errorf(\"after restore, mutex profile fraction = %d, want 0 (the default)\", got)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package profiling\n\n// EnableContention switches on the block and mutex profiles, recording every event, and\n// returns a function that turns both off again (the mutex fraction back to what it was).\nfunc EnableContention() (restore func()) {\n\tpanic(\"TODO: runtime.SetBlockProfileRate(1); SetMutexProfileFraction(1) returns the old fraction\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestEnableContention (0.00s)\npanic: TODO: runtime.SetBlockProfileRate(1); SetMutexProfileFraction(1) returns the old fraction [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.EnableContention(...)\n\t/home/you/example/contention.go:6\nexample.TestEnableContention(0x············?)\n\t/home/you/example/contention_test.go:22 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.007s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package profiling\n\nimport \"runtime\"\n\n// EnableContention switches on the block and mutex profiles, recording every event, and\n// returns a function that turns both off again (the mutex fraction back to what it was).\nfunc EnableContention() (restore func()) {\n\truntime.SetBlockProfileRate(1)\n\told := runtime.SetMutexProfileFraction(1)\n\treturn func() {\n\t\truntime.SetBlockProfileRate(0)\n\t\truntime.SetMutexProfileFraction(old)\n\t}\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.023s\n",
+    "exit": 0
+   }
+  },
+  "cpu-profile": {
+   "starter": "package profiling\n\nimport \"io\"\n\n// CPUProfile runs f with the CPU profiler on, writing the profile to w. If a CPU profile is\n// already running, it returns that error and does not run f. The profile must be complete\n// in w when CPUProfile returns.\nfunc CPUProfile(w io.Writer, f func()) error {\n\tpanic(\"TODO: pprof.StartCPUProfile(w), check its error, run f, then pprof.StopCPUProfile()\")\n}\n",
+   "test": "package profiling\n\nimport (\n\t\"bytes\"\n\t\"io\"\n\t\"testing\"\n)\n\nfunc spin() {\n\tx := 0\n\tfor i := range 20_000_000 {\n\t\tx += i % 7\n\t}\n\t_ = x\n}\n\nfunc TestCPUProfileWritesAProfile(t *testing.T) {\n\tvar buf bytes.Buffer\n\tcalls := 0\n\tif err := CPUProfile(&buf, func() { calls++; spin() }); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif calls != 1 {\n\t\tt.Errorf(\"f ran %d times, want 1\", calls)\n\t}\n\t// A profile is gzip-compressed: it starts with the bytes 0x1f 0x8b.\n\tif b := buf.Bytes(); len(b) < 2 || b[0] != 0x1f || b[1] != 0x8b {\n\t\tt.Errorf(\"no complete profile in w (%d bytes)\", len(b))\n\t}\n}\n\nfunc TestCPUProfileWhileOneIsRunning(t *testing.T) {\n\tran := false\n\terr := CPUProfile(io.Discard, func() {\n\t\tif inner := CPUProfile(io.Discard, func() { ran = true }); inner == nil {\n\t\t\tt.Error(\"a second CPUProfile while one runs returned no error\")\n\t\t}\n\t})\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif ran {\n\t\tt.Error(\"the second CPUProfile ran f although profiling was already on\")\n\t}\n}\n",
+   "starter_run": {
+    "code": "package profiling\n\nimport \"io\"\n\n// CPUProfile runs f with the CPU profiler on, writing the profile to w. If a CPU profile is\n// already running, it returns that error and does not run f. The profile must be complete\n// in w when CPUProfile returns.\nfunc CPUProfile(w io.Writer, f func()) error {\n\tpanic(\"TODO: pprof.StartCPUProfile(w), check its error, run f, then pprof.StopCPUProfile()\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestCPUProfileWritesAProfile (0.00s)\npanic: TODO: pprof.StartCPUProfile(w), check its error, run f, then pprof.StopCPUProfile() [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.CPUProfile(...)\n\t/home/you/example/cpu-profile.go:9\nexample.TestCPUProfileWritesAProfile(0x············?)\n\t/home/you/example/cpu-profile_test.go:20 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.004s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package profiling\n\nimport (\n\t\"io\"\n\t\"runtime/pprof\"\n)\n\n// CPUProfile runs f with the CPU profiler on, writing the profile to w. If a CPU profile is\n// already running, it returns that error and does not run f. The profile must be complete\n// in w when CPUProfile returns.\nfunc CPUProfile(w io.Writer, f func()) error {\n\tif err := pprof.StartCPUProfile(w); err != nil {\n\t\treturn err\n\t}\n\tdefer pprof.StopCPUProfile() // StopCPUProfile returns once the profile is written\n\tf()\n\treturn nil\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.014s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

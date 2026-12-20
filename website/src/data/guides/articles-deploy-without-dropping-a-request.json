@@ -1,0 +1,194 @@
+{
+ "id": "articles-deploy-without-dropping-a-request",
+ "files": {
+  "deploy": {
+   "app/app.go": "// Package app is the part of the server that stays the same all the way through the\n// article: starting up, and handling an order.\npackage app\n\nimport (\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\t\"strconv\"\n\t\"time\"\n)\n\n// Version is set when the server is built, with -ldflags \"-X example.com/deploy/app.Version=v2\".\nvar Version = \"v1\"\n\n// Start does what a server has to do before it can answer anybody. It takes about a second.\nfunc Start() {\n\tlog.SetFlags(0)\n\tlog.SetPrefix(Version + \": \")\n\n\t// Stands in for connecting to the database, running checks, filling a cache.\n\ttime.Sleep(time.Second)\n\n\tdata, err := os.ReadFile(\"config.json\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tvar config struct {\n\t\tCurrency string\n\t\tReceipts bool\n\t}\n\tif err := json.Unmarshal(data, &config); err != nil {\n\t\tlog.Fatal(\"can't read config.json: \", err)\n\t}\n}\n\n// Ready announces that the server is up, and leaves its process id\n// where the deploy script can find it.\nfunc Ready() {\n\tos.WriteFile(\"server.pid\", []byte(strconv.Itoa(os.Getpid())), 0o644)\n\tlog.Println(\"listening on :8080\")\n}\n\n// Buy handles one click on the Buy button.\nfunc Buy(w http.ResponseWriter, r *http.Request) {\n\torder := r.FormValue(\"order\")\n\n\tcharge(order) // the money has now left their account\n\n\tif order == \"the-slow-one\" {\n\t\ttime.Sleep(3 * time.Second) // there's always one\n\t} else {\n\t\ttime.Sleep(300 * time.Millisecond) // save the order, send the receipt\n\t}\n\n\tfmt.Fprintln(w, Version)\n}\n\n// charge stands in for the payment provider. It writes the order in a file,\n// so that afterwards we can check who paid.\nfunc charge(order string) {\n\tf, err := os.OpenFile(\"charges.txt\", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Fprintln(f, order)\n\tf.Close()\n}\n",
+   "backlog/main.go": "// backlog asks one question: if connections are already waiting for v1 to accept them\n// when v1 closes its listener, what happens to them?\n//\n//\tgo run ./backlog          v1 and v2 each open their own socket, with SO_REUSEPORT\n//\tgo run ./backlog -shared  v1 opens a socket, and v2 gets a copy of it\npackage main\n\nimport (\n\t\"bufio\"\n\t\"context\"\n\t\"errors\"\n\t\"flag\"\n\t\"fmt\"\n\t\"log\"\n\t\"net\"\n\t\"syscall\"\n\t\"time\"\n\n\t\"golang.org/x/sys/unix\"\n)\n\nconst addr = \"127.0.0.1:8080\"\n\nfunc twoSockets() (v1, v2 net.Listener) {\n\tlc := net.ListenConfig{\n\t\tControl: func(network, address string, c syscall.RawConn) error {\n\t\t\tvar err error\n\t\t\tc.Control(func(fd uintptr) {\n\t\t\t\terr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)\n\t\t\t})\n\t\t\treturn err\n\t\t},\n\t}\n\tv1, err := lc.Listen(context.Background(), \"tcp\", addr)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tv2, err = lc.Listen(context.Background(), \"tcp\", addr)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"v1 and v2 each have their own socket on port 8080\")\n\treturn v1, v2\n}\n\nfunc oneSocket() (v1, v2 net.Listener) {\n\tv1, err := net.Listen(\"tcp\", addr)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tcopied, err := v1.(*net.TCPListener).File()\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tv2, err = net.FileListener(copied)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tcopied.Close()\n\tfmt.Println(\"v1 has a socket on port 8080, and v2 has a copy of that same socket\")\n\treturn v1, v2\n}\n\nfunc main() {\n\tshared := flag.Bool(\"shared\", false, \"give v2 a copy of v1's socket\")\n\tflag.Parse()\n\n\tvar v1, v2 net.Listener\n\tif *shared {\n\t\tv1, v2 = oneSocket()\n\t} else {\n\t\tv1, v2 = twoSockets()\n\t}\n\n\t// A hundred clients connect. The kernel says yes to each of them and puts\n\t// them in a queue. Nobody has called Accept yet.\n\tvar clients []net.Conn\n\tfor range 100 {\n\t\tc, err := net.Dial(\"tcp\", addr)\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tclients = append(clients, c)\n\t}\n\tfmt.Println(\"100 clients have connected. nobody has called Accept yet\")\n\ttime.Sleep(500 * time.Millisecond)\n\n\tv1.Close()\n\tfmt.Println(\"v1 closes its listener\")\n\n\t// v2 accepts everybody it can find, and says hello.\n\tgo func() {\n\t\tfor {\n\t\t\tc, err := v2.Accept()\n\t\t\tif err != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tfmt.Fprintln(c, \"hello\")\n\t\t\tc.Close()\n\t\t}\n\t}()\n\n\tanswered, reset := 0, 0\n\tfor _, c := range clients {\n\t\tc.SetReadDeadline(time.Now().Add(5 * time.Second))\n\t\t_, err := bufio.NewReader(c).ReadString('\\n')\n\t\tswitch {\n\t\tcase err == nil:\n\t\t\tanswered++\n\t\tcase errors.Is(err, syscall.ECONNRESET):\n\t\t\treset++\n\t\tdefault:\n\t\t\tfmt.Println(err)\n\t\t}\n\t\tc.Close()\n\t}\n\tfmt.Printf(\"\\n%3d answered by v2\\n%3d connection reset by peer\\n\", answered, reset)\n}\n",
+   "broken/config.json": "{\n  \"currency\": \"GBP\",\n  \"receipts\": true,\n}\n",
+   "config.json": "{\n  \"currency\": \"GBP\",\n  \"receipts\": true\n}\n",
+   "final/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"io\"\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n\t\"os/signal\"\n\t\"syscall\"\n\t\"time\"\n\n\t\"example.com/deploy/app\"\n)\n\nfunc main() {\n\tapp.Start()\n\n\tln, err := listen()\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tapp.Ready()\n\ttellTheOldVersion()\n\n\thttp.HandleFunc(\"POST /buy\", app.Buy)\n\tsrv := &http.Server{}\n\n\tsignals := make(chan os.Signal, 1)\n\tsignal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM)\n\tfinished := make(chan struct{})\n\tgo func() {\n\t\tdefer close(finished)\n\t\tfor sig := range signals {\n\t\t\tif sig == syscall.SIGTERM {\n\t\t\t\tbreak\n\t\t\t}\n\t\t\tlog.Println(\"got SIGHUP. starting the new version, and waiting to hear from it\")\n\t\t\terr := startNewVersion(ln)\n\t\t\tif err == nil {\n\t\t\t\tlog.Println(\"the new version says it's ready\")\n\t\t\t\tbreak\n\t\t\t}\n\t\t\tlog.Printf(\"%v. I'm staying\", err)\n\t\t}\n\n\t\tln.Close()                         // 1. stop letting people in\n\t\ttime.Sleep(500 * time.Millisecond) // 2. give the last few a moment to say what they want\n\n\t\tlog.Println(\"finishing the requests I have...\")\n\t\tctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)\n\t\tdefer cancel()\n\t\tif err := srv.Shutdown(ctx); err != nil { // 3. now shut down\n\t\t\tlog.Println(\"gave up waiting:\", err)\n\t\t\treturn\n\t\t}\n\t\tlog.Println(\"all finished. bye!\")\n\t}()\n\n\tsrv.Serve(ln)\n\t<-finished\n}\n\n// copyOf makes a second file descriptor for the listener's socket. ln.File() does that\n// too, but what it returns switches the socket to blocking mode as soon as exec touches it.\nfunc copyOf(ln net.Listener) (*os.File, error) {\n\traw, err := ln.(*net.TCPListener).SyscallConn()\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tvar fd int\n\tvar dupErr error\n\terr = raw.Control(func(socket uintptr) {\n\t\tfd, dupErr = syscall.Dup(int(socket))\n\t})\n\tif err := errors.Join(err, dupErr); err != nil {\n\t\treturn nil, err\n\t}\n\tsyscall.CloseOnExec(fd)\n\t// NewFile leaves a descriptor that's already non-blocking the way it found it.\n\treturn os.NewFile(uintptr(fd), \"listening socket\"), nil\n}\n\n// listen uses the socket we were handed, if we were handed one.\nfunc listen() (net.Listener, error) {\n\tif os.Getenv(\"INHERITED\") == \"\" {\n\t\treturn net.Listen(\"tcp\", \":8080\")\n\t}\n\tf := os.NewFile(3, \"socket from the old server\")\n\tdefer f.Close() // FileListener makes its own copy\n\treturn net.FileListener(f)\n}\n\n// tellTheOldVersion writes \"ready\" into the pipe we were handed, if we were handed one.\nfunc tellTheOldVersion() {\n\tif os.Getenv(\"INHERITED\") == \"\" {\n\t\treturn\n\t}\n\tpipe := os.NewFile(4, \"pipe to the old server\")\n\tpipe.WriteString(\"ready\")\n\tpipe.Close()\n}\n\n// startNewVersion returns nil only once the new version has said it's ready.\nfunc startNewVersion(ln net.Listener) error {\n\tsocket, err := copyOf(ln)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer socket.Close()\n\n\tread, write, err := os.Pipe()\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer read.Close()\n\n\tcmd := exec.Command(\"./server\")\n\tcmd.Env = append(os.Environ(), \"INHERITED=1\")\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\tcmd.ExtraFiles = []*os.File{socket, write} // files 3 and 4, over there\n\terr = cmd.Start()\n\twrite.Close() // now the new process holds the only writing end\n\tif err != nil {\n\t\treturn err\n\t}\n\n\t// Three ways out of this read: it writes \"ready\", it dies (which closes\n\t// the pipe), or it takes longer than we're willing to wait.\n\tread.SetReadDeadline(time.Now().Add(30 * time.Second))\n\tword := make([]byte, len(\"ready\"))\n\tif _, err := io.ReadFull(read, word); err != nil {\n\t\tcmd.Process.Kill()\n\t\tcmd.Wait()\n\t\treturn errors.New(\"the new version never said it was ready\")\n\t}\n\treturn nil\n}\n",
+   "flags/main.go": "// flags asks the kernel whether our listening socket is in blocking mode, before and\n// after we pass a copy of it to another program.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"net\"\n\t\"os\"\n\t\"os/exec\"\n\n\t\"golang.org/x/sys/unix\"\n)\n\nfunc main() {\n\tln, err := net.Listen(\"tcp\", \"127.0.0.1:8080\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tshow := func(when string) {\n\t\traw, err := ln.(*net.TCPListener).SyscallConn()\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tvar flags int\n\t\traw.Control(func(fd uintptr) {\n\t\t\tflags, err = unix.FcntlInt(fd, unix.F_GETFL, 0)\n\t\t})\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tmode := \"non-blocking\"\n\t\tif flags&unix.O_NONBLOCK == 0 {\n\t\t\tmode = \"BLOCKING\"\n\t\t}\n\t\tfmt.Printf(\"%-30s v1's socket is %s\\n\", when, mode)\n\t}\n\n\tshow(\"just opened\")\n\n\tsocket, err := ln.(*net.TCPListener).File()\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tshow(\"after ln.File()\")\n\n\tcmd := exec.Command(\"true\") // a program that does nothing at all\n\tcmd.ExtraFiles = []*os.File{socket}\n\tif err := cmd.Run(); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tshow(\"after exec with ExtraFiles\")\n}\n",
+   "go.mod": "module example.com/deploy\n\ngo 1.27\n\nrequire golang.org/x/sys v0.51.0\n",
+   "go.sum": "golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=\ngolang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=\n",
+   "handover/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n\t\"os/signal\"\n\t\"syscall\"\n\n\t\"example.com/deploy/app\"\n)\n\nfunc main() {\n\tapp.Start()\n\n\tln, err := listen()\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tapp.Ready()\n\n\thttp.HandleFunc(\"POST /buy\", app.Buy)\n\tsrv := &http.Server{}\n\n\tsignals := make(chan os.Signal, 1)\n\tsignal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM)\n\tfinished := make(chan struct{})\n\tgo func() {\n\t\tdefer close(finished)\n\t\tif <-signals == syscall.SIGHUP {\n\t\t\tlog.Println(\"got SIGHUP. starting the new version and handing it my socket\")\n\t\t\tif err := startNewVersion(ln); err != nil {\n\t\t\t\tlog.Println(err)\n\t\t\t}\n\t\t}\n\t\tlog.Println(\"finishing the requests I have...\")\n\t\tsrv.Shutdown(context.Background())\n\t\tlog.Println(\"all finished. bye!\")\n\t}()\n\n\tsrv.Serve(ln)\n\t<-finished\n}\n\n// listen uses the socket we were handed, if we were handed one.\nfunc listen() (net.Listener, error) {\n\tif os.Getenv(\"INHERITED\") == \"\" {\n\t\treturn net.Listen(\"tcp\", \":8080\")\n\t}\n\tf := os.NewFile(3, \"socket from the old server\")\n\tdefer f.Close() // FileListener makes its own copy\n\treturn net.FileListener(f)\n}\n\nfunc startNewVersion(ln net.Listener) error {\n\tsocket, err := ln.(*net.TCPListener).File()\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer socket.Close()\n\n\tcmd := exec.Command(\"./server\")\n\tcmd.Env = append(os.Environ(), \"INHERITED=1\")\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\tcmd.ExtraFiles = []*os.File{socket} // it'll find this as file number 3\n\treturn cmd.Start()\n}\n",
+   "late/main.go": "// late asks: the server has already accepted my connection, but I haven't sent my\n// request yet. If it starts shutting down now, do I get an answer?\n//\n//\tgo run ./late              call Shutdown, then send the request\n//\tgo run ./late -close-first close the listener, send the request, call Shutdown after\npackage main\n\nimport (\n\t\"bufio\"\n\t\"context\"\n\t\"flag\"\n\t\"fmt\"\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\t\"strings\"\n\t\"time\"\n)\n\nfunc main() {\n\tcloseFirst := flag.Bool(\"close-first\", false, \"close the listener and wait before calling Shutdown\")\n\tflag.Parse()\n\n\tln, err := net.Listen(\"tcp\", \"127.0.0.1:0\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\taccepted := make(chan struct{})\n\tsrv := &http.Server{\n\t\tHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tfmt.Println(\"handler: running\")\n\t\t}),\n\t\tConnState: func(c net.Conn, state http.ConnState) {\n\t\t\tif state == http.StateNew {\n\t\t\t\tclose(accepted)\n\t\t\t}\n\t\t},\n\t}\n\tgo srv.Serve(ln)\n\n\tconn, err := net.Dial(\"tcp\", ln.Addr().String())\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\t<-accepted\n\tfmt.Println(\"server:  accepted the connection\")\n\n\tdone := make(chan struct{})\n\tshutdown := func() {\n\t\tsrv.Shutdown(context.Background())\n\t\tclose(done)\n\t}\n\tif *closeFirst {\n\t\tln.Close()\n\t\tfmt.Println(\"server:  closed the listener. not calling Shutdown yet\")\n\t} else {\n\t\tgo shutdown()\n\t\tfmt.Println(\"server:  called Shutdown\")\n\t}\n\n\ttime.Sleep(500 * time.Millisecond)\n\tfmt.Println(\"client:  sending my request\")\n\tfmt.Fprint(conn, \"GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n\")\n\n\treply, err := bufio.NewReader(conn).ReadString('\\n')\n\tif err != nil {\n\t\tfmt.Println(\"client:  no answer:\", err)\n\t} else {\n\t\tfmt.Println(\"client:  got\", strings.TrimSpace(reply))\n\t}\n\n\tif *closeFirst {\n\t\tgo shutdown()\n\t\tfmt.Println(\"server:  called Shutdown\")\n\t}\n\t<-done\n}\n",
+   "load/main.go": "// load sends an order to the server every 10ms, each on its own connection. When they've\n// all finished, one way or another, it counts what happened to them, and checks\n// charges.txt to see whether the ones that got no answer had been charged.\npackage main\n\nimport (\n\t\"errors\"\n\t\"flag\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/url\"\n\t\"os\"\n\t\"slices\"\n\t\"strings\"\n\t\"sync\"\n\t\"syscall\"\n\t\"time\"\n)\n\n// Every order is from a different person, so no two of them share a connection.\nvar client = &http.Client{\n\tTimeout:   30 * time.Second,\n\tTransport: &http.Transport{DisableKeepAlives: true},\n}\n\ntype result struct {\n\torder   string\n\tversion string // which version of the server answered, if one did\n\terr     error\n}\n\nfunc buy(order string) result {\n\tresp, err := client.PostForm(\"http://127.0.0.1:8080/buy\", url.Values{\"order\": {order}})\n\tif err != nil {\n\t\treturn result{order: order, err: err}\n\t}\n\tdefer resp.Body.Close()\n\tbody, err := io.ReadAll(resp.Body)\n\tif err != nil {\n\t\treturn result{order: order, err: err}\n\t}\n\tif resp.StatusCode != 200 {\n\t\treturn result{order: order, err: errors.New(resp.Status)}\n\t}\n\treturn result{order: order, version: strings.TrimSpace(string(body))}\n}\n\nfunc main() {\n\thowLong := flag.Duration(\"for\", 8*time.Second, \"how long to keep sending orders\")\n\tflag.Parse()\n\n\tn := int(*howLong / (10 * time.Millisecond))\n\tresults := make([]result, n)\n\tvar wg sync.WaitGroup\n\tstart := time.Now()\n\tfor i := range n {\n\t\ttime.Sleep(time.Until(start.Add(time.Duration(i) * 10 * time.Millisecond)))\n\t\torder := fmt.Sprintf(\"order-%d\", i)\n\t\tif i == 200 {\n\t\t\torder = \"the-slow-one\" // sent two seconds in, takes three seconds\n\t\t}\n\t\twg.Go(func() { results[i] = buy(order) })\n\t}\n\twg.Wait()\n\n\tcharged := map[string]bool{}\n\tif data, err := os.ReadFile(\"charges.txt\"); err == nil {\n\t\tfor _, order := range strings.Fields(string(data)) {\n\t\t\tcharged[order] = true\n\t\t}\n\t}\n\n\tdescribe := func(r result) string {\n\t\tswitch {\n\t\tcase r.err == nil:\n\t\t\treturn \"answered by \" + r.version\n\t\tcase charged[r.order]:\n\t\t\treturn \"charged, no answer\"\n\t\tcase errors.Is(r.err, syscall.ECONNREFUSED):\n\t\t\treturn \"connection refused\"\n\t\tcase errors.Is(r.err, syscall.ECONNRESET), errors.Is(r.err, io.EOF):\n\t\t\treturn \"hung up on, not charged\"\n\t\tdefault:\n\t\t\treturn r.err.Error()\n\t\t}\n\t}\n\n\tanswered := map[string]int{}\n\tbad := map[string]int{}\n\tfailed, slow := 0, \"\"\n\tfor _, r := range results {\n\t\tif r.err == nil {\n\t\t\tanswered[r.version]++\n\t\t} else {\n\t\t\tbad[describe(r)]++\n\t\t\tfailed++\n\t\t}\n\t\tif r.order == \"the-slow-one\" {\n\t\t\tslow = describe(r)\n\t\t}\n\t}\n\n\tfmt.Printf(\"\\n%d orders\\n\\n\", n)\n\tversions := make([]string, 0, len(answered))\n\tfor v := range answered {\n\t\tversions = append(versions, v)\n\t}\n\tslices.Sort(versions)\n\tif len(versions) > 3 {\n\t\tfmt.Printf(\"  %4d  answered, by %d different versions of the server\\n\", n-failed, len(versions))\n\t} else {\n\t\tfor _, v := range versions {\n\t\t\tfmt.Printf(\"  %4d  answered by %s\\n\", answered[v], v)\n\t\t}\n\t}\n\tfor _, what := range []string{\"connection refused\", \"hung up on, not charged\", \"charged, no answer\"} {\n\t\tif bad[what] > 0 {\n\t\t\tfmt.Printf(\"  %4d  %s\\n\", bad[what], what)\n\t\t\tdelete(bad, what)\n\t\t}\n\t}\n\tfor what, k := range bad {\n\t\tfmt.Printf(\"  %4d  %s\\n\", k, what)\n\t}\n\tfmt.Printf(\"\\nrequests failed: %d\\n\", failed)\n\tif slow != \"\" {\n\t\tfmt.Printf(\"the slow one: %s\\n\", slow)\n\t}\n}\n",
+   "naive/main.go": "package main\n\nimport (\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\n\t\"example.com/deploy/app\"\n)\n\nfunc main() {\n\tapp.Start()\n\n\tln, err := net.Listen(\"tcp\", \":8080\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tapp.Ready()\n\n\thttp.HandleFunc(\"POST /buy\", app.Buy)\n\tlog.Fatal(http.Serve(ln, nil))\n}\n",
+   "ready/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"io\"\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n\t\"os/signal\"\n\t\"syscall\"\n\t\"time\"\n\n\t\"example.com/deploy/app\"\n)\n\nfunc main() {\n\tapp.Start()\n\n\tln, err := listen()\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tapp.Ready()\n\ttellTheOldVersion()\n\n\thttp.HandleFunc(\"POST /buy\", app.Buy)\n\tsrv := &http.Server{}\n\n\tsignals := make(chan os.Signal, 1)\n\tsignal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM)\n\tfinished := make(chan struct{})\n\tgo func() {\n\t\tdefer close(finished)\n\t\tfor sig := range signals {\n\t\t\tif sig == syscall.SIGTERM {\n\t\t\t\tbreak\n\t\t\t}\n\t\t\tlog.Println(\"got SIGHUP. starting the new version, and waiting to hear from it\")\n\t\t\terr := startNewVersion(ln)\n\t\t\tif err == nil {\n\t\t\t\tlog.Println(\"the new version says it's ready\")\n\t\t\t\tbreak\n\t\t\t}\n\t\t\tlog.Printf(\"%v. I'm staying\", err)\n\t\t}\n\n\t\tlog.Println(\"finishing the requests I have...\")\n\t\tctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)\n\t\tdefer cancel()\n\t\tif err := srv.Shutdown(ctx); err != nil {\n\t\t\tlog.Println(\"gave up waiting:\", err)\n\t\t\treturn\n\t\t}\n\t\tlog.Println(\"all finished. bye!\")\n\t}()\n\n\tsrv.Serve(ln)\n\t<-finished\n}\n\n// listen uses the socket we were handed, if we were handed one.\nfunc listen() (net.Listener, error) {\n\tif os.Getenv(\"INHERITED\") == \"\" {\n\t\treturn net.Listen(\"tcp\", \":8080\")\n\t}\n\tf := os.NewFile(3, \"socket from the old server\")\n\tdefer f.Close() // FileListener makes its own copy\n\treturn net.FileListener(f)\n}\n\n// tellTheOldVersion writes \"ready\" into the pipe we were handed, if we were handed one.\nfunc tellTheOldVersion() {\n\tif os.Getenv(\"INHERITED\") == \"\" {\n\t\treturn\n\t}\n\tpipe := os.NewFile(4, \"pipe to the old server\")\n\tpipe.WriteString(\"ready\")\n\tpipe.Close()\n}\n\n// startNewVersion returns nil only once the new version has said it's ready.\nfunc startNewVersion(ln net.Listener) error {\n\tsocket, err := ln.(*net.TCPListener).File()\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer socket.Close()\n\n\tread, write, err := os.Pipe()\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer read.Close()\n\n\tcmd := exec.Command(\"./server\")\n\tcmd.Env = append(os.Environ(), \"INHERITED=1\")\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\tcmd.ExtraFiles = []*os.File{socket, write} // files 3 and 4, over there\n\terr = cmd.Start()\n\twrite.Close() // now the new process holds the only writing end\n\tif err != nil {\n\t\treturn err\n\t}\n\n\t// Three ways out of this read: it writes \"ready\", it dies (which closes\n\t// the pipe), or it takes longer than we're willing to wait.\n\tread.SetReadDeadline(time.Now().Add(30 * time.Second))\n\tword := make([]byte, len(\"ready\"))\n\tif _, err := io.ReadFull(read, word); err != nil {\n\t\tcmd.Process.Kill()\n\t\tcmd.Wait()\n\t\treturn errors.New(\"the new version never said it was ready\")\n\t}\n\treturn nil\n}\n",
+   "reuseport/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\t\"os/signal\"\n\t\"syscall\"\n\n\t\"example.com/deploy/app\"\n\t\"golang.org/x/sys/unix\"\n)\n\nfunc main() {\n\tapp.Start()\n\n\tlc := net.ListenConfig{\n\t\t// Runs after the socket is created and before it's bound to the port.\n\t\tControl: func(network, address string, c syscall.RawConn) error {\n\t\t\tvar err error\n\t\t\tc.Control(func(fd uintptr) {\n\t\t\t\terr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)\n\t\t\t})\n\t\t\treturn err\n\t\t},\n\t}\n\tln, err := lc.Listen(context.Background(), \"tcp\", \":8080\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tapp.Ready()\n\n\thttp.HandleFunc(\"POST /buy\", app.Buy)\n\tsrv := &http.Server{}\n\n\tctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)\n\tdefer stop()\n\tfinished := make(chan struct{})\n\tgo func() {\n\t\tdefer close(finished)\n\t\t<-ctx.Done()\n\t\tlog.Println(\"got SIGTERM. finishing the requests I have...\")\n\t\tsrv.Shutdown(context.Background())\n\t\tlog.Println(\"all finished. bye!\")\n\t}()\n\n\tlog.Println(srv.Serve(ln))\n\t<-finished\n}\n",
+   "shutdown/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\t\"os/signal\"\n\t\"syscall\"\n\n\t\"example.com/deploy/app\"\n)\n\nfunc main() {\n\tapp.Start()\n\n\tln, err := net.Listen(\"tcp\", \":8080\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tapp.Ready()\n\n\thttp.HandleFunc(\"POST /buy\", app.Buy)\n\tsrv := &http.Server{}\n\n\tctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)\n\tdefer stop()\n\tgo func() {\n\t\t<-ctx.Done()\n\t\tlog.Println(\"got SIGTERM. finishing the requests I have...\")\n\t\tsrv.Shutdown(context.Background())\n\t\tlog.Println(\"all finished. bye!\")\n\t}()\n\n\tlog.Println(srv.Serve(ln))\n}\n",
+   "try.sh": "#!/usr/bin/env bash\n# try.sh PROGRAM HOW\n#\n# Starts the server (PROGRAM is one of the folders: naive, wait, ...), sends it an order\n# every 10ms, and three seconds in deploys a new version of it. HOW is how it deploys:\n#\n#   restart   stop v1, wait until it has gone, start v2\n#   overlap   start v2 next to v1, wait until v2 is listening, then stop v1\n#   signal    send v1 a SIGHUP, and leave the rest to v1\n#   broken    the same, but v2 comes with a config.json that has a typo in it\n#   twenty    the same as signal, twenty times in a row, while the orders keep coming\nprogram=$1 how=$2\nlast=2 howlong=8s\n[ \"$how\" = twenty ] && last=21 howlong=60s\n\nmkdir -p bin\ngo build -o bin/load ./load || exit 1\nfor n in $(seq \"$last\"); do\n  go build -ldflags \"-X example.com/deploy/app.Version=v$n\" -o \"bin/v$n\" \"./$program\" || exit 1\ndone\ninstall_version() { cp \"bin/v$1\" server.new && mv server.new server; }\nlogged() { grep -q \"^$1\" server.log; }\nsay() { sleep 0.3; echo \"--- $* ---\"; }\n\nrm -f charges.txt server.pid\n: > server.log\n# Starts ./server, keeping what it logs in server.log and (except when there are twenty\n# deploys' worth of it) showing it here as it happens, indented. Leaves its pid in $!\nstart_server() {\n  if [ \"$how\" = twenty ]; then\n    ./server >> server.log 2>&1 &\n  else\n    ./server > >(tee -a server.log | sed -u 's/^/    /') 2>&1 &\n  fi\n}\ncleanup() {\n  [ -f server.pid ] && kill -9 \"$(cat server.pid)\" 2>/dev/null\n  kill $(jobs -p) 2>/dev/null\n  true\n}\ntrap cleanup EXIT\n\ninstall_version 1\nstart_server\nold=$!\nuntil logged \"v1: listening\"; do\n  kill -0 \"$old\" 2>/dev/null || { echo \"v1 didn't start\"; exit 1; }\n  sleep 0.05\ndone\n\nsay \"v1 is up. here come the orders\"\n./bin/load -for \"$howlong\" > report.txt &\nload=$!\nsleep 3\n\ninstall_version 2\ncase $how in\nrestart)\n  say \"3 seconds in: stop v1, then start v2\"\n  kill \"$old\"\n  wait \"$old\" 2>/dev/null\n  say \"v1 has gone. starting v2\"\n  start_server\n  ;;\noverlap)\n  say \"3 seconds in: start v2 next to v1\"\n  start_server\n  new=$!\n  until logged \"v2: listening\"; do\n    kill -0 \"$new\" 2>/dev/null || break\n    sleep 0.05\n  done\n  if logged \"v2: listening\"; then\n    say \"v2 is up. stopping v1\"\n    kill \"$old\"\n  else\n    say \"v2 didn't start\"\n  fi\n  ;;\nsignal)\n  say \"3 seconds in: deploy v2\"\n  kill -HUP \"$old\"\n  ;;\nbroken)\n  cp broken/config.json config.json\n  say \"3 seconds in: deploy v2 (there's a typo in its config.json)\"\n  kill -HUP \"$old\"\n  ;;\ntwenty)\n  for n in $(seq 2 21); do\n    install_version \"$n\"\n    kill -HUP \"$(cat server.pid)\"\n    for _ in $(seq 200); do logged \"v$n: listening\" && break; sleep 0.05; done\n    logged \"v$n: listening\" || { echo \"v$n never came up\"; break; }\n    printf 'deploy %2d: v%-2d is up\\n' $((n - 1)) \"$n\"\n    sleep 1.3\n  done\n  ;;\nesac\n\nwait \"$load\"\nsleep 0.5\ncat report.txt\n",
+   "wait/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"log\"\n\t\"net\"\n\t\"net/http\"\n\t\"os/signal\"\n\t\"syscall\"\n\n\t\"example.com/deploy/app\"\n)\n\nfunc main() {\n\tapp.Start()\n\n\tln, err := net.Listen(\"tcp\", \":8080\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tapp.Ready()\n\n\thttp.HandleFunc(\"POST /buy\", app.Buy)\n\tsrv := &http.Server{}\n\n\tctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)\n\tdefer stop()\n\tfinished := make(chan struct{})\n\tgo func() {\n\t\tdefer close(finished)\n\t\t<-ctx.Done()\n\t\tlog.Println(\"got SIGTERM. finishing the requests I have...\")\n\t\tsrv.Shutdown(context.Background())\n\t\tlog.Println(\"all finished. bye!\")\n\t}()\n\n\tlog.Println(srv.Serve(ln))\n\t<-finished // don't leave until Shutdown is done\n}\n"
+  }
+ },
+ "sessions": {
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "versions": [
+   {
+    "show": "$ go version",
+    "cmd": "go version",
+    "out": "go version go1.27.5 linux/arm64\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go list -m golang.org/x/sys",
+    "cmd": "go list -m golang.org/x/sys",
+    "out": "golang.org/x/sys v0.51.0\n",
+    "exit": 0
+   }
+  ],
+  "naive": [
+   {
+    "show": "$ bash try.sh naive restart",
+    "cmd": "bash try.sh naive restart",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: stop v1, then start v2 ---\n--- v1 has gone. starting v2 ---\n    v2: listening on :8080\n\n800 orders\n\n   301  answered by v1\n   338  answered by v2\n   130  connection refused\n    31  charged, no answer\n\nrequests failed: 161\nthe slow one: charged, no answer\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "shutdown": [
+   {
+    "show": "$ bash try.sh shutdown restart",
+    "cmd": "bash try.sh shutdown restart",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: stop v1, then start v2 ---\n    v1: got SIGTERM. finishing the requests I have...\n    v1: http: Server closed\n--- v1 has gone. starting v2 ---\n    v2: listening on :8080\n\n800 orders\n\n   300  answered by v1\n   338  answered by v2\n   131  connection refused\n    31  charged, no answer\n\nrequests failed: 162\nthe slow one: charged, no answer\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "wait": [
+   {
+    "show": "$ bash try.sh wait restart",
+    "cmd": "bash try.sh wait restart",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: stop v1, then start v2 ---\n    v1: got SIGTERM. finishing the requests I have...\n    v1: http: Server closed\n    v1: all finished. bye!\n--- v1 has gone. starting v2 ---\n    v2: listening on :8080\n\n800 orders\n\n   331  answered by v1\n   132  answered by v2\n   337  connection refused\n\nrequests failed: 337\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "taken": [
+   {
+    "show": "$ bash try.sh wait overlap",
+    "cmd": "bash try.sh wait overlap",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: start v2 next to v1 ---\n    v2: listen tcp :8080: bind: address already in use\n--- v2 didn't start ---\n\n800 orders\n\n   800  answered by v1\n\nrequests failed: 0\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "reuseport": [
+   {
+    "show": "$ bash try.sh reuseport overlap",
+    "cmd": "bash try.sh reuseport overlap",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: start v2 next to v1 ---\n    v2: listening on :8080\n--- v2 is up. stopping v1 ---\n    v1: got SIGTERM. finishing the requests I have...\n    v1: http: Server closed\n    v1: all finished. bye!\n\n800 orders\n\n   450  answered by v1\n   350  answered by v2\n\nrequests failed: 0\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "two-sockets": [
+   {
+    "show": "$ go run ./backlog",
+    "cmd": "go run ./backlog",
+    "out": "v1 and v2 each have their own socket on port 8080\n100 clients have connected. nobody has called Accept yet\nv1 closes its listener\n\n 47 answered by v2\n 53 connection reset by peer\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "migrate": [
+   {
+    "show": "$ cat /proc/sys/net/ipv4/tcp_migrate_req",
+    "cmd": "cat /proc/sys/net/ipv4/tcp_migrate_req",
+    "out": "0\n",
+    "exit": 0
+   }
+  ],
+  "one-socket": [
+   {
+    "show": "$ go run ./backlog -shared",
+    "cmd": "go run ./backlog -shared",
+    "out": "v1 has a socket on port 8080, and v2 has a copy of that same socket\n100 clients have connected. nobody has called Accept yet\nv1 closes its listener\n\n100 answered by v2\n  0 connection reset by peer\n",
+    "exit": 0
+   }
+  ],
+  "handover": [
+   {
+    "show": "$ bash try.sh handover signal",
+    "cmd": "bash try.sh handover signal",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: deploy v2 ---\n    v1: got SIGHUP. starting the new version and handing it my socket\n    v1: finishing the requests I have...\n    v2: listening on :8080\n    v1: all finished. bye!\n\n800 orders\n\n   331  answered by v1\n   469  answered by v2\n\nrequests failed: 0\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "broken": [
+   {
+    "show": "$ bash try.sh handover broken",
+    "cmd": "bash try.sh handover broken",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: deploy v2 (there's a typo in its config.json) ---\n    v1: got SIGHUP. starting the new version and handing it my socket\n    v1: finishing the requests I have...\n    v2: can't read config.json: invalid character '}' looking for beginning of object key string\n    v1: all finished. bye!\n\n800 orders\n\n   331  answered by v1\n   369  connection refused\n   100  hung up on, not charged\n\nrequests failed: 469\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "ready-broken": [
+   {
+    "show": "$ bash try.sh ready broken",
+    "cmd": "bash try.sh ready broken",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: deploy v2 (there's a typo in its config.json) ---\n    v1: got SIGHUP. starting the new version, and waiting to hear from it\n    v2: can't read config.json: invalid character '}' looking for beginning of object key string\n    v1: the new version never said it was ready. I'm staying\n\n800 orders\n\n   800  answered by v1\n\nrequests failed: 0\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "twenty": [
+   {
+    "show": "$ bash try.sh ready twenty",
+    "cmd": "bash try.sh ready twenty",
+    "out": "--- v1 is up. here come the orders ---\ndeploy  1: v2  is up\ndeploy  2: v3  is up\ndeploy  3: v4  is up\ndeploy  4: v5  is up\ndeploy  5: v6  is up\ndeploy  6: v7  is up\ndeploy  7: v8  is up\ndeploy  8: v9  is up\ndeploy  9: v10 is up\ndeploy 10: v11 is up\ndeploy 11: v12 is up\ndeploy 12: v13 is up\ndeploy 13: v14 is up\ndeploy 14: v15 is up\ndeploy 15: v16 is up\ndeploy 16: v17 is up\ndeploy 17: v18 is up\ndeploy 18: v19 is up\ndeploy 19: v20 is up\ndeploy 20: v21 is up\n\n6000 orders\n\n  5980  answered, by 21 different versions of the server\n    20  hung up on, not charged\n\nrequests failed: 20\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "flags": [
+   {
+    "show": "$ go run ./flags",
+    "cmd": "go run ./flags",
+    "out": "just opened                    v1's socket is non-blocking\nafter ln.File()                v1's socket is non-blocking\nafter exec with ExtraFiles     v1's socket is BLOCKING\n",
+    "exit": 0
+   }
+  ],
+  "late": [
+   {
+    "show": "$ go run ./late",
+    "cmd": "go run ./late",
+    "out": "server:  accepted the connection\nserver:  called Shutdown\nclient:  sending my request\nclient:  no answer: EOF\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./late -close-first",
+    "cmd": "go run ./late -close-first",
+    "out": "server:  accepted the connection\nserver:  closed the listener. not calling Shutdown yet\nclient:  sending my request\nhandler: running\nclient:  got HTTP/1.1 200 OK\nserver:  called Shutdown\n",
+    "exit": 0
+   }
+  ],
+  "final": [
+   {
+    "show": "$ bash try.sh final signal",
+    "cmd": "bash try.sh final signal",
+    "out": "    v1: listening on :8080\n--- v1 is up. here come the orders ---\n--- 3 seconds in: deploy v2 ---\n    v1: got SIGHUP. starting the new version, and waiting to hear from it\n    v2: listening on :8080\n    v1: the new version says it's ready\n    v1: finishing the requests I have...\n    v1: all finished. bye!\n\n800 orders\n\n   431  answered by v1\n   369  answered by v2\n\nrequests failed: 0\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "twenty-fixed": [
+   {
+    "show": "$ bash try.sh final twenty",
+    "cmd": "bash try.sh final twenty",
+    "out": "--- v1 is up. here come the orders ---\ndeploy  1: v2  is up\ndeploy  2: v3  is up\ndeploy  3: v4  is up\ndeploy  4: v5  is up\ndeploy  5: v6  is up\ndeploy  6: v7  is up\ndeploy  7: v8  is up\ndeploy  8: v9  is up\ndeploy  9: v10 is up\ndeploy 10: v11 is up\ndeploy 11: v12 is up\ndeploy 12: v13 is up\ndeploy 13: v14 is up\ndeploy 14: v15 is up\ndeploy 15: v16 is up\ndeploy 16: v17 is up\ndeploy 17: v18 is up\ndeploy 18: v19 is up\ndeploy 19: v20 is up\ndeploy 20: v21 is up\n\n6000 orders\n\n  6000  answered, by 21 different versions of the server\n\nrequests failed: 0\nthe slow one: answered by v1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

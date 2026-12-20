@@ -1,0 +1,14 @@
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
+func main() {
+	if n, err := strconv.Atoi("42"); err != nil {
+		fmt.Println("not a number:", err)
+	} else {
+		fmt.Println("n doubled:", n*2)
+	}
+}

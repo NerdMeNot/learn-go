@@ -1,0 +1,176 @@
+---
+title: "Push updates to the browser in Go with coder/websocket"
+description: "What coder/websocket gives a Go server for pushing live updates over WebSockets, a quick example, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "coder/websocket"
+lib:
+  name: "coder/websocket"
+  job: "push-updates-to-the-browser"
+  facts:
+    what: 'coder/websocket is "a minimal and idiomatic WebSocket library for Go".'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/coder/websocket"
+    version: "v1.8.16"
+    released: "4 Dec 2026"
+    licence: "ISC"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your page is waiting for news from the server. You give it 100 milliseconds, nothing arrives, so you wait another 100. In most Go code that loop is boring and fine. With this library the first timeout *ends the connection*, and the second wait fails straight away, without waiting at all.
+
+</div>
+
+[coder/websocket](https://github.com/coder/websocket) lets a Go server hold a connection open to a browser and send it things whenever it likes: build progress, a new row for a dashboard, "someone replied to your comment". The page doesn't ask over and over. It opens one WebSocket and the server talks when it has something to say.
+
+## Why it makes sense
+
+Go's standard library has no WebSocket server. The old `golang.org/x/net/websocket` package is there, but this library's README says it [is deprecated](https://github.com/coder/websocket/blob/v1.8.16/README.md#golangorgxnetwebsocket) and points at [golang/go#18152](https://github.com/golang/go/issues/18152). So for WebSockets you're picking a library, and this is one of the choices.
+
+You might not need a WebSocket at all, though. If the page only *listens*, plain `net/http` can do it with server-sent events: the server keeps one response open and writes `data: ...` lines into it, and the browser's [`EventSource`](https://developer.mozilla.org/en-US/docs/Web/API/EventSource) reads them. MDN's description is that, unlike WebSockets, these events are unidirectional. Here's the same three updates with no library:
+
+<Files guide="libraries-coder-websocket" dir="ws" files={['sse/main.go']} />
+
+<Session guide="libraries-coder-websocket" run="sse" />
+
+If that covers your page, you're done. A WebSocket earns its place when the page also talks back on the same connection: a chat box, a shared cursor, a game.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.8.16, released on 4 December 2026, and the repository was pushed to on 18 December, the day we checked. It's ISC licensed, not archived and has no known security advisories. Its README says [Coder now maintains it](https://github.com/coder/websocket/blob/v1.8.16/README.md), after nhooyr wrote and looked after it from 2019 to 2024. The module needs Go 1.26 or newer, per its [go.mod](https://github.com/coder/websocket/blob/v1.8.16/go.mod). [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's a deploy that reports progress. The server pushes three updates, and then it waits for the page to go away. There's no browser on the machine that runs these examples, so a Go client made with `websocket.Dial` plays the page. In a real page that part is a few lines of JavaScript with the [`WebSocket`](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket) API, which we have not run here:
+
+```js title="In the page (not run here)"
+const ws = new WebSocket("ws://localhost:8080/feed")
+ws.onmessage = (e) => console.log(JSON.parse(e.data))
+```
+
+And the Go program, server and stand-in page together:
+
+<Files guide="libraries-coder-websocket" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-coder-websocket" run="run" />
+
+Three lines in the handler matter. `Accept` turns the HTTP request into a WebSocket. `CloseRead` starts a goroutine that reads from the connection, and gives you a context that ends when the page leaves, which is how the last line of the output happened. `wsjson.Write` sends a struct as JSON.
+
+We passed `context.Background()` to `CloseRead` and not `r.Context()`, because the docs for [`Accept`](https://github.com/coder/websocket/blob/v1.8.16/accept.go#L100-L101) say that using the request's context after `Accept` returns "may lead to unexpected behavior".
+
+## What's unusual about it
+
+**Every read and write takes a context.** The README lists [first class `context.Context` support](https://github.com/coder/websocket/blob/v1.8.16/README.md) as a highlight. It has a catch we'll get to in the bites.
+
+**It doesn't broadcast.** You get one `*websocket.Conn` per page, and keeping a list of them is your job. The doc comment on `Conn` says [every method may be called concurrently, except `Reader` and `Read`](https://github.com/coder/websocket/blob/v1.8.16/conn.go#L30), so a hub is a mutex and a map:
+
+<Files guide="libraries-coder-websocket" dir="ws" files={['fanout/main.go']} />
+
+Three pages connect. Page `c` leaves after two updates, so the third update only reaches `a` and `b`:
+
+<Session guide="libraries-coder-websocket" run="fanout" />
+
+This hub writes to the pages one after another, each with a one second limit. A page that's stuck holds up the pages after it. It's a sketch of the shape, and not something to ship.
+
+**Closing is a conversation.** [`Close`](https://github.com/coder/websocket/blob/v1.8.16/close.go#L89-L90) sends a close frame and then waits up to 5 seconds for the other side to answer. `CloseNow` hangs up immediately. That's why you see `defer c.CloseNow()` at the top of the handlers: it's the cheap cleanup for every early return.
+
+## Where it bites
+
+All four of these compile, and `go vet` has nothing to say about any of them.
+
+<details>
+<summary>A message over 32,768 bytes closes the connection</summary>
+
+Servers usually *send* the big things, so it's easy to forget that the limit applies to whoever is reading. Here the server pushes a 40,000 byte snapshot. One Go client reads it with the defaults, and one calls `SetReadLimit` first:
+
+<Session guide="libraries-coder-websocket" run="limit" />
+
+The [default is 32768 bytes](https://github.com/coder/websocket/blob/v1.8.16/read.go#L88-L96), and a message bigger than that makes the read fail and the connection close. (The `32769` in the message is the limit plus the one extra byte the library reads to detect the overflow.) It applies to whoever is reading: a Go client of your pushes, and your server when a page sends something big.
+
+<Files guide="libraries-coder-websocket" dir="ws" files={['limit/main.go']} />
+
+</details>
+
+<details>
+<summary>A page on another origin gets a 403</summary>
+
+Say your server is on port 8080 and your front end's dev server is on port 5173. The page loads, `new WebSocket(...)` fails, and the Go code looks perfectly fine. We can't run a browser here, so this program sends the `Origin` header a browser would. [RFC 6455 says](https://www.rfc-editor.org/rfc/rfc6455#section-10.2) that header "is sent by browser clients". Which of these four do you think get in?
+
+<Session guide="libraries-coder-websocket" run="origin" />
+
+`Accept` [refuses cross-origin requests by default](https://github.com/coder/websocket/blob/v1.8.16/accept.go#L96-L97), and `OriginPatterns` is the list of hosts you're willing to talk to. Note the first line, though. A request with [no `Origin` header at all](https://github.com/coder/websocket/blob/v1.8.16/accept.go#L229-L233) goes straight through, so this check is about other people's web pages and means nothing to a script. `InsecureSkipVerify` turns the check off, and its docs say [you probably want `OriginPatterns` instead](https://github.com/coder/websocket/blob/v1.8.16/accept.go#L31-L33).
+
+<Files guide="libraries-coder-websocket" dir="ws" files={['origin/main.go']} />
+
+</details>
+
+<details>
+<summary>A read with a timeout can't be retried</summary>
+
+This is the lede. The server has news after 300 milliseconds, and the client reads with a 100 millisecond context, twice:
+
+<Session guide="libraries-coder-websocket" run="timeout" />
+
+The doc comment on `Conn` is upfront about it: ["On any error from any method, the connection is closed with an appropriate reason. This applies to context expirations as well unfortunately."](https://github.com/coder/websocket/blob/v1.8.16/conn.go#L38-L41) So a context with a timeout on a read isn't "wait a bit", it's "wait a bit, then hang up". If you want idle detection, use a context that lives as long as the connection, and cancel it yourself when you mean it.
+
+<Files guide="libraries-coder-websocket" dir="ws" files={['timeout/main.go']} />
+
+</details>
+
+<details>
+<summary>A server that only pushes still has to read</summary>
+
+A push server has nothing to read, so it doesn't. Then the page closes politely. The program below is the quick example without `CloseRead`, with a stand-in page that calls `Close`. It takes five seconds, so while you wait, guess what the error says:
+
+<Session guide="libraries-coder-websocket" run="noreader" />
+
+The `Conn` docs say ["You must always read from the connection. Otherwise control frames will not be handled."](https://github.com/coder/websocket/blob/v1.8.16/conn.go#L32-L33) The page's close frame is a control frame. The server never looked at it, so it never answered, and `Close` gave up after its 5 second wait. The server's loop only stopped after the stand-in page gave up and hung up, which is the last line. A Go client did this, and we haven't run a real browser against it, so a browser may behave differently. The fix is still one line: call `CloseRead`, as the quick example does.
+
+<Files guide="libraries-coder-websocket" dir="ws" files={['noreader/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[gorilla/websocket](/libraries/gorilla-websocket/)** has a README that calls it a complete and tested implementation of the protocol with a stable API. The coder/websocket README lists what gorilla has that it doesn't: prepared writes and configurable buffer sizes. Its latest release is v1.5.3 from June 2024 and the last push was in March 2025. The repository isn't archived, so for new code it comes down to whether you need those two things, and what your existing code already imports.
+
+**[Centrifuge](/libraries/centrifuge/)** is for when you want channels, presence and history, and you're not planning to write a hub. It brings client SDKs for browsers and other platforms, falls back to other transports than WebSocket, and can use Redis to run on several servers. Its README says there is no v1 release and the API may change. It was last pushed to on 14 December 2026.
+
+**[melody](/libraries/melody/)** is a small framework on top of gorilla/websocket. It has `Broadcast` to send to everyone connected, message buffers that make concurrent writes safe, and automatic ping/pong heartbeats. Its latest release is v1.4.0, from October 2025.
+
+**[Datastar SDK](/libraries/datastar-sdk/)** is the Go SDK for Datastar. Its README example reads values from the request, then uses a server-sent events writer, like the first example, to patch elements and client-side state in the page. It was last pushed to on 2 June 2026.
+
+## If an AI writes your coder/websocket code
+
+All four of those compile and run fine until the moment they don't, which is a good setup for generated code. These lines come from what we ran:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In a handler that only pushes, call c.CloseRead(context.Background()) after Accept and use the context it returns. Without a reader, the page's close frame is never answered and Close takes 5 seconds to fail.
+- Never use a context with a short timeout on Read to poll. When any context expires, the connection is closed. Use one context for the life of the connection.
+- Call SetReadLimit on any connection that will read a message bigger than 32768 bytes, client or server.
+- For a page on another origin, set AcceptOptions.OriginPatterns. Prefer it to InsecureSkipVerify when a browser gets a 403.
+- Don't use r.Context() after Accept returns. Keep a list of connections behind a mutex yourself: the library doesn't broadcast.
+```
+
+## The health check, in full
+
+coder/websocket, with the four libraries named above for comparison. GitHub allows few unauthenticated requests, and when the run below says "unknown" for the last two columns, it ran out. We asked GitHub's API separately on 18 December 2026: none of the five repositories is archived, and the last pushes were coder/websocket 18 Dec 2026, Centrifuge 14 Dec 2026, Datastar SDK 2 Jun 2026, melody 28 Oct 2025 and gorilla/websocket 19 Mar 2025.
+
+<Session guide="libraries-coder-websocket" run="health" />
+
+## Related on this site
+
+- [context](/learn/context/), for what cancelling a context does and why every call here takes one
+- [net/http](/learn/net-http/), for the handlers and `ResponseWriter` that `Accept` upgrades
+- [Goroutines](/learn/goroutines/), for the goroutine `CloseRead` starts for you
+- [Build an HTTP API with chi](/libraries/chi/), for the router you'll probably put this handler behind
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and coder/websocket v1.8.16 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. Servers are `httptest` servers inside the same program, and a Go client stands in for the browser: no real browser was used. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

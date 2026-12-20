@@ -1,0 +1,205 @@
+---
+title: "Handle money and decimals in Go with shopspring/decimal"
+description: "Why float64 loses pennies, how shopspring/decimal fixes it, six places it bites with real runs, and when apd, go-money or currency fit better."
+sidebar:
+  label: "shopspring/decimal"
+lib:
+  name: "shopspring/decimal"
+  job: "handle-money-and-decimals"
+  facts:
+    what: 'decimal is "Arbitrary-precision fixed-point decimal numbers in go".'
+    source: "From its README. Its go.mod requires nothing outside the standard library."
+    repo: "https://github.com/shopspring/decimal"
+    version: "v1.6.0"
+    released: "18 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "1 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Add ten dimes. Ten times 0.10 should be exactly 1.00, and Go will tell you it's 0.9999999999999999, not equal to 1. Computers count in twos, and a tenth can't be written exactly in twos, the way a third can't be written exactly in tens. Money lives in tens.
+
+</div>
+
+[shopspring/decimal](https://github.com/shopspring/decimal) is a number type that counts in tens: `19.99` is stored as 1999 with the point two places from the right, so nothing gets lost on the way in or while you add. It's for prices in Go when you don't want to store whole cents.
+
+## Why it makes sense
+
+Go has no decimal type. Whole cents in an `int64` is fine for plain totals, with nothing to install. It gets awkward when you multiply by 8.875% tax, or divide a bill.
+
+There's also [`math/big`](https://pkg.go.dev/math/big). The library's FAQ says why it didn't use that: `big.Rat` keeps fractions, so you still have to round when you print, and `big.Int` changes the value you call it on, which is easy to misuse. A `Decimal` never changes; you get a new one.
+
+So decimal fits prices, rates and quantities that need exact sums and a rounding rule you pick. It doesn't know what a currency is, so it won't stop you adding pounds to euros ([alternatives below](#what-else-is-out-there)).
+
+## Is anyone still looking after it?
+
+Yes, with a gap. We used v1.6.0, from 18 October 2026, and the last push was on 1 November. MIT, not archived, no known security advisories as of 18 December. The [module proxy's version list](https://proxy.golang.org/github.com/shopspring/decimal/@v/list) goes v1.4.0 (12 April 2024), v1.5.0 (5 October 2026), v1.6.0: two and a half years with no release, then two in a fortnight. GitHub counts 64 open issues and pull requests. (GitHub's API labels the licence "other" because the LICENSE file also carries the MIT text of the project this was forked from; [deps.dev](https://deps.dev/go/github.com%2Fshopspring%2Fdecimal) says MIT.) [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+What's ten dimes in decimal? What's a third times three? And a coffee costs `2.50`: what does Go print?
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-shopspring-decimal" run="run" />
+
+Ten dimes now equals 1. A third times three is different: `Div` gave up after sixteen threes, and multiplying gave sixteen nines. A third can't be written in finitely many digits, so you choose where it stops.
+
+The basket is 59.97, with tax 5.3223375 kept exactly until you ask for `Round(2)` and get 65.29. And `2.50` printed as `2.5`, because `String` drops trailing zeros. For two places, use `StringFixed(2)`.
+
+## What's unusual about it
+
+**A decimal is a whole number and a power of ten.** [The struct](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L122-L133) is a `*big.Int` and an `int32` exponent, with `number = value * 10 ^ exp`. So 2.5 is 25 with exponent -1, and 2.50 is 250 with exponent -2. Same number, different insides, hence the bite about `==`.
+
+**There are two ways to round a half.** `Round` and `RoundBank` agree except on an exact half:
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['rounding/main.go']} />
+
+<Session guide="libraries-shopspring-decimal" run="rounding" />
+
+[`Round`](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L1289-L1316) sends halves away from zero. `RoundBank` sends a half to the even neighbour, so 0.5 and 2.5 go down and 1.5 goes up. The [docs](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L1404-L1417) say that on a tie the rounded value "is taken as the even number". In the second table, 2.675 comes out the same both ways, because the even neighbour is 2.68. 2.665 splits them. Your accountant may have an opinion.
+
+**The settings are global.** `DivisionPrecision`, `TrimTrailingZeros` and `MarshalJSONWithoutQuotes` are [package-level variables](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L30-L47). Change one and it changes every decimal in the program, other libraries' included. The README says to set them once at start-up, since changing one while other goroutines use the library is a data race, and lists per-call alternatives like `DivRound` and `StringFixed`.
+
+## Where it bites
+
+All six compile, and `go vet` has nothing to say about any of them.
+
+<details>
+<summary>Add doesn't add to anything</summary>
+
+To a `big.Int` user, `total.Add(x)` looks like it adds x to total. A loop that totals 19.99, 4.50 and 2.50, then the same loop with one change:
+
+<Session guide="libraries-shopspring-decimal" run="discard" />
+
+A `Decimal` is [immutable](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L122-L123), so `Add` leaves `total` as it was. Throw the answer away and the total stays at zero, with no complaint. The fix is `total = total.Add(x)`, and the same for `Sub`, `Mul` and `Div`.
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['discard/main.go']} />
+
+</details>
+
+<details>
+<summary>== says 2.5 isn't 2.5, and map lookups miss</summary>
+
+`a` and `b` are both parsed from `"2.5"`, and `c` is `"2.50"`. Which pairs are equal?
+
+<Session guide="libraries-shopspring-decimal" run="equal" />
+
+Not even `a == b`. A `Decimal` [holds a pointer](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L124-L133) to its big integer, so `==` compares two pointers, and each parse made its own. `Equal` compares the numbers and knows 2.5 and 2.50 are the same.
+
+The map is the quiet one: a `Decimal` key compiles, and a lookup with a second `2.5` finds nothing. Use `Equal` or `Cmp`, and keep decimals out of keys.
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['equal/main.go']} />
+
+</details>
+
+<details>
+<summary>Splitting a bill loses a penny, and Div stops at sixteen places</summary>
+
+Three people, one 100.00 bill, split with `Div`, then with each share rounded to pennies:
+
+<Session guide="libraries-shopspring-decimal" run="split" />
+
+[`Div`](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L774-L778) stops at `DivisionPrecision` places, 16. So three shares come back as 99.9999999999999999, and rounded to pennies they leave a penny missing. The README warns you can't "just send `N/3` to three different people. You have to pick one to send `N - (2/3*N)` to." The program's last line does that.
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['split/main.go']} />
+
+</details>
+
+<details>
+<summary>A price that didn't parse is free</summary>
+
+Four prices from a web form: one fine, one with a European comma, one with a dollar sign, one blank. The program discards the error:
+
+<Session guide="libraries-shopspring-decimal" run="parse" />
+
+When [`NewFromString`](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L245-L329) can't read the text it returns an error and a zero `Decimal`. Zero is a perfectly good number, so three customers got a free item and nothing crashed. The README's own example does `fee, _ := decimal.NewFromString(".035")`, fine for a constant and not for user input. Check the error. For text with symbols there's [`NewFromFormattedString`](https://pkg.go.dev/github.com/shopspring/decimal#NewFromFormattedString), which strips what a regexp matches.
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['parse/main.go']} />
+
+</details>
+
+<details>
+<summary>JSON gets a string, and the trailing zero is gone</summary>
+
+A coffee at `2.50` goes out as JSON. What does `price` look like? Then a client sends one price quoted and one not:
+
+<Session guide="libraries-shopspring-decimal" run="jsonout" />
+
+By default [`MarshalJSON`](https://github.com/shopspring/decimal/blob/v1.6.0/encoding.go#L26-L37) writes a string through `String`, so it's `"2.5"`. A client that expects `2.50`, or a number, will be surprised. Reading takes both `"1.20"` and `1.20`.
+
+Two ways out. The README's FAQ suggests a wrapper type with its own `MarshalJSON` calling `StringFixed(2)`, like `Money` above, which only changes the fields you use it on. Or `MarshalJSONWithoutQuotes` (the run's last line), which changes every decimal in the program. The [source warns about it](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L67-L75): many JSON readers, "ex: Javascript's", use double-precision floats, "which means you can potentially silently lose precision".
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['jsonout/main.go']} />
+
+</details>
+
+<details>
+<summary>NewFromFloat panics on NaN</summary>
+
+The average of an empty list is 0 divided by 0, which is `NaN`. Hand that to `NewFromFloat`:
+
+<Session guide="libraries-shopspring-decimal" run="nan" />
+
+The [doc comment](https://github.com/shopspring/decimal/blob/v1.6.0/decimal.go#L394-L408) says "this will panic on NaN, +/-inf". The program uses `recover` to read the message; without it, it crashes. If a float64 could be `NaN` or infinite, check with `math.IsNaN` and `math.IsInf` first.
+
+<Files guide="libraries-shopspring-decimal" dir="ws" files={['nan/main.go']} />
+
+</details>
+
+## What else is out there
+
+Each does something decimal doesn't, and each was run once, [in one program](#what-the-others-printed) below.
+
+**[cockroachdb/apd](/libraries/apd/)** tells you when a result was rounded. Arithmetic lives on a `Context` that holds the precision and returns condition flags (inexact, rounded, overflow and so on) that you can turn into errors. It follows the [General Decimal Arithmetic](http://speleotrove.com/decimal/) spec, like Python's `decimal`. decimal's own README says apd is "arbitrary precision, mutable and rich API similar to `big.Int`, more performant than this library".
+
+**[Rhymond/go-money](/libraries/go-money/)** stores an integer count of the smallest unit with a currency attached, in the style of Fowler's Money pattern, and has `Split` and `Allocate` built in. Comparing two currencies gives you an error instead of nonsense.
+
+**[bojanz/currency](/libraries/currency/)** pairs an amount with a currency code and formats it for a locale (`33,34 €` in French). Underneath it uses apd, and its README says the `Amount` struct lets the implementation change without breaking your code.
+
+Decimal's README lists [more alternatives](https://github.com/shopspring/decimal#alternative-libraries), some tuned for speed.
+
+### What the others printed
+
+<Files guide="libraries-shopspring-decimal" dir="others" files={['main.go', 'go.mod']} />
+
+<Session guide="libraries-shopspring-decimal" run="others" />
+
+apd stopped at ten digits because we asked for ten, and flagged the result inexact and rounded. go-money and currency both split 100.00 three ways and gave the extra penny to the first person.
+
+## If an AI writes your decimal code
+
+Each of these is a normal-looking line, so an assistant has no reason to avoid it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Assign the result of every decimal method: total = total.Add(x). Add, Sub, Mul and Div return a new value and leave the receiver alone.
+- Compare decimals with Equal or Cmp, never ==, and never use a decimal.Decimal as a map key. Two parses of "2.5" are not == and a lookup misses.
+- Check the error from decimal.NewFromString. On failure it returns zero, which looks like a free price.
+- Div stops at 16 places. Use DivRound(d, places) and give the leftover penny to one person; three rounded shares of 100.00 add up to 99.99.
+- Print money with StringFixed(2). String() drops trailing zeros, and so does JSON. For one JSON field, use a wrapper type with its own MarshalJSON; don't set the global MarshalJSONWithoutQuotes.
+- Never call NewFromFloat with a value that could be NaN or Inf, it panics.
+```
+
+## The health check, in full
+
+decimal, with the three libraries named above:
+
+<Session guide="libraries-shopspring-decimal" run="health" />
+
+## Related on this site
+
+- [Types and zero values](/learn/types-zero-values/), since `Decimal{}` is a usable 0
+- [JSON](/learn/encoding-json/), for the `MarshalJSON` method the Money wrapper uses
+- [Pointers](/learn/pointers/), for what `==` compares when a struct holds a pointer
+- [Errors](/learn/errors/), for checking `err` first
+- [Databases](/libraries/databases/), for storing a price (decimal's README lists database/sql support)
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and decimal v1.6.0 on Linux (arm64). Every program is complete and every output is from a real run. The three other libraries (apd v3.2.3, go-money v1.0.15, currency v1.5.1) ran once, in the program near the end. Where the page says what a library does without a run, the sentence comes from its README, linked. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

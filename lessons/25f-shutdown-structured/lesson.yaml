@@ -1,0 +1,148 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "Graceful shutdown and structured concurrency"
+seo_title: "Go graceful shutdown: signal.NotifyContext, SIGTERM, http.Server.Shutdown and draining workers"
+part: "concurrency-depth"
+layout: steps
+description: "Graceful shutdown in Go: SIGINT and SIGTERM with signal.NotifyContext, http.Server.Shutdown, draining workers, timeouts, Kubernetes grace periods."
+intro: >-
+  You release a new version of your service while somebody is halfway through placing an
+  order. What happens to their order? Here we'll make a program that hears the request to
+  stop, finishes what it's doing, and only then leaves.
+coming_from:
+  python: >-
+    You know `loop.add_signal_handler(SIGTERM, stopping.set)` and an `asyncio.Event`? Here
+    that's `signal.NotifyContext`, which turns the signal into a cancelled context. The end
+    of the `TaskGroup` is `wg.Wait()`, and shutdown is just ordinary code in `main` after
+    `<-ctx.Done()`.
+  typescript: >-
+    This'll catch you out: Node stays alive while anything is pending, but Go exits the
+    moment `main` returns, so `main` has to wait. `process.on("SIGTERM", () => ac.abort())`
+    is `signal.NotifyContext`, and the `AbortSignal` is the context. `signal.aborted` is
+    `ctx.Err() != nil`, and `signal.reason` is `context.Cause`.
+  ruby: >-
+    Where you'd write `Signal.trap("TERM")`, you want `signal.NotifyContext`. The difference
+    is that nothing runs inside a trap. A context gets cancelled, and every goroutine
+    watching `ctx.Done()` stops by itself. Your `Thread#join` for each worker is
+    `wg.Wait()`.
+  php: >-
+    You've probably never had to think about this, because PHP-FPM or the web server stops
+    PHP for you. A Go service *is* the server, so it catches SIGTERM itself (`pcntl_signal`
+    is the nearest thing). It stops accepting, finishes the requests in flight with
+    `Shutdown`, and only then lets `main` return.
+  java: >-
+    On the JVM, running threads can keep you alive. Running goroutines won't: `main`
+    returning ends a Go program, so `main` has to wait. And there are no shutdown hooks.
+    `NotifyContext` cancels a context on SIGTERM, and `main` carries on and shuts things
+    down in order, in plain code.
+  kotlin: >-
+    You're used to the library doing this: a scope waits for its children and cancels them.
+    In Go it's a convention, made of `wg.Wait()` and a context. And cancellation interrupts
+    nothing. Where Kotlin needed `NonCancellable` to finish the job, Go's worker only
+    checks `ctx.Done()` between jobs.
+  csharp: >-
+    Where you have `IHostApplicationLifetime.ApplicationStopping` or
+    `PosixSignalRegistration`, Go has `signal.NotifyContext`, and your `CancellationToken`
+    is a `context.Context`. What you won't find is a host with a shutdown timeout built in.
+    You pass one to `srv.Shutdown` yourself.
+  c: >-
+    Good news: you don't write a handler under async-signal-safe rules. The runtime catches
+    the signal and cancels a context, and ordinary goroutines react to it. Your
+    `volatile sig_atomic_t` flag and the self-pipe trick both turn into `<-ctx.Done()`.
+  cpp: >-
+    `std::jthread` with `std::stop_token` is very close to this: the stop token is a
+    context, and joining in the destructor is `wg.Wait()`. The catch is that Go never joins
+    for you, so whoever owns a goroutine has to wait for it explicitly.
+notes:
+  - >-
+    `signal.NotifyContext` gives you a context that's cancelled when SIGINT or SIGTERM
+    arrives. Until `stop` is called, those signals no longer end the program. All they do
+    is cancel the context.
+  - >-
+    The worker `select`s between a job and `ctx.Done()`, so a signal can't cut a job in
+    half. Look at job 3: it was running when the signal came, and it still finished.
+  - >-
+    `wg.Wait()` is the ownership part. `main` started the worker, so `main` waits for it.
+    And `context.Cause` (new in Go 1.26 for `NotifyContext`) tells us which signal ended it.
+gotcha:
+  title: "Serve returns, main returns, and the request in flight is lost"
+  kind: wrong
+  expected: |-
+    client got: your order is saved
+    server stopped
+  looks_fine: >-
+    You've done this properly. The signal starts `Shutdown`, which waits for requests in
+    flight, and `main` waits on `Serve`. So when `Serve` returns `ErrServerClosed`, the
+    server must have stopped, and you can print "server stopped" and go home.
+  go_does: >-
+    `Serve` returns the moment `Shutdown` *starts*. So `main` printed "server stopped" and
+    returned while `Shutdown` was still waiting for the request, and a Go program ends when
+    `main` returns. The server announced a clean stop, and the client never got its answer.
+  why: >-
+    The `Shutdown` documentation does warn you: "When Shutdown is called, Serve,
+    ListenAndServe, and ListenAndServeTLS immediately return ErrServerClosed. Make sure the
+    program doesn't exit and waits instead for Shutdown to return." So that's the fix: send
+    `Shutdown`'s result on a channel and have `main` wait for it, with a timeout on the
+    context it's given.
+  langs:
+    python:
+      status: wrong
+      says: >-
+        It loses the request too, on this run. `shutdown()` stops `serve_forever`, which
+        checks for it every 0.5 seconds (`poll_interval`), and the handler runs in a daemon
+        thread, which dies with the program. Whether the 0.2-second request finishes first
+        depends on timing, so the output changes from run to run.
+    typescript:
+      status: runs
+      says: >-
+        The client gets its answer. Node keeps the process alive while a connection is
+        open, and `server.close`'s callback only runs after the last one ends.
+    ruby:
+      status: none
+      says: >-
+        There's nothing to run here. Ruby has shipped no HTTP server since WEBrick stopped
+        being bundled in Ruby 3.0, and servers such as Puma handle SIGTERM and drain requests
+        themselves.
+    php:
+      status: none
+      says: >-
+        Your PHP code doesn't own the server. PHP-FPM or the web server receives SIGTERM
+        and decides what happens to requests in flight.
+    java:
+      status: none
+      says: >-
+        You're told to choose the wait. The JDK's `HttpServer.stop(delay)` waits up to
+        `delay` seconds for exchanges to finish, and the JVM does not exit while non-daemon
+        threads run.
+    kotlin:
+      status: none
+      says: >-
+        Same story as Java: the wait is an argument, in `HttpServer.stop(delay)`.
+    csharp:
+      status: none
+      says: >-
+        The waiting is built in. ASP.NET Core's host handles SIGTERM and gives requests in
+        flight until a shutdown timeout (30 seconds by default) to finish.
+    c:
+      status: none
+      says: >-
+        There's no standard HTTP server. To drain connections by hand you'd track each one
+        and join its thread, which is what `Shutdown` does for you in Go.
+    cpp:
+      status: none
+      says: >-
+        There's no standard HTTP server here either, and each library has its own
+        stop-and-drain call.
+faq:
+  - q: "Does Shutdown cancel the contexts of requests in flight?"
+    a: >-
+      No. `Shutdown` leaves a running handler's `r.Context()` alone, and the handler runs to
+      the end, which is the point of a graceful shutdown. That context is cancelled if the
+      client goes away, or if `BaseContext` ties every request to a context you cancel
+      yourself. If you do that, cancel it only when the grace period has run out, not at
+      the signal.
+  - q: "What is the difference between Shutdown and Close?"
+    a: >-
+      `Shutdown` is polite and `Close` isn't. `Shutdown(ctx)` stops accepting, closes idle
+      connections, and waits for active ones to finish, until `ctx` ends. `Close()` closes
+      every listener and connection at once, cutting off requests in flight. You'll usually
+      use both: `Shutdown` with a deadline, and `Close` if the deadline passes.

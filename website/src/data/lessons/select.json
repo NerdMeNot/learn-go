@@ -1,0 +1,434 @@
+{
+ "id": "select",
+ "title": "Select",
+ "seo_title": "Go select: timeouts, default, nil channels and for-select loops",
+ "part": "concurrency",
+ "description": "Go's select statement for programmers from other languages: waiting on several channels, timeouts, default, nil channels, and the leaks it causes.",
+ "layout": "steps",
+ "intro": "Say you've texted two friends for a lift. You want whoever answers first, and if neither does soon, you'll take the bus. This lesson is how a goroutine waits for several things at once.",
+ "coming_from": {
+  "python": "You know this as `asyncio.wait(..., return_when=FIRST_COMPLETED)` or `concurrent.futures.wait`. Go's version is for channels, it's a statement with one block per case, and there's no event loop involved. The bit to unlearn is `timeout=`. A timeout is just one more case, `<-time.After(d)`.",
+  "typescript": "Think `Promise.race`, for channels, where each contestant gets its own block of code. A timeout is a case like any other (`<-time.After(d)`). And a channel can deliver many values where a promise settles once, so you'll usually see `select` inside a `for` loop.",
+  "ruby": "First things first, this has nothing to do with `Enumerable#select`. Go's `select` waits on several channels at once and runs the block of the first one that's ready, as `Queue#pop(timeout:)` does for a single queue. If you know `IO.select`, it's closer to that, for channels.",
+  "php": "Have you ever used `stream_select`, to wait on several streams with a timeout? That's the nearest thing you have. Go's `select` waits on channels between goroutines in one program, and runs the code of whichever case was ready.",
+  "java": "Take `CompletableFuture.anyOf` plus `get(timeout)`, make it a statement, and you've got `select`. Each case is a channel operation with its own block. It'll look like a `switch` to you, so here's the trap: the cases aren't tried in order. A ready case is picked at random.",
+  "kotlin": "You've probably seen the `select { onReceive { ... } }` expression in kotlinx.coroutines. Go has the same idea built into the language. One difference that could bite you: when several cases are ready, Go picks one at random, where Kotlin's `select` favours the first clause.",
+  "csharp": "It's `Task.WhenAny` for channels, written as a statement with one block per case. Your `Task.Delay` becomes just another case, `<-time.After(d)`. And you'll usually see the whole thing sitting in a `for` loop, handling many values.",
+  "c": "The name isn't a coincidence, it's named after `select(2)`. What `select` and `poll` do for file descriptors, this does for channels: wait until one of several is ready, with an optional timeout. The runtime does the waiting, and you never rebuild an fd set again.",
+  "cpp": "If you've ever wanted to wait on two futures or two queues at once, you know how it ends: a mutex, a `condition_variable` and an afternoon, because C++ has no `select` over them. Go's `select` waits on several channels at once, picks one ready case at random, and runs its block."
+ },
+ "notes": [
+  "`select { case v := <-a: ... case b <- x: ... }` waits until one case can go ahead, then runs that case and no other. If several are ready, it picks one at random.",
+  "Add a `default:` case and the select stops waiting: if nothing is ready, `default` runs at once. Handy. Put it in a `for` loop, though, and you've written a busy spin.",
+  "`case <-time.After(d):` is a timeout. Careful inside a loop: it makes a fresh timer on every pass, so what it measures is the gap between values, and the whole loop can run far longer.",
+  "A nil channel is never ready, so you can switch a case off by setting its channel variable to `nil`. And `break` inside a `select` only leaves the `select`. To get out of the `for` around it, use a label or `return`."
+ ],
+ "gotcha": {
+  "title": "The timeout that leaves a goroutine behind",
+  "kind": "leak",
+  "shows": "goroutines a second later: 4",
+  "looks_fine": "This is the textbook timeout. Start the work in a goroutine, then wait for its answer or for the timer, whichever comes first. You test it and every call returns on time with an error, exactly as written. And in most languages, walking away from a slow task like this costs nothing.",
+  "go_does": "You get your three timeouts, on time. Then the program waits a second and counts its goroutines: 4, not 1. Each search finished long ago, but its goroutine is stuck on `ch <- ...`. The channel is unbuffered, so the send waits for a receiver, and the only receiver gave up and went home. Nothing will ever receive, so the goroutine and everything it holds stay for the life of the program, one more for every timeout.",
+  "why": "A send on an unbuffered channel is a hand-over, and it only completes when another goroutine receives. The timeout case in `select` lets the receiver leave, and nobody tells the sender. The fix is tiny. A buffer of one (`make(chan string, 1)`) gives the late answer somewhere to go, so the send completes, the goroutine ends, and the value is collected with the channel. It's why the Go blog's own timeout example uses a buffered channel. If you want the work to stop as well, pass a `context.Context`.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc search(query string) string {\n\ttime.Sleep(200 * time.Millisecond) // a slow backend\n\treturn \"results for \" + query\n}\n\n// searchWithTimeout gives up after limit and returns an error instead.\nfunc searchWithTimeout(query string, limit time.Duration) (string, error) {\n\tch := make(chan string)\n\tgo func() { ch <- search(query) }()\n\tselect {\n\tcase r := <-ch:\n\t\treturn r, nil\n\tcase <-time.After(limit):\n\t\treturn \"\", errors.New(\"search timed out\")\n\t}\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines at start:\", runtime.NumGoroutine())\n\tfor _, q := range []string{\"go\", \"select\", \"timeout\"} {\n\t\t_, err := searchWithTimeout(q, 50*time.Millisecond)\n\t\tfmt.Println(q+\":\", err)\n\t}\n\ttime.Sleep(time.Second) // long after every search has finished\n\tfmt.Println(\"goroutines a second later:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines at start: 1\ngo: search timed out\nselect: search timed out\ntimeout: search timed out\ngoroutines a second later: 4\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc search(query string) string {\n\ttime.Sleep(200 * time.Millisecond) // a slow backend\n\treturn \"results for \" + query\n}\n\n// searchWithTimeout gives up after limit and returns an error instead.\nfunc searchWithTimeout(query string, limit time.Duration) (string, error) {\n\tch := make(chan string, 1) // room for the answer, read or not\n\tgo func() { ch <- search(query) }()\n\tselect {\n\tcase r := <-ch:\n\t\treturn r, nil\n\tcase <-time.After(limit):\n\t\treturn \"\", errors.New(\"search timed out\")\n\t}\n}\n\nfunc main() {\n\tfmt.Println(\"goroutines at start:\", runtime.NumGoroutine())\n\tfor _, q := range []string{\"go\", \"select\", \"timeout\"} {\n\t\t_, err := searchWithTimeout(q, 50*time.Millisecond)\n\t\tfmt.Println(q+\":\", err)\n\t}\n\ttime.Sleep(time.Second) // long after every search has finished\n\tfmt.Println(\"goroutines a second later:\", runtime.NumGoroutine())\n}\n",
+   "cmd": "$ go run .",
+   "out": "goroutines at start: 1\ngo: search timed out\nselect: search timed out\ntimeout: search timed out\ngoroutines a second later: 1\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "runs",
+    "says": "One thread left, the main one. A `queue.Queue()` with no size limit never makes `put` wait, so each thread finishes once its search is done. The late answers sit in queues nobody reads, and are collected with them.",
+    "code": "import queue\nimport threading\nimport time\n\n\ndef search(query):\n    time.sleep(0.2)  # a slow backend\n    return \"results for \" + query\n\n\ndef search_with_timeout(query, limit):\n    q = queue.Queue()  # no size limit: put never waits\n    threading.Thread(target=lambda: q.put(search(query))).start()\n    try:\n        return q.get(timeout=limit), None\n    except queue.Empty:\n        return None, \"search timed out\"\n\n\nprint(\"threads at start:\", threading.active_count())\nfor q in [\"go\", \"select\", \"timeout\"]:\n    _, err = search_with_timeout(q, 0.05)\n    print(f\"{q}: {err}\")\ntime.sleep(1)  # long after every search has finished\nprint(\"threads a second later:\", threading.active_count())\n",
+    "cmd": "$ python3 main.py",
+    "out": "threads at start: 1\ngo: search timed out\nselect: search timed out\ntimeout: search timed out\nthreads a second later: 1\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "runs",
+    "says": "`Promise.race` settles with the timeout. The losing promise still resolves later, to an empty room, but nothing is left waiting: the count is 0.",
+    "code": "let running = 0;\n\nfunction search(query: string): Promise<string> {\n  running++;\n  return new Promise((resolve) =>\n    setTimeout(() => {\n      running--;\n      resolve(\"results for \" + query);\n    }, 200), // a slow backend\n  );\n}\n\nasync function searchWithTimeout(query: string, limit: number): Promise<string | Error> {\n  const timeout = new Promise<Error>((resolve) =>\n    setTimeout(() => resolve(new Error(\"search timed out\")), limit),\n  );\n  return Promise.race([search(query), timeout]);\n}\n\nasync function main() {\n  for (const q of [\"go\", \"select\", \"timeout\"]) {\n    const r = await searchWithTimeout(q, 50);\n    console.log(`${q}: ${r instanceof Error ? r.message : r}`);\n  }\n  await new Promise((r) => setTimeout(r, 1000)); // long after every search has finished\n  console.log(\"searches still running a second later:\", running);\n}\n\nmain();\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "go: search timed out\nselect: search timed out\ntimeout: search timed out\nsearches still running a second later: 0\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "`Thread::Queue#push` never waits on an unbounded queue, so each search thread ends a little after the timeout. Check back a second later and only the main thread is left.",
+    "code": "def search(query)\n  sleep 0.2 # a slow backend\n  \"results for #{query}\"\nend\n\ndef search_with_timeout(query, limit)\n  q = Thread::Queue.new # no size limit: push never waits\n  Thread.new { q.push(search(query)) }\n  result = q.pop(timeout: limit) # nil when the time is up\n  result ? [result, nil] : [nil, \"search timed out\"]\nend\n\nputs \"threads at start: #{Thread.list.size}\"\n%w[go select timeout].each do |q|\n  _, err = search_with_timeout(q, 0.05)\n  puts \"#{q}: #{err}\"\nend\nsleep 1 # long after every search has finished\nputs \"threads a second later: #{Thread.list.size}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "threads at start: 1\ngo: search timed out\nselect: search timed out\ntimeout: search timed out\nthreads a second later: 1\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "Standard PHP has no threads to leave behind. A request runs start to finish, and everything it started is cleaned up when it ends."
+   },
+   "java": {
+    "status": "runs",
+    "says": "`get(50, MILLISECONDS)` throws `TimeoutException`, but the task carries on in the common pool, stores its result in the future, and finishes. The future holds the late answer, and no thread is left blocked.",
+    "code": "import java.util.concurrent.CompletableFuture;\nimport java.util.concurrent.TimeUnit;\nimport java.util.concurrent.TimeoutException;\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic class Main {\n    static final AtomicInteger running = new AtomicInteger();\n\n    static String search(String query) {\n        running.incrementAndGet();\n        try {\n            Thread.sleep(200); // a slow backend\n        } catch (InterruptedException e) {\n            Thread.currentThread().interrupt();\n        }\n        running.decrementAndGet();\n        return \"results for \" + query;\n    }\n\n    static String searchWithTimeout(String query, long limitMs) throws Exception {\n        try {\n            return CompletableFuture.supplyAsync(() -> search(query)).get(limitMs, TimeUnit.MILLISECONDS);\n        } catch (TimeoutException e) {\n            return \"search timed out\";\n        }\n    }\n\n    public static void main(String[] args) throws Exception {\n        for (String q : new String[] {\"go\", \"select\", \"timeout\"}) {\n            System.out.println(q + \": \" + searchWithTimeout(q, 50));\n        }\n        Thread.sleep(1000); // long after every search has finished\n        System.out.println(\"searches still running a second later: \" + running.get());\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "go: search timed out\nselect: search timed out\ntimeout: search timed out\nsearches still running a second later: 0\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "The idiomatic Kotlin timeout, `withTimeoutOrNull(50) { search(q) }`, cancels the search itself: its `delay` throws, its `finally` runs, and a second later no search is still running. A line-for-line port of the Go version (a child, a rendezvous `Channel`, `select` with `onTimeout`) doesn't leak either, but for a worse reason: `coroutineScope` waits for the stuck child, so the call never returns at all (run under \"The friend who replies too late\").",
+    "code": "import kotlinx.coroutines.delay\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.withTimeoutOrNull\n\nvar running = 0 // every coroutine here runs on runBlocking's one thread\n\nsuspend fun search(query: String): String {\n    running++\n    try {\n        delay(200) // a slow backend\n        return \"results for $query\"\n    } finally {\n        running-- // runs when the search finishes or is cancelled\n    }\n}\n\n// searchWithTimeout gives up after limitMs; withTimeoutOrNull cancels the search itself.\nsuspend fun searchWithTimeout(query: String, limitMs: Long): String =\n    withTimeoutOrNull(limitMs) { search(query) } ?: \"search timed out\"\n\nfun main() = runBlocking {\n    for (q in listOf(\"go\", \"select\", \"timeout\")) {\n        println(\"$q: ${searchWithTimeout(q, 50)}\")\n    }\n    delay(1000) // long after every search has finished\n    println(\"searches still running a second later: $running\")\n}\n",
+    "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+    "out": "go: search timed out\nselect: search timed out\ntimeout: search timed out\nsearches still running a second later: 0\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "runs",
+    "says": "`Task.WhenAny` returns the delay, and the search task completes later and keeps its result. A task never waits for someone to read it, so none is left behind.",
+    "code": "int running = 0;\n\nasync Task<string> Search(string query)\n{\n    Interlocked.Increment(ref running);\n    await Task.Delay(200); // a slow backend\n    Interlocked.Decrement(ref running);\n    return \"results for \" + query;\n}\n\nasync Task<string> SearchWithTimeout(string query, int limitMs)\n{\n    var search = Search(query);\n    var first = await Task.WhenAny(search, Task.Delay(limitMs));\n    return first == search ? search.Result : \"search timed out\";\n}\n\nforeach (var q in new[] { \"go\", \"select\", \"timeout\" })\n{\n    Console.WriteLine($\"{q}: {await SearchWithTimeout(q, 50)}\");\n}\nawait Task.Delay(1000); // long after every search has finished\nConsole.WriteLine($\"searches still running a second later: {running}\");\n",
+    "cmd": "$ dotnet run",
+    "out": "go: search timed out\nselect: search timed out\ntimeout: search timed out\nsearches still running a second later: 0\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "none",
+    "says": "C has no channels or futures. Build the same thing with a thread writing into a pipe nobody reads and it would block once the pipe filled up, and stay blocked, as in Go."
+   },
+   "cpp": {
+    "status": "wrong",
+    "says": "You get the opposite surprise. A future from `std::async` waits for its task in its destructor, so the \"timed out\" function still takes the full 200ms to return, and the search has always finished by then. No leak, but no timeout either!",
+    "code": "#include <atomic>\n#include <chrono>\n#include <future>\n#include <iostream>\n#include <string>\n#include <thread>\n\nusing namespace std::chrono_literals;\n\nstd::atomic<bool> finished{false};\n\nstd::string search(std::string query) {\n    std::this_thread::sleep_for(200ms); // a slow backend\n    finished = true;\n    return \"results for \" + query;\n}\n\nstd::string search_with_timeout(std::string query, std::chrono::milliseconds limit) {\n    auto f = std::async(std::launch::async, search, query);\n    if (f.wait_for(limit) == std::future_status::ready) return f.get();\n    return \"search timed out\";\n} // f is destroyed here, and a std::async future's destructor waits for the task\n\nint main() {\n    for (std::string q : {\"go\", \"select\", \"timeout\"}) {\n        finished = false;\n        auto r = search_with_timeout(q, 50ms);\n        std::cout << q << \": \" << r << \" (search already finished on return: \"\n                  << std::boolalpha << finished << \")\\n\";\n    }\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "go: search timed out (search already finished on return: true)\nselect: search timed out (search already finished on return: true)\ntimeout: search timed out (search already finished on return: true)\n",
+    "exit": 0
+   }
+  }
+ },
+ "faq": [
+  {
+   "q": "Does select check the cases in order, like switch?",
+   "a": "It doesn't. When several cases are ready, `select` picks one at random (the specification calls it \"a uniform pseudo-random selection\"), so that no case can starve the others. If you do want one channel to have priority, check it first in its own `select` with a `default`, then fall through to the full `select`.",
+   "good": {
+    "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tjobs := make(chan int, 100)\n\tfor i := range 100 {\n\t\tjobs <- i\n\t}\n\tquit := make(chan struct{})\n\tclose(quit) // asked to stop before the first job\n\n\tdone := 0\n\tfor {\n\t\tselect { // check quit on its own first: it wins whenever it is ready\n\t\tcase <-quit:\n\t\t\tfmt.Println(\"stopped after\", done, \"jobs\")\n\t\t\treturn\n\t\tdefault:\n\t\t}\n\t\tselect {\n\t\tcase <-quit:\n\t\t\tfmt.Println(\"stopped after\", done, \"jobs\")\n\t\t\treturn\n\t\tcase <-jobs:\n\t\t\tdone++\n\t\t}\n\t}\n}\n",
+    "cmd": "$ go run .",
+    "out": "stopped after 0 jobs\n",
+    "exit": 0
+   }
+  }
+ ],
+ "order": 28,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\n// fetch asks a mirror for a file; the answer arrives on the channel it returns.\nfunc fetch(mirror string, delay time.Duration) <-chan string {\n\tch := make(chan string, 1) // room for the answer, so a late sender never waits\n\tgo func() {\n\t\ttime.Sleep(delay)\n\t\tch <- mirror\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\ta := fetch(\"mirror-a\", 300*time.Millisecond)\n\tb := fetch(\"mirror-b\", 30*time.Millisecond)\n\n\tselect { // wait for whichever is ready first\n\tcase m := <-a:\n\t\tfmt.Println(\"first answer:\", m)\n\tcase m := <-b:\n\t\tfmt.Println(\"first answer:\", m)\n\tcase <-time.After(150 * time.Millisecond):\n\t\tfmt.Println(\"no answer in 150ms\")\n\t}\n\n\tc := fetch(\"mirror-c\", 500*time.Millisecond)\n\tselect {\n\tcase m := <-c:\n\t\tfmt.Println(\"answer:\", m)\n\tcase <-time.After(150 * time.Millisecond):\n\t\tfmt.Println(\"mirror-c: no answer in 150ms\")\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import time\nfrom concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait\n\n\ndef fetch(mirror, delay):\n    time.sleep(delay)\n    return mirror\n\n\npool = ThreadPoolExecutor()\na = pool.submit(fetch, \"mirror-a\", 0.3)\nb = pool.submit(fetch, \"mirror-b\", 0.03)\n\ndone, _ = wait([a, b], timeout=0.15, return_when=FIRST_COMPLETED)\nif done:\n    print(\"first answer:\", done.pop().result())\nelse:\n    print(\"no answer in 150ms\")\n\nc = pool.submit(fetch, \"mirror-c\", 0.5)\ndone, _ = wait([c], timeout=0.15)\nif done:\n    print(\"answer:\", c.result())\nelse:\n    print(\"mirror-c: no answer in 150ms\")\npool.shutdown(wait=False)\n",
+   "cmd": "$ python3 main.py",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "function fetchFrom(mirror: string, delay: number): Promise<string> {\n  return new Promise((resolve) => setTimeout(() => resolve(mirror), delay));\n}\n\nfunction timeout(ms: number): Promise<null> {\n  return new Promise((resolve) => setTimeout(() => resolve(null), ms));\n}\n\nasync function main() {\n  const a = fetchFrom(\"mirror-a\", 300);\n  const b = fetchFrom(\"mirror-b\", 30);\n  const first = await Promise.race([a, b, timeout(150)]);\n  console.log(first ? `first answer: ${first}` : \"no answer in 150ms\");\n\n  const c = await Promise.race([fetchFrom(\"mirror-c\", 500), timeout(150)]);\n  console.log(c ? `answer: ${c}` : \"mirror-c: no answer in 150ms\");\n}\n\nmain();\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "answers = Thread::Queue.new\n\ndef fetch(answers, mirror, delay)\n  Thread.new do\n    sleep delay\n    answers.push(mirror)\n  end\nend\n\nfetch(answers, \"mirror-a\", 0.3)\nfetch(answers, \"mirror-b\", 0.03)\nfirst = answers.pop(timeout: 0.15) # nil when the time is up\nputs first ? \"first answer: #{first}\" : \"no answer in 150ms\"\n\nlate = Thread::Queue.new\nfetch(late, \"mirror-c\", 0.5)\nc = late.pop(timeout: 0.15)\nputs c ? \"answer: #{c}\" : \"mirror-c: no answer in 150ms\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP has no threads in its standard build. The nearest thing to select is\n// stream_select, which waits on several streams at once: here, the output of\n// two child processes.\nfunction fetch(string $mirror, int $delayMs) {\n    $cmd = [PHP_BINARY, '-r', \"usleep($delayMs * 1000); echo '$mirror';\"];\n    $proc = proc_open($cmd, [1 => ['pipe', 'w']], $pipes);\n    return [$proc, $pipes[1]];\n}\n\nfunction first(array $streams, float $seconds): ?string {\n    $read = $streams;\n    $write = $except = null;\n    $ready = stream_select($read, $write, $except, 0, (int)($seconds * 1e6));\n    return $ready ? stream_get_contents(array_values($read)[0]) : null;\n}\n\n[$pa, $a] = fetch('mirror-a', 300);\n[$pb, $b] = fetch('mirror-b', 30);\n$m = first([$a, $b], 0.15);\necho $m !== null ? \"first answer: $m\\n\" : \"no answer in 150ms\\n\";\n\n[$pc, $c] = fetch('mirror-c', 500);\n$m = first([$c], 0.15);\necho $m !== null ? \"answer: $m\\n\" : \"mirror-c: no answer in 150ms\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.concurrent.CompletableFuture;\nimport java.util.concurrent.TimeUnit;\nimport java.util.concurrent.TimeoutException;\n\npublic class Main {\n    static CompletableFuture<String> fetch(String mirror, long delayMs) {\n        return CompletableFuture.supplyAsync(() -> mirror,\n                CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS));\n    }\n\n    public static void main(String[] args) throws Exception {\n        var a = fetch(\"mirror-a\", 300);\n        var b = fetch(\"mirror-b\", 30);\n        try {\n            System.out.println(\"first answer: \" + CompletableFuture.anyOf(a, b).get(150, TimeUnit.MILLISECONDS));\n        } catch (TimeoutException e) {\n            System.out.println(\"no answer in 150ms\");\n        }\n\n        var c = fetch(\"mirror-c\", 500);\n        try {\n            System.out.println(\"answer: \" + c.get(150, TimeUnit.MILLISECONDS));\n        } catch (TimeoutException e) {\n            System.out.println(\"mirror-c: no answer in 150ms\");\n        }\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import kotlinx.coroutines.CoroutineScope\nimport kotlinx.coroutines.ExperimentalCoroutinesApi\nimport kotlinx.coroutines.channels.Channel\nimport kotlinx.coroutines.channels.ReceiveChannel\nimport kotlinx.coroutines.delay\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.selects.onTimeout\nimport kotlinx.coroutines.selects.select\n\n// fetch asks a mirror for a file; the answer arrives on the channel it returns.\nfun CoroutineScope.fetch(mirror: String, delayMs: Long): ReceiveChannel<String> {\n    val ch = Channel<String>(1) // room for the answer, so a late sender never waits\n    launch {\n        delay(delayMs)\n        ch.send(mirror)\n    }\n    return ch\n}\n\n@OptIn(ExperimentalCoroutinesApi::class) // onTimeout is still marked experimental\nfun main() = runBlocking {\n    val a = fetch(\"mirror-a\", 300)\n    val b = fetch(\"mirror-b\", 30)\n\n    select { // wait for whichever is ready first\n        a.onReceive { println(\"first answer: $it\") }\n        b.onReceive { println(\"first answer: $it\") }\n        onTimeout(150) { println(\"no answer in 150ms\") }\n    }\n\n    val c = fetch(\"mirror-c\", 500)\n    select {\n        c.onReceive { println(\"answer: $it\") }\n        onTimeout(150) { println(\"mirror-c: no answer in 150ms\") }\n    }\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "async Task<string> Fetch(string mirror, int delayMs)\n{\n    await Task.Delay(delayMs);\n    return mirror;\n}\n\nvar a = Fetch(\"mirror-a\", 300);\nvar b = Fetch(\"mirror-b\", 30);\nvar first = await Task.WhenAny(a, b, Task.Delay(150));\nConsole.WriteLine(first == a || first == b\n    ? $\"first answer: {((Task<string>)first).Result}\"\n    : \"no answer in 150ms\");\n\nvar c = Fetch(\"mirror-c\", 500);\nConsole.WriteLine(await Task.WhenAny(c, Task.Delay(150)) == c\n    ? $\"answer: {c.Result}\"\n    : \"mirror-c: no answer in 150ms\");\n",
+   "cmd": "$ dotnet run",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <pthread.h>\n#include <stdio.h>\n#include <string.h>\n#include <sys/select.h>\n#include <unistd.h>\n\n// Threads write their answer into a pipe, and select(2) waits on the pipes'\n// read ends, with a timeout: the system call Go's select is named after.\nstruct job { const char *mirror; int delay_ms; int fd; };\n\nstatic void *fetch(void *arg) {\n    struct job *j = arg;\n    usleep(j->delay_ms * 1000);\n    write(j->fd, j->mirror, strlen(j->mirror));\n    return NULL;\n}\n\nstatic int start(struct job *j, const char *mirror, int delay_ms) {\n    int fds[2];\n    pipe(fds);\n    *j = (struct job){mirror, delay_ms, fds[1]};\n    pthread_t t;\n    pthread_create(&t, NULL, fetch, j);\n    pthread_detach(t);\n    return fds[0];\n}\n\n// first waits up to ms for one of the n pipes, and copies its answer into buf.\nstatic int first(int *fds, int n, int ms, char *buf, size_t size) {\n    fd_set set;\n    FD_ZERO(&set);\n    int max = 0;\n    for (int i = 0; i < n; i++) { FD_SET(fds[i], &set); if (fds[i] > max) max = fds[i]; }\n    struct timeval tv = {0, ms * 1000};\n    if (select(max + 1, &set, NULL, NULL, &tv) <= 0) return 0;\n    for (int i = 0; i < n; i++)\n        if (FD_ISSET(fds[i], &set)) { buf[read(fds[i], buf, size - 1)] = 0; return 1; }\n    return 0;\n}\n\nint main(void) {\n    static struct job ja, jb, jc; // static: the threads may outlive main\n    char buf[32];\n    int ab[2] = {start(&ja, \"mirror-a\", 300), start(&jb, \"mirror-b\", 30)};\n    if (first(ab, 2, 150, buf, sizeof buf)) printf(\"first answer: %s\\n\", buf);\n    else printf(\"no answer in 150ms\\n\");\n\n    int c[1] = {start(&jc, \"mirror-c\", 500)};\n    if (first(c, 1, 150, buf, sizeof buf)) printf(\"answer: %s\\n\", buf);\n    else printf(\"mirror-c: no answer in 150ms\\n\");\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <chrono>\n#include <condition_variable>\n#include <iostream>\n#include <mutex>\n#include <optional>\n#include <string>\n#include <thread>\n\nusing namespace std::chrono_literals;\n\n// A one-slot box: the first thread to put an answer in wins, and a waiter can\n// give up after a timeout. C++ has no select, so it is built from a mutex and a\n// condition variable.\nstruct FirstAnswer {\n    std::mutex m;\n    std::condition_variable cv;\n    std::optional<std::string> answer;\n\n    void put(std::string s) {\n        std::lock_guard lock(m);\n        if (!answer) answer = s;\n        cv.notify_all();\n    }\n    std::optional<std::string> wait(std::chrono::milliseconds limit) {\n        std::unique_lock lock(m);\n        cv.wait_for(lock, limit, [&] { return answer.has_value(); });\n        return answer;\n    }\n};\n\nstd::thread fetch(FirstAnswer &box, std::string mirror, std::chrono::milliseconds delay) {\n    return std::thread([&box, mirror, delay] {\n        std::this_thread::sleep_for(delay);\n        box.put(mirror);\n    });\n}\n\nint main() {\n    FirstAnswer ab, c;\n    std::thread ta = fetch(ab, \"mirror-a\", 300ms);\n    std::thread tb = fetch(ab, \"mirror-b\", 30ms);\n    if (auto m = ab.wait(150ms)) std::cout << \"first answer: \" << *m << \"\\n\";\n    else std::cout << \"no answer in 150ms\\n\";\n\n    std::thread tc = fetch(c, \"mirror-c\", 500ms);\n    if (auto m = c.wait(150ms)) std::cout << \"answer: \" << *m << \"\\n\";\n    else std::cout << \"mirror-c: no answer in 150ms\\n\";\n\n    ta.join(); // a std::thread must be joined (or detached) before it is destroyed\n    tb.join();\n    tc.join();\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "first answer: mirror-b\nmirror-c: no answer in 150ms\n",
+   "exit": 0
+  }
+ },
+ "snippets": {
+  "asynctimerchan.fail.go": {
+   "code": "//go:debug asynctimerchan=1\n\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"asking for the timers from before Go 1.23\")\n}\n",
+   "error": "# example\n./main.go:1:1: invalid //go:debug: removed GODEBUG \"asynctimerchan\" set to old value \"1\" (https://go.dev/doc/godebug#go-127)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "blocking-loop.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tdone := make(chan struct{})\n\tgo func() {\n\t\ttime.Sleep(50 * time.Millisecond)\n\t\tclose(done)\n\t}()\n\n\tpasses := 0\n\tfor {\n\t\tpasses++\n\t\tselect { // no default: the goroutine sleeps until done is closed\n\t\tcase <-done:\n\t\t\tfmt.Println(\"done after\", passes, \"pass round the loop\")\n\t\t\treturn\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "done after 1 pass round the loop\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "break-select.vet.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tchat := make(chan string, 2)\n\tchat <- \"leaving now\"\n\tchat <- \"two minutes away\"\n\tclose(chat)\n\tcancelled := make(chan bool) // stays quiet in this run\n\n\tfor round := 1; round <= 5; round++ { // at most 5, so this run ends\n\t\tselect {\n\t\tcase msg, ok := <-chat:\n\t\t\tif ok {\n\t\t\t\tfmt.Println(\"round\", round, msg)\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tfmt.Println(\"round\", round, \"chat closed, break\")\n\t\t\tbreak\n\t\tcase <-cancelled:\n\t\t\treturn\n\t\t}\n\t}\n\tfmt.Println(\"out of the loop\")\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:20:4: ineffective break statement. Did you mean to break out of the outer loop? (SA4011)",
+   "out": "round 1 leaving now\nround 2 two minutes away\nround 3 chat closed, break\nround 4 chat closed, break\nround 5 chat closed, break\nout of the loop\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "vet"
+  },
+  "busy-loop.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tdone := make(chan struct{})\n\tgo func() {\n\t\ttime.Sleep(50 * time.Millisecond)\n\t\tclose(done)\n\t}()\n\n\tspins := 0\n\tfor {\n\t\tselect {\n\t\tcase <-done:\n\t\t\tfmt.Println(\"done after\", spins, \"passes round the loop\")\n\t\t\treturn\n\t\tdefault: // nothing ready, so go straight round again\n\t\t\tspins++\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "done after 15134261 passes round the loop\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "deadline-reset.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\n// updates sends six messages, one every 100ms, then closes.\nfunc updates() <-chan string {\n\tch := make(chan string)\n\tgo func() {\n\t\tfor range 6 {\n\t\t\ttime.Sleep(100 * time.Millisecond)\n\t\t\tch <- \"nearly there\"\n\t\t}\n\t\tclose(ch)\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\tin := updates()\n\tgot := 0\n\tfor {\n\t\tselect {\n\t\tcase _, ok := <-in:\n\t\t\tif !ok {\n\t\t\t\tfmt.Println(\"read all\", got, \"updates; the limit never fired\")\n\t\t\t\treturn\n\t\t\t}\n\t\t\tgot++\n\t\tcase <-time.After(250 * time.Millisecond): // meant: 250ms for the whole loop\n\t\t\tfmt.Println(\"gave up after\", got, \"updates\")\n\t\t\treturn\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "read all 6 updates; the limit never fired\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "deadline.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\n// updates sends six messages, one every 100ms, then closes.\nfunc updates() <-chan string {\n\tch := make(chan string)\n\tgo func() {\n\t\tfor range 6 {\n\t\t\ttime.Sleep(100 * time.Millisecond)\n\t\t\tch <- \"nearly there\"\n\t\t}\n\t\tclose(ch)\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\tin := updates()\n\tlimit := time.After(250 * time.Millisecond) // one timer, made before the loop\n\tgot := 0\n\tfor {\n\t\tselect {\n\t\tcase _, ok := <-in:\n\t\t\tif !ok {\n\t\t\t\tfmt.Println(\"read all\", got, \"updates\")\n\t\t\t\treturn\n\t\t\t}\n\t\t\tgot++\n\t\tcase <-limit:\n\t\t\tfmt.Println(\"gave up after\", got, \"updates\")\n\t\t\treturn\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "gave up after 2 updates\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "evaluated.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc next(label string) int {\n\tfmt.Println(\"evaluated:\", label)\n\treturn 1\n}\n\nfunc main() {\n\tready := make(chan int, 1)\n\tready <- 7\n\tfull := make(chan int) // no receiver: a send here cannot go ahead\n\n\tselect {\n\tcase full <- next(\"the value for full\"): // never chosen, but its value is still computed\n\t\tfmt.Println(\"sent\")\n\tcase v := <-ready:\n\t\tfmt.Println(\"received\", v)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "evaluated: the value for full\nreceived 7\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "first-ready.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\n// reply is a friend who takes a while to text back.\nfunc reply(name string, takes time.Duration) <-chan string {\n\tch := make(chan string)\n\tgo func() {\n\t\ttime.Sleep(takes)\n\t\tch <- name + \" can drive\"\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\tasha := reply(\"Asha\", 200*time.Millisecond)\n\tben := reply(\"Ben\", 20*time.Millisecond)\n\n\tfor range 2 {\n\t\tselect {\n\t\tcase msg := <-asha:\n\t\t\tfmt.Println(msg)\n\t\tcase msg := <-ben:\n\t\t\tfmt.Println(msg)\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "Ben can drive\nAsha can drive\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "idle-timeout.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tin := make(chan string)\n\tgo func() {\n\t\tfor _, msg := range []string{\"hello\", \"are you there?\", \"still here\"} {\n\t\t\ttime.Sleep(50 * time.Millisecond)\n\t\t\tin <- msg\n\t\t}\n\t\t// then silence\n\t}()\n\n\tidle := time.NewTimer(200 * time.Millisecond) // one timer, reused\n\tfor {\n\t\tselect {\n\t\tcase msg := <-in:\n\t\t\tfmt.Println(\"message:\", msg)\n\t\t\tidle.Reset(200 * time.Millisecond) // since Go 1.23, no need to drain idle.C first\n\t\tcase <-idle.C:\n\t\t\tfmt.Println(\"idle for 200ms: closing the connection\")\n\t\t\treturn\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "message: hello\nmessage: are you there?\nmessage: still here\nidle for 200ms: closing the connection\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "labeled-break.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tchat := make(chan string, 2)\n\tchat <- \"leaving now\"\n\tchat <- \"two minutes away\"\n\tclose(chat)\n\tcancelled := make(chan bool)\n\n\tround := 0\nloop: // a name for the for loop\n\tfor {\n\t\tround++\n\t\tselect {\n\t\tcase msg, ok := <-chat:\n\t\t\tif !ok {\n\t\t\t\tfmt.Println(\"round\", round, \"chat closed, break\")\n\t\t\t\tbreak loop // leave the loop with that name\n\t\t\t}\n\t\t\tfmt.Println(\"round\", round, msg)\n\t\tcase <-cancelled:\n\t\t\treturn\n\t\t}\n\t}\n\tfmt.Println(\"out of the loop\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "round 1 leaving now\nround 2 two minutes away\nround 3 chat closed, break\nout of the loop\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "late-reply-fixed.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc ask() <-chan string {\n\tch := make(chan string, 1) // room for one reply\n\tgo func() {\n\t\ttime.Sleep(50 * time.Millisecond)\n\t\tch <- \"on my way\"\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\tfor range 3 {\n\t\tselect {\n\t\tcase msg := <-ask():\n\t\t\tfmt.Println(msg)\n\t\tcase <-time.After(10 * time.Millisecond):\n\t\t\tfmt.Println(\"taking the bus\")\n\t\t}\n\t}\n\ttime.Sleep(200 * time.Millisecond) // every friend has replied by now\n\tfmt.Println(\"goroutines left behind:\", runtime.NumGoroutine()-1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "taking the bus\ntaking the bus\ntaking the bus\ngoroutines left behind: 0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "late-reply.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc ask() <-chan string {\n\tch := make(chan string) // no buffer\n\tgo func() {\n\t\ttime.Sleep(50 * time.Millisecond)\n\t\tch <- \"on my way\"\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\tfor range 3 {\n\t\tselect {\n\t\tcase msg := <-ask():\n\t\t\tfmt.Println(msg)\n\t\tcase <-time.After(10 * time.Millisecond):\n\t\t\tfmt.Println(\"taking the bus\")\n\t\t}\n\t}\n\ttime.Sleep(200 * time.Millisecond) // every friend has replied by now\n\tfmt.Println(\"goroutines left behind:\", runtime.NumGoroutine()-1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "taking the bus\ntaking the bus\ntaking the bus\ngoroutines left behind: 3\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "nil-channel.go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// texts sends n messages and then closes.\nfunc texts(n int) <-chan string {\n\tch := make(chan string)\n\tgo func() {\n\t\tfor range n {\n\t\t\tch <- \"hi\"\n\t\t}\n\t\tclose(ch)\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\tasha, ben := texts(3), texts(2)\n\tread := 0\n\tfor asha != nil || ben != nil {\n\t\tselect {\n\t\tcase _, ok := <-asha:\n\t\t\tif !ok {\n\t\t\t\tasha = nil // this case can never be chosen again\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tread++\n\t\tcase _, ok := <-ben:\n\t\t\tif !ok {\n\t\t\t\tben = nil\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tread++\n\t\t}\n\t}\n\tfmt.Println(\"messages read:\", read)\n}\n",
+   "cmd": "$ go run .",
+   "out": "messages read: 5\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "non-blocking.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\ttray := make(chan string, 2) // room for two notifications\n\n\tfor _, note := range []string{\"Asha texted\", \"Ben texted\", \"battery low\"} {\n\t\tselect {\n\t\tcase tray <- note:\n\t\t\tfmt.Println(\"kept:\", note)\n\t\tdefault: // the tray is full: don't wait\n\t\t\tfmt.Println(\"no room, dropped:\", note)\n\t\t}\n\t}\n\n\tfor range 3 {\n\t\tselect {\n\t\tcase note := <-tray:\n\t\t\tfmt.Println(\"read:\", note)\n\t\tdefault: // the tray is empty: don't wait\n\t\t\tfmt.Println(\"nothing waiting\")\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "kept: Asha texted\nkept: Ben texted\nno room, dropped: battery low\nread: Asha texted\nread: Ben texted\nnothing waiting\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "one-at-a-time.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\n// reply is a friend who takes a while to text back.\nfunc reply(name string, takes time.Duration) <-chan string {\n\tch := make(chan string)\n\tgo func() {\n\t\ttime.Sleep(takes)\n\t\tch <- name + \" can drive\"\n\t}()\n\treturn ch\n}\n\nfunc main() {\n\tasha := reply(\"Asha\", 200*time.Millisecond)\n\tben := reply(\"Ben\", 20*time.Millisecond)\n\n\tfmt.Println(<-asha)\n\tfmt.Println(<-ben)\n}\n",
+   "cmd": "$ go run .",
+   "out": "Asha can drive\nBen can drive\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "random-choice.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tasha := make(chan string)\n\tben := make(chan string)\n\tclose(asha) // a closed channel is always ready to receive from\n\tclose(ben)\n\n\tcounts := map[string]int{}\n\tfor range 10_000 {\n\t\tselect {\n\t\tcase <-asha:\n\t\t\tcounts[\"Asha\"]++\n\t\tcase <-ben:\n\t\t\tcounts[\"Ben\"]++\n\t\t}\n\t}\n\tfmt.Println(\"Asha's case ran:\", counts[\"Asha\"])\n\tfmt.Println(\"Ben's case ran:\", counts[\"Ben\"])\n}\n",
+   "cmd": "$ go run .",
+   "out": "Asha's case ran: 4990\nBen's case ran: 5010\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "select-forever.deadlock.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"serving...\")\n\tselect {} // no cases: waits forever\n}\n",
+   "cmd": "$ go run .",
+   "out": "serving...\nfatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [select (no cases)]:\nmain.main()\n\t/home/you/example/main.go:7 +0x50\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "send-closed.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tresults := make(chan int, 1)\n\tquit := make(chan struct{})\n\n\tgo func() {\n\t\ttime.Sleep(10 * time.Millisecond)\n\t\tclose(results) // the receiving side \"cleans up\" by closing results\n\t}()\n\n\ttime.Sleep(50 * time.Millisecond)\n\tselect {\n\tcase results <- 1: // a send case on a closed channel is ready, and panics\n\t\tfmt.Println(\"sent\")\n\tcase <-quit:\n\t\tfmt.Println(\"quit\")\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: send on closed channel\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/you/example/main.go:18 +0xd8\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "send-or-quit.go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// friend keeps sending updates until done is closed.\nfunc friend(updates chan<- string, done <-chan struct{}, sent chan<- int) {\n\tn := 0\n\tfor {\n\t\tselect {\n\t\tcase updates <- \"still on my way\": // a send case\n\t\t\tn++\n\t\tcase <-done:\n\t\t\tsent <- n\n\t\t\treturn\n\t\t}\n\t}\n}\n\nfunc main() {\n\tupdates := make(chan string)\n\tdone := make(chan struct{})\n\tsent := make(chan int)\n\tgo friend(updates, done, sent)\n\n\tfor range 3 {\n\t\tfmt.Println(<-updates)\n\t}\n\tclose(done) // \"you can stop now\"\n\tfmt.Println(\"friend sent\", <-sent, \"updates and stopped\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "still on my way\nstill on my way\nstill on my way\nfriend sent 3 updates and stopped\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "shared-count.race.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tevents := make(chan int)\n\tgo func() {\n\t\tfor i := range 1000 {\n\t\t\tevents <- i\n\t\t}\n\t}()\n\n\tseen := 0\n\tgo func() {\n\t\tfor range events {\n\t\t\tseen++ // written by this goroutine...\n\t\t}\n\t}()\n\n\t<-time.After(50 * time.Millisecond)\n\tfmt.Println(\"seen so far:\", seen) // ...and read by main, with nothing in between\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "==================\nWARNING: DATA RACE\nRead at 0x············ by main goroutine:\n  main.main()\n      /home/you/example/main.go:24 +0x1a0\n\nPrevious write at 0x············ by goroutine 9:\n  main.main.func2()\n      /home/you/example/main.go:19 +0x48\n\nGoroutine 9 (running) created at:\n  main.main()\n      /home/you/example/main.go:17 +0x148\n==================\nseen so far: 1000\nFound 1 data race(s)\nexit status 66\n",
+   "exit": 66,
+   "lang": "go",
+   "mode": "race"
+  },
+  "shared-count.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tevents := make(chan int)\n\tgo func() {\n\t\tfor i := range 1000 {\n\t\t\tevents <- i\n\t\t}\n\t\tclose(events)\n\t}()\n\n\tresult := make(chan int)\n\tgo func() {\n\t\tseen := 0 // only this goroutine touches seen\n\t\tfor range events {\n\t\t\tseen++\n\t\t}\n\t\tresult <- seen // and hands the total over on a channel\n\t}()\n\n\tselect {\n\tcase n := <-result:\n\t\tfmt.Println(\"seen:\", n)\n\tcase <-time.After(time.Second):\n\t\tfmt.Println(\"gave up waiting\")\n\t}\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "seen: 1000\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "ticker.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tticker := time.NewTicker(20 * time.Millisecond)\n\tdefer ticker.Stop() // not needed for garbage collection since Go 1.23, but it stops the ticks at once\n\n\tstop := time.After(time.Second)\n\tfor beat := 1; ; beat++ {\n\t\tselect {\n\t\tcase <-ticker.C:\n\t\t\tfmt.Println(\"heartbeat\", beat)\n\t\t\tif beat == 3 {\n\t\t\t\tfmt.Println(\"enough\")\n\t\t\t\treturn\n\t\t\t}\n\t\tcase <-stop:\n\t\t\tfmt.Println(\"stopped\")\n\t\t\treturn\n\t\t}\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "heartbeat 1\nheartbeat 2\nheartbeat 3\nenough\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "time-after-loop.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc main() {\n\tmsgs := make(chan int)\n\tgo func() {\n\t\tfor i := 0; i < 1_000_000; i++ {\n\t\t\tmsgs <- i\n\t\t}\n\t\tclose(msgs)\n\t}()\n\n\tn := 0\nloop:\n\tfor {\n\t\tselect {\n\t\tcase _, ok := <-msgs:\n\t\t\tif !ok {\n\t\t\t\tbreak loop\n\t\t\t}\n\t\t\tn++\n\t\tcase <-time.After(time.Minute): // a new one-minute timer on every pass\n\t\t\tfmt.Println(\"no message for a minute\")\n\t\t\treturn\n\t\t}\n\t}\n\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(runtime.Version())\n\tfmt.Println(\"messages:\", n)\n\t// Rounded to the nearest 50 MiB, so that two runs print the same line.\n\tfmt.Println(\"heap in use after GC: about\", (m.HeapInuse>>20+25)/50*50, \"MiB\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "go1.27.5\nmessages: 1000000\nheap in use after GC: about 0 MiB\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "time-after-loop.go121.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc main() {\n\tmsgs := make(chan int)\n\tgo func() {\n\t\tfor i := 0; i < 1_000_000; i++ {\n\t\t\tmsgs <- i\n\t\t}\n\t\tclose(msgs)\n\t}()\n\n\tn := 0\nloop:\n\tfor {\n\t\tselect {\n\t\tcase _, ok := <-msgs:\n\t\t\tif !ok {\n\t\t\t\tbreak loop\n\t\t\t}\n\t\t\tn++\n\t\tcase <-time.After(time.Minute): // a new one-minute timer on every pass\n\t\t\tfmt.Println(\"no message for a minute\")\n\t\t\treturn\n\t\t}\n\t}\n\n\truntime.GC()\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(runtime.Version())\n\tfmt.Println(\"messages:\", n)\n\t// Rounded to the nearest 50 MiB, so that two runs print the same line.\n\tfmt.Println(\"heap in use after GC: about\", (m.HeapInuse>>20+25)/50*50, \"MiB\")\n}\n",
+   "cmd": "$ go1.21.13 run .",
+   "out": "go1.21.13\nmessages: 1000000\nheap in use after GC: about 200 MiB\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "go121"
+  },
+  "timeout-port.kt": {
+   "code": "import kotlinx.coroutines.ExperimentalCoroutinesApi\nimport kotlinx.coroutines.channels.Channel\nimport kotlinx.coroutines.coroutineScope\nimport kotlinx.coroutines.delay\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.selects.onTimeout\nimport kotlinx.coroutines.selects.select\nimport kotlinx.coroutines.withTimeoutOrNull\n\nsuspend fun search(query: String): String {\n    delay(200) // a slow backend\n    return \"results for $query\"\n}\n\n// The Go version, line for line: a child sends on a rendezvous channel, select times out.\n@OptIn(ExperimentalCoroutinesApi::class)\nsuspend fun searchWithTimeout(query: String, limitMs: Long): String = coroutineScope {\n    val ch = Channel<String>()\n    launch { ch.send(search(query)) }\n    select {\n        ch.onReceive { it }\n        onTimeout(limitMs) { \"search timed out\" }\n    } // coroutineScope still waits for the child, stuck in send\n}\n\nfun main() = runBlocking {\n    val r = withTimeoutOrNull(2000) { searchWithTimeout(\"go\", 50) }\n    println(\"returned within 2s: ${r ?: \"no, still waiting\"}\")\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "returned within 2s: no, still waiting\n",
+   "exit": 0,
+   "lang": "kotlin"
+  },
+  "timeout.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\n// ask texts a friend, who replies after a while.\nfunc ask(takes time.Duration) <-chan string {\n\tch := make(chan string)\n\tgo func() {\n\t\ttime.Sleep(takes)\n\t\tch <- \"on my way\"\n\t}()\n\treturn ch\n}\n\nfunc wait(takes time.Duration) {\n\tselect {\n\tcase msg := <-ask(takes):\n\t\tfmt.Println(msg)\n\tcase <-time.After(100 * time.Millisecond):\n\t\tfmt.Println(\"no reply, taking the bus\")\n\t}\n}\n\nfunc main() {\n\twait(10 * time.Millisecond) // a quick friend\n\twait(time.Second)           // a slow one\n}\n",
+   "cmd": "$ go run .",
+   "out": "on my way\nno reply, taking the bus\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "timer-hides.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\tnever := make(chan int) // nothing will ever send on this\n\tfmt.Println(\"waiting on a channel nobody sends on, and a 2s timer\")\n\tselect {\n\tcase <-never:\n\tcase <-time.After(2 * time.Second):\n\t\tfmt.Println(\"the timer fired; no deadlock was reported while it was pending\")\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "waiting on a channel nobody sends on, and a 2s timer\nthe timer fired; no deadlock was reported while it was pending\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "timer-stop.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc main() {\n\tfmt.Println(runtime.Version())\n\tt := time.NewTimer(10 * time.Millisecond)\n\ttime.Sleep(50 * time.Millisecond) // the timer fires while nobody is receiving\n\tt.Stop()\n\tt.Reset(time.Second) // start again: one second from now\n\n\tstart := time.Now()\n\t<-t.C\n\tif time.Since(start) < 500*time.Millisecond {\n\t\tfmt.Println(\"received at once: a stale value from the first firing\")\n\t} else {\n\t\tfmt.Println(\"received after about a second: no stale value\")\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "go1.27.5\nreceived after about a second: no stale value\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "timer-stop.go121.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\nfunc main() {\n\tfmt.Println(runtime.Version())\n\tt := time.NewTimer(10 * time.Millisecond)\n\ttime.Sleep(50 * time.Millisecond) // the timer fires while nobody is receiving\n\tt.Stop()\n\tt.Reset(time.Second) // start again: one second from now\n\n\tstart := time.Now()\n\t<-t.C\n\tif time.Since(start) < 500*time.Millisecond {\n\t\tfmt.Println(\"received at once: a stale value from the first firing\")\n\t} else {\n\t\tfmt.Println(\"received after about a second: no stale value\")\n\t}\n}\n",
+   "cmd": "$ go1.21.13 run .",
+   "out": "go1.21.13\nreceived at once: a stale value from the first firing\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "go121"
+  }
+ },
+ "exercises": {
+  "collect": {
+   "starter": "package collect\n\nimport \"time\"\n\n// Collect reads values from in until in is closed or until limit has passed\n// since Collect was called, whichever comes first, and returns what it read.\n// The limit is for the whole call, not for the gap between two values.\nfunc Collect(in <-chan int, limit time.Duration) []int {\n\tpanic(\"TODO: make one timer before the loop (time.After(limit)), then for-select on in and the timer\")\n}\n",
+   "test": "package collect\n\nimport (\n\t\"slices\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestCollectUntilClosed(t *testing.T) {\n\tin := make(chan int, 3)\n\tin <- 1\n\tin <- 2\n\tin <- 3\n\tclose(in)\n\tif got := Collect(in, time.Second); !slices.Equal(got, []int{1, 2, 3}) {\n\t\tt.Errorf(\"got %v, want [1 2 3]\", got)\n\t}\n}\n\nfunc TestCollectNothing(t *testing.T) {\n\tin := make(chan int)\n\tclose(in)\n\tgot := Collect(in, time.Second)\n\tif got == nil || len(got) != 0 {\n\t\tt.Errorf(\"got %#v, want an empty, non-nil slice\", got)\n\t}\n}\n\nfunc TestCollectStopsAtTheLimit(t *testing.T) {\n\tin := make(chan int, 2)\n\tin <- 1\n\tin <- 2 // never closed: only the limit can end the call\n\tstart := time.Now()\n\tgot := Collect(in, 50*time.Millisecond)\n\tif !slices.Equal(got, []int{1, 2}) {\n\t\tt.Errorf(\"got %v, want [1 2]\", got)\n\t}\n\tif took := time.Since(start); took > 500*time.Millisecond {\n\t\tt.Errorf(\"took %v; the limit was 50ms\", took)\n\t}\n}\n\nfunc TestLimitIsForTheWholeCall(t *testing.T) {\n\t// A value every 30ms for 600ms. A timer made inside the loop starts again on\n\t// every value and never fires; the limit must cut the stream short.\n\tin := make(chan int)\n\tgo func() {\n\t\tfor i := range 20 {\n\t\t\ttime.Sleep(30 * time.Millisecond)\n\t\t\tin <- i\n\t\t}\n\t\tclose(in)\n\t}()\n\tstart := time.Now()\n\tgot := Collect(in, 100*time.Millisecond)\n\tif took := time.Since(start); took > 400*time.Millisecond {\n\t\tt.Errorf(\"took %v and read %d values; the limit was 100ms for the whole call\", took, len(got))\n\t}\n}\n",
+   "starter_run": {
+    "code": "package collect\n\nimport \"time\"\n\n// Collect reads values from in until in is closed or until limit has passed\n// since Collect was called, whichever comes first, and returns what it read.\n// The limit is for the whole call, not for the gap between two values.\nfunc Collect(in <-chan int, limit time.Duration) []int {\n\tpanic(\"TODO: make one timer before the loop (time.After(limit)), then for-select on in and the timer\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestCollectUntilClosed (0.00s)\npanic: TODO: make one timer before the loop (time.After(limit)), then for-select on in and the timer [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Collect(...)\n\t/home/you/example/collect.go:9\nexample.TestCollectUntilClosed(0x············?)\n\t/home/you/example/collect_test.go:15 +0x78\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.003s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package collect\n\nimport \"time\"\n\n// Collect reads values from in until in is closed or until limit has passed\n// since Collect was called, whichever comes first, and returns what it read.\n// The limit is for the whole call, not for the gap between two values.\nfunc Collect(in <-chan int, limit time.Duration) []int {\n\tgot := []int{}\n\tdeadline := time.After(limit) // one timer for the whole call\n\tfor {\n\t\tselect {\n\t\tcase v, ok := <-in:\n\t\t\tif !ok {\n\t\t\t\treturn got\n\t\t\t}\n\t\t\tgot = append(got, v)\n\t\tcase <-deadline:\n\t\t\treturn got\n\t\t}\n\t}\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.155s\n",
+    "exit": 0
+   }
+  },
+  "merge": {
+   "starter": "package merge\n\n// Merge returns a channel that carries every value from a and from b, in the\n// order they arrive, and is closed once both a and b are closed.\nfunc Merge(a, b <-chan int) <-chan int {\n\tpanic(\"TODO: start a goroutine with a for-select over a and b; set a channel to nil once it is closed, and close out when both are nil\")\n}\n",
+   "test": "package merge\n\nimport (\n\t\"slices\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc send(vals ...int) <-chan int {\n\tch := make(chan int)\n\tgo func() {\n\t\tfor _, v := range vals {\n\t\t\tch <- v\n\t\t}\n\t\tclose(ch)\n\t}()\n\treturn ch\n}\n\n// collect reads out until it is closed, and fails the test if that takes more than a second.\nfunc collect(t *testing.T, out <-chan int) []int {\n\tt.Helper()\n\tvar got []int\n\tdeadline := time.After(time.Second)\n\tfor {\n\t\tselect {\n\t\tcase v, ok := <-out:\n\t\t\tif !ok {\n\t\t\t\tslices.Sort(got)\n\t\t\t\treturn got\n\t\t\t}\n\t\t\tgot = append(got, v)\n\t\tcase <-deadline:\n\t\t\tt.Fatalf(\"out was not closed within a second; got %v so far\", got)\n\t\t}\n\t}\n}\n\nfunc TestMergeBoth(t *testing.T) {\n\tgot := collect(t, Merge(send(1, 3, 5), send(2, 4)))\n\tif want := []int{1, 2, 3, 4, 5}; !slices.Equal(got, want) {\n\t\tt.Errorf(\"got %v, want %v\", got, want)\n\t}\n}\n\nfunc TestMergeOneEmpty(t *testing.T) {\n\tgot := collect(t, Merge(send(), send(7, 8, 9)))\n\tif want := []int{7, 8, 9}; !slices.Equal(got, want) {\n\t\tt.Errorf(\"got %v, want %v\", got, want)\n\t}\n}\n\nfunc TestMergeBothEmpty(t *testing.T) {\n\tif got := collect(t, Merge(send(), send())); len(got) != 0 {\n\t\tt.Errorf(\"got %v, want nothing\", got)\n\t}\n}\n\nfunc TestMergeKeepsZeros(t *testing.T) {\n\t// A closed channel gives zero values forever: they must not leak into the output.\n\tgot := collect(t, Merge(send(0), send(0, 0)))\n\tif want := []int{0, 0, 0}; !slices.Equal(got, want) {\n\t\tt.Errorf(\"got %v, want %v\", got, want)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package merge\n\n// Merge returns a channel that carries every value from a and from b, in the\n// order they arrive, and is closed once both a and b are closed.\nfunc Merge(a, b <-chan int) <-chan int {\n\tpanic(\"TODO: start a goroutine with a for-select over a and b; set a channel to nil once it is closed, and close out when both are nil\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestMergeBoth (0.00s)\npanic: TODO: start a goroutine with a for-select over a and b; set a channel to nil once it is closed, and close out when both are nil [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Merge(...)\n\t/home/you/example/merge.go:6\nexample.TestMergeBoth(0x············?)\n\t/home/you/example/merge_test.go:40 +0x84\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.004s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package merge\n\n// Merge returns a channel that carries every value from a and from b, in the\n// order they arrive, and is closed once both a and b are closed.\nfunc Merge(a, b <-chan int) <-chan int {\n\tout := make(chan int)\n\tgo func() {\n\t\tdefer close(out)\n\t\tfor a != nil || b != nil {\n\t\t\tselect {\n\t\t\tcase v, ok := <-a:\n\t\t\t\tif !ok {\n\t\t\t\t\ta = nil // a nil channel is never ready: the case is switched off\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tout <- v\n\t\t\tcase v, ok := <-b:\n\t\t\t\tif !ok {\n\t\t\t\t\tb = nil\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tout <- v\n\t\t\t}\n\t\t}\n\t}()\n\treturn out\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.001s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

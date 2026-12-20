@@ -1,0 +1,215 @@
+---
+title: "Take card payments in Go with Stripe"
+description: "What stripe-go does for you, a quick example with no account, six places it bites (retries, error logs, webhooks, nil fields) and the alternatives."
+sidebar:
+  label: "Stripe"
+lib:
+  name: "Stripe"
+  job: "use-a-cloud-or-a-platform"
+  facts:
+    what: 'stripe-go is "the official Stripe Go client library".'
+    source: "From its README. Outside its tests it needs one module, shopspring/decimal."
+    repo: "https://github.com/stripe/stripe-go"
+    version: "v87.3.0"
+    released: "17 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody clicks Pay, and the page sits there for a second, so they click again. Your handler runs twice and makes two calls to Stripe, and stripe-go sends both, each with its own idempotency key, because as far as it can tell you meant it. The library has a safety net for repeated requests. It doesn't cover this.
+
+</div>
+
+[stripe-go](https://github.com/stripe/stripe-go) is Stripe's own Go client, ["generated from our OpenAPI spec"](https://github.com/stripe/stripe-go/blob/v87.3.0/api_version.go#L3). There's a struct for nearly every object and every call, [441 files of them](#whats-unusual-about-it) in one package.
+
+## Why it makes sense
+
+For one endpoint, plain `net/http` is a fair choice: the `plain` program in this page's guide does a form-encoded POST in a handful of lines. As you grow you'd be writing paging, safe retries, typed errors and webhook signatures yourself.
+
+The price is build time and size: with an empty build cache, a `net/http`-only program took 12 seconds and the Stripe one 19, and its binary was 1.2 MB bigger ([below](#whats-unusual-about-it)).
+
+## Is anyone still looking after it?
+
+Yes. We used v87.3.0, released on 17 December 2026, and the last push was on 18 December. MIT, not archived, no known security advisories, 19 open issues, all as of 18 December. [Full check at the bottom](#the-health-check-in-full).
+
+The catch is how often the major version, which is in the import path, moves. Here's when the last five appeared, and the API version a few tags pin:
+
+<Session guide="libraries-stripe" run="majors" />
+
+The [README says](https://github.com/stripe/stripe-go/blob/v87.3.0/README.md#L634-L636) that fixes, including security fixes, go to the latest major only, and older ones "will not be receiving any updates". Moving costs too: every file that imports stripe changes its path.
+
+## A quick example
+
+No Stripe account here. The program talks to [stripe-mock](https://github.com/stripe/stripe-mock/blob/v0.208.0/README.md), Stripe's own mock server, whose responses are hardcoded, so the customer you create isn't the one you list. We make a customer, a $20.00 payment (`2000`, in cents), list customers, and send a parameter Stripe doesn't have. What happens?
+
+<Files guide="libraries-stripe" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-stripe" run="run" />
+
+A 400, as a `*stripe.Error` you can pick apart with `errors.As`. Note the `[ERROR]` line: by default the library [prints errors to stderr](https://github.com/stripe/stripe-go/blob/v87.3.0/README.md#L279-L283).
+
+Optional fields are pointers, so you'll write `stripe.String(...)` and `stripe.Int64(...)` a lot. A list isn't a slice: range over `.All(ctx)` and it fetches pages as you go.
+
+## What's unusual about it
+
+**There are three ways to call it.** The README recommends `stripe.Client`, [added in v82.1](https://github.com/stripe/stripe-go/blob/v87.3.0/README.md#L194-L196). The `client.API` style before it is ["marked as deprecated"](https://github.com/stripe/stripe-go/blob/v87.3.0/README.md#L194-L196), and the package-level style (`stripe.Key = "..."`, `customer.New(...)`) it ["plan[s] to deprecate"](https://github.com/stripe/stripe-go/blob/v87.3.0/README.md#L198-L200) and that doesn't support the V2 APIs.
+
+**It phones home, and leaves a file.** Telemetry is on by default, per the [README](https://github.com/stripe/stripe-go/blob/v87.3.0/README.md#L460-L464), and [the changelog](https://github.com/stripe/stripe-go/blob/v87.3.0/CHANGELOG.md#L25-L28) says what it sends. The README doesn't mention that the library [writes an ID file](https://github.com/stripe/stripe-go/blob/v87.3.0/telemetry_id.go#L40-L76) to `~/.config/stripe/telemetry_id`. The program calls a stand-in that records headers, in an empty home folder, then looks inside it. The third run turns telemetry off.
+
+<Session guide="libraries-stripe" run="unusual" />
+
+The second run has `CLAUDECODE=1` set. The library checks a [list of environment variables](https://github.com/stripe/stripe-go/blob/v87.3.0/stripe.go#L2134-L2150) that mean an AI coding tool is running, and adds `AIAgent/claude_code` to its User-Agent. To turn telemetry off, set `EnableTelemetry: stripe.Bool(false)` on the `BackendConfig`. (The comment on that field says "Defaults to false", but the global it falls back to is true.)
+
+<details>
+<summary>The program</summary>
+
+<Files guide="libraries-stripe" dir="ws" files={['unusual/main.go']} />
+
+</details>
+
+**It's one big package.** The session below counts its files, then builds `plain/main.go` (`net/http` only) and our quick example, each with an empty build cache:
+
+<Session guide="libraries-stripe" run="size" />
+
+## Where it bites
+
+Each program below talks to a stand-in server written inside it, so they show how stripe-go behaves, not what Stripe sends.
+
+<details>
+<summary>The retry is automatic, so the double click isn't covered</summary>
+
+Guess first: the server fails twice, then works. How many customers do you get, and how many attempts does the server see? Then we make the same call twice, like a double click.
+
+<Session guide="libraries-stripe" run="retry" />
+
+One call, three attempts, one customer, the [same key on every attempt](https://github.com/stripe/stripe-go/blob/v87.3.0/stripe.go#L866-L877), and a pause of at least half a second before each retry. Its edge is the second test: two separate calls get two different keys and make two customers, because the key is made per call. If they should be one, give both the same `IdempotencyKey`, from something you own, like an order ID. The stand-in replays an answer for a repeated key, as [Stripe documents](https://docs.stripe.com/api/idempotent_requests).
+
+The 429 `rate_limit` wasn't retried: [the source](https://github.com/stripe/stripe-go/blob/v87.3.0/error.go#L455-L469) says that would "contribute to more contention problems".
+
+<Files guide="libraries-stripe" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+<details>
+<summary>A server that hangs costs you every attempt</summary>
+
+The default client waits [80 seconds](https://github.com/stripe/stripe-go/blob/v87.3.0/stripe.go#L2075), and a timed-out attempt gets retried. This stand-in never answers, and the client gives up after 300 milliseconds so we needn't wait four minutes:
+
+<Session guide="libraries-stripe" run="hang" />
+
+Three attempts with no deadline on the context. With one, it stops, and the server saw one attempt. Give every call a context with a deadline.
+
+<Files guide="libraries-stripe" dir="ws" files={['hang/main.go']} />
+
+</details>
+
+<details>
+<summary>Printing the error prints the client secret</summary>
+
+A card is declined and you log the error. The stand-in answers with a `card_error` that includes a PaymentIntent with a made-up secret. Here's what stripe-go logged, then what printing the error gives you (cut to each line's length and that one field, because the real lines run past a thousand characters):
+
+<Session guide="libraries-stripe" run="errs" />
+
+The library's own log [swaps the secret for `REDACTED`](https://github.com/stripe/stripe-go/blob/v87.3.0/error.go#L475-L493). The error you get back is [the whole thing as JSON](https://github.com/stripe/stripe-go/blob/v87.3.0/error.go#L443-L447), and `log.Println(err)` isn't the library's logger. Log the fields at the bottom instead.
+
+<Files guide="libraries-stripe" dir="ws" files={['errs/main.go']} />
+
+</details>
+
+<details>
+<summary>A correctly signed webhook gets rejected</summary>
+
+`webhook.ConstructEvent` checks the signature, then compares the event's API version with the library's. These events are signed with the SDK's own test helper. The second event pretends to come from the previous major version's API (the version from v86.4.2 in the table above).
+
+<Session guide="libraries-stripe" run="hook" />
+
+Upgrade from v86 to v87 with your webhook endpoint on its old API version and [its events all fail](https://github.com/stripe/stripe-go/blob/v87.3.0/webhook/client.go#L186-L203). The message says to make a new endpoint at the new version, or pass `IgnoreAPIVersionMismatch` and accept that objects "may be incorrectly deserialized". The fourth case is the other classic: the signature covers the exact bytes Stripe sent, so a body that went through a JSON round trip, even re-indenting, no longer verifies. (The fifth: signatures older than [five minutes](https://github.com/stripe/stripe-go/blob/v87.3.0/webhook/client.go#L19-L22) are refused.)
+
+<Files guide="libraries-stripe" dir="ws" files={['hook/main.go']} />
+
+</details>
+
+<details>
+<summary>The customer is an ID, a whole customer, or nil</summary>
+
+A charge's customer comes back as just an ID unless you ask for it to be expanded, and it's `nil` when there isn't one. The README [says so](https://github.com/stripe/stripe-go/blob/v87.3.0/README.md#L321-L326). Three charges from a stand-in:
+
+<Session guide="libraries-stripe" run="related" />
+
+The first has a customer, but only its ID came back, so the email is empty. The second gets it after `AddExpand("customer")`. The third has none, so `ch.Customer.ID` dereferences nil.
+
+<Files guide="libraries-stripe" dir="ws" files={['related/main.go']} />
+
+</details>
+
+<details>
+<summary>Three README snippets don't compile</summary>
+
+Three of the README's snippets at v87.3.0, plus the declarations they leave out. They're still on master as of 18 December.
+
+<Session guide="libraries-stripe" run="readme" />
+
+The list loop needs `.All(ctx)`. The retries example puts a `&` in front of a function that doesn't exist (it's `NewBackendsWithConfig`). One example says `V1Customer` where it means `V1Customers`. [pkg.go.dev](https://pkg.go.dev/github.com/stripe/stripe-go/v87) is the safer reference.
+
+<Files guide="libraries-stripe" dir="ws" files={['readme/main.go.txt']} />
+
+</details>
+
+## What else is out there
+
+The right client is whichever matches the platform you call. None of these repositories was archived on 18 December.
+
+**[AWS SDK for Go v2](/libraries/aws-sdk/)** is the one for AWS.
+
+**[Google Cloud](/libraries/google-cloud/)** has client libraries you add one service at a time, such as `cloud.google.com/go/firestore`. The root module in the health table last released in September 2025 while the repository was pushed to on 17 December, so that row isn't neglect.
+
+**[Azure SDK for Go](/libraries/azure-sdk/)** has client and management modules under `/sdk`, grouped by service. The README says the old root module is deprecated.
+
+**[client-go](/libraries/client-go/)** talks to Kubernetes. Its repository is a read-only mirror.
+
+**[Docker client](/libraries/docker-client/)** is the Go client from the Moby project.
+
+**[go-github](/libraries/go-github/)** is the GitHub API, typed, with its major version (v93 today) in the import path too.
+
+## If an AI writes your Stripe code
+
+An assistant can't tell which style or major version your project uses. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Use stripe.NewClient(key) and its service fields (sc.V1Customers, sc.V1PaymentIntents). Do not use stripe.Key with customer.New or any package-level resource function.
+- Take the import path from go.mod (github.com/stripe/stripe-go/v87 today). Never type a major version from memory.
+- Range over sc.V1Xxx.List(ctx, params).All(ctx). Do not copy README snippets without compiling them.
+- Set params.IdempotencyKey from an ID you own (order ID, form ID) on every create. The automatic key only covers retries inside one call.
+- Pass a context with a deadline to every call. Without one, a call can make three attempts of up to 80 seconds each.
+- Never log or return a Stripe error as it is. Use errors.As to a *stripe.Error and log Type, Code, DeclineCode, HTTPStatusCode and RequestID.
+- Give webhook.ConstructEvent the raw request body. Create the endpoint at stripe.APIVersion. Do not set IgnoreAPIVersionMismatch to make an error go away.
+- Check an expandable field for nil before using it, and call AddExpand for the objects you need.
+```
+
+## The health check, in full
+
+stripe-go, with the six libraries named above for comparison:
+
+<Session guide="libraries-stripe" run="health" />
+
+The GitHub columns say "unknown" because the shared rate limit was used up, so on 18 December I asked GitHub's API directly (`gh api repos/<owner>/<repo>`). None of the seven is archived, and stripe-go was last pushed to on 18 December at 01:39 UTC.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the client underneath
+- [Context and cancellation](/learn/context/), for the deadline every call should carry
+- [Errors](/learn/errors/), for `errors.As` and unwrapping
+- [Pointers](/learn/pointers/), for why optional fields are `*string` and `*int64`
+- [Test doubles](/learn/test-doubles/), for stand-in servers like the ones here
+- [HTTP clients and resilience](/libraries/http-clients/), for retries and backoff in general
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and stripe-go v87.3.0 on Linux (arm64). Every output is from a real run. There is no Stripe account or key in any of them: the quick example talks to stripe-mock v0.208.0, and the bites talk to small servers written in each program, so they show how stripe-go behaves, not how Stripe does. The webhook events were signed by the library's own test helper. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

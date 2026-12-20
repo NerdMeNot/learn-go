@@ -1,0 +1,147 @@
+{
+ "id": "libraries-sentry-sdk",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/getsentry/sentry-go\"\n\tsentryhttp \"github.com/getsentry/sentry-go/http\"\n)\n\nvar errDeclined = errors.New(\"card declined\")\n\nfunc main() {\n\t// The DSN is the address of your Sentry project. Here it comes from the\n\t// environment; if it is empty the SDK starts but sends nothing.\n\terr := sentry.Init(sentry.ClientOptions{\n\t\tDsn:         os.Getenv(\"SENTRY_DSN\"),\n\t\tRelease:     \"shop@1.0.0\",\n\t\tEnvironment: \"demo\",\n\t})\n\tif err != nil {\n\t\tlog.Fatalf(\"sentry.Init: %v\", err)\n\t}\n\tdefer sentry.Flush(2 * time.Second)\n\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /orders/{id}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tid := r.PathValue(\"id\")\n\t\tif id == \"7\" {\n\t\t\t// Use the hub that the middleware put on this request.\n\t\t\thub := sentry.GetHubFromContext(r.Context())\n\t\t\thub.WithScope(func(scope *sentry.Scope) {\n\t\t\t\tscope.SetTag(\"order\", id)\n\t\t\t\thub.CaptureException(fmt.Errorf(\"charging order %s: %w\", id, errDeclined))\n\t\t\t})\n\t\t\thttp.Error(w, \"payment failed\", http.StatusPaymentRequired)\n\t\t\treturn\n\t\t}\n\t\tfmt.Fprintf(w, \"order %s is fine\\n\", id)\n\t})\n\tmux.HandleFunc(\"GET /boom\", func(w http.ResponseWriter, r *http.Request) {\n\t\tvar prices map[string]int\n\t\tprices[\"tea\"] = 3 // assignment to a nil map panics\n\t})\n\n\t// Repanic: true lets net/http finish dealing with the panic after Sentry has seen it.\n\thandler := sentryhttp.New(sentryhttp.Options{Repanic: true}).Handle(mux)\n\n\tfmt.Println(\"listening on :8080\")\n\tlog.Fatal(http.ListenAndServe(\":8080\", handler))\n}\n",
+   "bite1/main.go": "package main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/getsentry/sentry-go\"\n)\n\nfunc main() {\n\tflush := flag.Bool(\"flush\", false, \"wait for the SDK to send before exiting\")\n\tflag.Parse()\n\n\tif err := sentry.Init(sentry.ClientOptions{Dsn: \"http://key@localhost:9000/1\"}); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t// A batch job that reports each failed row, then quits.\n\tfor i := 1; i <= 20; i++ {\n\t\tsentry.CaptureException(fmt.Errorf(\"row %d: bad date\", i))\n\t}\n\n\tif *flush {\n\t\tlog.Println(\"flushed:\", sentry.Flush(2*time.Second))\n\t}\n\tlog.Println(\"giving up\")\n\tos.Exit(1)\n}\n",
+   "bite2/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\n\t\"github.com/getsentry/sentry-go\"\n\tsentryhttp \"github.com/getsentry/sentry-go/http\"\n)\n\nfunc main() {\n\t// No DSN: the SDK still recovers the panic, it just has nowhere to send it.\n\tif err := sentry.Init(sentry.ClientOptions{}); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tfor _, repanic := range []bool{false, true} {\n\t\tboom := func(w http.ResponseWriter, r *http.Request) {\n\t\t\tpanic(\"something broke\")\n\t\t}\n\t\tsrv := httptest.NewUnstartedServer(sentryhttp.New(sentryhttp.Options{Repanic: repanic}).HandleFunc(boom))\n\t\tsrv.Config.ErrorLog = log.New(io.Discard, \"\", 0) // net/http logs a stack trace for a panic it recovers\n\t\tsrv.Start()\n\n\t\tresp, err := http.Get(srv.URL)\n\t\tif err != nil {\n\t\t\tfmt.Printf(\"Repanic: %-5v  the client got an error: %v\\n\", repanic, err)\n\t\t} else {\n\t\t\tbody, _ := io.ReadAll(resp.Body)\n\t\t\tresp.Body.Close()\n\t\t\tfmt.Printf(\"Repanic: %-5v  the client got status %d, body %q\\n\", repanic, resp.StatusCode, body)\n\t\t}\n\t\tsrv.Close()\n\t}\n}\n",
+   "bite3/main.go": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/getsentry/sentry-go\"\n\tsentryhttp \"github.com/getsentry/sentry-go/http\"\n)\n\nfunc get(base, path string) {\n\tresp, err := http.Get(base + path)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tio.Copy(io.Discard, resp.Body)\n\tresp.Body.Close()\n}\n\nfunc main() {\n\tif err := sentry.Init(sentry.ClientOptions{Dsn: \"http://key@localhost:9000/1\"}); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tmux := http.NewServeMux()\n\t// Sets the user on this request's own hub.\n\tmux.HandleFunc(\"GET /hub/{user}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsentry.GetHubFromContext(r.Context()).ConfigureScope(func(s *sentry.Scope) {\n\t\t\ts.SetUser(sentry.User{ID: r.PathValue(\"user\")})\n\t\t})\n\t})\n\t// Sets the user with the package-level function, which means the global hub.\n\tmux.HandleFunc(\"GET /global/{user}\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsentry.ConfigureScope(func(s *sentry.Scope) {\n\t\t\ts.SetUser(sentry.User{ID: r.PathValue(\"user\")})\n\t\t})\n\t})\n\t// A request from somebody we know nothing about, which fails.\n\tmux.HandleFunc(\"GET /fail\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsentry.GetHubFromContext(r.Context()).CaptureException(errors.New(\"lookup failed\"))\n\t})\n\n\tsrv := httptest.NewServer(sentryhttp.New(sentryhttp.Options{}).Handle(mux))\n\tdefer srv.Close()\n\n\tget(srv.URL, \"/hub/bob\")\n\tget(srv.URL, \"/fail\")\n\tfmt.Println(\"after /hub/bob, then /fail:    flushed =\", sentry.Flush(2*time.Second))\n\n\tget(srv.URL, \"/global/alice\")\n\tget(srv.URL, \"/fail\")\n\tfmt.Println(\"after /global/alice, then /fail: flushed =\", sentry.Flush(2*time.Second))\n}\n",
+   "collector/main.go": "// collector stands in for a Sentry server. It accepts the envelopes the SDK\n// posts, keeps a one-line summary of each event, and prints them on GET /events\n// (GET /count says how many).\n// It is not Sentry: it stores nothing, groups nothing and tells nobody anything.\npackage main\n\nimport (\n\t\"bytes\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/url\"\n\t\"sort\"\n\t\"strings\"\n\t\"sync\"\n)\n\ntype event struct {\n\tMessage   string                       `json:\"message\"`\n\tTags      map[string]string            `json:\"tags\"`\n\tUser      struct{ ID string }          `json:\"user\"`\n\tRequest   struct{ Method, URL string } `json:\"request\"`\n\tException json.RawMessage              `json:\"exception\"`\n}\n\ntype exception struct {\n\tType  string `json:\"type\"`\n\tValue string `json:\"value\"`\n}\n\n// exceptions accepts both shapes the SDK may write: a bare list or {\"values\": [...]}.\nfunc exceptions(raw json.RawMessage) []exception {\n\tvar list []exception\n\tif json.Unmarshal(raw, &list) == nil {\n\t\treturn list\n\t}\n\tvar wrapped struct {\n\t\tValues []exception `json:\"values\"`\n\t}\n\t_ = json.Unmarshal(raw, &wrapped)\n\treturn wrapped.Values\n}\n\nfunc summary(e event) string {\n\twhat := \"message \" + e.Message\n\t// The SDK lists a wrapped error's chain with the root cause first.\n\tvar chain []string\n\tfor _, ex := range exceptions(e.Exception) {\n\t\tchain = append(chain, fmt.Sprintf(\"%s %q\", ex.Type, ex.Value))\n\t}\n\tif len(chain) > 0 {\n\t\twhat = strings.Join(chain, \" > \")\n\t}\n\treq := \"no request\"\n\tif e.Request.URL != \"\" {\n\t\tpath := e.Request.URL\n\t\tif u, err := url.Parse(path); err == nil {\n\t\t\tpath = u.Path\n\t\t}\n\t\treq = e.Request.Method + \" \" + path\n\t}\n\tvar tags []string\n\tfor k, v := range e.Tags {\n\t\ttags = append(tags, k+\"=\"+v)\n\t}\n\tsort.Strings(tags)\n\tuser := e.User.ID\n\tif user == \"\" {\n\t\tuser = \"none\"\n\t}\n\treturn fmt.Sprintf(\"%s | %s | user=%s | tags=%s\", what, req, user, strings.Join(tags, \",\"))\n}\n\nfunc main() {\n\tvar mu sync.Mutex\n\tvar lines []string\n\n\thttp.HandleFunc(\"POST /api/{project}/envelope/\", func(w http.ResponseWriter, r *http.Request) {\n\t\tbody, _ := io.ReadAll(r.Body)\n\t\tparts := bytes.Split(body, []byte(\"\\n\"))\n\t\t// An envelope is a header line, then pairs of (item header, item payload).\n\t\tfor i := 1; i+1 < len(parts); i += 2 {\n\t\t\tvar item struct{ Type string }\n\t\t\tif json.Unmarshal(parts[i], &item) != nil || item.Type != \"event\" {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tvar e event\n\t\t\tif err := json.Unmarshal(parts[i+1], &e); err != nil {\n\t\t\t\tlog.Print(err)\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tmu.Lock()\n\t\t\tlines = append(lines, fmt.Sprintf(\"%d. %s\", len(lines)+1, summary(e)))\n\t\t\tmu.Unlock()\n\t\t}\n\t\tw.Write([]byte(`{}`))\n\t})\n\thttp.HandleFunc(\"GET /events\", func(w http.ResponseWriter, r *http.Request) {\n\t\tmu.Lock()\n\t\tdefer mu.Unlock()\n\t\tif len(lines) == 0 {\n\t\t\tfmt.Fprintln(w, \"(no events)\")\n\t\t}\n\t\tfor _, l := range lines {\n\t\t\tfmt.Fprintln(w, l)\n\t\t}\n\t})\n\n\thttp.HandleFunc(\"GET /count\", func(w http.ResponseWriter, r *http.Request) {\n\t\tmu.Lock()\n\t\tdefer mu.Unlock()\n\t\tfmt.Fprintf(w, \"%d events received\\n\", len(lines))\n\t})\n\n\tfmt.Println(\"collector listening on :9000\")\n\tlog.Fatal(http.ListenAndServe(\":9000\", nil))\n}\n",
+   "go.mod": "module example.com/sentrydemo\n\ngo 1.27\n\nrequire github.com/getsentry/sentry-go v0.50.1\n\nrequire (\n\tgolang.org/x/sys v0.48.0 // indirect\n\tgolang.org/x/text v0.42.0 // indirect\n)\n",
+   "go.sum": "github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=\ngithub.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/getsentry/sentry-go v0.50.1 h1:PuPfiBttq/clfGESY13odCzIcXRMOcy3+VIdpxCoulg=\ngithub.com/getsentry/sentry-go v0.50.1/go.mod h1:2v8sse8z+We+lVdchGIL0TG/4q/nwsud0EWpvikO5LA=\ngithub.com/go-errors/errors v1.4.2 h1:J6MZopCL4uSllY1OfXM374weqZFFItUbrImctkmUxIA=\ngithub.com/go-errors/errors v1.4.2/go.mod h1:sIVyrIiJhuEF+Pj9Ebtd6P/rEYROXFi3BopGUQ5a5Og=\ngithub.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=\ngithub.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=\ngithub.com/pingcap/errors v0.11.4 h1:lFuQV/oaUMGcD2tqt+01ROSmJs75VG1ToEOkZIZ4nE4=\ngithub.com/pingcap/errors v0.11.4/go.mod h1:Oi8TUi2kEtXXLMJk9l1cGmz20kV3TaQ0usTwv5KuLY8=\ngithub.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=\ngithub.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=\ngithub.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=\ngithub.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngo.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=\ngo.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=\ngolang.org/x/sys v0.48.0 h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=\ngolang.org/x/sys v0.48.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=\ngolang.org/x/text v0.42.0 h1:JbOZXgfeCPU9gacVtYliJqOhD+zhrEqK4LfdpmlUZqI=\ngolang.org/x/text v0.42.0/go.mod h1:ojzP1Z+2QtioaF8DTtO8K5q7JWVVYwZKenzujK0Zd0E=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./collector",
+    "cmd": "go run ./collector",
+    "out": "collector listening on :9000\n",
+    "exit": null
+   },
+   {
+    "show": "$ SENTRY_DSN=http://key@localhost:9000/1 go run ./app",
+    "cmd": "SENTRY_DSN=http://key@localhost:9000/1 go run ./app",
+    "out": "listening on :8080\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ curl -s -w '%{http_code}\\n' localhost:8080/orders/3",
+    "cmd": "curl -s -w '%{http_code}\\n' localhost:8080/orders/3",
+    "out": "order 3 is fine\n200\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s -w '%{http_code}\\n' localhost:8080/orders/7",
+    "cmd": "curl -s -w '%{http_code}\\n' localhost:8080/orders/7",
+    "out": "payment failed\n402\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -sS -w '%{http_code}\\n' localhost:8080/boom; true",
+    "cmd": "curl -sS -w '%{http_code}\\n' localhost:8080/boom; true",
+    "out": "curl: (52) Empty reply from server\n000\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 1; curl -s localhost:9000/events",
+    "cmd": "sleep 1; curl -s localhost:9000/events",
+    "out": "1. *errors.errorString \"card declined\" > *fmt.wrapError \"charging order 7: card declined\" | GET /orders/7 | user=none | tags=order=7\n2. runtime.plainError \"assignment to entry in nil map\" | GET /boom | user=none | tags=\n",
+    "exit": 0
+   }
+  ],
+  "flush": [
+   {
+    "show": "$ go run ./collector",
+    "cmd": "go run ./collector",
+    "out": "collector listening on :9000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./bite1; true",
+    "cmd": "go run ./bite1; true",
+    "out": "2026/12/19 15:43:56 giving up\nexit status 1\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 1; curl -s localhost:9000/count",
+    "cmd": "sleep 1; curl -s localhost:9000/count",
+    "out": "0 events received\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./bite1 -flush; true",
+    "cmd": "go run ./bite1 -flush; true",
+    "out": "2026/12/19 15:43:57 flushed: true\n2026/12/19 15:43:57 giving up\nexit status 1\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 1; curl -s localhost:9000/count",
+    "cmd": "sleep 1; curl -s localhost:9000/count",
+    "out": "20 events received\n",
+    "exit": 0
+   }
+  ],
+  "repanic": [
+   {
+    "show": "$ go run ./bite2",
+    "cmd": "go run ./bite2",
+    "out": "Repanic: false  the client got status 200, body \"\"\nRepanic: true   the client got an error: Get \"http://127.0.0.1:37821\": EOF\n",
+    "exit": 0
+   }
+  ],
+  "scope": [
+   {
+    "show": "$ go run ./collector",
+    "cmd": "go run ./collector",
+    "out": "collector listening on :9000\n",
+    "exit": null
+   },
+   {
+    "show": "$ go run ./bite3",
+    "cmd": "go run ./bite3",
+    "out": "after /hub/bob, then /fail:    flushed = true\nafter /global/alice, then /fail: flushed = true\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ curl -s localhost:9000/events",
+    "cmd": "curl -s localhost:9000/events",
+    "out": "1. *errors.errorString \"lookup failed\" | GET /fail | user=none | tags=\n2. *errors.errorString \"lookup failed\" | GET /fail | user=alice | tags=\n",
+    "exit": 0
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy && cat go.mod",
+    "cmd": "go mod tidy && cat go.mod",
+    "out": "module example.com/sentrydemo\n\ngo 1.27\n\nrequire github.com/getsentry/sentry-go v0.50.1\n\nrequire (\n\tgolang.org/x/sys v0.48.0 // indirect\n\tgolang.org/x/text v0.42.0 // indirect\n)\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ test -z \"$(gofmt -l .)\"",
+    "cmd": "test -z \"$(gofmt -l .)\"",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/getsentry/sentry-go@v0.50.1 github.com/open-feature/go-sdk github.com/go-chi/httprate go.uber.org/automaxprocs github.com/brianvoe/gofakeit/v7",
+    "cmd": "go run . -strict github.com/getsentry/sentry-go@v0.50.1 github.com/open-feature/go-sdk github.com/go-chi/httprate go.uber.org/automaxprocs github.com/brianvoe/gofakeit/v7",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                           USED     NEWEST   RELEASED    LICENCE     ADVISORIES  SCORECARD  REPOSITORY                       ARCHIVED  LAST PUSH\ngithub.com/getsentry/sentry-go   v0.50.1  v0.50.1  2026-12-10  MIT         0           7.1        github.com/getsentry/sentry-go   unknown   unknown\ngithub.com/open-feature/go-sdk   -        v1.20.1  2026-12-05  Apache-2.0  0           7.1        github.com/open-feature/go-sdk   unknown   unknown\ngithub.com/go-chi/httprate       -        v0.16.1  2026-10-08  MIT         0           3.6        github.com/go-chi/httprate       unknown   unknown\ngo.uber.org/automaxprocs         -        v1.6.0   2024-09-23  MIT         0           4.0        github.com/uber-go/automaxprocs  unknown   unknown\ngithub.com/brianvoe/gofakeit/v7  -        v7.19.0  2026-12-16  MIT         0           4.1        github.com/brianvoe/gofakeit     unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

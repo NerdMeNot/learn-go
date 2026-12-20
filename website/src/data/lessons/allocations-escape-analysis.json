@@ -1,0 +1,418 @@
+{
+ "id": "allocations-escape-analysis",
+ "title": "Allocations and escape analysis",
+ "seo_title": "Go escape analysis: stack vs heap, -gcflags=-m, counting and reducing allocations",
+ "part": "performance",
+ "description": "Where Go puts your values: stack or heap, decided by escape analysis. Read -gcflags=-m, see what escapes, count allocations and cut them where it pays.",
+ "layout": "steps",
+ "intro": "Some of the values your program makes cost nothing to clean up, and some leave work behind for later. You don't choose which by writing a keyword. Go chooses, and this lesson shows you how to ask it what it picked, and how to nudge it when that matters.",
+ "coming_from": {
+  "python": "You're used to every object living on the heap, freed by its reference count the moment the last reference goes. Go decides at compile time: if nothing outside the function can reach a value, it goes on the stack and costs no allocation at all. The run below shows both.",
+  "typescript": "V8 puts objects on its heap, and its optimising compiler can remove some allocations at run time, where you can't see it happen. Go makes the same kind of decision ahead of time, the same way on every build, and `go build -gcflags=-m` prints it line by line.",
+  "ruby": "In Ruby, `Point.new` is one object on the heap whether you keep it or not (`GC.stat` counted it below). In Go a struct is a value like an integer, and the compiler only puts it on the heap when something outlives the call.",
+  "php": "You know objects as things on PHP's heap, freed by reference counting when the last variable lets go. In Go a struct is just a value, and whether it needs the heap is the compiler's decision, which you can read with `-gcflags=-m`.",
+  "java": "You already have escape analysis, but HotSpot's JIT does it at run time, once a method gets hot: the run below allocated 24 bytes per call until the loop was compiled, then nothing. Go's compiler does it once, ahead of time, so the first call costs what the millionth does.",
+  "kotlin": "In the run below, the JVM's JIT removed the allocation of a non-escaping data class, but only once the loop was compiled. Go decides at build time instead. And a Go struct is a value that's copied like an `Int`, not an object you reach through a reference.",
+  "csharp": "C# makes you choose up front: a `struct` is a value, a `class` instance goes to the heap (in the Debug build below, 24 bytes per call). Go has only structs, and the compiler moves one to the heap when its address outlives the call.",
+  "c": "You're used to choosing: a local is on the stack, `malloc` is the heap, and returning `&local` is a bug. In Go you can return `&local`. The compiler sees the address outlive the call and puts the variable on the heap for you.",
+  "cpp": "In C++ you choose between automatic storage, `new` and `make_unique`, and `std::any` keeps a small value inline (0 allocations below). In Go, `&T{}` and `new` don't mean heap, and an `any` holding a 16-byte struct allocates."
+ },
+ "notes": [
+  "`testing.AllocsPerRun(n, f)` is our allocation counter. It runs `f` n times and returns the average number of heap allocations per run, and it works in a plain program, not only in tests.",
+  "Same `NewPoint`, two different answers. When the caller uses the pointer and drops it, the compiler inlines the call and keeps the Point on the stack: 0 allocations. When the caller hangs on to the pointer, the Point has to outlive the call, so off to the heap it goes.",
+  "An `any` needs somewhere to put the value you give it, so the 16-byte struct gets copied to the heap. Pointers and some small values get in without an allocation."
+ ],
+ "gotcha": {
+  "title": "Debug logging that's off still allocates on every call",
+  "kind": "wrong",
+  "expected": "allocations per order: 0",
+  "looks_fine": "When debug logging is off, the very first thing `Debugf` does is return. Nothing is formatted, nothing is written. So calling it in a hot loop should cost a function call and a boolean check, nothing more.",
+  "go_does": "It allocates on every single call. To call `Debugf(format string, args ...any)`, the caller first has to put `id` into an `any`, and since `fmt.Fprintf` might keep its arguments, escape analysis says that `any` must live on the heap. All of that happens before `Debugf` runs. By the time it reaches its early return, you've already paid.",
+  "why": "With a variadic `...any`, the arguments are paid for at the call site, whether the function ever looks at them or not. So check the level before the call (as the fix does), or use `log/slog`'s `LogAttrs` with typed attributes like `slog.Int`, which don't box. Your tests can easily miss it: ids from 0 to 255, constants, and values the compiler can see don't allocate when boxed.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"testing\"\n)\n\n// Logger writes debug lines only when Debug is on.\ntype Logger struct{ Debug bool }\n\nfunc (l *Logger) Debugf(format string, args ...any) {\n\tif !l.Debug {\n\t\treturn // nothing is formatted, nothing is written\n\t}\n\tfmt.Fprintf(os.Stderr, format+\"\\n\", args...)\n}\n\nfunc main() {\n\tlog := &Logger{Debug: false} // debug logging is off\n\torders := make([]int, 1000)\n\tfor i := range orders {\n\t\torders[i] = 1000 + i // order numbers\n\t}\n\ttotal := 0\n\tallocs := testing.AllocsPerRun(10, func() {\n\t\tfor _, id := range orders {\n\t\t\tlog.Debugf(\"processing order %d\", id)\n\t\t\ttotal += id\n\t\t}\n\t})\n\tfmt.Println(\"allocations per order:\", allocs/float64(len(orders)))\n}\n",
+   "cmd": "$ go run .",
+   "out": "allocations per order: 1\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"testing\"\n)\n\n// Logger writes debug lines only when Debug is on.\ntype Logger struct{ Debug bool }\n\nfunc (l *Logger) Debugf(format string, args ...any) {\n\tif !l.Debug {\n\t\treturn\n\t}\n\tfmt.Fprintf(os.Stderr, format+\"\\n\", args...)\n}\n\nfunc main() {\n\tlog := &Logger{Debug: false} // debug logging is off\n\torders := make([]int, 1000)\n\tfor i := range orders {\n\t\torders[i] = 1000 + i // order numbers\n\t}\n\ttotal := 0\n\tallocs := testing.AllocsPerRun(10, func() {\n\t\tfor _, id := range orders {\n\t\t\tif log.Debug { // check before the call: id is boxed only when it is logged\n\t\t\t\tlog.Debugf(\"processing order %d\", id)\n\t\t\t}\n\t\t\ttotal += id\n\t\t}\n\t})\n\tfmt.Println(\"allocations per order:\", allocs/float64(len(orders)))\n}\n",
+   "cmd": "$ go run .",
+   "out": "allocations per order: 0\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "wrong",
+    "says": "Python has its own version. An f-string is built before `log.debug` is called, so all 1000 orders were formatted for nothing. Pass `\"%s\", order` and `logging` can skip the formatting: 0.",
+    "code": "import logging\n\n\nclass Order:\n    formatted = 0  # how many times an order was turned into text\n\n    def __init__(self, id):\n        self.id = id\n\n    def __str__(self):\n        Order.formatted += 1\n        return f\"order {self.id}\"\n\n\nlogging.basicConfig(level=logging.INFO)  # debug logging is off\nlog = logging.getLogger(\"shop\")\norders = [Order(1000 + i) for i in range(1000)]\n\nfor order in orders:\n    log.debug(f\"processing {order}\")  # the f-string is built before debug() is called\nprint(\"f-string, orders formatted:\", Order.formatted)\n\nOrder.formatted = 0\nfor order in orders:\n    log.debug(\"processing %s\", order)  # formatted only if the line is written\nprint(\"%s argument, orders formatted:\", Order.formatted)\n",
+    "cmd": "$ python3 main.py",
+    "out": "f-string, orders formatted: 1000\n%s argument, orders formatted: 0\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "Same trap. A template literal is evaluated before the call, so all 1000 orders were turned into text though nothing was logged. Pass a function, or check the level first.",
+    "code": "class Order {\n  static formatted = 0; // how many times an order was turned into text\n  constructor(public id: number) {}\n  toString() {\n    Order.formatted++;\n    return `order ${this.id}`;\n  }\n}\n\nconst debugEnabled = false; // debug logging is off\nfunction debug(message: string) {\n  if (debugEnabled) console.error(message);\n}\n\nconst orders = Array.from({ length: 1000 }, (_, i) => new Order(1000 + i));\nfor (const order of orders) debug(`processing ${order}`); // built before debug() runs\nconsole.log(\"template literal, orders formatted:\", Order.formatted);\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "template literal, orders formatted: 1000\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "wrong",
+    "says": "With debug off, `log.debug(\"... #{id}\")` still built 2 objects per call. The block form, `log.debug { \"...\" }`, runs only when the line is written, and allocated nothing.",
+    "code": "require \"logger\"\n\nlog = Logger.new($stderr, level: :info) # debug logging is off\nids = (1000...2000).to_a\n\nbefore = GC.stat(:total_allocated_objects)\nids.each { |id| log.debug(\"processing order #{id}\") } # the string is built first\nputs \"string argument, objects allocated per order: #{(GC.stat(:total_allocated_objects) - before) / ids.size}\"\n\nbefore = GC.stat(:total_allocated_objects)\nids.each { |id| log.debug { \"processing order #{id}\" } } # the block runs only if logged\nputs \"block argument, objects allocated per order: #{(GC.stat(:total_allocated_objects) - before) / ids.size}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "string argument, objects allocated per order: 2\nblock argument, objects allocated per order: 0\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "wrong",
+    "says": "PHP builds the interpolated string before `debug()` runs, so `__toString` was called 1000 times for lines that were never written.",
+    "code": "<?php\nfinal class Order\n{\n    public static int $formatted = 0; // how many times an order was turned into text\n\n    public function __construct(public int $id) {}\n\n    public function __toString(): string\n    {\n        self::$formatted++;\n        return \"order {$this->id}\";\n    }\n}\n\nconst DEBUG = false; // debug logging is off\n\nfunction debug(string $message): void\n{\n    if (DEBUG) {\n        fwrite(STDERR, $message . \"\\n\");\n    }\n}\n\n$orders = [];\nfor ($i = 0; $i < 1000; $i++) {\n    $orders[] = new Order(1000 + $i);\n}\nforeach ($orders as $order) {\n    debug(\"processing {$order}\"); // the string is built before debug() runs\n}\necho \"interpolated string, orders formatted: \", Order::$formatted, \"\\n\";\n",
+    "cmd": "$ php main.php",
+    "out": "interpolated string, orders formatted: 1000\n",
+    "exit": 0
+   },
+   "java": {
+    "status": "wrong",
+    "says": "You pay the same as in Go: `log.log(Level.FINE, \"...{0}\", id)` boxes `id` into an `Integer` before the call. A capturing lambda allocates too. An `isLoggable` check first allocated nothing.",
+    "code": "import java.lang.management.ManagementFactory;\nimport java.util.logging.Level;\nimport java.util.logging.Logger;\n\npublic class Main {\n    public static void main(String[] args) {\n        Logger log = Logger.getLogger(\"shop\"); // INFO and above: debug (FINE) is off\n        var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();\n        long thread = Thread.currentThread().threadId();\n        int[] orders = new int[1000];\n        for (int i = 0; i < orders.length; i++) orders[i] = 1000 + i;\n\n        long before = bean.getThreadAllocatedBytes(thread);\n        for (int id : orders) log.log(Level.FINE, \"processing order {0}\", id); // id is boxed to an Integer\n        long perOrder = (bean.getThreadAllocatedBytes(thread) - before) / orders.length;\n        System.out.println(\"boxed argument, 16 bytes or more per order: \" + (perOrder >= 16));\n\n        before = bean.getThreadAllocatedBytes(thread);\n        for (int id : orders) log.fine(() -> \"processing order \" + id); // a Supplier that captures id\n        perOrder = (bean.getThreadAllocatedBytes(thread) - before) / orders.length;\n        System.out.println(\"supplier, 16 bytes or more per order:       \" + (perOrder >= 16));\n\n        before = bean.getThreadAllocatedBytes(thread);\n        for (int id : orders) {\n            if (log.isLoggable(Level.FINE)) log.log(Level.FINE, \"processing order {0}\", id);\n        }\n        perOrder = (bean.getThreadAllocatedBytes(thread) - before) / orders.length;\n        System.out.println(\"isLoggable first, 16 bytes or more per order: \" + (perOrder >= 16));\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "boxed argument, 16 bytes or more per order: true\nsupplier, 16 bytes or more per order:       true\nisLoggable first, 16 bytes or more per order: false\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "wrong",
+    "says": "The level was off and both still allocated on every call: boxing `id` for `java.util.logging`, and building the string template.",
+    "code": "import java.lang.management.ManagementFactory\nimport java.util.logging.Level\nimport java.util.logging.Logger\n\nfun main() {\n    val log = Logger.getLogger(\"shop\") // INFO and above: debug (FINE) is off\n    val bean = ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean\n    val thread = Thread.currentThread().threadId()\n    val orders = IntArray(1000) { 1000 + it }\n\n    var before = bean.getThreadAllocatedBytes(thread)\n    for (id in orders) log.log(Level.FINE, \"processing order {0}\", id) // id is boxed to an Integer\n    var perOrder = (bean.getThreadAllocatedBytes(thread) - before) / orders.size\n    println(\"boxed argument, 16 bytes or more per order: ${perOrder >= 16}\")\n\n    before = bean.getThreadAllocatedBytes(thread)\n    for (id in orders) log.fine(\"processing order $id\") // the template is built first\n    perOrder = (bean.getThreadAllocatedBytes(thread) - before) / orders.size\n    println(\"string template, 16 bytes or more per order: ${perOrder >= 16}\")\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "boxed argument, 16 bytes or more per order: true\nstring template, 16 bytes or more per order: true\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "C# pays more than Go here. `params object[]` means a boxed `int` plus the array, 57 bytes per call in this run, even though `Debugf` returns at once.",
+    "code": "var log = new Logger { Debug = false }; // debug logging is off\nint[] orders = new int[1000];\nfor (int i = 0; i < orders.Length; i++) orders[i] = 1000 + i;\n\nlong before = GC.GetAllocatedBytesForCurrentThread();\nforeach (int id in orders) log.Debugf(\"processing order {0}\", id); // id boxed, plus a params array\nConsole.WriteLine($\"bytes allocated per order: {(GC.GetAllocatedBytesForCurrentThread() - before) / orders.Length}\");\n\nclass Logger\n{\n    public bool Debug;\n\n    public void Debugf(string format, params object[] args)\n    {\n        if (!Debug) return; // nothing is formatted, nothing is written\n        Console.Error.WriteLine(format, args);\n    }\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "bytes allocated per order: 57\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "runs",
+    "says": "You're fine here. Variadic arguments in C are copied into registers or onto the stack, never the heap: 1000 calls changed malloc's bytes in use by 0.",
+    "code": "#include <malloc.h>\n#include <stdarg.h>\n#include <stdio.h>\n\nstatic int debug_on = 0; // debug logging is off\n\nstatic void debugf(const char *format, ...) {\n    if (!debug_on) return;\n    va_list args;\n    va_start(args, format);\n    vfprintf(stderr, format, args);\n    va_end(args);\n}\n\nint main(void) {\n    size_t before = mallinfo2().uordblks; // bytes in use by malloc\n    for (int id = 1000; id < 2000; id++) debugf(\"processing order %d\\n\", id);\n    printf(\"bytes malloc'd by 1,000 calls: %zu\\n\", mallinfo2().uordblks - before);\n    return 0;\n}\n",
+    "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+    "out": "bytes malloc'd by 1,000 calls: 0\n",
+    "exit": 0
+   },
+   "cpp": {
+    "status": "runs",
+    "says": "No problem at all. A variadic template keeps each argument's own type, so nothing is boxed: 1000 calls, 0 allocations through `operator new`.",
+    "code": "#include <cstdio>\n#include <cstdlib>\n#include <new>\n\nstatic int news; // count every allocation made through operator new\nvoid *operator new(std::size_t n) { news++; if (void *p = std::malloc(n)) return p; throw std::bad_alloc(); }\nvoid operator delete(void *p) noexcept { std::free(p); }\nvoid operator delete(void *p, std::size_t) noexcept { std::free(p); }\n\nstatic bool debug_on = false; // debug logging is off\n\ntemplate <typename... Args>\nvoid debugf(const char *format, Args... args) { // each argument keeps its own type\n    if (!debug_on) return;\n    std::fprintf(stderr, format, args...);\n}\n\nint main() {\n    for (int id = 1000; id < 2000; id++) debugf(\"processing order %d\\n\", id);\n    std::printf(\"allocations by 1,000 calls: %d\\n\", news);\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "allocations by 1,000 calls: 0\n",
+    "exit": 0
+   }
+  }
+ },
+ "test_flags": {
+  "decides.v": [
+   "-gcflags=example/where=-m"
+  ],
+  "flow.v": [
+   "-gcflags=example/cache=-m=2"
+  ],
+  "sizes.v": [
+   "-gcflags=example/sizes=-m"
+  ],
+  "sizes.go121.v": [
+   "-gcflags=example/sizes=-m"
+  ],
+  "closure.v": [
+   "-gcflags=example/counter=-m"
+  ],
+  "writer.v": [
+   "-gcflags=example/report=-m"
+  ]
+ },
+ "order": 50,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\n// NewPoint returns a pointer. Whether the Point goes on the heap is the\n// compiler's decision, made at each place NewPoint is called.\nfunc NewPoint(x, y int) *Point { return &Point{x, y} }\n\nvar kept []*Point // outlives every call\nvar boxed any     // so does whatever is stored in it\n\nfunc main() {\n\tn := 7\n\tused := testing.AllocsPerRun(1000, func() {\n\t\tp := NewPoint(n, n) // used here and dropped\n\t\tn = p.X + p.Y - n\n\t})\n\tstored := testing.AllocsPerRun(1000, func() {\n\t\tkept = append(kept[:0], NewPoint(n, n)) // kept after the call\n\t})\n\tinAny := testing.AllocsPerRun(1000, func() {\n\t\tboxed = Point{n, n} // a plain value, put in an interface\n\t})\n\tfmt.Println(\"heap allocations per call:\")\n\tfmt.Println(\"  pointer used and dropped:\", used)\n\tfmt.Println(\"  pointer stored in a slice:\", stored)\n\tfmt.Println(\"  value stored in an any:   \", inAny)\n}\n",
+   "cmd": "$ go run .",
+   "out": "heap allocations per call:\n  pointer used and dropped: 0\n  pointer stored in a slice: 1\n  value stored in an any:    1\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import sys\nfrom dataclasses import dataclass\n\n\n@dataclass(slots=True)\nclass Point:\n    x: int\n    y: int\n\n\ndef new_point(x, y):\n    return Point(x, y)\n\n\nn = 7\nkept = []  # outlives every call\n\nbefore = sys.getallocatedblocks()\nfor _ in range(100_000):\n    p = new_point(n, n)  # used and dropped: freed at once by its reference count\n    n = p.x + p.y - n\ndel p\nprint(\"blocks still allocated per call:\")\nprint(\"  used and dropped:\", round((sys.getallocatedblocks() - before) / 100_000))\n\nbefore = sys.getallocatedblocks()\nfor _ in range(100_000):\n    kept.append(new_point(n, n))\nprint(\"  stored in a list:\", round((sys.getallocatedblocks() - before) / 100_000))\n",
+   "cmd": "$ python3 main.py",
+   "out": "blocks still allocated per call:\n  used and dropped: 0\n  stored in a list: 1\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "class Point {\n  constructor(public x: number, public y: number) {}\n}\n\nconst newPoint = (x: number, y: number) => new Point(x, y);\n\nlet n = 7;\nconst kept: Point[] = []; // outlives every call\n\n// Node has no counter of allocations; heapUsed is what is live now.\nlet before = process.memoryUsage().heapUsed;\nfor (let i = 0; i < 100_000; i++) {\n  const p = newPoint(n, n); // used and dropped\n  n = p.x + p.y - n;\n}\nconsole.log(\"heap grew by 1 MB or more:\");\nconsole.log(\"  used and dropped:\", process.memoryUsage().heapUsed - before >= 1_000_000);\n\nbefore = process.memoryUsage().heapUsed;\nfor (let i = 0; i < 100_000; i++) kept.push(newPoint(n, n));\nconsole.log(\"  kept in an array:\", process.memoryUsage().heapUsed - before >= 1_000_000);\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "heap grew by 1 MB or more:\n  used and dropped: false\n  kept in an array: true\n",
+   "exit": 0,
+   "varies": true
+  },
+  "ruby": {
+   "code": "Point = Struct.new(:x, :y)\n\ndef new_point(x, y) = Point.new(x, y)\n\n# Objects this thread allocated while running the block `calls` times.\ndef objects_per_call(calls)\n  before = GC.stat(:total_allocated_objects)\n  calls.times { yield }\n  (GC.stat(:total_allocated_objects) - before) / calls\nend\n\nn = 7\nkept = [] # outlives every call\nputs \"objects allocated per call:\"\nputs \"  used and dropped: #{objects_per_call(100_000) { p = new_point(n, n); n = p.x + p.y - n }}\"\nputs \"  stored in an array: #{objects_per_call(100_000) { kept << new_point(n, n) }}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "objects allocated per call:\n  used and dropped: 1\n  stored in an array: 1\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\nfinal class Point\n{\n    public function __construct(public int $x, public int $y) {}\n}\n\nfunction newPoint(int $x, int $y): Point { return new Point($x, $y); }\n\n$n = 7;\n$kept = []; // outlives every call\n\n$before = memory_get_usage();\nfor ($i = 0; $i < 100_000; $i++) {\n    $p = newPoint($n, $n); // used and dropped: freed by its reference count\n    $n = $p->x + $p->y - $n;\n}\nunset($p);\necho \"bytes still in use per call:\\n\";\necho \"  used and dropped: \", intdiv(memory_get_usage() - $before, 100_000), \"\\n\";\n\n$before = memory_get_usage();\nfor ($i = 0; $i < 100_000; $i++) {\n    $kept[] = newPoint($n, $n);\n}\necho \"  stored in an array, 40 or more: \", var_export(intdiv(memory_get_usage() - $before, 100_000) >= 40, true), \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "bytes still in use per call:\n  used and dropped: 0\n  stored in an array, 40 or more: true\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.lang.management.ManagementFactory;\n\npublic class Main {\n    record Point(int x, int y) {}\n\n    static Point newPoint(int x, int y) { return new Point(x, y); }\n\n    static Point kept;  // outlives every call\n    static int n = 7;\n\n    // Bytes this thread allocated while running the task `calls` times.\n    static long bytesPerCall(Runnable task, int calls) {\n        var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();\n        long id = Thread.currentThread().threadId();\n        long before = bean.getThreadAllocatedBytes(id);\n        for (int i = 0; i < calls; i++) task.run();\n        return (bean.getThreadAllocatedBytes(id) - before) / calls;\n    }\n\n    public static void main(String[] args) {\n        Runnable used = () -> { Point p = newPoint(n, n); n = p.x() + p.y() - n; };\n        Runnable stored = () -> { kept = newPoint(n, n); };\n        System.out.println(\"bytes allocated per call:\");\n        System.out.println(\"  first 1,000 calls, used and dropped, 24 or more: \" + (bytesPerCall(used, 1_000) >= 24));\n        bytesPerCall(used, 10_000_000);   // give the JIT time to compile the loop\n        bytesPerCall(stored, 10_000_000);\n        System.out.println(\"  after JIT, used and dropped, under 1: \" + (bytesPerCall(used, 10_000_000) < 1));\n        System.out.println(\"  after JIT, stored in a field:         \" + bytesPerCall(stored, 10_000_000));\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "bytes allocated per call:\n  first 1,000 calls, used and dropped, 24 or more: true\n  after JIT, used and dropped, under 1: true\n  after JIT, stored in a field:         24\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import java.lang.management.ManagementFactory\n\ndata class Point(val x: Int, val y: Int)\n\nfun newPoint(x: Int, y: Int) = Point(x, y)\n\nvar kept: Point? = null // outlives every call\nvar n = 7\n\n// Bytes this thread allocated while running the task `calls` times.\nfun bytesPerCall(calls: Int, task: () -> Unit): Long {\n    val bean = ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean\n    val id = Thread.currentThread().threadId()\n    val before = bean.getThreadAllocatedBytes(id)\n    repeat(calls) { task() }\n    return (bean.getThreadAllocatedBytes(id) - before) / calls\n}\n\nfun main() {\n    val used = { val p = newPoint(n, n); n = p.x + p.y - n }\n    val stored = { kept = newPoint(n, n) }\n    println(\"bytes allocated per call:\")\n    println(\"  first 1,000 calls, used and dropped, 24 or more: ${bytesPerCall(1_000, used) >= 24}\")\n    bytesPerCall(10_000_000, used) // give the JIT time to compile the loop\n    bytesPerCall(10_000_000, stored)\n    println(\"  after JIT, used and dropped, under 1: ${bytesPerCall(10_000_000, used) < 1}\")\n    println(\"  after JIT, stored in a property:     ${bytesPerCall(10_000_000, stored)}\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "bytes allocated per call:\n  first 1,000 calls, used and dropped, 24 or more: true\n  after JIT, used and dropped, under 1: true\n  after JIT, stored in a property:     24\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "int n = 7;\nobject? kept = null; // outlives every call\n\n// Bytes this thread allocated while running the action `calls` times.\nstatic long BytesPerCall(int calls, Action action)\n{\n    long before = GC.GetAllocatedBytesForCurrentThread();\n    for (int i = 0; i < calls; i++) action();\n    return (GC.GetAllocatedBytesForCurrentThread() - before) / calls;\n}\n\nConsole.WriteLine(\"bytes allocated per call:\");\nConsole.WriteLine($\"  class, used and dropped:  {BytesPerCall(1_000_000, () => { var p = new PointClass(n, n); n = p.X + p.Y - n; })}\");\nConsole.WriteLine($\"  struct, used and dropped: {BytesPerCall(1_000_000, () => { var p = new PointStruct(n, n); n = p.X + p.Y - n; })}\");\nConsole.WriteLine($\"  struct, stored as object: {BytesPerCall(1_000_000, () => { kept = new PointStruct(n, n); })}\");\n\nrecord class PointClass(int X, int Y);\nrecord struct PointStruct(int X, int Y);\n",
+   "cmd": "$ dotnet run",
+   "out": "bytes allocated per call:\n  class, used and dropped:  24\n  struct, used and dropped: 0\n  struct, stored as object: 24\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n#include <stdlib.h>\n\ntypedef struct { int x, y; } Point;\n\nstatic int mallocs; // C does not count for you: count the calls you write\nstatic void *counted_malloc(size_t n) { mallocs++; return malloc(n); }\n\nstatic Point new_point(int x, int y) { return (Point){x, y}; }  // by value: on the stack\nstatic Point *alloc_point(int x, int y) {                       // on the heap, by choice\n    Point *p = counted_malloc(sizeof *p);\n    p->x = x;\n    p->y = y;\n    return p;\n}\n\nint main(void) {\n    int n = 7;\n    for (int i = 0; i < 1000; i++) {\n        Point p = new_point(n, n);\n        n = p.x + p.y - n;\n    }\n    printf(\"heap allocations per call:\\n\");\n    printf(\"  value used and dropped: %d\\n\", mallocs / 1000);\n\n    mallocs = 0;\n    Point *kept[1000];\n    for (int i = 0; i < 1000; i++) kept[i] = alloc_point(n, n);\n    printf(\"  malloc'd and kept:      %d\\n\", mallocs / 1000);\n    for (int i = 0; i < 1000; i++) free(kept[i]);  // and freed, by you\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "heap allocations per call:\n  value used and dropped: 0\n  malloc'd and kept:      1\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <any>\n#include <cstdio>\n#include <cstdlib>\n#include <memory>\n#include <new>\n#include <vector>\n\nstatic int news; // count every allocation made through operator new\nvoid *operator new(std::size_t n) { news++; if (void *p = std::malloc(n)) return p; throw std::bad_alloc(); }\nvoid operator delete(void *p) noexcept { std::free(p); }\nvoid operator delete(void *p, std::size_t) noexcept { std::free(p); }\n\nstruct Point { int x, y; };\n\nint main() {\n    int n = 7;\n    std::vector<std::unique_ptr<Point>> kept;\n    kept.reserve(1000);\n    std::any boxed;\n\n    news = 0;\n    for (int i = 0; i < 1000; i++) { Point p{n, n}; n = p.x + p.y - n; }\n    std::printf(\"heap allocations per call:\\n\");\n    std::printf(\"  value used and dropped:   %d\\n\", news / 1000);\n\n    news = 0;\n    for (int i = 0; i < 1000; i++) kept.push_back(std::make_unique<Point>(n, n));\n    std::printf(\"  make_unique, kept:        %d\\n\", news / 1000);\n\n    news = 0;\n    for (int i = 0; i < 1000; i++) boxed = Point{n, n};\n    std::printf(\"  value stored in std::any: %d\\n\", news / 1000);\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "heap allocations per call:\n  value used and dropped:   0\n  make_unique, kept:        1\n  value stored in std::any: 0\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "boxing.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nvar sink any // an interface that outlives each call\n\n// Package-level variables: the compiler can't know their values.\nvar (\n\tsmall, large = 7, 1000\n\tword, empty  = \"hello\", \"\"\n\tpoint        = struct{ X, Y int }{1, 2}\n\tptr          = &point\n)\n\nfunc main() {\n\tfmt.Println(\"allocations to put a value in an any:\")\n\tfmt.Println(\"  int 7:        \", testing.AllocsPerRun(100, func() { sink = small }))\n\tfmt.Println(\"  int 1000:     \", testing.AllocsPerRun(100, func() { sink = large }))\n\tfmt.Println(\"  constant 1000:\", testing.AllocsPerRun(100, func() { sink = 1000 }))\n\tfmt.Println(\"  string:       \", testing.AllocsPerRun(100, func() { sink = word }))\n\tfmt.Println(\"  empty string: \", testing.AllocsPerRun(100, func() { sink = empty }))\n\tfmt.Println(\"  struct value: \", testing.AllocsPerRun(100, func() { sink = point }))\n\tfmt.Println(\"  pointer:      \", testing.AllocsPerRun(100, func() { sink = ptr }))\n\tfmt.Println(\"  struct{}{}:   \", testing.AllocsPerRun(100, func() { sink = struct{}{} }))\n}\n",
+   "cmd": "$ go run .",
+   "out": "allocations to put a value in an any:\n  int 7:         0\n  int 1000:      1\n  constant 1000: 0\n  string:        1\n  empty string:  0\n  struct value:  1\n  pointer:       0\n  struct{}{}:    0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "builder-copy.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\n// A Line wraps a Builder: the struct holds the Builder itself, not a pointer.\ntype Line struct{ b strings.Builder }\n\nfunc main() {\n\tvar first Line\n\tfirst.b.WriteString(\"hello\")\n\tsecond := first // copies the Builder, and the pointer to its bytes\n\tsecond.b.WriteString(\", world\")\n\tfmt.Println(second.b.String())\n}\n",
+   "cmd": "$ go run .",
+   "out": "panic: strings: illegal use of non-zero Builder copied by value\n\ngoroutine 1 [running]:\nstrings.(*Builder).copyCheck(...)\n\t/usr/local/go/src/strings/builder.go:41\nstrings.(*Builder).WriteString(...)\n\t/usr/local/go/src/strings/builder.go:113\nmain.main()\n\t/home/you/example/main.go:15 +0x170\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "builder.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\t\"testing\"\n)\n\nvar words = strings.Fields(\"the quick brown fox jumps over the lazy dog\")\n\nfunc plus() string {\n\ts := \"\"\n\tfor _, w := range words {\n\t\ts += w + \" \" // a new string every time\n\t}\n\treturn s\n}\n\nfunc builder() string {\n\tvar b strings.Builder\n\tfor _, w := range words {\n\t\tb.WriteString(w)\n\t\tb.WriteByte(' ')\n\t}\n\treturn b.String() // no copy: the Builder's bytes become the string\n}\n\nfunc grown() string {\n\tsize := 0\n\tfor _, w := range words {\n\t\tsize += len(w) + 1\n\t}\n\tvar b strings.Builder\n\tb.Grow(size) // one allocation, of the right size\n\tfor _, w := range words {\n\t\tb.WriteString(w)\n\t\tb.WriteByte(' ')\n\t}\n\treturn b.String()\n}\n\nfunc main() {\n\tfmt.Println(\"join 9 words, allocations:\")\n\tfmt.Println(\"  s += w:                \", testing.AllocsPerRun(100, func() { plus() }))\n\tfmt.Println(\"  strings.Builder:       \", testing.AllocsPerRun(100, func() { builder() }))\n\tfmt.Println(\"  strings.Builder + Grow:\", testing.AllocsPerRun(100, func() { grown() }))\n\tfmt.Println(\"  strings.Join:          \", testing.AllocsPerRun(100, func() { strings.Join(words, \" \") }))\n}\n",
+   "cmd": "$ go run .",
+   "out": "join 9 words, allocations:\n  s += w:                 9\n  strings.Builder:        4\n  strings.Builder + Grow: 1\n  strings.Join:           1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "conversions.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nvar (\n\tkey    = []byte(\"apple\")\n\tprices = map[string]int{\"apple\": 3, \"pear\": 4}\n\tkeep   string\n\tprice  int\n\tfound  bool\n)\n\nfunc main() {\n\tfmt.Println(\"allocations, with key a []byte:\")\n\tfmt.Println(\"  keep = string(key):        \", testing.AllocsPerRun(100, func() { keep = string(key) }))\n\tfmt.Println(\"  prices[string(key)]:       \", testing.AllocsPerRun(100, func() { price = prices[string(key)] }))\n\tfmt.Println(\"  prices[string(key)] = 5:   \", testing.AllocsPerRun(100, func() { prices[string(key)] = 5 }))\n\tfmt.Println(\"  string(key) == \\\"apple\\\":    \", testing.AllocsPerRun(100, func() { found = string(key) == \"apple\" }))\n\tfmt.Println(\"  switch string(key):        \", testing.AllocsPerRun(100, func() {\n\t\tswitch string(key) {\n\t\tcase \"apple\", \"pear\":\n\t\t\tfound = true\n\t\t}\n\t}))\n\tfmt.Println(\"  keep = string(key) + \\\"s\\\":  \", testing.AllocsPerRun(100, func() { keep = string(key) + \"s\" }))\n\tfmt.Println(\"  for range []byte(keep):    \", testing.AllocsPerRun(100, func() {\n\t\tfor _, b := range []byte(keep) {\n\t\t\tprice += int(b)\n\t\t}\n\t}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "allocations, with key a []byte:\n  keep = string(key):         1\n  prices[string(key)]:        0\n  prices[string(key)] = 5:    1\n  string(key) == \"apple\":     0\n  switch string(key):         0\n  keep = string(key) + \"s\":   1\n  for range []byte(keep):     0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "prealloc.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nvar n = 1000\n\nfunc grow() []int {\n\tvar s []int\n\tfor i := range n {\n\t\ts = append(s, i)\n\t}\n\treturn s\n}\n\nfunc reserve() []int {\n\ts := make([]int, 0, n) // the length you'll reach, known up front\n\tfor i := range n {\n\t\ts = append(s, i)\n\t}\n\treturn s\n}\n\nfunc main() {\n\tfmt.Println(\"append 1000 ints, allocations:\")\n\tfmt.Println(\"  from a nil slice: \", testing.AllocsPerRun(100, func() { grow() }))\n\tfmt.Println(\"  make(..., 0, n):  \", testing.AllocsPerRun(100, func() { reserve() }))\n}\n",
+   "cmd": "$ go run .",
+   "out": "append 1000 ints, allocations:\n  from a nil slice:  9\n  make(..., 0, n):   1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "quiet-log.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nvar on = false // debug logging is off\n\nfunc debugf(format string, args ...any) {\n\tif !on {\n\t\treturn\n\t}\n\tfmt.Printf(format, args...)\n}\n\nvar id = 1000 // an order number\n\nfunc main() {\n\tfmt.Println(\"call debugf:\", testing.AllocsPerRun(100, func() {\n\t\tid++\n\t\tdebugf(\"order %d\\n\", id)\n\t}))\n\tfmt.Println(\"check first:\", testing.AllocsPerRun(100, func() {\n\t\tid++\n\t\tif on {\n\t\t\tdebugf(\"order %d\\n\", id)\n\t\t}\n\t}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "call debugf: 1\ncheck first: 0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "reuse.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"strconv\"\n\t\"testing\"\n)\n\nvar ids = []int{1001, 1002, 1003, 1004, 1005}\n\n// lines makes a new string for every line.\nfunc lines(w io.Writer) {\n\tfor _, id := range ids {\n\t\tio.WriteString(w, \"order \"+strconv.Itoa(id)+\"\\n\")\n\t}\n}\n\n// buffered builds every line in the same buffer.\nfunc buffered(w io.Writer, buf []byte) []byte {\n\tfor _, id := range ids {\n\t\tbuf = buf[:0] // keep the array, forget the bytes\n\t\tbuf = append(buf, \"order \"...)\n\t\tbuf = strconv.AppendInt(buf, int64(id), 10)\n\t\tbuf = append(buf, '\\n')\n\t\tw.Write(buf)\n\t}\n\treturn buf // hand it back, grown if it had to be\n}\n\nfunc main() {\n\tbuf := make([]byte, 0, 64)\n\tfmt.Println(\"write 5 lines, allocations:\")\n\tfmt.Println(\"  new string per line:\", testing.AllocsPerRun(100, func() { lines(io.Discard) }))\n\tfmt.Println(\"  one reused buffer:  \", testing.AllocsPerRun(100, func() { buf = buffered(io.Discard, buf) }))\n}\n",
+   "cmd": "$ go run .",
+   "out": "write 5 lines, allocations:\n  new string per line: 10\n  one reused buffer:   0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "slog-disabled.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log/slog\"\n\t\"os\"\n\t\"testing\"\n)\n\nvar id = 1000\n\nfunc main() {\n\tlogger := slog.New(slog.NewTextHandler(os.Stderr, nil)) // Info and above\n\tctx := context.Background()\n\tfmt.Println(\"Debug with key-value pairs:\", testing.AllocsPerRun(1000, func() {\n\t\tid++\n\t\tlogger.Debug(\"processing order\", \"id\", id)\n\t}))\n\tfmt.Println(\"DebugContext with an Attr: \", testing.AllocsPerRun(1000, func() {\n\t\tid++\n\t\tlogger.DebugContext(ctx, \"processing order\", slog.Int(\"id\", id))\n\t}))\n\tfmt.Println(\"LogAttrs with an Attr:     \", testing.AllocsPerRun(1000, func() {\n\t\tid++\n\t\tlogger.LogAttrs(ctx, slog.LevelDebug, \"processing order\", slog.Int(\"id\", id))\n\t}))\n\tfmt.Println(\"Enabled check first:       \", testing.AllocsPerRun(1000, func() {\n\t\tid++\n\t\tif logger.Enabled(ctx, slog.LevelDebug) {\n\t\t\tlogger.Debug(\"processing order\", \"id\", id)\n\t\t}\n\t}))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Debug with key-value pairs: 1\nDebugContext with an Attr:  1\nLogAttrs with an Attr:      0\nEnabled check first:        0\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "stack-moves.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"unsafe\"\n)\n\n// deep calls itself n times, so the goroutine's stack must grow.\nfunc deep(n int) int {\n\tvar pad [64]byte // make each frame bigger\n\tif n == 0 {\n\t\treturn int(pad[0])\n\t}\n\treturn deep(n-1) + int(pad[1])\n}\n\nfunc main() {\n\tx := 42\n\tp := &x // x does not escape: it lives on main's stack\n\tbefore := uintptr(unsafe.Pointer(p))\n\tdeep(10_000) // about 1 MB of frames: the runtime copies the stack somewhere bigger\n\tafter := uintptr(unsafe.Pointer(p))\n\tfmt.Println(\"x's address changed:\", before != after)\n\tfmt.Println(\"*p is still:\", *p)\n}\n",
+   "cmd": "$ go run .",
+   "out": "x's address changed: true\n*p is still: 42\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "vla.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\nfunc checksum(data []byte) int {\n\tvar scratch [len(data)]byte // C's variable-length array\n\tcopy(scratch[:], data)\n\tsum := 0\n\tfor _, b := range scratch {\n\t\tsum += int(b)\n\t}\n\treturn sum\n}\n\nfunc main() {\n\tfmt.Println(checksum([]byte(\"go\")))\n}\n",
+   "error": "# example\n./main.go:6:15: array length len(data) (value of type int) must be constant",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "closure.v": {
+   "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/counter\"\n)\n\nvar sink func() int\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Next: \", testing.AllocsPerRun(100, func() { sink = counter.Next() }))\n\tt.Log(\"Twice:\", testing.AllocsPerRun(100, func() { counter.Twice() }))\n}\n",
+   "cmd": "$ go test -v -gcflags=example/counter=-m",
+   "out": "# example/counter\ncounter/counter.go:4:6: can inline Next\ncounter/counter.go:6:9: can inline Next.func1\ncounter/counter.go:15:9: can inline Twice.func1\ncounter/counter.go:13:6: can inline Twice\ncounter/counter.go:16:5: inlining call to Twice.func1\ncounter/counter.go:17:5: inlining call to Twice.func1\ncounter/counter.go:5:2: moved to heap: count\ncounter/counter.go:6:9: func literal escapes to heap\n=== RUN   TestAllocs\n    counter_test.go:12: Next:  2\n    counter_test.go:13: Twice: 0\n--- PASS: TestAllocs (0.00s)\nPASS\nok  \texample\t0.003s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "counter/counter.go",
+     "code": "package counter\n\n// Next returns a function that counts its calls.\nfunc Next() func() int {\n\tcount := 0\n\treturn func() int {\n\t\tcount++\n\t\treturn count\n\t}\n}\n\n// Twice counts with a closure that never leaves the function.\nfunc Twice() int {\n\tcount := 0\n\tinc := func() { count++ }\n\tinc()\n\tinc()\n\treturn count\n}\n"
+    },
+    {
+     "name": "counter_test.go",
+     "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/counter\"\n)\n\nvar sink func() int\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Next: \", testing.AllocsPerRun(100, func() { sink = counter.Next() }))\n\tt.Log(\"Twice:\", testing.AllocsPerRun(100, func() { counter.Twice() }))\n}\n"
+    }
+   ]
+  },
+  "decides.v": {
+   "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/where\"\n)\n\nvar sink *int // keeps Counter's result, as a real caller would\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Sum:    \", testing.AllocsPerRun(100, func() { where.Sum(1, 2) }))\n\tt.Log(\"Counter:\", testing.AllocsPerRun(100, func() { sink = where.Counter() }))\n}\n",
+   "cmd": "$ go test -v -gcflags=example/where=-m",
+   "out": "# example/where\nwhere/where.go:6:6: can inline Sum\nwhere/where.go:13:6: can inline Counter\nwhere/where.go:7:10: new(Point) does not escape\nwhere/where.go:14:6: moved to heap: n\n=== RUN   TestAllocs\n    where_test.go:12: Sum:     0\n    where_test.go:13: Counter: 1\n--- PASS: TestAllocs (0.00s)\nPASS\nok  \texample\t0.003s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "where/where.go",
+     "code": "package where\n\ntype Point struct{ X, Y int }\n\n// Sum makes a Point with new, uses it, and lets nothing out.\nfunc Sum(x, y int) int {\n\tp := new(Point)\n\tp.X, p.Y = x, y\n\treturn p.X + p.Y\n}\n\n// Counter declares a plain variable and returns its address.\nfunc Counter() *int {\n\tvar n int\n\treturn &n\n}\n"
+    },
+    {
+     "name": "where_test.go",
+     "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/where\"\n)\n\nvar sink *int // keeps Counter's result, as a real caller would\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Sum:    \", testing.AllocsPerRun(100, func() { where.Sum(1, 2) }))\n\tt.Log(\"Counter:\", testing.AllocsPerRun(100, func() { sink = where.Counter() }))\n}\n"
+    }
+   ]
+  },
+  "flow.v": {
+   "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/cache\"\n)\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Lookup:\", testing.AllocsPerRun(100, func() { cache.Lookup(\"go\") }))\n}\n",
+   "cmd": "$ go test -v -gcflags=example/cache=-m=2",
+   "out": "# example/cache\ncache/cache.go:11:6: can inline Remember with cost 5 as: func(*Entry) { recent = append(recent, e) }\ncache/cache.go:16:6: can inline Lookup with cost 22 as: func(string) int { e := Entry{...}; Remember(&e); return e.Value }\ncache/cache.go:18:10: inlining call to Remember\ncache/cache.go:12:17: append(recent, e) escapes to heap in Remember:\ncache/cache.go:12:17:   flow: {heap} ← &{storage for append(recent, e)}:\ncache/cache.go:12:17:     from append(recent, e) (spill) at cache/cache.go:12:17\ncache/cache.go:12:17:     from recent = append(recent, e) (assign) at cache/cache.go:12:9\ncache/cache.go:11:15: parameter e leaks to {heap} for Remember with derefs=0:\ncache/cache.go:11:15:   flow: {heap} ← e:\ncache/cache.go:11:15:     from append(recent, e) (call parameter) at cache/cache.go:12:17\ncache/cache.go:11:15: leaking param: e\ncache/cache.go:12:17: append escapes to heap\ncache/cache.go:18:10: append(recent, e) escapes to heap in Lookup:\ncache/cache.go:18:10:   flow: {heap} ← &{storage for append(recent, e)}:\ncache/cache.go:18:10:     from append(recent, e) (spill) at cache/cache.go:18:10\ncache/cache.go:18:10:     from recent = append(recent, e) (assign) at cache/cache.go:18:10\ncache/cache.go:17:2: e escapes to heap in Lookup:\ncache/cache.go:17:2:   flow: e ← &e:\ncache/cache.go:17:2:     from &e (address-of) at cache/cache.go:18:11\ncache/cache.go:17:2:     from e := &e (assign-pair) at cache/cache.go:18:10\ncache/cache.go:17:2:   flow: {heap} ← e:\ncache/cache.go:17:2:     from append(recent, e) (call parameter) at cache/cache.go:18:10\ncache/cache.go:16:13: parameter key leaks to e for Lookup with derefs=0:\ncache/cache.go:16:13:   flow: e ← key:\ncache/cache.go:16:13:     from Entry{...} (struct literal element) at cache/cache.go:17:12\ncache/cache.go:16:13:     from e := Entry{...} (assign) at cache/cache.go:17:4\ncache/cache.go:16:13: leaking param: key\ncache/cache.go:17:2: moved to heap: e\ncache/cache.go:18:10: append escapes to heap\n=== RUN   TestAllocs\n    cache_test.go:10: Lookup: 1\n--- PASS: TestAllocs (0.01s)\nPASS\nok  \texample\t0.010s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "cache/cache.go",
+     "code": "package cache\n\ntype Entry struct {\n\tKey   string\n\tValue int\n}\n\nvar recent []*Entry // the last entries looked up\n\n// Remember stores a pointer to e, so e must outlive the call.\nfunc Remember(e *Entry) {\n\trecent = append(recent, e)\n}\n\n// Lookup builds an Entry and remembers it.\nfunc Lookup(key string) int {\n\te := Entry{Key: key, Value: len(key)}\n\tRemember(&e)\n\treturn e.Value\n}\n"
+    },
+    {
+     "name": "cache_test.go",
+     "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/cache\"\n)\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Lookup:\", testing.AllocsPerRun(100, func() { cache.Lookup(\"go\") }))\n}\n"
+    }
+   ]
+  },
+  "sizes.go121.v": {
+   "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/sizes\"\n)\n\nvar small, large = 16, 1000 // variables, so the compiler can't treat them as constants\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Fixed:      \", testing.AllocsPerRun(100, func() { sizes.Fixed() }))\n\tt.Log(\"Sized(16):  \", testing.AllocsPerRun(100, func() { sizes.Sized(small) }))\n\tt.Log(\"Sized(1000):\", testing.AllocsPerRun(100, func() { sizes.Sized(large) }))\n\tt.Log(\"Kept(16):   \", testing.AllocsPerRun(100, func() { sizes.Kept(small) }))\n\tt.Log(\"Large:      \", testing.AllocsPerRun(100, func() { sizes.Large() }))\n}\n",
+   "cmd": "$ go1.21.13 test -v -gcflags=example/sizes=-m",
+   "out": "# example/sizes\nsizes/sizes.go:6:6: can inline Fixed\nsizes/sizes.go:12:6: can inline Sized\nsizes/sizes.go:18:6: can inline Kept\nsizes/sizes.go:23:6: can inline Large\nsizes/sizes.go:7:11: make([]byte, 64) does not escape\nsizes/sizes.go:13:11: make([]byte, n) escapes to heap\nsizes/sizes.go:19:13: make([]byte, n) escapes to heap\nsizes/sizes.go:24:11: make([]byte, 100_000) escapes to heap\n=== RUN   TestAllocs\n    sizes_test.go:12: Fixed:       0\n    sizes_test.go:13: Sized(16):   1\n    sizes_test.go:14: Sized(1000): 1\n    sizes_test.go:15: Kept(16):    1\n    sizes_test.go:16: Large:       1\n--- PASS: TestAllocs (0.00s)\nPASS\nok  \texample\t0.017s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest121",
+   "files": [
+    {
+     "name": "sizes/sizes.go",
+     "code": "package sizes\n\nvar kept []byte\n\n// Fixed makes a slice whose size the compiler knows.\nfunc Fixed() int {\n\tb := make([]byte, 64)\n\treturn len(b)\n}\n\n// Sized makes a slice whose size is known only at run time.\nfunc Sized(n int) int {\n\tb := make([]byte, n)\n\treturn len(b)\n}\n\n// Kept makes a slice and stores it where it outlives the call.\nfunc Kept(n int) {\n\tkept = make([]byte, n)\n}\n\n// Large makes a slice too big for the stack.\nfunc Large() int {\n\tb := make([]byte, 100_000)\n\treturn len(b)\n}\n"
+    },
+    {
+     "name": "sizes_test.go",
+     "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/sizes\"\n)\n\nvar small, large = 16, 1000 // variables, so the compiler can't treat them as constants\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Fixed:      \", testing.AllocsPerRun(100, func() { sizes.Fixed() }))\n\tt.Log(\"Sized(16):  \", testing.AllocsPerRun(100, func() { sizes.Sized(small) }))\n\tt.Log(\"Sized(1000):\", testing.AllocsPerRun(100, func() { sizes.Sized(large) }))\n\tt.Log(\"Kept(16):   \", testing.AllocsPerRun(100, func() { sizes.Kept(small) }))\n\tt.Log(\"Large:      \", testing.AllocsPerRun(100, func() { sizes.Large() }))\n}\n"
+    }
+   ]
+  },
+  "sizes.v": {
+   "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/sizes\"\n)\n\nvar small, large = 16, 1000 // variables, so the compiler can't treat them as constants\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Fixed:      \", testing.AllocsPerRun(100, func() { sizes.Fixed() }))\n\tt.Log(\"Sized(16):  \", testing.AllocsPerRun(100, func() { sizes.Sized(small) }))\n\tt.Log(\"Sized(1000):\", testing.AllocsPerRun(100, func() { sizes.Sized(large) }))\n\tt.Log(\"Kept(16):   \", testing.AllocsPerRun(100, func() { sizes.Kept(small) }))\n\tt.Log(\"Large:      \", testing.AllocsPerRun(100, func() { sizes.Large() }))\n}\n",
+   "cmd": "$ go test -v -gcflags=example/sizes=-m",
+   "out": "# example/sizes\nsizes/sizes.go:6:6: can inline Fixed\nsizes/sizes.go:12:6: can inline Sized\nsizes/sizes.go:18:6: can inline Kept\nsizes/sizes.go:23:6: can inline Large\nsizes/sizes.go:7:11: make([]byte, 64) does not escape\nsizes/sizes.go:13:11: make([]byte, n) does not escape\nsizes/sizes.go:19:13: make([]byte, n) escapes to heap\nsizes/sizes.go:24:11: make([]byte, 100000) escapes to heap\n=== RUN   TestAllocs\n    sizes_test.go:12: Fixed:       0\n    sizes_test.go:13: Sized(16):   0\n    sizes_test.go:14: Sized(1000): 1\n    sizes_test.go:15: Kept(16):    1\n    sizes_test.go:16: Large:       1\n--- PASS: TestAllocs (0.00s)\nPASS\nok  \texample\t0.006s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "sizes/sizes.go",
+     "code": "package sizes\n\nvar kept []byte\n\n// Fixed makes a slice whose size the compiler knows.\nfunc Fixed() int {\n\tb := make([]byte, 64)\n\treturn len(b)\n}\n\n// Sized makes a slice whose size is known only at run time.\nfunc Sized(n int) int {\n\tb := make([]byte, n)\n\treturn len(b)\n}\n\n// Kept makes a slice and stores it where it outlives the call.\nfunc Kept(n int) {\n\tkept = make([]byte, n)\n}\n\n// Large makes a slice too big for the stack.\nfunc Large() int {\n\tb := make([]byte, 100_000)\n\treturn len(b)\n}\n"
+    },
+    {
+     "name": "sizes_test.go",
+     "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/sizes\"\n)\n\nvar small, large = 16, 1000 // variables, so the compiler can't treat them as constants\n\nfunc TestAllocs(t *testing.T) {\n\tt.Log(\"Fixed:      \", testing.AllocsPerRun(100, func() { sizes.Fixed() }))\n\tt.Log(\"Sized(16):  \", testing.AllocsPerRun(100, func() { sizes.Sized(small) }))\n\tt.Log(\"Sized(1000):\", testing.AllocsPerRun(100, func() { sizes.Sized(large) }))\n\tt.Log(\"Kept(16):   \", testing.AllocsPerRun(100, func() { sizes.Kept(small) }))\n\tt.Log(\"Large:      \", testing.AllocsPerRun(100, func() { sizes.Large() }))\n}\n"
+    }
+   ]
+  },
+  "writer.v": {
+   "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/report\"\n)\n\nfunc TestAllocs(t *testing.T) {\n\ttally := &report.Tally{}\n\tt.Log(\"ToWriter:\", testing.AllocsPerRun(100, func() { report.ToWriter(tally, 12345) }))\n\tt.Log(\"ToTally: \", testing.AllocsPerRun(100, func() { report.ToTally(tally, 12345) }))\n}\n",
+   "cmd": "$ go test -v -gcflags=example/report=-m",
+   "out": "# example/report\nreport/report.go:11:6: can inline (*Tally).Write\nreport/report.go:19:27: inlining call to strconv.AppendInt\nreport/report.go:25:27: inlining call to strconv.AppendInt\nreport/report.go:25:9: inlining call to (*Tally).Write\nreport/report.go:11:7: t does not escape\nreport/report.go:11:23: p does not escape\nreport/report.go:17:15: leaking param: w\nreport/report.go:18:6: moved to heap: buf\nreport/report.go:23:14: t does not escape\n=== RUN   TestAllocs\n    report_test.go:11: ToWriter: 1\n    report_test.go:12: ToTally:  0\n--- PASS: TestAllocs (0.00s)\nPASS\nok  \texample\t0.003s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "report/report.go",
+     "code": "package report\n\nimport (\n\t\"io\"\n\t\"strconv\"\n)\n\n// Tally is a concrete writer that counts bytes.\ntype Tally struct{ N int }\n\nfunc (t *Tally) Write(p []byte) (int, error) {\n\tt.N += len(p)\n\treturn len(p), nil\n}\n\n// ToWriter formats n into a local buffer and hands it to an io.Writer.\nfunc ToWriter(w io.Writer, n int) {\n\tvar buf [20]byte\n\tw.Write(strconv.AppendInt(buf[:0], int64(n), 10))\n}\n\n// ToTally does the same with the concrete type.\nfunc ToTally(t *Tally, n int) {\n\tvar buf [20]byte\n\tt.Write(strconv.AppendInt(buf[:0], int64(n), 10))\n}\n"
+    },
+    {
+     "name": "report_test.go",
+     "code": "package example\n\nimport (\n\t\"testing\"\n\n\t\"example/report\"\n)\n\nfunc TestAllocs(t *testing.T) {\n\ttally := &report.Tally{}\n\tt.Log(\"ToWriter:\", testing.AllocsPerRun(100, func() { report.ToWriter(tally, 12345) }))\n\tt.Log(\"ToTally: \", testing.AllocsPerRun(100, func() { report.ToTally(tally, 12345) }))\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "join-ids": {
+   "starter": "package ids\n\n// JoinIDs returns the ids in decimal, separated by commas: \"1001,1002,1003\".\n// It must make at most one allocation, the string it returns.\nfunc JoinIDs(ids []int) string {\n\tpanic(\"TODO: append each id with strconv.AppendInt into one []byte, then convert once\")\n}\n",
+   "test": "package ids\n\nimport (\n\t\"strconv\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestJoinIDs(t *testing.T) {\n\tcases := []struct {\n\t\tids  []int\n\t\twant string\n\t}{\n\t\t{nil, \"\"},\n\t\t{[]int{7}, \"7\"},\n\t\t{[]int{1001, 1002, 1003}, \"1001,1002,1003\"},\n\t\t{[]int{-5, 0, 5}, \"-5,0,5\"},\n\t}\n\tfor _, c := range cases {\n\t\tif got := JoinIDs(c.ids); got != c.want {\n\t\t\tt.Errorf(\"JoinIDs(%v) = %q, want %q\", c.ids, got, c.want)\n\t\t}\n\t}\n}\n\nfunc TestJoinIDsLong(t *testing.T) {\n\tids := make([]int, 500)\n\tparts := make([]string, 500)\n\tfor i := range ids {\n\t\tids[i] = 100000 + i\n\t\tparts[i] = strconv.Itoa(ids[i])\n\t}\n\tif got, want := JoinIDs(ids), strings.Join(parts, \",\"); got != want {\n\t\tt.Errorf(\"JoinIDs of 500 ids: got %d bytes, want %d\", len(got), len(want))\n\t}\n}\n\nfunc TestJoinIDsAllocs(t *testing.T) {\n\tids := []int{1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008}\n\tif n := testing.AllocsPerRun(100, func() { JoinIDs(ids) }); n > 1 {\n\t\tt.Errorf(\"JoinIDs made %v allocations per call, want at most 1\", n)\n\t}\n\tif n := testing.AllocsPerRun(100, func() { JoinIDs(nil) }); n != 0 {\n\t\tt.Errorf(\"JoinIDs(nil) made %v allocations, want 0\", n)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package ids\n\n// JoinIDs returns the ids in decimal, separated by commas: \"1001,1002,1003\".\n// It must make at most one allocation, the string it returns.\nfunc JoinIDs(ids []int) string {\n\tpanic(\"TODO: append each id with strconv.AppendInt into one []byte, then convert once\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestJoinIDs (0.00s)\npanic: TODO: append each id with strconv.AppendInt into one []byte, then convert once [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.JoinIDs(...)\n\t/home/you/example/join-ids.go:6\nexample.TestJoinIDs(0x············?)\n\t/home/you/example/join-ids_test.go:20 +0x98\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.006s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package ids\n\nimport \"strconv\"\n\n// JoinIDs returns the ids in decimal, separated by commas: \"1001,1002,1003\".\n// It must make at most one allocation, the string it returns.\nfunc JoinIDs(ids []int) string {\n\tif len(ids) == 0 {\n\t\treturn \"\"\n\t}\n\tvar stack [256]byte // room for most lists; append moves to the heap if not\n\tbuf := stack[:0]\n\tfor i, id := range ids {\n\t\tif i > 0 {\n\t\t\tbuf = append(buf, ',')\n\t\t}\n\t\tbuf = strconv.AppendInt(buf, int64(id), 10)\n\t}\n\treturn string(buf) // the one allocation\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.002s\n",
+    "exit": 0
+   }
+  },
+  "tally": {
+   "starter": "package tally\n\n// Tally counts how often each of a fixed set of words appears.\ntype Tally struct {\n\tindex  map[string]int // word -> position in counts\n\tcounts []int\n}\n\n// New makes a Tally for the given words.\nfunc New(words ...string) *Tally {\n\tt := &Tally{index: make(map[string]int, len(words)), counts: make([]int, len(words))}\n\tfor i, w := range words {\n\t\tt.index[w] = i\n\t}\n\treturn t\n}\n\n// Add counts the known words in text. Words are separated by spaces;\n// words that aren't known are skipped. Add must not allocate.\nfunc (t *Tally) Add(text []byte) {\n\tpanic(\"TODO: split on ' ' by hand; look each word up with t.index[string(word)]\")\n}\n\n// Count says how many times word was seen.\nfunc (t *Tally) Count(word string) int {\n\ti, ok := t.index[word]\n\tif !ok {\n\t\treturn 0\n\t}\n\treturn t.counts[i]\n}\n",
+   "test": "package tally\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\ttl := New(\"go\", \"café\", \"gopher\")\n\ttl.Add([]byte(\"go go  gopher café golang\"))\n\ttl.Add([]byte(\"\"))\n\ttl.Add([]byte(\" go \"))\n\tfor word, want := range map[string]int{\"go\": 3, \"café\": 1, \"gopher\": 1, \"golang\": 0} {\n\t\tif got := tl.Count(word); got != want {\n\t\t\tt.Errorf(\"Count(%q) = %d, want %d\", word, got, want)\n\t\t}\n\t}\n}\n\nfunc TestAddAllocs(t *testing.T) {\n\ttl := New(\"go\", \"gopher\")\n\ttext := []byte(\"go gopher rust go zig gopher go\")\n\tif n := testing.AllocsPerRun(100, func() { tl.Add(text) }); n != 0 {\n\t\tt.Errorf(\"Add made %v allocations per call, want 0\", n)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package tally\n\n// Tally counts how often each of a fixed set of words appears.\ntype Tally struct {\n\tindex  map[string]int // word -> position in counts\n\tcounts []int\n}\n\n// New makes a Tally for the given words.\nfunc New(words ...string) *Tally {\n\tt := &Tally{index: make(map[string]int, len(words)), counts: make([]int, len(words))}\n\tfor i, w := range words {\n\t\tt.index[w] = i\n\t}\n\treturn t\n}\n\n// Add counts the known words in text. Words are separated by spaces;\n// words that aren't known are skipped. Add must not allocate.\nfunc (t *Tally) Add(text []byte) {\n\tpanic(\"TODO: split on ' ' by hand; look each word up with t.index[string(word)]\")\n}\n\n// Count says how many times word was seen.\nfunc (t *Tally) Count(word string) int {\n\ti, ok := t.index[word]\n\tif !ok {\n\t\treturn 0\n\t}\n\treturn t.counts[i]\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestAdd (0.00s)\npanic: TODO: split on ' ' by hand; look each word up with t.index[string(word)] [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Tally).Add(...)\n\t/home/you/example/tally.go:21\nexample.TestAdd(0x············?)\n\t/home/you/example/tally_test.go:7 +0x120\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.006s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package tally\n\n// Tally counts how often each of a fixed set of words appears.\ntype Tally struct {\n\tindex  map[string]int // word -> position in counts\n\tcounts []int\n}\n\n// New makes a Tally for the given words.\nfunc New(words ...string) *Tally {\n\tt := &Tally{index: make(map[string]int, len(words)), counts: make([]int, len(words))}\n\tfor i, w := range words {\n\t\tt.index[w] = i\n\t}\n\treturn t\n}\n\n// Add counts the known words in text. Words are separated by spaces;\n// words that aren't known are skipped. Add must not allocate.\nfunc (t *Tally) Add(text []byte) {\n\tstart := 0\n\tfor i := 0; i <= len(text); i++ {\n\t\tif i < len(text) && text[i] != ' ' {\n\t\t\tcontinue\n\t\t}\n\t\tif i > start {\n\t\t\t// A lookup with string(word) doesn't copy the bytes. Writing\n\t\t\t// t.index[string(word)] = ... would: the map must keep the key.\n\t\t\tif pos, ok := t.index[string(text[start:i])]; ok {\n\t\t\t\tt.counts[pos]++\n\t\t\t}\n\t\t}\n\t\tstart = i + 1\n\t}\n}\n\n// Count says how many times word was seen.\nfunc (t *Tally) Count(word string) int {\n\ti, ok := t.index[word]\n\tif !ok {\n\t\treturn 0\n\t}\n\treturn t.counts[i]\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.003s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

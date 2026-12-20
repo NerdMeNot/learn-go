@@ -1,0 +1,147 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "Generics in depth"
+seo_title: "Go generics in depth: generic methods, constraints, inference, GC shapes and *T"
+part: "behaviour"
+layout: steps
+description: "Go generics in depth: generic methods (Go 1.27), method expressions, generic aliases, constraint design, inference, GC shape stenciling, the *T pattern."
+output_varies:
+  - dispatch.bench_test.go
+intro: >-
+  You've written a generic function or two. Now you want to keep the unpaid invoices, pull
+  out the amounts and add them up, as three steps in a row on your own list. We'll build
+  that, then a container of your own, then a trick for types that change themselves.
+coming_from:
+  python: >-
+    Python 3.12's `def map[U](self, f: Callable[[T], U]) -> List[U]` is the same idea as
+    `func (l List[T]) Map[U any](f func(T) U) List[U]`. The difference is that your hints
+    are checked by mypy, if at all, and the program prints a plain `List`. Go checks every
+    call when it builds. The type argument is still there at run time, too: `%T` prints
+    `main.List[string]`.
+  typescript: >-
+    That `map<U>(f: (x: T) => U): List<U>` you'd put on a class is exactly what Go 1.27 now
+    allows on a type. Unlike TypeScript, Go keeps the type arguments at run time, so `%T`
+    prints `main.List[string]`. And where you'd write `i => i.isPaid()`, you can pass the
+    method expression `Invoice.IsPaid`, which is already a `func(Invoice) bool`.
+  ruby: >-
+    You know how nice `select(&:paid?).map(&:amount).reduce(0)` is. Go 1.27's generic
+    methods get you that same chained shape, with the types checked at build time. `Filter`
+    keeps a `List[Invoice]`, `Map` turns it into a `List[int]`, and if you pass a function
+    of the wrong type it doesn't build.
+  php: >-
+    Your `array_filter`, `array_map` and `array_reduce` will take any array and any
+    callable, for better and worse. In Go the chain is typed at each step. `Map` on a
+    `List[Invoice]` with a `func(Invoice) int` gives you a `List[int]`, and a callback of
+    the wrong type is rejected before the program ever runs.
+  java: >-
+    You've written this: a Go generic method is your `<R> Stream<R> map(...)`, and
+    `Invoice.IsPaid` is `Invoice::isPaid`. Now the differences. A generic method can't
+    implement an interface method, and interfaces can't declare them. And there's no
+    erasure: the compiler groups types by their memory layout ("GC shape") and passes a
+    dictionary for the rest.
+  kotlin: >-
+    `fun <R> map(f: (T) -> R): List<R>` and `Invoice::isPaid` both carry over, as Go 1.27
+    methods with type parameters and as method expressions. What you won't find is `reified`
+    or `T()`. When code has to make a `T` and then call a pointer method on it, you use a
+    second type parameter, `PT interface{ *T; Set(string) error }`.
+  csharp: >-
+    You use generic methods every day, LINQ's `Select<TSource, TResult>` is one, and as of
+    Go 1.27 Go has them too. What you'll miss is `where T : ISetter, new()`, which has no Go
+    equivalent. Instead you write "a pointer to T with these methods" as a constraint,
+    `interface{ *T; Set(string) error }`, and the compiler infers it.
+  c: >-
+    In C this is one loop per struct type, or a `void *` callback and good luck. In Go,
+    `List[T].Map[U]` is one function. The compiler checks it for each element type and
+    compiles it once per memory layout ("GC shape"), with a small table of type information
+    passed beside the arguments.
+  cpp: >-
+    Try not to think of these as templates, or some of it will confuse you. One compiled
+    body is shared by every type with the same layout (all pointer types share one), with a
+    dictionary for type-specific operations. There's no specialisation, and no member
+    templates that are virtual (generic methods can't satisfy interfaces either). A
+    constraint is required and checked at the call.
+notes:
+  - >-
+    The interesting line is `func (l List[T]) Map[U any](f func(T) U) List[U]`. That's a
+    generic method. `T` comes from the receiver's type, and `U` belongs to the method and is
+    inferred fresh at each call (Go 1.27).
+  - >-
+    The calls chain because each step returns a `List`. `Filter` keeps the type, `Map`
+    changes it, and `Fold` boils the whole list down to one value, of any type you like.
+  - >-
+    `Invoice.IsPaid` looks like a typo the first time. It's a method expression: an ordinary
+    `func(Invoice) bool` whose first parameter is the receiver, so you can hand it straight
+    to `Filter`.
+  - >-
+    See the `%T`? It prints `main.List[string]`. Go still knows the type arguments while the
+    program is running.
+gotcha:
+  title: "The pointer type satisfies the constraint, and every value is nil"
+  kind: panic
+  shows: "^panic: runtime error: invalid memory address or nil pointer dereference"
+  looks_fine: >-
+    You tried `ParseAll[Celsius]` and Go said "method Set has pointer receiver". You've seen
+    that message before, and the usual fix is to use the pointer. So you write
+    `ParseAll[*Celsius]`. It builds! The constraint is met, and nothing in the function
+    dereferences a pointer by hand.
+  go_does: >-
+    And it panics. With `T` = `*Celsius`, that innocent `make([]T, n)` is a slice of nil
+    pointers, because nil is the zero value of a pointer type. So `out[i].Set(s)` calls
+    `Set` with a nil receiver, and its first write through `c` dies with `invalid memory
+    address or nil pointer dereference`, inside `main.ParseAll[...]`.
+  why: >-
+    A type parameter stands for one type. You said that type was `*Celsius`, its zero value
+    is `nil`, and Go isn't going to allocate a `Celsius` behind it for you. This function
+    really needs two types: the value type it makes (`T`) and the pointer type that has the
+    method (`PT`). The fix writes that as `PT interface{ *T; Set(string) error }` and calls
+    `PT(&out[i]).Set(s)`. It looks worse than it is, because the caller still writes only
+    `ParseAll[Celsius]`. Go infers `PT` as `*Celsius` from the constraint.
+  langs:
+    python:
+      status: runs
+      says: >-
+        It prints `[21.5, 19.0]`. Python has no zero value of `T` to start from. You pass
+        the class itself, and `cls()` makes each object.
+    typescript:
+      status: refuses
+      says: >-
+        `tsc` won't let you write `new T()`: `'T' only refers to a type, but is being used
+        as a value here`. Types are erased, so you pass a constructor or a factory, which is
+        the role `PT` plays in Go.
+    ruby:
+      status: runs
+      says: >-
+        It prints `[21.5, 19.0]`. In Ruby the class is an object, so `cls.new` makes each
+        value and `set` fills it in.
+    php:
+      status: runs
+      says: >-
+        It runs and prints `[21.5,19]`, because `new $class()` will make you an object from
+        a class name passed as a string.
+    java:
+      status: refuses
+      says: >-
+        `javac` refuses `new T()`. Type arguments are erased, so there's no class to
+        construct, and you pass a `Supplier<T>` instead (`Celsius::new`).
+    kotlin:
+      status: refuses
+      says: >-
+        `T()` doesn't compile: `type parameter 'T' is not an expression`. You pass a factory
+        (`::Celsius`), or use a `reified` type parameter with reflection.
+    csharp:
+      status: runs
+      says: >-
+        It prints `21.5 19`. `where T : ISetter, new()` promises a parameterless
+        constructor, so `new T()` makes a real object. Go has no constructor constraint, and
+        `*T` in the constraint is how it gets at an addressable value.
+    c:
+      status: none
+      says: >-
+        C has no generics. The nearest you can get takes a `void *` array, an element size
+        and a parse callback, and nothing checks that the three agree.
+    cpp:
+      status: runs
+      says: >-
+        It prints `21.5 19`. `std::vector<Celsius> out(n)` holds real `Celsius` values, and
+        `out[i].set(s)` calls the member function on each element in place. C++ takes the
+        address for you, where in Go it's the method sets that decide what a type parameter
+        may call.

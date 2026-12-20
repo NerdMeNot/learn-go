@@ -1,0 +1,131 @@
+{
+ "id": "libraries-go-astiav",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"image/png\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/asticode/go-astiav\"\n)\n\nfunc main() {\n\tif len(os.Args) != 2 {\n\t\tlog.Fatal(\"usage: app <media file>\")\n\t}\n\n\t// Open the file and read enough of it to know what streams it has.\n\tfc := astiav.AllocFormatContext()\n\tdefer fc.Free()\n\tif err := fc.OpenInput(os.Args[1], nil, nil); err != nil {\n\t\tlog.Fatal(\"open: \", err)\n\t}\n\tdefer fc.CloseInput()\n\tif err := fc.FindStreamInfo(nil); err != nil {\n\t\tlog.Fatal(\"stream info: \", err)\n\t}\n\n\tfmt.Printf(\"format %s, %s long\\n\", fc.InputFormat().Name(), time.Duration(fc.Duration())*time.Microsecond)\n\tif md := fc.Metadata(); md != nil {\n\t\tif e := md.Get(\"title\", nil, 0); e != nil {\n\t\t\tfmt.Printf(\"title %q\\n\", e.Value())\n\t\t}\n\t}\n\n\t// One decoder per stream.\n\tdecoders := map[int]*astiav.CodecContext{}\n\tfor _, s := range fc.Streams() {\n\t\tp := s.CodecParameters()\n\t\tswitch p.MediaType() {\n\t\tcase astiav.MediaTypeVideo:\n\t\t\tfmt.Printf(\"stream %d: video %s %dx%d at %s fps\\n\", s.Index(), p.CodecID().Name(), p.Width(), p.Height(), s.AvgFrameRate())\n\t\tcase astiav.MediaTypeAudio:\n\t\t\tfmt.Printf(\"stream %d: audio %s %d Hz, %d channel(s)\\n\", s.Index(), p.CodecID().Name(), p.SampleRate(), p.ChannelLayout().Channels())\n\t\tdefault:\n\t\t\tcontinue\n\t\t}\n\t\tcodec := astiav.FindDecoder(p.CodecID())\n\t\tcc := astiav.AllocCodecContext(codec)\n\t\tdefer cc.Free()\n\t\tif err := p.ToCodecContext(cc); err != nil {\n\t\t\tlog.Fatal(\"codec context: \", err)\n\t\t}\n\t\tif err := cc.Open(codec, nil); err != nil {\n\t\t\tlog.Fatal(\"open decoder: \", err)\n\t\t}\n\t\tdecoders[s.Index()] = cc\n\t}\n\n\t// Read packets, decode them, count what comes out.\n\tpkt := astiav.AllocPacket()\n\tdefer pkt.Free()\n\tframe := astiav.AllocFrame()\n\tdefer frame.Free()\n\tvideoFrames, audioSamples := 0, 0\n\tdrain := func(cc *astiav.CodecContext) {\n\t\tfor cc.ReceiveFrame(frame) == nil {\n\t\t\tif cc.MediaType() == astiav.MediaTypeVideo {\n\t\t\t\tvideoFrames++\n\t\t\t\tif videoFrames == 25 {\n\t\t\t\t\tsave(frame, \"frame25.png\")\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\taudioSamples += frame.NbSamples()\n\t\t\t}\n\t\t\tframe.Unref()\n\t\t}\n\t}\n\tfor fc.ReadFrame(pkt) == nil {\n\t\tif cc, ok := decoders[pkt.StreamIndex()]; ok {\n\t\t\tif err := cc.SendPacket(pkt); err != nil {\n\t\t\t\tlog.Fatal(\"send packet: \", err)\n\t\t\t}\n\t\t\tdrain(cc)\n\t\t}\n\t\tpkt.Unref()\n\t}\n\t// End of file. Tell every decoder, and collect the frames it was still holding.\n\tfor _, cc := range decoders {\n\t\tif err := cc.SendPacket(nil); err != nil {\n\t\t\tlog.Fatal(\"flush: \", err)\n\t\t}\n\t\tdrain(cc)\n\t}\n\tfmt.Printf(\"decoded %d video frames and %d audio samples\\n\", videoFrames, audioSamples)\n}\n\n// save turns a decoded video frame into an image.Image and writes it as a PNG.\nfunc save(frame *astiav.Frame, name string) {\n\timg, err := frame.Data().GuessImageFormat()\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := frame.Data().ToImage(img); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tf, err := os.Create(name)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer f.Close()\n\tif err := png.Encode(f, img); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Printf(\"wrote %s (%v, pixel format %s)\\n\", name, img.Bounds(), frame.PixelFormat())\n}\n",
+   "flush/main.go": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\n\t\"github.com/asticode/go-astiav\"\n)\n\nfunc main() {\n\tfmt.Println(\"frames in the file:\", framesInFile(os.Args[1]))\n\tfmt.Println(\"decoded, stopping at the end of the file:\", decode(os.Args[1], false))\n\tfmt.Println(\"decoded, flushing the decoder first:\", decode(os.Args[1], true))\n}\n\nfunc framesInFile(path string) int64 {\n\tfc := astiav.AllocFormatContext()\n\tdefer fc.Free()\n\tif err := fc.OpenInput(path, nil, nil); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer fc.CloseInput()\n\tif err := fc.FindStreamInfo(nil); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfor _, s := range fc.Streams() {\n\t\tif s.CodecParameters().MediaType() == astiav.MediaTypeVideo {\n\t\t\treturn s.NbFrames()\n\t\t}\n\t}\n\treturn 0\n}\n\nfunc decode(path string, flush bool) int {\n\tfc := astiav.AllocFormatContext()\n\tdefer fc.Free()\n\tif err := fc.OpenInput(path, nil, nil); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer fc.CloseInput()\n\tif err := fc.FindStreamInfo(nil); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tstream, codec, err := fc.FindBestStream(astiav.MediaTypeVideo, -1, -1)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tcc := astiav.AllocCodecContext(codec)\n\tdefer cc.Free()\n\tif err := stream.CodecParameters().ToCodecContext(cc); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := cc.Open(codec, nil); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tpkt := astiav.AllocPacket()\n\tdefer pkt.Free()\n\tframe := astiav.AllocFrame()\n\tdefer frame.Free()\n\n\tcount := 0\n\treceive := func() {\n\t\tfor {\n\t\t\tif err := cc.ReceiveFrame(frame); err != nil {\n\t\t\t\tif !errors.Is(err, astiav.ErrEagain) && !errors.Is(err, astiav.ErrEof) {\n\t\t\t\t\tlog.Fatal(err)\n\t\t\t\t}\n\t\t\t\treturn\n\t\t\t}\n\t\t\tcount++\n\t\t\tframe.Unref()\n\t\t}\n\t}\n\tfor fc.ReadFrame(pkt) == nil {\n\t\tif pkt.StreamIndex() == stream.Index() {\n\t\t\tif err := cc.SendPacket(pkt); err != nil {\n\t\t\t\tlog.Fatal(err)\n\t\t\t}\n\t\t\treceive()\n\t\t}\n\t\tpkt.Unref()\n\t}\n\tif flush {\n\t\t// A nil packet tells the decoder there is no more input, so it hands back\n\t\t// the frames it was still holding on to.\n\t\tif err := cc.SendPacket(nil); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\treceive()\n\t}\n\treturn count\n}\n",
+   "go.mod": "module example.com/astiavpage\n\ngo 1.27\n\nrequire github.com/asticode/go-astiav v0.43.0\n\nrequire github.com/asticode/go-astikit v0.42.0 // indirect\n",
+   "go.sum": "github.com/asticode/go-astiav v0.43.0 h1:Pn+lQSdDs9ifSh5KcmesyUAjCC0/qJwAWFa1TYnGxBw=\ngithub.com/asticode/go-astiav v0.43.0/go.mod h1:GI0pHw6K2/pl/o8upCtT49P/q4KCwhv/8nGLlCsZLdA=\ngithub.com/asticode/go-astikit v0.42.0 h1:pnir/2KLUSr0527Tv908iAH6EGYYrYta132vvjXsH5w=\ngithub.com/asticode/go-astikit v0.42.0/go.mod h1:h4ly7idim1tNhaVkdVBeXQZEE3L0xblP7fCWbgwipF0=\ngithub.com/davecgh/go-spew v1.1.0 h1:ZDRjVQ15GmhC3fiQ8ni8+OwkZQO4DARzQgrnXU1Liz8=\ngithub.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/testify v1.7.0 h1:nwc3DEeHmmLAfoZucVR881uASk0Mfjw8xYJ99tb5CcY=\ngithub.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c h1:dUUwHk2QECo/6vqA44rthZ8ie2QXMNeKRTHCNY2nXvo=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "leak/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"runtime\"\n\t\"strings\"\n\n\t\"github.com/asticode/go-astiav\"\n)\n\nfunc main() {\n\tfree := len(os.Args) > 1 && os.Args[1] == \"free\"\n\tpicture := make([]byte, 1280*720*3/2) // one 1280x720 YUV 4:2:0 picture\n\treport(\"start\")\n\tfor i := 0; i < 200; i++ {\n\t\tf := astiav.AllocFrame()\n\t\tf.SetWidth(1280)\n\t\tf.SetHeight(720)\n\t\tf.SetPixelFormat(astiav.PixelFormatYuv420P)\n\t\tif err := f.AllocBuffer(0); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tif err := f.Data().SetBytes(picture, 1); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tif free {\n\t\t\tf.Free()\n\t\t}\n\t}\n\treport(\"after 200 frames\")\n\truntime.GC()\n\treport(\"after runtime.GC()\")\n}\n\nfunc report(label string) {\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Printf(\"%-20s Go heap %4d KiB, process memory %4d MiB\\n\", label, m.HeapAlloc/1024, rss()/1024)\n}\n\n// rss is the process's resident memory in KiB, as Linux reports it.\nfunc rss() int {\n\tb, err := os.ReadFile(\"/proc/self/status\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfor _, line := range strings.Split(string(b), \"\\n\") {\n\t\tif strings.HasPrefix(line, \"VmRSS:\") {\n\t\t\tvar kb int\n\t\t\tfmt.Sscanf(strings.TrimPrefix(line, \"VmRSS:\"), \"%d\", &kb)\n\t\t\treturn kb\n\t\t}\n\t}\n\treturn 0\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go build ./app",
+    "cmd": "CGO_ENABLED=1 go build -o /dev/null ./app",
+    "out": "# github.com/asticode/go-astiav\n# [pkg-config --cflags  -- libavcodec libavdevice libavfilter libavformat libswresample libswscale libavutil]\nPackage libavcodec was not found in the pkg-config search path.\nPerhaps you should add the directory containing `libavcodec.pc'\nto the PKG_CONFIG_PATH environment variable\nPackage 'libavcodec', required by 'virtual:world', not found\nPackage 'libavdevice', required by 'virtual:world', not found\nPackage 'libavfilter', required by 'virtual:world', not found\nPackage 'libavformat', required by 'virtual:world', not found\nPackage 'libswresample', required by 'virtual:world', not found\nPackage 'libswscale', required by 'virtual:world', not found\nPackage 'libavutil', required by 'virtual:world', not found\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libswresample-dev libswscale-dev libavutil-dev >/dev/null 2>&1",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libswresample-dev libswscale-dev libavutil-dev >/dev/null 2>&1",
+    "out": "",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ ffmpeg -version | head -1",
+    "cmd": "ffmpeg -version | head -1",
+    "out": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go build ./app",
+    "cmd": "CGO_ENABLED=1 go build -o /dev/null ./app",
+    "out": "# github.com/asticode/go-astiav\n/home/you/go/pkg/mod/github.com/asticode/go-astiav@v0.43.0/frame_flag.go:14:37: could not determine what C.AV_FRAME_FLAG_LOSSLESS refers to\n",
+    "exit": 1,
+    "error": true,
+    "varies": true
+   },
+   {
+    "show": "$ apt-get purge -y -qq ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libswresample-dev libswscale-dev libavutil-dev >/dev/null 2>&1 && apt-get autoremove -y -qq >/dev/null 2>&1; ! command -v ffmpeg",
+    "cmd": "apt-get purge -y -qq ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libswresample-dev libswscale-dev libavutil-dev >/dev/null 2>&1 && apt-get autoremove -y -qq >/dev/null 2>&1; ! command -v ffmpeg",
+    "out": "",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ cd /tmp && curl -sSfL --retry 5 -o ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz && tar xf ffmpeg.tar.xz && cd ffmpeg-9.0 && ./configure --prefix=/usr/local --enable-shared --disable-static --disable-doc >/dev/null && make -j\"$(nproc)\" >/dev/null 2>&1 && make install >/dev/null && ldconfig",
+    "cmd": "cd /tmp && curl -sSfL --retry 5 -o ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz && tar xf ffmpeg.tar.xz && cd ffmpeg-9.0 && ./configure --prefix=/usr/local --enable-shared --disable-static --disable-doc >/dev/null && make -j\"$(nproc)\" >/dev/null 2>&1 && make install >/dev/null && ldconfig",
+    "out": "",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ ffmpeg -version | head -1",
+    "cmd": "ffmpeg -version | head -1",
+    "out": "ffmpeg version 9.0 Copyright (c) 2000-2026 the FFmpeg developers\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkg-config --modversion libavcodec libavformat libavutil",
+    "cmd": "pkg-config --modversion libavcodec libavformat libavutil",
+    "out": "63.1.100\n63.1.100\n61.1.100\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ffmpeg -loglevel error -f lavfi -i testsrc=duration=3:size=320x240:rate=25 -f lavfi -i sine=frequency=440:duration=3 -c:v mpeg4 -bf 2 -c:a aac -metadata title=\"Test card\" clip.mp4",
+    "cmd": "ffmpeg -loglevel error -f lavfi -i testsrc=duration=3:size=320x240:rate=25 -f lavfi -i sine=frequency=440:duration=3 -c:v mpeg4 -bf 2 -c:a aac -metadata title=\"Test card\" clip.mp4",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./app clip.mp4",
+    "cmd": "CGO_ENABLED=1 go run ./app clip.mp4",
+    "out": "format mov,mp4,m4a,3gp,3g2,mj2, 3s long\ntitle \"Test card\"\nstream 0: video mpeg4 320x240 at 25/1 fps\nstream 1: audio aac 44100 Hz, 1 channel(s)\nwrote frame25.png ((0,0)-(320,240), pixel format yuv420p)\n[aac @ 0x············] Could not update timestamps for discarded samples.\ndecoded 75 video frames and 132300 audio samples\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./flush clip.mp4",
+    "cmd": "CGO_ENABLED=1 go run ./flush clip.mp4",
+    "out": "frames in the file: 75\ndecoded, stopping at the end of the file: 74\ndecoded, flushing the decoder first: 75\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./leak",
+    "cmd": "CGO_ENABLED=1 go run ./leak",
+    "out": "start                Go heap 1479 KiB, process memory    8 MiB\nafter 200 frames     Go heap 1637 KiB, process memory  278 MiB\nafter runtime.GC()   Go heap  134 KiB, process memory  279 MiB\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./leak free",
+    "cmd": "CGO_ENABLED=1 go run ./leak free",
+    "out": "start                Go heap 1484 KiB, process memory    8 MiB\nafter 200 frames     Go heap 1642 KiB, process memory   14 MiB\nafter runtime.GC()   Go heap  135 KiB, process memory   14 MiB\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ gofmt -l . && CGO_ENABLED=1 go vet ./...",
+    "cmd": "gofmt -l . && CGO_ENABLED=1 go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/astiavpage\n\ngo 1.27\n\nrequire github.com/asticode/go-astiav v0.43.0\n\nrequire github.com/asticode/go-astikit v0.42.0 // indirect\n",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/asticode/go-astiav@v0.43.0 github.com/u2takey/ffmpeg-go github.com/gopxl/beep/v2 github.com/Eyevinn/mp4ff github.com/dhowden/tag github.com/bluenviron/gortsplib/v5",
+    "cmd": "go run . -strict github.com/asticode/go-astiav@v0.43.0 github.com/u2takey/ffmpeg-go github.com/gopxl/beep/v2 github.com/Eyevinn/mp4ff github.com/dhowden/tag github.com/bluenviron/gortsplib/v5",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                              USED     NEWEST                              RELEASED    LICENCE       ADVISORIES  SCORECARD  REPOSITORY                       ARCHIVED  LAST PUSH\ngithub.com/asticode/go-astiav       v0.43.0  v0.43.0                             2026-09-23  MIT           0           3.7        github.com/asticode/go-astiav    unknown   unknown\ngithub.com/u2takey/ffmpeg-go        -        v0.5.0                              2023-08-08  Apache-2.0    0           4.1        github.com/u2takey/ffmpeg-go     unknown   unknown\ngithub.com/gopxl/beep/v2            -        v2.1.1                              2025-01-05  MIT           0           4.3        github.com/gopxl/beep            unknown   unknown\ngithub.com/Eyevinn/mp4ff            -        v0.65.0                             2026-12-10  MIT           0           5.2        github.com/eyevinn/mp4ff         unknown   unknown\ngithub.com/dhowden/tag              -        v0.0.0-20240417053706-3d75831295e8  2024-04-17  BSD-2-Clause  0           3.2        github.com/dhowden/tag           unknown   unknown\ngithub.com/bluenviron/gortsplib/v5  -        v5.7.1                              2026-12-01  MIT           0           7.0        github.com/bluenviron/gortsplib  unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

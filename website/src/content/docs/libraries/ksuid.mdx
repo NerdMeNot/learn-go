@@ -1,0 +1,183 @@
+---
+title: "Make sortable, time-stamped IDs in Go with ksuid"
+description: "What ksuid gives you in Go: IDs that sort by creation time. A quick example, four places it bites with real runs, and how it compares with UUID, ULID and xid."
+sidebar:
+  label: "ksuid"
+lib:
+  name: "ksuid"
+  job: "make-an-id"
+  facts:
+    what: 'ksuid is "an efficient, comprehensive, battle-tested Go library for generating and parsing a specific kind of globally unique identifier called a KSUID".'
+    source: "From its README. It has no dependencies."
+    repo: "https://github.com/segmentio/ksuid"
+    version: "v1.0.4"
+    released: "14 Jul 2021"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "25 Jun 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Say you want your orders back in the order they were placed. The usual answer is a `created_at` column. A KSUID gives you a second answer: sort the IDs as plain text, the way you'd sort a list of words, and they come out in the order they were made. The README's version is that running them through the UNIX `sort` command "will result in a list ordered by generation time". All of that is true, down to the second. The rest of this page is about what happens inside the second.
+
+</div>
+
+[ksuid](https://github.com/segmentio/ksuid) is Segment's library for the K-Sortable Unique IDentifier. A KSUID is 20 bytes: four bytes of time, then 16 random ones. As text it's 27 letters and digits, like `3Qxwbwjor0fXlwXW0DZ2QrgsjtA`.
+
+## Why it makes sense
+
+You might not need it. If all you want is an ID nobody else has, a random UUID does that, and Go 1.27 has a `uuid` package in the standard library (the [google/uuid page](/libraries/google-uuid/) runs it). If your table already has a `created_at` column with an index on it, an ID that also knows the time adds less than you'd think.
+
+Here's where ksuid fits. You want the ID to carry its own creation time, and you don't want a server handing out numbers. The README contrasts it with Snowflake IDs, which "require coordination to avoid collisions". A KSUID needs none, because 16 of its 20 bytes are random. The text is only letters and digits, with no hyphens, and the README says that's so software built for human-readable text won't truncate or split them. It also plugs into the standard library: the README lists `database/sql`, `encoding/json` and the text and binary marshaling interfaces.
+
+One thing to know before you pick it: the time is right there in the ID. Anyone who holds a KSUID can read when it was made, and the quick example below does exactly that.
+
+It's easy to leave, too. The module has no dependencies, and in your database a KSUID is just a string, so the IDs you've already made stay valid if you move to something else.
+
+## Is anyone still looking after it?
+
+Not much, and it helps to read the dates carefully. We used v1.0.4, which is also the newest release, from 14 July 2021. GitHub says the last push was on 25 June 2026, but that was to a branch called `cstj/migrate-runs-on-twilio-runners`. The last commit to the main branch, `master`, is from 4 October 2023, and all it does is add a link to a Zig version in the README. It's MIT licensed, not archived, and has no known security advisories. All of that is as of 18 December 2026, from `gh api` and deps.dev. (GitHub's rate limit stopped the health table at the bottom from filling in its GitHub columns.)
+
+There are 12 commits on `master` since v1.0.4: nine README edits, one CI change, a `uint128` cleanup and the `OrNil` functions. Those last ones are a problem, and we'll get to it below. There are also 11 open pull requests. The library does one small thing, so a quiet repository may just mean it's finished. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Four events happened at 09:00, 09:10, 09:20 and 09:30, but I made their IDs in a shuffled order, with 09:30 first. Then I sorted the IDs with `sort.Strings`, which knows nothing about KSUIDs. What order do you think comes out?
+
+<Files guide="libraries-ksuid" dir="ws" files={['app/main.go', 'go.mod']} />
+
+(`NewRandomWithTime` lets me say when the event happened. `ksuid.New()` uses the clock.)
+
+<Session guide="libraries-ksuid" run="run" />
+
+Time order, from text sorting alone. The last block takes the first ID apart: 20 bytes, a timestamp, and a 16-byte payload. The timestamp, 403891600, counts seconds, from an epoch the library [set to 14e8](https://github.com/segmentio/ksuid/blob/v1.0.4/ksuid.go#L15-L19), which is 13 May 2014.
+
+## What's unusual about it
+
+**`Time()` gives you local time.** It ends in a plain [`time.Unix`](https://github.com/segmentio/ksuid/blob/v1.0.4/ksuid.go#L198-L200), so what you see depends on the machine's timezone. My program calls `.UTC()` for that reason.
+
+**An ID you haven't made yet is 27 zeros.** A struct with a `ksuid.KSUID` field starts out as `ksuid.Nil`, an array of 20 zero bytes. Here's what that does to JSON:
+
+<Session guide="libraries-ksuid" run="zero" />
+
+`omitempty` doesn't help, because an array of 20 bytes is never "empty", so the zeros go out on the wire. And a client who sends `"id": ""` gets an error, though leaving the field out is fine. In a database it behaves better: [`Value`](https://github.com/segmentio/ksuid/blob/v1.0.4/ksuid.go#L139-L144) turns `Nil` into NULL, and [`Scan`](https://github.com/segmentio/ksuid/blob/v1.0.4/ksuid.go#L162-L174) turns NULL back into `Nil`. If an ID is optional, test `IsNil()`.
+
+**The randomness is the strong kind by default.** The payload comes from `crypto/rand`. The library also has `FastRander`, which the README says is built on the standard PRNG, and it warns you off it "in scenarios where uniqueness is important to security".
+
+<Files guide="libraries-ksuid" dir="ws" files={['zero/main.go']} />
+
+## Where it bites
+
+<details>
+<summary>IDs made in the same second aren't in order</summary>
+
+The README says KSUIDs are only "loosely sorted by generation time", and the timestamp counts whole seconds. So here are eight IDs made in a loop, which is quick, and then eight more from a `Sequence`:
+
+<Session guide="libraries-ksuid" run="samesecond" />
+
+All eight share one timestamp, so what's left to order them is 16 random bytes. They came out unsorted. A [`Sequence`](https://github.com/segmentio/ksuid/blob/v1.0.4/sequence.go#L9-L39) fixes that for one goroutine: it copies a seed ID and counts in its last two bytes. The catch is that every ID inherits the seed's timestamp, so a sequence you keep for an hour stamps everything with the minute you started it. It runs out after 65,536 IDs, and it isn't safe to share between goroutines. Two processes in the same second still land in random order relative to each other.
+
+If you need ordering finer than a second, you need a different ID, or a column.
+
+<Files guide="libraries-ksuid" dir="ws" files={['samesecond/main.go']} />
+
+</details>
+
+<details>
+<summary>A date before May 2014 comes back as the 2140s</summary>
+
+You're importing old orders, and you give each one an ID with its real date. Two were placed before the library's epoch:
+
+<Session guide="libraries-ksuid" run="before2014" />
+
+Nothing complained. The timestamp is a [`uint32` of `t.Unix() - epochStamp`](https://github.com/segmentio/ksuid/blob/v1.0.4/ksuid.go#L194-L196), and a negative number in a `uint32` turns into a huge one. So the 2012 order says it's from 2148, and `ksuid.Sort` puts it after everything recent.
+
+Check the date yourself before you make the ID (the epoch is 13 May 2014), and give older records an ID that isn't a KSUID, or keep their dates in a column.
+
+<Files guide="libraries-ksuid" dir="ws" files={['before2014/main.go']} />
+
+</details>
+
+<details>
+<summary>The README shows functions the release doesn't have</summary>
+
+The README has a section called "OrNil functions": `ParseOrNil`, `FromPartsOrNil` and `FromBytesOrNil`, which return `ksuid.Nil` instead of an error. You `go get` the library, copy the example and try one:
+
+<Session guide="libraries-ksuid" run="ornil" />
+
+They were added in August 2022, a year after the last release, so `go get` gives you a version without them. Pointing `go.mod` at the latest commit does work:
+
+<Files guide="libraries-ksuid" dir="master" files={['main.go', 'go.mod']} />
+
+<Session guide="libraries-ksuid" run="master" />
+
+(The version is a pseudo-version for commit `d337249`. A tagged release would be nicer. Or write the three-line helper yourself and keep the pinned release.)
+
+</details>
+
+<details>
+<summary>ksuid.Sort is slowest on a sorted list</summary>
+
+IDs usually arrive in time order, because that's the point of them. So here are 20,000 that are already sorted, then shuffled, with the library's `Sort` and with `slices.SortFunc`. Guess which of the first two is slower:
+
+<Session guide="libraries-ksuid" run="sorted" />
+
+The already-sorted list is the slow one, by a long way. [`Sort`](https://github.com/segmentio/ksuid/blob/v1.0.4/ksuid.go#L302-L322) is a quicksort that always picks the last element as its pivot. On a sorted list that's the biggest one every time, so the work grows with the square of the length. The timings change between runs, but the gap doesn't. For a few hundred IDs you'll never notice. For tens of thousands, use `slices.SortFunc(ids, ksuid.Compare)`.
+
+<Files guide="libraries-ksuid" dir="ws" files={['sorted/main.go']} />
+
+</details>
+
+## What else is out there
+
+All of these make IDs. Here's one from each, and a check of whether four made a little over a second apart sort as text in the order they were made:
+
+<Files guide="libraries-ksuid" dir="others" files={['main.go', 'go.mod']} />
+
+<Session guide="libraries-ksuid" run="others" />
+
+**[google/uuid](/libraries/google-uuid/)** makes standard UUIDs, 36 characters, including the time-ordered version 7. The nanoid README says UUIDs are "supported by many databases", which matters if your database has a native type for them. Its last commit was in November 2024, and the [google/uuid page](/libraries/google-uuid/) covers it properly.
+
+**[ulid](/libraries/ulid/)** is 26 characters that sort by time. Its timestamp has millisecond precision, and its README lists a "monotonic sort order (correctly detects and handles the same millisecond)", which is the exact thing ksuid left to `Sequence`. Its README also says `ulid.Make` uses a pseudo-random source, so read about `ulid.New` if that matters.
+
+**[xid](/libraries/xid/)** is 20 characters, built like a Mongo ObjectID: four bytes of seconds, then a machine ID, a process ID and a counter. It's the shortest of the sortable ones. Its README says it isn't cryptographically secure, so don't use it where IDs must be unguessable.
+
+**[nanoid](/libraries/nanoid/)** is 21 random URL-safe characters with no time in them, and in the run above it came out unsorted. Its README says it uses a cryptographically strong generator, and that there's "little to no development on this repo, intentionally".
+
+ksuid suits you if you want the time in the ID, to the second, with a plain alphanumeric string and 128 bits of cryptographic randomness. Look at ulid if you need millisecond ordering, at google/uuid if your database has a UUID type, and at xid if you want the shortest ID with a time in it.
+
+## If an AI writes your ksuid code
+
+An assistant has probably seen the README, and the README is ahead of the release and a bit generous about ordering. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never make a KSUID for a time before 13 May 2014 (NewRandomWithTime, FromParts). The timestamp wraps to the 2140s and the ID sorts last.
+- KSUIDs made in the same second are not in creation order. Use ksuid.Sequence if you need order within a second, and keep one Sequence per goroutine.
+- ParseOrNil, FromPartsOrNil and FromBytesOrNil are not in v1.0.4. Check the version in go.mod before using them.
+- Sort a []ksuid.KSUID with slices.SortFunc(ids, ksuid.Compare), not ksuid.Sort.
+- id.Time() returns local time. Call .UTC() before printing or comparing it.
+- A zero ksuid.KSUID marshals as 27 zeros even with omitempty, and "" fails to unmarshal. Check IsNil() for optional IDs.
+```
+
+## The health check, in full
+
+ksuid, with the four libraries named above for comparison. The GitHub columns say "unknown" because the rate limit was reached; the dates for those are in the section above.
+
+<Session guide="libraries-ksuid" run="health" />
+
+## Related on this site
+
+- [google/uuid](/libraries/google-uuid/), for standard UUIDs, and the standard library's own `uuid` package
+- [encoding/json](/learn/encoding-json/), for what `omitempty` does with arrays and other types
+- [time](/learn/time/), for local time and UTC
+- [slices and maps](/learn/slices-maps/), for `slices.SortFunc` and friends
+- [Databases](/libraries/databases/), for `database/sql` and the `Scanner` and `Valuer` interfaces
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and ksuid v1.0.4 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. Outputs that contain random IDs or timings change between runs, and so does the health table. The repository dates are from `gh api` on the same day. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

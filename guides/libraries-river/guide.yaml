@@ -1,0 +1,77 @@
+# The River library page (/libraries/river/). Everything runs against a real PostgreSQL 17,
+# installed and started inside the session as in guides/libraries-postgres/. ws/ holds one small
+# module per thing the page shows, each with a database of its own:
+#   app/     the quick example: a signup that commits and one that rolls back, each with a job
+#   insert/  the same signup with client.Insert where client.InsertTx should be
+#   unique/  a password reset job with UniqueOpts{ByArgs: true}, asked for three times
+#   crash/   a worker that is kill -9'ed after it has "sent" an email and before it has finished,
+#            then a worker with River's defaults for 90 seconds, then one with a 15 second rescue
+# The run takes about three minutes, 90 seconds of it waiting on purpose.
+name: jobs
+sessions:
+  run:
+    dir: ws
+    steps:
+      # 0-2: PostgreSQL. The page doesn't show these.
+      - cmd: apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql >/dev/null 2>&1 && ls /usr/lib/postgresql
+        timeout: 600
+      - cmd: pg_ctlcluster 17 main start --foreground
+        background: true
+        ready: ready to accept connections
+      - cmd: runuser -u postgres -- psql -c "CREATE ROLE app LOGIN PASSWORD 'secret'" -c "CREATE DATABASE app OWNER app" -c "CREATE DATABASE signup OWNER app" -c "CREATE DATABASE reset OWNER app" -c "CREATE DATABASE mail OWNER app"
+      # 3: the quick example
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/app go run .
+        cwd: app
+        show: "$ go run ."
+      # 4: Insert instead of InsertTx
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/signup go run .
+        cwd: insert
+        show: "$ go run ."
+      # 5: unique jobs
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/reset go run .
+        cwd: unique
+        show: "$ go run ."
+      # 6-15: kill -9
+      - cmd: go build -o mailer .
+        cwd: crash
+        show: "$ cd crash && go build -o mailer ."
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/mail ./mailer add ada@example.com
+        cwd: crash
+        show: "$ ./mailer add ada@example.com"
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/mail ./mailer work
+        cwd: crash
+        show: "$ ./mailer work"
+        background: true
+        ready: email sent
+        varies: true
+      - cmd: kill -9 $(pidof mailer)
+        cwd: crash
+      - cmd: cat outbox.txt
+        cwd: crash
+      - cmd: PGPASSWORD=secret psql -h localhost -U app mail -c 'SELECT id, kind, state, attempt FROM river_job'
+        cwd: crash
+        show: "$ psql mail -c 'SELECT id, kind, state, attempt FROM river_job'"
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/mail ./mailer work
+        cwd: crash
+        show: "$ ./mailer work"
+        varies: true
+        timeout: 180
+      - cmd: DATABASE_URL=postgres://app:secret@localhost/mail ./mailer work -rescue-after 15s
+        cwd: crash
+        show: "$ ./mailer work -rescue-after 15s"
+        varies: true
+        timeout: 180
+      - cmd: cat outbox.txt
+        cwd: crash
+      - cmd: PGPASSWORD=secret psql -h localhost -U app mail -c 'SELECT id, kind, state, attempt FROM river_job'
+        cwd: crash
+        show: "$ psql mail -c 'SELECT id, kind, state, attempt FROM river_job'"
+  health:
+    dir: empty
+    overlay:
+      go.mod: ../libraries-health/health/go.mod
+      main.go: ../libraries-health/health/main.go
+    steps:
+      - cmd: go run . -strict github.com/riverqueue/river@v0.51.2 github.com/hibiken/asynq go.temporal.io/sdk
+        show: "$ go run ./health -strict github.com/riverqueue/river@v0.51.2 github.com/hibiken/asynq go.temporal.io/sdk"
+        varies: true

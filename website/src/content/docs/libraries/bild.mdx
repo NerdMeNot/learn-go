@@ -1,0 +1,160 @@
+---
+title: "Resize, convert and edit images in Go with bild"
+description: "Resize, blur, adjust and convert images in pure Go with bild: a quick example, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "bild"
+lib:
+  name: "bild"
+  job: "resize-convert-and-edit-images"
+  facts:
+    what: 'bild is "a collection of parallel image processing algorithms in pure Go".'
+    source: "From its README. It needs Go 1.25 or later."
+    repo: "https://github.com/anthonynsimon/bild"
+    version: "v0.17.1"
+    released: "7 Sep 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "7 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You want a thumbnail that's 300 pixels wide, and you don't care how tall, so you pass `0` for the height. Every image tool you've ever used reads that as "whatever keeps it in proportion". bild reads it as "make it zero tall". It gives you back an empty picture, and if you then save that as a JPEG, it tells you everything went fine.
+
+</div>
+
+[bild](https://github.com/anthonynsimon/bild) is a pile of image operations written in plain Go: resize, rotate, crop, blur, sharpen, grayscale, brightness, blend modes, and a few dozen more. You hand a function an image and get an image back.
+
+## Why it makes sense
+
+Go's standard library can decode and encode PNG and JPEG with [`image/png`](https://pkg.go.dev/image/png) and [`image/jpeg`](https://pkg.go.dev/image/jpeg), and it can crop and paint with [`image/draw`](https://pkg.go.dev/image/draw). What it can't do is resize. If all you need is a smaller picture, the Go team's [`golang.org/x/image/draw`](https://pkg.go.dev/golang.org/x/image/draw) has scalers and you may not need anything else.
+
+bild is for when the list is longer: shrink it, blur it, make it grayscale, nudge the brightness, then save it as a WebP. Each kind of operation is its own package (`adjust`, `blur`, `effect`, `transform` and so on), but they all work the same way: image in, image out. There's no C library to install either, just Go. It also ships a command line tool with the same operations, so you can try `bild transform resize --width 800 --height 600 --filter lanczos in.png out.png` before you write a line of code.
+
+If you're serving a lot of images to a lot of people, look at the end of this page first.
+
+## Is anyone still looking after it?
+
+Yes, in bursts. We used v0.17.1, released 7 September 2026, and that's also the day of the last push. MIT licensed, not archived, no known advisories for that version. That's from `gh api` and deps.dev on 18 December 2026. The table at the bottom printed "unknown" for the GitHub columns because GitHub's rate limit had run out.
+
+The bursts are real. Going by the Go module proxy, there's no release between v0.13.0 in August 2020 and v0.14.0 in July 2024. Then v0.15.0 arrived in March 2026, and v0.16.0, v0.16.1, v0.17.0 and v0.17.1 followed between June and September. Its [changelog](https://github.com/anthonynsimon/bild/blob/v0.17.1/CHANGELOG.md) says v0.17.1 bumped `golang.org/x/image` to address CVE-2026-46603 in the VP8L (lossless WebP) decoder, so somebody is reading security reports.
+
+## A quick example
+
+We'll make our own 400 by 300 picture (so there's no input file to find), shrink it, blur it a little, turn it gray, and save it four ways. Then we'll open each file again and see what we got:
+
+<Files guide="libraries-bild" dir="ws" files={['app/main.go', 'go.mod']} />
+
+(The `go.mod` has two `// indirect` lines. Those are the WebP and BMP libraries bild uses for you.)
+
+<Session guide="libraries-bild" run="run" />
+
+Everything came back at 200 by 150. Look at the BMP, though: 90,054 bytes is 200 × 150 pixels × 3 bytes each, plus a 54-byte header. BMP doesn't compress anything. PNG, JPEG and WebP all squeezed the same smooth picture down to a few thousand bytes.
+
+Now the last line. We brightened a pixel that is `{0 0 128}` by 50% and the red and green didn't move.
+
+## What's unusual about it
+
+**Brightness multiplies.** [`adjust.Brightness`](https://github.com/anthonynsimon/bild/blob/v0.17.1/adjust/adjustment.go#L13-L20) takes each channel and multiplies it by `1 + change`. Zero times anything is zero, so a pure black pixel stays black however far you push it. The blue channel went from 128 to 192, which is 128 × 1.5. If you wanted to lift the shadows, this isn't the function.
+
+**Every call gives you a new image.** The README says ["all operations return image types from the standard library"](https://github.com/anthonynsimon/bild/blob/v0.17.1/README.md), and in practice that means a fresh `*image.RGBA` each time, at four bytes a pixel. Your original isn't touched, which is lovely, but a 12 megapixel photo is 48 MB per step. A chain of five steps holds on to a lot until the garbage collector comes round.
+
+**It never looks at EXIF.** Phones often save a photo in its sensor orientation and add a tag saying "show this rotated". Software that reads the tag turns the picture the right way up. bild doesn't read it:
+
+<Session guide="libraries-bild" run="exif" />
+
+That's a search of the Go and Markdown files in the module, so it doesn't prove the tag can't sneak in some other way, but there's no code for it. [imaging](/libraries/imaging/) says it applies the orientation tag when it loads an image. With bild you'd read the tag yourself and rotate.
+
+**Four formats in, four out.** [`imgio.Open`](https://github.com/anthonynsimon/bild/blob/v0.17.1/imgio/io.go#L25-L38) reads PNG, JPEG, BMP and WebP, and the README lists encoders for the same four. `imgio.Open` just calls `image.Decode`, which is the first clue to the third bite below.
+
+## Where it bites
+
+<details>
+<summary>Resize with a height of 0 gives you a picture that isn't there</summary>
+
+Here's the thumbnail from the top of this page: 300 wide, `0` tall, saved as a PNG and as a JPEG.
+
+<Session guide="libraries-bild" run="zero" />
+
+[`Resize`](https://github.com/anthonynsimon/bild/blob/v0.17.1/transform/resize.go#L19-L21) checks `width <= 0 || height <= 0` and returns an empty image straight away. The PNG encoder looks at 0 × 0 and refuses, so you do get an error, though the file it already created is left behind with nothing in it. The JPEG encoder is fine with it: `Save` returned `nil` and wrote 591 bytes, and `Open` reads that file back as an image 0 pixels wide.
+
+So if you were hoping for a quiet "oh, they want automatic height", you'll find out when somebody opens the page. The fix is to work the height out yourself, as the last line shows: `300 × 225` for a 400 × 300 original.
+
+<Files guide="libraries-bild" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>Rotating by 360 degrees gives you your own image back</summary>
+
+You let the user rotate a picture in steps of 90, then paint a watermark on whatever comes back. Here are 90 and then 360, each starting from a fresh red image:
+
+<Session guide="libraries-bild" run="spin" />
+
+After a 90 degree turn the original is safe. After 360 it's blue. The docs for [`Rotate`](https://github.com/anthonynsimon/bild/blob/v0.17.1/transform/rotate.go#L36-L38) don't mention it, but when the angle is a multiple of 360 it returns early with `src`, and `src` came from [`AsShallowRGBA`](https://github.com/anthonynsimon/bild/blob/v0.17.1/clone/clone.go#L31-L37), which hands back your own `*image.RGBA` if that's what you gave it. Anything else gets copied.
+
+A JPEG from `imgio.Open` is a different type, so a one-step test with a photo won't show you this. Anything that came out of an earlier bild call is always an `*image.RGBA`, though, so it bites in a pipeline. If you're going to draw on the result, copy it first, or check the angle.
+
+<Files guide="libraries-bild" dir="ws" files={['spin/main.go']} />
+
+</details>
+
+<details>
+<summary>Two conversions that don't go the way you'd think</summary>
+
+First, a GIF. This is a real 1×1 GIF, written to disk from base64 (so the program doesn't import `image/gif` itself, which would register the decoder). Second, a PNG that's red on the left and see-through on the right, saved as a JPEG. We look at one pixel in the see-through half, and then do it again after painting the logo on white.
+
+<Session guide="libraries-bild" run="convert" />
+
+The GIF doesn't open. Go can only decode formats that have been registered, and [`Open` uses `image.Decode`](https://github.com/anthonynsimon/bild/blob/v0.17.1/imgio/io.go#L32), so a GIF needs a blank `import _ "image/gif"` in your program, as the [`image` package docs](https://pkg.go.dev/image) describe. That decodes the first frame only, [according to `gif.Decode`](https://pkg.go.dev/image/gif#Decode). An animated one will quietly become a still.
+
+The see-through pixel went black. JPEG has no transparency, and `imgio.JPEGEncoder` [passes your image straight to `image/jpeg`](https://github.com/anthonynsimon/bild/blob/v0.17.1/imgio/io.go#L41-L45), so a transparent pixel, which is `{0 0 0 0}`, lands as black. This is the standard library's doing rather than bild's, but `Save` is where you'll meet it, and nothing warns you. Draw the image onto a white one first, as in the program below.
+
+<Files guide="libraries-bild" dir="ws" files={['convert/main.go']} />
+
+</details>
+
+Something I looked for and didn't test: bild decodes with plain `image.Decode`, with no size check first. The `x/image` README [says](https://github.com/golang/image/blob/master/README.md) that for pictures from strangers you should call `DecodeConfig` before `Decode`, so you can reject a header that claims a gigantic size. If users upload to you, do that before you hand the file to `imgio.Open`.
+
+## What else is out there
+
+**[x/image](/libraries/x-image/)** is the Go team's extra image packages. `draw` is a drop-in replacement for the standard `image/draw` with scaling, and there are decoders for formats like WebP (the `webp` package says it "implements a decoder"). Good when you want to resize and convert with almost nothing added to your build. No blur or colour adjustments, though.
+
+**[imaging](/libraries/imaging/)** is pure Go like bild, with resize, rotate, crop and brightness and contrast. Its README also lists EXIF orientation, ICC colour profiles, animated PNG and WebP, and a fallback to ImageMagick for formats it doesn't know. Good when photos come from phones.
+
+**[govips](/libraries/govips/)** wraps the C library libvips. The README asks for libvips 8.14 or newer and a C compiler, so it needs cgo (we didn't run it here for that reason). It says libvips is "generally 4-8x faster" than ImageMagick, which is their claim, and not one we tested. It's where you go for a lot of images or very large ones.
+
+**[imgproxy](/libraries/imgproxy/)** isn't a library. It's a server you run. Your pages ask it for an image by URL, with the resize options written into the URL, and it fetches, resizes and serves the result, so none of this code lives in your app. Its newest release on GitHub on the day we looked was v4.0.27, from 9 December 2026. It's left out of the table below because the Go module proxy can't build a zip for its v4 line (some file names contain colons), so only the older v3 line shows up. That line has six advisories on deps.dev (ICO decoding, an SVG sanitizer, an address check), all listed by [OSV](https://osv.dev) as fixed in v4.0.17 or earlier.
+
+## If an AI writes your bild code
+
+Passing 0 for "work it out for me" is what most image tools taught everyone to write, so an assistant may write it too. Tell it what bild does instead:
+
+```text title="AGENTS.md or CLAUDE.md"
+- transform.Resize in bild returns an empty image if width or height is 0. Work out the missing side from the original's bounds.
+- Before drawing on the result of transform.Rotate, copy it with clone.AsRGBA. At 0 or 360 degrees it returns the image you passed in.
+- bild does not read EXIF orientation. Rotate photos yourself or use a library that does.
+- bild decodes PNG, JPEG, BMP and WebP only. Import _ "image/gif" if GIFs must open, and know that you get the first frame.
+- Before saving as JPEG, draw any image with transparency onto a white background first.
+```
+
+## The health check, in full
+
+bild, with the three libraries above that you can import (imgproxy is a server, and is left out for the reason given there):
+
+<Session guide="libraries-bild" run="health" />
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for the files `imgio.Open` and `imgio.Save` read and write
+- [Pointers](/learn/pointers/), for why a `*image.RGBA` handed back is your image, not a copy
+- [Errors](/learn/errors/), for the `Save` that said `nil` about an empty file
+- [Allocations and escape analysis](/learn/allocations-escape-analysis/), for where the 48 MB per step goes
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and bild v0.17.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The pictures are made in code, so we checked sizes, formats and pixel values and did not look at any image by eye. We did not run govips (it needs libvips and cgo) or imgproxy (a server), and what we say about them, and about imaging, comes from their READMEs and advisory records. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

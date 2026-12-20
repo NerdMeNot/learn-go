@@ -1,0 +1,131 @@
+---
+title: "Store a password safely in Go with x/crypto"
+description: "How to hash passwords in Go with golang.org/x/crypto: argon2id and bcrypt side by side, the 72-byte bcrypt limit with a real run, and when you can skip it."
+sidebar:
+  label: "x/crypto"
+lib:
+  name: "x/crypto"
+  job: "security"
+  facts:
+    what: 'x/crypto holds "supplementary Go cryptography packages", including bcrypt and argon2.'
+    source: "From its README. The code lives on go.googlesource.com, with a mirror on GitHub."
+    repo: "https://github.com/golang/crypto"
+    version: "v0.62.0"
+    released: "15 Dec 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A user signs up with a 100-character passphrase. You hash it with bcrypt, and nothing complains. Months later someone logs in as that user with a *different* password, one that only shares the passphrase's first 72 bytes, and bcrypt says yes. No error, no warning in the docs you skimmed. If you store passwords, this is the page where you find that out before your users do.
+
+</div>
+
+[`golang.org/x/crypto`](https://pkg.go.dev/golang.org/x/crypto) is the Go team's collection of cryptography packages that didn't go into the standard library. For this job it gives you two: [`bcrypt`](https://pkg.go.dev/golang.org/x/crypto/bcrypt) and [`argon2`](https://pkg.go.dev/golang.org/x/crypto/argon2). Both turn a password into a slow, salted hash, so a stolen database can't be checked against billions of guesses a second.
+
+## Why it makes sense
+
+The standard library has no bcrypt, scrypt or argon2. It has had [`crypto/pbkdf2`](https://pkg.go.dev/crypto/pbkdf2) since Go 1.24, and that's the one to look at if a compliance rule names PBKDF2. For everything else, x/crypto is where password hashing lives, and writing your own hash from SHA-256 is the mistake it exists to prevent. SHA-256 is fast on purpose, and that's the wrong property here.
+
+You might not need it at all. If your app only signs people in with Google or GitHub, you never see a password, and an [OAuth2 client](/libraries/x-oauth2/) is the whole job. The same goes for any setup where another system owns the accounts.
+
+It's also a small dependency. The program below builds into one third-party module, x/crypto itself:
+
+<Session guide="libraries-security" run="passwords" only={[3, 5]} />
+
+(The first number is every module in the build list, the second is the ones whose code got compiled in. x/crypto lists `golang.org/x/sys` as a dependency, but that only matters on a few CPU architectures, and this build was arm64.)
+
+## Is anyone still looking after it?
+
+Yes. The newest version is v0.62.0, released on 15 December 2026. The GitHub mirror got a push on 16 December, it's BSD-3-Clause licensed and not archived, and deps.dev lists no advisories for v0.62.0. Real development happens on [go.googlesource.com](https://go.googlesource.com/crypto) through Gerrit, so the mirror is read-only. (All as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+One caution: it's v0, like most `golang.org/x` modules, so a new release is allowed to change an API. The bcrypt length check you'll meet below arrived in one of those releases. Read the notes before you upgrade.
+
+## A quick example
+
+Both algorithms in one program, hashing and checking the same password:
+
+<Files guide="libraries-security" dir="passwords" files={['main.go', 'go.mod']} />
+
+`GenerateFromPassword` is the whole bcrypt story: it picks a salt, and stores the salt and the cost inside the 60-byte result. Argon2 is thinner, so the program supplies the missing pieces itself. Here's the run:
+
+<Session guide="libraries-security" run="passwords" only={[0]} />
+
+Two hashes of the same password differ (`same hash twice: false`), because each has its own salt. A wrong password gets a plain error, and the right one gets `nil`.
+
+These runs used x/crypto v0.59.0, the newest release when they were recorded on 28 November. I read the v0.62.0 source for the pieces the page leans on (the bcrypt length check, the argon2 functions) and they're unchanged, but I didn't run v0.62.0.
+
+## What's unusual about it
+
+**argon2 is a function, not a system.** `argon2.IDKey` takes a password, a salt and three cost numbers and returns bytes. There's no salt generator, no storage format and no verify. So the program makes a 16-byte salt with `crypto/rand` and writes the result in the [PHC string format](https://github.com/P-H-C/phc-string-format/blob/master/phc-sf-spec.md), which other languages' libraries can read. Its verify function reads the parameters back out of the stored string and compares with `subtle.ConstantTimeCompare`.
+
+**The cost lives inside the hash.** That's what lets you make hashing slower next year without breaking anyone: old hashes still verify with the parameters they were made with. For bcrypt, [`bcrypt.Cost`](https://github.com/golang/crypto/blob/v0.62.0/bcrypt/bcrypt.go#L131) reads a hash's cost back, so when someone logs in you can check whether their hash is below your target and, if it is, hash it again while you hold the password.
+
+**It's a big box with one drawer you want.** The same module has `ssh`, `chacha20poly1305`, `acme`, `blake2b` and plenty more. If you only touch `bcrypt` and `argon2`, those other packages aren't compiled into your program.
+
+## Where it bites
+
+I went looking for real surprises in these two packages. Here are the two I could reproduce.
+
+<details>
+<summary>bcrypt checks only the first 72 bytes, and CompareHashAndPassword doesn't tell you</summary>
+
+This is the one from the top of the page. Here's the program:
+
+<Files guide="libraries-security" dir="snippet-bcrypt-72" files={['main.go']} run="bcrypt-72" />
+
+Hashing refuses anything over 72 bytes (`bcrypt: password length exceeds 72 bytes`), and the [doc](https://pkg.go.dev/golang.org/x/crypto/bcrypt#GenerateFromPassword) says why: 72 is "the longest password bcrypt will operate on". But look at the two `compare` lines. `CompareHashAndPassword` returned `<nil>`, a match, for the 72-byte password with `b` added and with `anything at all` added. It never refuses a long password, it just ignores everything after byte 72. In [the v0.62.0 source](https://github.com/golang/crypto/blob/v0.62.0/bcrypt/bcrypt.go#L108-L125) `CompareHashAndPassword` has no length check, and [`GenerateFromPassword`](https://github.com/golang/crypto/blob/v0.62.0/bcrypt/bcrypt.go#L95-L98) is the only place with one.
+
+It's in bytes, not characters, so 19 emoji are 76 bytes and get refused. The fix is two lines: check `len(password) > 72` at sign-up and at login, and tell the user, or use argon2id, which has no such limit. Hashes made before v0.5.0 (December 2022) may have been made from a truncated password, because [v0.4.0](https://github.com/golang/crypto/blob/v0.4.0/bcrypt/bcrypt.go) hashed a 73-byte password without an error and [v0.5.0](https://github.com/golang/crypto/blob/v0.5.0/bcrypt/bcrypt.go) added `ErrPasswordTooLong`.
+
+</details>
+
+<details>
+<summary>argon2 hands you the function and leaves the hard parts to you</summary>
+
+Look back at the argon2 half of the first program. The [package doc](https://pkg.go.dev/golang.org/x/crypto/argon2) says "Remember to get a good random salt", and that's the entire safety net. Forget the salt, reuse one, or compare with `==` instead of `subtle.ConstantTimeCompare`, and the code still compiles and still says `true` for the right password. Nothing in the run above would look different. The parameters are another trap: the doc's "second recommended option" for tighter memory is the `time=3, memory=64*1024, threads=4` the program uses, and each login then needs 64 MiB for a moment, so you'll want to limit how many hashes run at once.
+
+I didn't find a way to make argon2 misuse fail loudly, which is the point: its safety is in the thirty lines you write around it, so keep them in one function with a test.
+
+</details>
+
+## What else is out there
+
+**[crypto/*](/libraries/crypto/)** is built in. It gives you random secrets (`crypto/rand`), `hmac.Equal`, TLS with good defaults and, since Go 1.24, `pbkdf2`. Use it for everything around the password, such as session ids and API keys, and keep x/crypto for the hash itself.
+
+**[govulncheck](/libraries/govulncheck/)** doesn't hash anything. It tells you which known vulnerabilities in your dependencies your code actually calls, and it belongs in CI next to whichever hashing package you pick.
+
+## If an AI writes your x/crypto code
+
+An assistant will write bcrypt code that compiles and passes a happy-path test, which is where the 72-byte limit hides. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Hash passwords with argon2id (argon2.IDKey) or bcrypt from golang.org/x/crypto. Never SHA-256, never a hash you invented.
+- With bcrypt, reject len(password) > 72 at sign-up and at login. CompareHashAndPassword does not check the length.
+- With argon2id, make the salt with crypto/rand, store the parameters in the PHC string, and read them back to verify.
+- Compare derived hashes with subtle.ConstantTimeCompare, never == or bytes.Equal.
+```
+
+## The health check, in full
+
+x/crypto, with govulncheck's module alongside (it's the other recommendation on the comparison page):
+
+<Session guide="libraries-security" run="health" />
+
+This table was recorded on 29 November 2026, so it shows v0.59.0 as the newest. The v0.62.0 facts at the top come from the proxy, deps.dev and the GitHub mirror on 18 December. The `n/a` entries are because the repositories are hosted on go.googlesource.com, so there's no GitHub score or archive flag to read.
+
+## Related on this site
+
+- [Security and crypto](/libraries/security/), for the same two packages next to `crypto/rand`, TLS and govulncheck
+- [JWT and OAuth2](/libraries/auth-tokens/), for what happens after the password check
+- [Modules and dependencies](/start/modules/), for `go get` and checking dependencies for vulnerabilities
+
+<Aside type="note" title="How this page was checked">
+The programs and outputs are real runs from 19 December 2026 with Go 1.27.5 and x/crypto v0.59.0 on Linux (arm64), reused from the comparison page. The newest version, dates and advisories were checked on 18 December 2026, and the v0.62.0 behaviour described in the gotchas comes from reading its source, not from a run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

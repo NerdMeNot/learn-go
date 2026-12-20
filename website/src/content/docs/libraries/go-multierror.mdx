@@ -1,0 +1,173 @@
+---
+title: "Collect several errors into one in Go with go-multierror"
+description: "What go-multierror does that errors.Join doesn't, a quick example, four places it bites with real runs (typed nil, Prefix), and the alternatives."
+sidebar:
+  label: "go-multierror"
+lib:
+  name: "go-multierror"
+  job: "add-context-to-errors"
+  facts:
+    what: 'go-multierror is "a package for Go that provides a mechanism for representing a list of `error` values as a single `error`".'
+    source: "From its README. The version used here has one dependency, hashicorp/errwrap, and it is gone from the main branch."
+    repo: "https://github.com/hashicorp/go-multierror"
+    version: "v1.1.1"
+    released: "11 Mar 2021"
+    licence: "MPL-2.0"
+    advisories: "0"
+    pushed: "23 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Here's a function that runs a few clean-up steps and collects whatever goes wrong. This time nothing goes wrong. It returns the result anyway, and the caller checks `err != nil`. Guess what that says. Then guess what the error prints. It's `0 errors occurred:`, which is a sentence you never expected to read.
+
+</div>
+
+[go-multierror](https://github.com/hashicorp/go-multierror) is HashiCorp's way of returning *several* errors as one `error`. If you shut a server down and three things fail, you can report all three instead of keeping the first and losing the others. (On the Libraries index this card sits under "Add context to errors". `Prefix` is the one function here that adds context. Collecting is what the rest of the package does.)
+
+## Why it makes sense
+
+Before Go 1.20, the standard library had no answer to "three things failed". You returned the first error, or you glued strings together and lost `errors.Is`. go-multierror gave you a list that still worked with `errors.Is` and `errors.As`.
+
+Now there's [`errors.Join`](https://pkg.go.dev/errors#Join), and the project's own README says so. It starts with this note: "For new projects, we recommend using `errors.Join` from the standard library." The README then has a section called "Migrating to `errors.Join`". If you're starting something new, read that and stop here.
+
+So who's left? You're probably here because you've found `multierror.Append` in code you've just inherited, and you'd like to know what it does. Or you want what `errors.Join` doesn't have: a [`Group`](https://pkg.go.dev/github.com/hashicorp/go-multierror@v1.1.1#Group) that runs goroutines and keeps every error, a `Flatten`, and a bulleted message you can swap for your own format.
+
+## Is anyone still looking after it?
+
+Sort of, and it depends how you count. The version we used, v1.1.1, came out on 11 March 2021. It's the newest release, nearly six years old. GitHub says the last push was 23 November 2026 (checked 18 December with `gh api`). The newest commit on `main`, from 14 October 2026, updates the code owners, and the commits around it are mostly version bumps for the CI setup. The Go code itself last changed in November 2025, when [the copyright headers](https://github.com/hashicorp/go-multierror/commit/695c46e) were updated, and the README note about `errors.Join` arrived that same month. All of that is on `main`. None of it is in a release.
+
+It's MPL-2.0, not archived, with no known security advisories for v1.1.1. GitHub also lists 27 open issues and pull requests together, 16 of them pull requests. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Let's shut something down. Three steps run, and all three fail. Here's the version with go-multierror, and the same thing with `errors.Join` underneath it:
+
+<Files guide="libraries-go-multierror" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Have a guess before you look. Does `errors.Is(err, os.ErrNotExist)` find the error buried third in the list?
+
+<Session guide="libraries-go-multierror" run="run" />
+
+It does. `Is` and `As` look through every error in the list, in order, and `errors.As` can also hand you the `*multierror.Error` itself so you can count what's inside. The two messages differ: go-multierror writes "3 errors occurred:" and a bullet for each, plus a blank line at the end. `errors.Join` puts one error per line and nothing else.
+
+## What's unusual about it
+
+**`Append` is the whole API.** [`multierror.Append(err, more...)`](https://github.com/hashicorp/go-multierror/blob/v1.1.1/append.go#L11-L43) works like the built-in `append`. The first argument can be nil, any error or a multierror, and nil errors in the rest are skipped. If you pass in another multierror, its contents are flattened into the list.
+
+**It's an `Unwrap` chain, not an `Unwrap() []error`.** `errors.Join` implements the Go 1.20 `Unwrap() []error`. go-multierror predates that, so its `Unwrap` [returns a chain](https://github.com/hashicorp/go-multierror/blob/v1.1.1/multierror.go#L57-L121) that hands you one error at a time, and `Is` and `As` walk along it. The README on `main` says the same thing. You won't see a difference from `errors.Is`, but code that type-asserts for `Unwrap() []error` won't find one.
+
+**`Group` is an `errgroup` that keeps everything.** The [`errgroup`](https://pkg.go.dev/golang.org/x/sync/errgroup) package hands back the first error. The README's migration notes say that too. `multierror.Group` waits for every goroutine and returns all of them. It has no context, doesn't cancel anything and has no limit on how many goroutines run at once. Four hosts, two of them down:
+
+<Files guide="libraries-go-multierror" dir="ws" files={['group/main.go']} />
+
+<Session guide="libraries-go-multierror" run="group" />
+
+The goroutines finish in any order, so I sorted the errors by message. `*Error` has `Len`, `Swap` and `Less`, so `sort.Sort` works on it directly.
+
+**You can change what it prints.** Set `ErrorFormat` on the `*multierror.Error` to a function that takes the errors and returns a string. The default is `ListFormatFunc`, which makes the bulleted text above. We'll need that in a moment.
+
+## Where it bites
+
+Four of these, and the first one is the reason the lede looked the way it did. All of them compile and `go vet` has no complaints.
+
+<details>
+<summary>It returns an error when nothing went wrong</summary>
+
+Here are three ordinary-looking functions that each end up with no errors in their list, and a fourth that adds `ErrorOrNil()`. Which of the first three do you think return `nil`?
+
+<Session guide="libraries-go-multierror" run="nilerr" />
+
+None of them. This is the Go FAQ's ["Why is my nil error value not equal to nil?"](https://go.dev/doc/faq#nil_error) three times over. `collect` returns a nil `*multierror.Error` inside an `error`, and an interface holding a typed nil isn't nil. `Group.Wait` is declared to [return `*Error`](https://github.com/hashicorp/go-multierror/blob/v1.1.1/group.go#L33-L38), so the same thing happens when you return it from a function that returns `error`.
+
+`Append(result, nil)` is the strangest of the three. It adds nothing and still returns a non-nil `*Error` with an empty list, which is where "0 errors occurred" comes from. The README's fix is [`ErrorOrNil`](https://github.com/hashicorp/go-multierror/blob/v1.1.1/multierror.go#L24-L37). It returns a real nil when the list is empty. Call it on the way out, every time.
+
+<Files guide="libraries-go-multierror" dir="ws" files={['nilerr/main.go']} />
+
+</details>
+
+<details>
+<summary>Prefix adds context and loses the error underneath</summary>
+
+This is the one that matters for "add context to errors". You open a config file, the file isn't there, and you'd like the message to start with "loading config:". `fmt.Errorf` with `%w` does that and `errors.Is` still sees through it. `Prefix` is meant for the same job, so it ought to behave the same way:
+
+<Session guide="libraries-go-multierror" run="prefix" />
+
+It doesn't. After `Prefix`, `errors.Is(result, os.ErrNotExist)` is false, even for a single error that isn't in a multierror. In v1.1.1 it builds each message with [`errwrap.Wrapf`](https://github.com/hashicorp/go-multierror/blob/v1.1.1/prefix.go#L30). The version on `main` has dropped errwrap and uses [`fmt.Errorf("%s %s", prefix, e)`](https://github.com/hashicorp/go-multierror/blob/main/prefix.go), which can't wrap either, because it's `%s` and not `%w`. (I only ran v1.1.1. I read `main` and didn't run it.) Anything that branches on the error with `Is` or `As` after a `Prefix` will quietly stop matching. If you want a prefix and you still want to find the cause, use `fmt.Errorf("loading config: %w", err)` before you `Append`.
+
+<Files guide="libraries-go-multierror" dir="ws" files={['prefix/main.go']} />
+
+</details>
+
+<details>
+<summary>Append changes the error you give it</summary>
+
+You've got a base error, and you build two different reports from it. The base is three lines of nothing special, so what could go wrong?
+
+<Session guide="libraries-go-multierror" run="alias" />
+
+`reportA` has the "cache: miss" error that you only added to `reportB`. When the first argument is already a `*Error`, `Append` [adds to it directly](https://github.com/hashicorp/go-multierror/blob/v1.1.1/append.go#L13-L33) and returns the same pointer, the same way `slice = append(slice, x)` can write into a shared array. All three variables are one value. The doc comment on `Append` says "append more errors onto an Error", and it means it. If you need independent copies, start each report from a fresh `multierror.Append(nil, base.Errors...)`.
+
+<Files guide="libraries-go-multierror" dir="ws" files={['alias/main.go']} />
+
+</details>
+
+<details>
+<summary>The message is several lines long, with a blank line at the end</summary>
+
+The default format has a newline and a tab in front of every bullet, then two newlines to finish. That reads well in a terminal. In a log line it does not:
+
+<Session guide="libraries-go-multierror" run="logline" />
+
+One failure now takes five lines of log, two of them empty, before the next message starts. Anything that reads your logs line by line sees `err=2 errors occurred:` and nothing else. This is what `ErrorFormat` is for. Give it a function that joins the messages with `"; "`, and set it before you log.
+
+<Files guide="libraries-go-multierror" dir="ws" files={['logline/main.go']} />
+
+</details>
+
+I also read `Group` looking for a data race. It takes a mutex around every `Append`. I didn't run it under the race detector, so that's a reading and not a test.
+
+## What else is out there
+
+**[errors.Join](https://pkg.go.dev/errors#Join)** is in the standard library, and it's where the README sends new projects. It joins any number of errors, skips the nil ones, returns nil when there's nothing to join and works with `errors.Is` and `As`. It doesn't give you a typed list to loop over, a custom format or a goroutine group.
+
+**[cockroachdb/errors](/libraries/cockroachdb-errors/)** is for stack traces, hints for the user and errors that still match with `errors.Is` after they've crossed the network. Its README calls itself a drop-in replacement for `pkg/errors` and the standard `errors` package. It's a much bigger thing than go-multierror. It adds stack traces, PII-free details and an opt-in Sentry reporting layer.
+
+**[samber/oops](/libraries/samber-oops/)** is for errors that carry structured context: a user, tags, a code, a stack trace and attributes you can hand to your logger. The README says it has no dependencies beyond the standard library.
+
+None of these three is a drop-in for another. They do different jobs.
+
+## If an AI writes your go-multierror code
+
+None of these four would make you pause in a code review, and they won't make an assistant pause either. Unless you tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- For new code use errors.Join from the standard library. Only use go-multierror in code that already imports it.
+- When a function returns an error built with multierror, end with result.ErrorOrNil(). Never return a *multierror.Error variable, or the value of Group.Wait(), directly as error: a nil pointer there is a non-nil error.
+- Do not use multierror.Prefix when callers use errors.Is or errors.As. Wrap with fmt.Errorf("...: %w", err) before Append.
+- Append changes its first argument when that is already a *multierror.Error. Do not share one between two results.
+- Set ErrorFormat to a single-line function before logging a multierror.
+```
+
+## The health check, in full
+
+go-multierror, with the two libraries named above for comparison:
+
+<Session guide="libraries-go-multierror" run="health" />
+
+GitHub's rate limit stopped the table from filling in the archived and last-push columns, so those say "unknown". The archived and last-push facts on this page came from `gh api repos/hashicorp/go-multierror` on 18 December 2026: not archived, last pushed 23 November 2026.
+
+## Related on this site
+
+- [Errors](/learn/errors/), for sentinel errors, `errors.Join`, and the typed-nil trap in depth
+- [Error and log style](/learn/error-log-style/), for wrapping with context and logging an error once
+- [errgroup and friends](/concurrency/x-sync/), for the `errgroup` that returns the first error and cancels the rest
+- [Goroutines](/learn/goroutines/), for what `Group.Go` is starting
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-multierror v1.1.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Nothing here needed a server, an account or a key, so nothing was left unrun, except the `main` branch's `Prefix`, which I read and didn't run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

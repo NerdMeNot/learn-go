@@ -1,0 +1,710 @@
+---
+title: "Redis in a weekend"
+description: "Build your own Redis in Go: the RESP protocol, partial TCP reads, a lost INCR, key expiry and an append-only file, checked against the real redis-cli."
+sidebar:
+  label: "Redis in a weekend"
+read:
+  order: 7
+  shelf: "Build the real thing"
+  dek: "Let's write our own Redis in Go, and keep going until redis-cli can't tell the difference. At one point, a deploy brings an expired password reset link back from the dead."
+  cover: "(nil)\n$ kill -9 $(pidof ourredis)\n$ redis-cli get reset-token\n\"k7Qp2x\""
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import LostCount from '../../../components/read/redis-in-a-weekend/LostCount.astro'
+import Milk from '../../../components/read/redis-in-a-weekend/Milk.astro'
+import ResetToken from '../../../components/read/redis-in-a-weekend/ResetToken.astro'
+import Resp from '../../../components/read/redis-in-a-weekend/Resp.astro'
+import Split from '../../../components/read/redis-in-a-weekend/Split.astro'
+import Sweep from '../../../components/read/redis-in-a-weekend/Sweep.astro'
+
+I don't have Redis on this machine. I have `redis-cli`, the little program you use to talk to Redis, and nothing for it to talk to.
+
+Watch this anyway.
+
+<Session guide="articles-redis-in-a-weekend" run="pong" only={[3, 4, 5]} />
+
+It answered! It answered all three. I'm a little worried about the third one.
+
+On the other end of that is a Go program about twenty lines long, and here is the part of it that does the thinking:
+
+```go
+conn.Read(make([]byte, 1024))   // listen to what they have to say
+conn.Write([]byte("+PONG\r\n")) // ignore it completely
+```
+
+That's our Redis. It has one opinion and the opinion is PONG. And `redis-cli`, a serious tool that people point at production databases, is completely happy with it.
+
+This feels like it shouldn't be allowed. There ought to be a certificate, or a secret handshake, or a man at a desk. But Redis is just a program that reads some text from a connection and writes some text back, and we can write a program that does that.
+
+So let's spend a weekend on it. We'll make it store things, serve lots of people at once, expire keys and survive being killed. It'll go wrong in some good ways, including one where we deploy and an expired password reset link starts working again. And at the end we'll sit it next to the real Redis, ask them both the same questions, and see if you can tell which is which.
+
+You need to know what a function, a loop and a map are in Go. That's about it.
+
+<Aside type="note" title="How did that program even get the call?">
+Every computer has a lot of numbered doors called **ports**. A server picks a number and waits behind that door, and a client knocks on it. Redis traditionally waits behind 6379. `redis-cli` knocks on 6379 unless you tell it otherwise. So we waited behind 6379, and we got its visitors.
+
+In Go that's `net.Listen("tcp", ":6379")` to claim the door, and `ln.Accept()` to wait for a knock. `Accept` hands you a `conn`, which you can `Read` from and `Write` to like a file.
+</Aside>
+
+## What is it actually saying?
+
+If we're going to answer it properly, it would help to know what the question was.
+
+So before we write anything clever, let's write something nosy. Same program, except it prints whatever arrives:
+
+```go
+buf := make([]byte, 1024)
+n, _ := conn.Read(buf)
+fmt.Printf("%q\n", buf[:n]) // %q shows us the invisible characters too
+conn.Write([]byte("+OK\r\n"))
+```
+
+We're going to type `redis-cli set name gopher`. Have a guess at what comes down the wire. JSON? Something binary and horrible? The words "set name gopher"?
+
+<Session guide="articles-redis-in-a-weekend" run="listen" only={[3, 4]} />
+
+Look at that last line for a second, because once you can read it you can write a Redis.
+
+`\r\n` is just "end of line". Split it there and it falls apart very nicely:
+
+<Resp
+  title="Every word arrives with its length written in front of it"
+  caption="The bytes from the run above, with one line per \r\n."
+/>
+
+That's the whole idea. A star and a number says how many words are coming. Then for each word, a dollar sign and a number says how long it is, and then the word.
+
+It's like someone reading you an email address down the phone. "Okay, it's in three parts. The first part is three letters: s, e, t. The second part is four letters..." Slightly tedious, and very hard to misunderstand.
+
+This format has a name, [RESP](https://redis.io/docs/latest/develop/reference/protocol-spec/), the Redis serialization protocol, and answers come back in the same style. We only need five kinds:
+
+| We send | redis-cli shows | It means |
+| --- | --- | --- |
+| `+OK\r\n` | `OK` | a short message |
+| `$6\r\ngopher\r\n` | `"gopher"` | a value, length first |
+| `$-1\r\n` | `(nil)` | there's no such thing |
+| `:42\r\n` | `(integer) 42` | a number |
+| `-ERR nope\r\n` | `(error) ERR nope` | something went wrong |
+
+And now you know why the PONG machine worked. `+PONG` is a perfectly well-formed short message. `redis-cli` asked a question, got back something shaped like an answer, and printed it. It's not its job to notice that "PONG" is a strange thing to say about missiles.
+
+## Let's make it remember things
+
+We know how a question looks and we know how an answer looks. A key-value store is a map in between.
+
+Parsing is almost insultingly easy. Split the message on `\r\n`. The first line is the count, and after that it goes length, word, length, word. So the words are on lines 2, 4, 6:
+
+```go
+func parse(msg []byte) []string {
+	lines := strings.Split(string(msg), "\r\n")
+	var words []string
+	for i := 2; i < len(lines); i += 2 {
+		words = append(words, lines[i])
+	}
+	return words
+}
+```
+
+Then we look at the words and do what they say:
+
+```go
+var data = map[string]string{} // this is the database. all of it
+
+func run(cmd []string) string {
+	switch {
+	case len(cmd) == 3 && strings.EqualFold(cmd[0], "set"):
+		data[cmd[1]] = cmd[2]
+		return "+OK\r\n"
+
+	case len(cmd) == 2 && strings.EqualFold(cmd[0], "get"):
+		value, ok := data[cmd[1]]
+		if !ok {
+			return "$-1\r\n"
+		}
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(value), value)
+	}
+	return "-ERR no idea what you want\r\n"
+}
+```
+
+(`EqualFold` compares two strings and doesn't care about capitals, because people type both `SET` and `set`.)
+
+The last piece is a loop: read a message, parse it, run it, write the answer. I've also made it print how many bytes each read gave us. No particular reason. Ignore that.
+
+```go
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf) // read a message
+		if err != nil {
+			return // they hung up
+		}
+		fmt.Println("got", n, "bytes")
+
+		cmd := parse(buf[:n])        // find the words in it
+		conn.Write([]byte(run(cmd))) // do what it says, and answer
+	}
+```
+
+Moment of truth.
+
+<Session guide="articles-redis-in-a-weekend" run="naive" only={[3, 4, 5]} />
+
+I mean, come on. That's a database. It stores a thing, it gives the thing back, and it says `(nil)` when there's nothing there, in the proper `redis-cli` typeface. It is lunchtime on Saturday and we appear to have finished.
+
+## Count to two thousand
+
+One more test before we go and tell everybody. Let's store something a bit bigger. Here's a file with the numbers from 1 to 2,000 in it, one per line:
+
+<Session guide="articles-redis-in-a-weekend" run="naive" only={[6, 7]} />
+
+`redis-cli -x` takes the last argument from a file, so we can put the whole thing in a key called `count`. Then we'll read it back and look at the last three lines, which should be 1998, 1999 and 2000.
+
+Before you open this: what does `set` say, and what are the last three lines?
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="articles-redis-in-a-weekend" run="naive" only={[8, 10]} />
+
+</details>
+
+It said `OK`.
+
+It said OK, and then it counted to one thousand and thirty-four, started on the next number, got as far as `10`, and lost interest. More than half of the file is gone. There was no error on either side. If this had been somebody's data, they would have found out in March.
+
+Remember that line I told you to ignore? Here's what the server printed while we were doing that:
+
+<Session guide="articles-redis-in-a-weekend" run="naive" only={[9]} />
+
+We sent **one** command. `Read` returned **three** times.
+
+Our buffer holds 4,096 bytes. The command was bigger than that. So the first `Read` gave us the first 4,096 bytes, we said "lovely, a message", stored the part of the value that was in it, and answered.
+
+<Split
+  mode="naive"
+  title="One command in, three reads out"
+  caption="A drawing of the run above, slowed down. The byte counts are the real ones."
+/>
+
+We assumed that if the other side does one write, we'll get one read. Almost everybody assumes that the first time they touch a network.
+
+It isn't true. A TCP connection is a hosepipe. You can pour three cups of water in at your end, one after another, and what comes out at my end is water. It's all there and it's in the right order, but nothing in it says where one cup stopped and the next began. I hold my bucket under the hose and get however much I get.
+
+Go says so, politely, [in the docs for `io.Reader`](https://pkg.go.dev/io#Reader):
+
+> If some data is available but not len(p) bytes, Read conventionally returns what is available instead of waiting for more.
+
+What makes this one nasty is that it works perfectly for every command you'll ever type by hand. They're all tiny, they fit in one read, and you ship it. A bigger buffer doesn't fix it either. It moves the bug to a bigger file, and even a small command is allowed to arrive in two halves.
+
+## Read what it told you it was sending
+
+Now go back and look at the protocol again, because it has already solved this for us.
+
+*Every word arrives with its length written in front of it.* We had that number. It said `$8893`. It told us exactly how much to wait for, and our parser skipped over it to get to the good bit.
+
+So let's read it. Two tools from the standard library do nearly all the work. `bufio.Reader` sits on the connection and can give us one whole line, waiting for the rest of it if need be. And [`io.ReadFull`](https://pkg.go.dev/io#ReadFull) keeps calling `Read` until a slice is completely full:
+
+```go
+func ReadCommand(r *bufio.Reader) ([]string, error) {
+	words, err := readNumber(r, '*') // "*3": three words are coming
+	if err != nil {
+		return nil, err
+	}
+	cmd := make([]string, words)
+	for i := range cmd {
+		size, err := readNumber(r, '$') // "$6": the next word is six bytes long
+		if err != nil {
+			return nil, err
+		}
+		buf := make([]byte, size+2) // +2 for the \r\n after it
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err // ^ this line waits for all of it
+		}
+		cmd[i] = string(buf[:size])
+	}
+	return cmd, nil
+}
+```
+
+`readNumber` reads a line like `$6` and hands back the 6. That's the entire parser, and it's about as long as the broken one.
+
+<Split
+  mode="framed"
+  title="The same command, read properly"
+  caption="A drawing of what the new code does with those same three reads."
+/>
+
+Same file, new server:
+
+<Session guide="articles-redis-in-a-weekend" run="framed" only={[4, 5]} />
+
+All two thousand.
+
+<Remember>A read is not a message. TCP gives you bytes in order and nothing else, so your protocol has to say where each message ends, and your code has to wait until it gets there.</Remember>
+
+## The man at the till
+
+While that server's still running, let's do something very ordinary. I'm going to open a `redis-cli` and not type anything into it, the way you do when you open a tab and get distracted.
+
+Then, separately, I'll ping the server. `timeout -v 5` means "give up after five seconds, and tell me you did".
+
+<Session guide="articles-redis-in-a-weekend" run="framed" only={[6, 7]} />
+
+No PONG. We've regressed to being worse than the PONG machine.
+
+Here's our accept loop:
+
+```go
+for {
+	conn, err := ln.Accept() // wait for a customer
+	if err != nil {
+		panic(err)
+	}
+	serve(conn) // serve them... until they leave
+}
+```
+
+`serve` doesn't return until that client hangs up. So we're a shop with one till, and the man at the front of the queue has paid for nothing, said nothing, and is just standing there. Everyone behind him can wait until he goes home.
+
+In a lot of languages this is where the weekend gets long. In Go it's two letters:
+
+```go
+	go serve(conn) // open another till for them, and go back to the door
+```
+
+`go` in front of a function call runs it as a **goroutine**: it starts running on its own, and we carry on without waiting for it to finish. Every client gets their own till. Same silent man, new server:
+
+<Session guide="articles-redis-in-a-weekend" run="many" only={[3, 4]} />
+
+He can stand there as long as he likes.
+
+## Fifty people at once
+
+Redis comes with a program called `redis-benchmark`, which pretends to be a crowd. It's in the same package as `redis-cli`, so we already have it. Let's send fifty clients at our server, all doing `SET` on random keys, 200,000 times between them.
+
+You might want to have a think about what's shared between those fifty goroutines.
+
+<Session guide="articles-redis-in-a-weekend" run="many" only={[5, 6]} />
+
+First line. `fatal error: concurrent map writes`.
+
+There's one `data` map and there are now fifty goroutines writing into it. A Go map does a fair bit of rearranging inside when you add to it, and if a second goroutine walks in halfway through the rearranging, nobody knows what state it's in. Go's maps [are not safe for that](https://go.dev/doc/faq#atomic_maps), and when the runtime catches you at it, it doesn't return an error. It takes the whole process down. One unlucky `SET` and everybody's data is gone.
+
+The fix is a **mutex**. You know the pen at the post office, the one on a little chain? There's one pen. If you want to write on anything you pick up the pen, and if somebody else has it, you wait until they put it down. A mutex is that pen. `Lock` picks it up and `Unlock` puts it down.
+
+So we wrap the map in two small functions, and each of them takes the pen:
+
+```go
+var (
+	mu   sync.Mutex
+	data = map[string]string{}
+)
+
+func get(key string) (string, bool) {
+	mu.Lock()         // take the pen
+	defer mu.Unlock() // put it back when we leave
+	value, ok := data[key]
+	return value, ok
+}
+
+func set(key, value string) {
+	mu.Lock()
+	defer mu.Unlock()
+	data[key] = value
+}
+```
+
+Now nobody can touch `data` without holding the pen. That should be that.
+
+## We locked everything and it's still wrong
+
+While we're in there, let's add `INCR`. It's the Redis command for "add one to this number", the thing behind every view counter you've ever seen. And it's going to be so easy, because we just wrote a safe `get` and a safe `set`:
+
+```go
+func incr(key string) string {
+	value, ok := get(key) // read the number
+	if !ok {
+		value = "0"
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return resp.Error("ERR " + err.Error())
+	}
+	n++                                // add one
+	set(key, strconv.FormatInt(n, 10)) // write it back
+	return resp.Integer(n)
+}
+```
+
+(`resp.Error` and `resp.Integer` just put the `-` or the `:` on the front of an answer.)
+
+So. We start with an empty database. Fifty clients send `INCR visitors`, 100,000 times between them. When they're done, we ask what `visitors` is.
+
+What's the number? It doesn't crash, I'll give you that for free.
+
+<details>
+<summary>Decided? Open this</summary>
+
+<Session guide="articles-redis-in-a-weekend" run="locked" only={[3, 4]} />
+
+</details>
+
+99,751. We've lost 249 people.
+
+No crash, no error, no warning. Every single `INCR` was answered. And every single touch of the map happened with the pen in hand. Read `incr` again and see if you can find the moment, before the animation gives it away.
+
+<LostCount
+  title="Each step was safe. The gap between them wasn't."
+  caption="A drawing of two of those 100,000 INCRs, very much slowed down."
+/>
+
+It's between the `get` and the `set`. We pick up the pen to read, put it down, do some arithmetic, and pick it up again to write. In that gap, somebody else can read the same number. Then we both add one to 41, and we both write 42.
+
+You might hope a tool would have caught this. Go has a [race detector](https://go.dev/doc/articles/race_detector), a flag that watches for two goroutines touching the same memory without coordinating, and it's excellent. Let's build the same broken server with it switched on, and count how many races it reports:
+
+<Session guide="articles-redis-in-a-weekend" run="race" only={[1, 3, 4, 5]} />
+
+20,000 visits, 14,142 counted, **zero** races found. (It loses a much bigger share like this. The race detector slows everything down, so the gap stays open for longer.)
+
+The detector is right. There's no data race here, because every access is locked. There's a bug in what we *meant*. We needed "read, add, write" to happen as one thing, and we locked it as two things, and no tool knew that was what we wanted.
+
+So the fix is to pick up the pen once, at the top of the command, and not put it down until the command is finished. `get` and `set` stop locking anything, and `run` does it instead:
+
+```go
+func run(cmd []string) string {
+	mu.Lock()         // take the pen
+	defer mu.Unlock() // and keep it until the whole command is done
+
+	switch {
+	// ... exactly as before
+```
+
+<Session guide="articles-redis-in-a-weekend" run="atomic" only={[3, 4]} />
+
+One hundred thousand. Not one short.
+
+And now you understand a famous fact about Redis that always sounded slightly mad. Redis runs your commands on [a single thread](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/#single-threaded-nature-of-redis). In its own docs' words, it "can serve a single request in every given moment, so all the requests are served sequentially". This very fast database does one command at a time, on purpose, and that's why `INCR` is safe there.
+
+We have just reinvented it with a mutex. Fifty goroutines can read from their connections and write their answers in parallel, but in the middle, at the map, there's a queue of one.
+
+## Things that go off
+
+The other thing everybody uses Redis for is keys that delete themselves. Login sessions, rate limits, "your code is valid for ten minutes". You write `SET reset-token k7Qp2x EX 3` and three seconds later there is no token.
+
+How would you build that? A timer per key sounds expensive. A goroutine per key sounds like a cry for help.
+
+The lazy answer turns out to be very good. Keep a second map with a use-by date for each key that has one. Don't do anything when the date passes. Just check the date when somebody asks for the key, the way you find out about the yoghurt at the back of your fridge:
+
+```go
+var expires = map[string]time.Time{} // only the keys that have a use-by date
+
+// lookup is how we read a key. If its time is up, we throw it away on the spot.
+func lookup(key string) (string, bool) {
+	if when, ok := expires[key]; ok && time.Now().After(when) {
+		remove(key) // from both maps
+	}
+	value, ok := data[key]
+	return value, ok
+}
+```
+
+`GET` and `INCR` read through `lookup` now, and `SET` learns about `EX`. We'll add `DEL` and `DBSIZE` while we're here (`DBSIZE` is "how many keys have you got?"). Does it work?
+
+<Session guide="articles-redis-in-a-weekend" run="expire" only={[3, 4, 5, 6]} />
+
+First try. There, then not there.
+
+Now let's be a website. Ten thousand people log in, each gets a session that lasts one second, and none of them ever comes back. We wait five seconds, and ask how many keys we have:
+
+<Session guide="articles-redis-in-a-weekend" run="expire" only={[7, 8, 9]} />
+
+All ten thousand. Every one of them is dead, and every one of them is still in memory, because the only thing that ever deletes a key is somebody asking for it, and nobody is going to ask. Leave this running for a month and it's a museum.
+
+So we need a cleaner. It could walk through every key every so often, but remember that it has to hold the pen to do that, and a million keys would mean a long time with nobody being served.
+
+Redis does something much more relaxed, and it's [described in its docs](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/#latency-generated-by-expires). Ten times a second it picks 20 keys that have an expiry date and deletes the ones that are dead. If more than a quarter of them were dead, there's probably a lot of rubbish about, so it goes again straight away. If not, it goes back to sleep.
+
+That's short enough that we can just write it:
+
+```go
+func sweep() {
+	for range time.Tick(100 * time.Millisecond) {
+		for expireSome() > 5 {
+			// more than a quarter of them were dead. there are probably more.
+		}
+	}
+}
+
+func expireSome() (dead int) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	checked := 0
+	for key, when := range expires { // Go starts this loop somewhere random
+		if checked == 20 {
+			break
+		}
+		checked++
+		if time.Now().After(when) {
+			remove(key)
+			dead++
+		}
+	}
+	return dead
+}
+```
+
+My favourite line in there is the `for` over the map. Go [doesn't promise any order](https://go.dev/ref/spec#For_range) when you range over a map, and in practice it starts somewhere different each time. Normally that's a thing that ruins your tests. Today we wanted "give me twenty-ish random keys" and it was lying right there.
+
+Add `go sweep()` to `main`, and run the same ten thousand logins:
+
+<Session guide="articles-redis-in-a-weekend" run="sweep" only={[3, 4, 5]} />
+
+<Sweep
+  title="Ten thousand expired sessions, and where they went"
+  caption="Both numbers are dbsize, from the two runs above."
+/>
+
+## Have you tried turning it off and on again
+
+We have a fast, concurrent, self-cleaning database with one small remaining weakness.
+
+<Session guide="articles-redis-in-a-weekend" run="amnesia" only={[3, 4, 5, 6]} />
+
+(`kill -9` is the rude one. The process is stopped by the operating system that instant. It doesn't get to save anything, say goodbye or run a `defer`.)
+
+Obviously this happens. It's a map. But there's a way out that I find very satisfying, and we've already written most of it.
+
+Every time a command changes something, append that command to the end of a file. Keep a diary. `set name gopher`, `incr visitors`, `del name`, in the order they happened. Then when the server starts, it opens its diary, reads it from the top, and does everything in it again. By the last line, the map is back the way it was.
+
+And what format should we write the diary in? Well, we have a format for commands. We have a *parser* for that format. We can write the diary in RESP, exactly as if a client had sent it, and then reading it back is the same `ReadCommand` we use for connections, pointed at a file:
+
+```go
+// execute runs one command from a client, and if it changed something, writes it down.
+func execute(cmd []string) string {
+	mu.Lock() // the pen moved up here, so the diary is in the same order as reality
+	defer mu.Unlock()
+
+	reply := run(cmd)
+	if changesThings(cmd) && !strings.HasPrefix(reply, "-") {
+		if _, err := diary.WriteString(resp.Command(cmd)); err != nil {
+			panic(err)
+		}
+	}
+	return reply
+}
+
+// remember reads the diary from the top and does everything in it again.
+func remember(path string) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	r := bufio.NewReader(f) // to ReadCommand, a file is just a very patient client
+	for {
+		cmd, err := resp.ReadCommand(r)
+		if err != nil {
+			break // end of the diary
+		}
+		run(cmd)
+	}
+	diary = f
+}
+```
+
+Same test:
+
+<Session guide="articles-redis-in-a-weekend" run="aof" only={[3, 4, 5, 6]} />
+
+We killed it and it remembered. And because the diary is RESP, you can just read it:
+
+<Session guide="articles-redis-in-a-weekend" run="aof" only={[7]} />
+
+Three words are coming. The first is three letters long. You can read this now!
+
+Redis has this exact feature. It's called the [append-only file](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/), or AOF, and you turn it on with `--appendonly yes`. It's getting hard not to feel smug.
+
+## And then we deployed
+
+So we have expiry, and it works. We have persistence, and it works. Let's use them both at once.
+
+You've built this feature. Somebody clicks "forgot my password", you generate a token, you put it in Redis with an expiry, you email them a link. In real life the expiry is fifteen minutes. I don't want to wait fifteen minutes, so ours gets three seconds.
+
+Make the token, check it works, wait five seconds, check it has stopped working:
+
+<Session guide="articles-redis-in-a-weekend" run="reset" only={[3, 4, 5, 6]} />
+
+Perfect. That link is dead. Now it's later, and we ship an unrelated change to our server, which means the old process gets killed and a new one starts. Then somebody finds that email and clicks the link.
+
+What do we get?
+
+<details>
+<summary>Make your prediction, then open this</summary>
+
+<Session guide="articles-redis-in-a-weekend" run="reset" only={[7, 8, 9]} />
+
+</details>
+
+It's *back*. A token that was expired, gone, `(nil)`, has risen from the grave, and whoever has that email can now change the password on that account. We've made a database where deploying is a security incident.
+
+The explanation is sitting in the diary:
+
+<Session guide="articles-redis-in-a-weekend" run="reset" only={[10]} />
+
+Look at the last three lines. `ex`, and then `3`. We wrote down exactly what the client said, and what the client said was "expire this in three seconds". Three seconds from *when*? From when they said it. But we don't read that line when they say it. We read it after the restart, we do what it says, and what it says is: here's a brand new token, give it three seconds. With a real expiry, that's a brand new fifteen minutes, on every deploy.
+
+<ResetToken
+  title="The diary said how long. It never said until when."
+  caption="A drawing of the run above. Not to time."
+/>
+
+It's a carton of milk that says "best before three days after you read this".
+
+<Milk title="Only one of these can ever go off" />
+
+So before we run or record a command, we turn "three seconds from now" into an actual moment. Redis has a spelling for that: `PXAT`, followed by a Unix time in milliseconds.
+
+```go
+	// "3 seconds from now" only means something now. Turn it into a date
+	// first, so the date is what we run and the date is what we write down.
+	if len(cmd) == 5 && strings.EqualFold(cmd[0], "set") && strings.EqualFold(cmd[3], "ex") {
+		seconds, err := strconv.Atoi(cmd[4])
+		if err != nil || seconds <= 0 {
+			return resp.Error("ERR that's not a number of seconds")
+		}
+		when := time.Now().Add(time.Duration(seconds) * time.Second)
+		cmd = []string{"SET", cmd[1], cmd[2], "PXAT", strconv.FormatInt(when.UnixMilli(), 10)}
+	}
+
+	reply := run(cmd)
+```
+
+Same crime, second attempt:
+
+<Session guide="articles-redis-in-a-weekend" run="pxat" only={[3, 4, 5, 6, 7, 8, 9, 10]} />
+
+Still `(nil)` after the restart, and you can see why at the bottom. That thirteen-digit number is a moment on the afternoon of 17 December 2026. It'll be in the past for the rest of time, no matter how often we read it.
+
+Now I'm curious whether that fix is a bit of a hack. Let's install the real Redis, turn on its append-only file, type the same command, and look at what *it* writes down. Remember that we're going to type `ex 3`.
+
+<Session guide="articles-redis-in-a-weekend" run="real-aof" only={[2, 3]} />
+
+We typed `ex 3`. It wrote `PXAT`.
+
+It does the same thing! It quietly rewrote our command into an absolute time before putting it in the file. (The `SELECT 0` at the top is it noting which of its numbered databases we were in.) The docs [even say why](https://redis.io/docs/latest/commands/expire/#expires-and-persistence): expiry times are stored as absolute timestamps, which "means that the time is flowing even when the Redis instance is not active".
+
+I love that. If you'd told me on Friday that Redis rewrites `EX` into `PXAT` behind my back, I'd have thought it was a strange thing to bother doing.
+
+<Remember>Before you write something down to replay later, look for anything that means "now": a duration, a clock, a random number. Decide it once, and write down the answer.</Remember>
+
+## Okay. Side by side.
+
+I said we'd keep going until `redis-cli` can't tell the difference, and we now have everything we need to check that. We can run the real Redis on 6379, ours on 6380, ask both of them the same questions in the same order, and compare the answers character for character.
+
+The questions are a text file with 24 lines in it. Some are polite (`SET name gopher`, `GET name`), some are less polite, and one is from the top of this article. The script that asks them is about fifteen lines of bash, and it only prints the answers that don't match.
+
+<Session guide="articles-redis-in-a-weekend" run="compare-before" only={[2, 3, 4]} />
+
+Seventeen out of twenty-four, identical on the first go. And the seven it got wrong are wonderful. Let's take them from the top.
+
+**We promoted James Bond.** Someone stored `007` and called `INCR`. Real Redis says that's not a number. We said `8`, and then saved the 8. Go's `ParseInt` is perfectly happy to read `007` as seven; Redis only counts something as an integer if writing the number back out gives you the same text. That's answers one and two.
+
+**We bankrupted a billionaire.** `balance` was set to 9223372036854775807, the largest number that fits in an `int64`. We added one. In Go, an integer that goes over the top wraps around to the bottom, so the richest possible person earned one more penny and became the poorest possible person. Redis refuses.
+
+**We have a strong Go accent.** `INCR word`, where word is `gopher`. Both servers agree it's an error. But ours said `strconv.ParseInt: parsing "gopher": invalid syntax`, which is a little bit like a spy saying "howdy" in Moscow.
+
+**And the last three are manners.** When you get the number of words wrong, Redis tells you which command you got wrong. When you make up a command, it repeats it back to you. We've been saying "no idea what you want" to all of them.
+
+Every one of these is a few lines. Here's `INCR`, which fixes the first four answers between them:
+
+```go
+	n, err := strconv.ParseInt(value, 10, 64)
+	// Go is happy to read "007" as 7. Redis only counts it as a number
+	// if writing the number back out gives you the same text.
+	if err != nil || strconv.FormatInt(n, 10) != value {
+		return resp.Error("ERR value is not an integer or out of range")
+	}
+	if n == math.MaxInt64 {
+		return resp.Error("ERR increment or decrement would overflow")
+	}
+```
+
+And the bottom of `run`, where we used to have no idea what you want:
+
+```go
+	if arity[name] { // a command we know, with the wrong number of words
+		return resp.Error("ERR wrong number of arguments for '" + name + "' command")
+	}
+	msg := "ERR unknown command '" + cmd[0] + "', with args beginning with: "
+	for _, arg := range cmd[1:] {
+		msg += "'" + arg + "' "
+	}
+	return resp.Error(msg)
+```
+
+Right. All 24 again.
+
+<Session guide="articles-redis-in-a-weekend" run="compare-after" only={[4]} />
+
+**Zero different answers.**
+
+I don't know what to tell you. That's a Go program from a weekend and that's Redis, and on those 24 questions they are the same, down to the space after `'missiles'` in an error message.
+
+<details>
+<summary>Here's the whole server. It fits on a couple of screens</summary>
+
+<Files guide="articles-redis-in-a-weekend" dir="redis" files={['final/main.go', 'resp/resp.go']} />
+
+</details>
+
+## So, can it tell the difference?
+
+Yes. Immediately. Ask it to make a list.
+
+<Session guide="articles-redis-in-a-weekend" run="tell" only={[3]} />
+
+We implemented `PING`, `GET`, `SET` with and without `EX`, `DEL` with one key, `INCR` and `DBSIZE`. Redis has lists, hashes, sets, sorted sets, streams, transactions, pub/sub, replication and clustering, and years of people finding their own version of that reset link bug.
+
+And even inside the small part we did do, there are things I would not want you to discover later:
+
+- Our diary grows forever. Increment one counter a million times and you have a million lines that add up to one number. Redis rewrites its file in the background to keep it short.
+- We survive `kill -9`, because once we've written to the file the operating system has the bytes. We never call `fsync`, which is how you ask for them to be on the actual disk, so a power cut can take the last few writes with it. Redis [makes you choose](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) how much of that you can live with.
+- We believe lengths. A client that sends `$999999999999` can make us try to allocate that much memory, and nothing limits how big the database gets.
+- There's no password. Anyone who can reach the port owns the data.
+
+So please don't put it in production. But do notice what it was made of: a listener, a loop, two maps, a mutex and a file. The next time you use Redis and it does something a bit odd, you have a decent chance of being able to guess why, because you've met the problem it was being odd about.
+
+## What to take with you
+
+If it's a month from now and only three things have stuck, I'd like them to be these.
+
+**A read is not a message.** Any time you take bytes off a connection, ask how you know you've got all of them. If the answer is "they came in one go when I tried it", that's the bug.
+
+**Lock the whole decision.** A mutex around each step doesn't help if what has to be true is true *across* the steps. Read, decide, write: one lock, start to finish.
+
+**Write down what happened, with the "now" already worked out.** "In three seconds" is a fine thing to say to a server and a terrible thing to put in a log.
+
+If you want more on any of the pieces, we have lessons on [maps](/learn/maps/), [reading and writing in Go](/learn/os-io/), [goroutines](/learn/goroutines/), [mutexes and the rest of sync](/learn/sync/) and [the race detector](/learn/race-detector/).
+
+And I know there's one thing you've been waiting to find out since the top of the page. It's Sunday night, the server's finished, and I can report that we have made some real progress on safety.
+
+<Session guide="articles-redis-in-a-weekend" run="tell" only={[4]} />
+
+## Run it yourself
+
+<details>
+<summary>Every stage, the questions, and the script that asks them</summary>
+
+There's one Go module with a folder per stage and no dependencies. `go run ./naive` starts the broken one, `go run ./final` starts the finished one. You'll need `redis-cli`, and `redis-server` as well for the side-by-side. On Debian or Ubuntu they're `apt install redis-tools redis-server`.
+
+<Files guide="articles-redis-in-a-weekend" dir="redis" files={['go.mod', 'compare.sh', 'questions.txt', 'pong/main.go', 'listen/main.go', 'naive/main.go', 'framed/main.go', 'many/main.go', 'locked/main.go', 'atomic/main.go', 'expire/main.go', 'sweep/main.go', 'aof/main.go', 'pxat/main.go', 'final/main.go', 'resp/resp.go']} />
+
+<Session guide="articles-redis-in-a-weekend" run="versions" only={[1]} />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs), against `redis-cli`, `redis-benchmark` and `redis-server` 8.0.2 from Debian 13, on 19 December 2026. In the sessions, `&` marks a server left running in the background, a few commands have their setup left out, and files with `\r\n` line endings are printed without the `\r`. How many visits the broken counter loses changes every run, as do goroutine numbers and timestamps. "No difference" means no difference in how `redis-cli` printed the answers to the 24 questions in `questions.txt`, and nothing wider than that. Code in the prose is trimmed and sometimes has extra comments. The animations and diagrams are drawings, slowed down so you can follow them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

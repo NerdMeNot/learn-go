@@ -1,0 +1,170 @@
+---
+title: "Turn PDF pages into images or text in Go with go-fitz"
+description: "How to render PDF pages to PNG and pull out their text in Go with go-fitz and MuPDF, with real runs of the cgo, password and scanned-page surprises."
+sidebar:
+  label: "go-fitz"
+lib:
+  name: "go-fitz"
+  job: "work-with-pdfs"
+  facts:
+    what: 'go-fitz is a "Go wrapper for MuPDF fitz library that can extract pages from PDF, EPUB, MOBI, DOCX, XLSX and PPTX documents as IMG, TXT, HTML or SVG".'
+    source: "From its README. It bundles MuPDF as prebuilt C libraries, so a normal build needs cgo."
+    repo: "https://github.com/gen2brain/go-fitz"
+    version: "v1.28.3"
+    released: "13 Nov 2026"
+    licence: "AGPL-3.0"
+    advisories: "0"
+    pushed: "13 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You ask go-fitz for the text of page 1 of a PDF that's locked with a password. An error would be polite, and a panic would at least be loud. We got neither: an empty string and a `nil` error, the same answer you get for a page with no text on it.
+
+</div>
+
+[go-fitz](https://github.com/gen2brain/go-fitz) wraps [MuPDF](https://mupdf.com/), a C library that renders documents. Give it a PDF and you can get any page back as pixels, a PNG, text, HTML or SVG. The README says EPUB, MOBI, DOCX, XLSX and PPTX work the same way; we only ran PDFs.
+
+## Why it makes sense
+
+The standard library has nothing for PDFs, and "turn page 3 into a thumbnail" is hard to write yourself: a PDF is a list of drawing instructions (fonts, curves, images, transparency). MuPDF already carries them out, and go-fitz is the shortest path to it from Go.
+
+Skip it if the PDF came from your own system: ask for the data that went into it instead. If all you want is the words, [ledongthuc/pdf](/libraries/ledongthuc-pdf/) reads text without any C. Read the licence before you `go get` it.
+
+## Is anyone still looking after it?
+
+Yes, at a steady pace. We used v1.28.3, from 13 November 2026, which is also the last push. v1.28.0 came out on 26 June and v1.28.2 on 6 July, then nothing until this one. It's not archived, has no known security advisories for this version, and is AGPL-3.0, as of 18 December ([the whole table is at the bottom](#the-health-check-in-full)).
+
+It has two open issues. One, filed the day after that release, asks for ["bounded and streaming page rendering"](https://github.com/gen2brain/go-fitz/issues/157), because rendering a whole page at once "can require a large full-page pixmap and create significant memory pressure".
+
+## A quick example
+
+A helper called `mkpdf` (second tab) writes a two-page invoice. The program prints each page's text, then renders page 1 three ways.
+
+<Files guide="libraries-go-fitz" dir="ws" files={['app/main.go', 'mkpdf/main.go', 'go.mod']} />
+
+<Session guide="libraries-go-fitz" run="run" />
+
+`Text` gave us the lines in order, one call per page. `Image(0)` came back at 2480 by 3509 pixels, 33 MB for one page of text, because [it picks 300 DPI](https://github.com/gen2brain/go-fitz/blob/v1.28.3/fitz_cgo.go#L356-L360) when you don't say. `ImageDPI(0, 72)` is the screen-size version, and `ImagePNG` gives PNG bytes. For thumbnails, always say the DPI. Page numbers start at 0.
+
+## What's unusual about it
+
+**The licence is AGPL-3.0.** go-fitz's [COPYING file](https://github.com/gen2brain/go-fitz/blob/v1.28.3/COPYING) is the GNU Affero General Public License, and so is MuPDF's. Its [README](https://github.com/ArtifexSoftware/mupdf/blob/master/README) says "For commercial licensing please inquire at https://artifex.com/contact". The AGPL has a clause the ordinary GPL doesn't: section 13 says a modified version "must prominently offer all users interacting with it remotely through a computer network" the source. I'm not a lawyer, but a PDF-thumbnail endpoint inside a closed-source product is the kind of situation that clause was written for, so have somebody who is read it first. We couldn't tell from either README whether an Artifex licence covers go-fitz's bundled copy.
+
+**It carries its own C library.** The module's [`libs` folder](https://github.com/gen2brain/go-fitz/tree/v1.28.3/libs) holds prebuilt MuPDF for Linux, macOS, Windows, Android and more. That's why a normal build needs cgo. The cost:
+
+<Session guide="libraries-go-fitz" run="size" />
+
+The module unpacks to 260 MB in the module cache, and a program that reads a PDF is 12 MB, against 2.3 MB for one that prints hello.
+
+**One document, one goroutine at a time.** The README says concurrent rendering works "when each goroutine uses its own `Document`", and that concurrency on a single one "is not supported". We didn't test it.
+
+**No CJK fonts.** The README: "The bundled libraries are built without CJK fonts". For those you need an external MuPDF, via the `extlib` build tag.
+
+## Where it bites
+
+<details>
+<summary>CGO_ENABLED=0 builds fine and then panics before main runs</summary>
+
+Lots of people build with `CGO_ENABLED=0` for a static binary in an empty Docker image. The program from above, built that way:
+
+<Session guide="libraries-go-fitz" run="nocgo" />
+
+It compiled, then panicked before `main` started. With cgo off, go-fitz [switches to its experimental `nocgo` version](https://github.com/gen2brain/go-fitz/blob/v1.28.3/fitz_nocgo.go#L1), which uses [purego](https://github.com/ebitengine/purego) and "loads the `libmupdf` shared library at runtime". Its `init` function [calls `loadLibrary`](https://github.com/gen2brain/go-fitz/blob/v1.28.3/fitz_nocgo.go#L704-L705), which [panics if it can't find `libmupdf.so`](https://github.com/gen2brain/go-fitz/blob/v1.28.3/purego_linux.go#L16-L18). So any program that imports go-fitz needs the file, even if it never opens a PDF.
+
+The way out is to leave cgo on, which links the bundled MuPDF into the binary (the 12 MB build above). We didn't try an empty base image after that.
+
+</details>
+
+<details>
+<summary>A password-protected PDF gives you no error and no text</summary>
+
+The one from the top. We locked a copy of our invoice with `qpdf` (installed in a first step the page doesn't show) and opened it:
+
+<Session guide="libraries-go-fitz" run="locked" />
+
+`New` did notice. It returned the document *and* [`ErrNeedsPassword`](https://github.com/gen2brain/go-fitz/blob/v1.28.3/fitz_cgo.go#L276-L278), so `doc` isn't nil. Write `doc, _ := fitz.New(...)` and `Text(0)` returns an empty string and a nil error. We searched the source at that version for anything that takes a password and found nothing.
+
+<Files guide="libraries-go-fitz" dir="ws" files={['locked/main.go']} />
+
+Check the error from `New`, and treat `ErrNeedsPassword` as a hard stop. To open protected files, [ledongthuc/pdf](/libraries/ledongthuc-pdf/) has [`NewReaderEncrypted`](https://pkg.go.dev/github.com/ledongthuc/pdf#NewReaderEncrypted), which takes the password as a callback; test it with your own files.
+
+</details>
+
+<details>
+<summary>A scanned page has no text, and you get "" with no error</summary>
+
+This is expected behaviour, and it still surprises people. `scan.pdf` is one page holding a picture of black and white squares, like a scanner would give you. No text, only pixels:
+
+<Session guide="libraries-go-fitz" run="scan" />
+
+`Text(0)` returned `""` and no error, but the page isn't empty: rendered at 72 DPI, 80,000 of its pixels are dark. Nothing in go-fitz's README says it reads pictures of words, so a scanned PDF needs OCR in front of it.
+
+<Files guide="libraries-go-fitz" dir="ws" files={['scan/main.go']} />
+
+</details>
+
+<details>
+<summary>Metadata strings are 256 bytes long</summary>
+
+`Metadata()` hands you a map with the title, author, creation date and so on. We read the title of our invoice and ask if it's what we put in:
+
+<Session guide="libraries-go-fitz" run="meta" />
+
+It isn't. It's `Invoice 2027-014` and then 240 zero bytes. [Each lookup](https://github.com/gen2brain/go-fitz/blob/v1.28.3/fitz_cgo.go#L746-L749) fills a 256-byte buffer and returns the whole buffer as a string. Anything that compares, stores or sends it carries the extra bytes. Trim with `strings.TrimRight(s, "\x00")`.
+
+<Files guide="libraries-go-fitz" dir="ws" files={['meta/main.go']} />
+
+</details>
+
+## What else is out there
+
+PDF work is several different jobs. Some of these make PDFs, one edits them, one is a service:
+
+**[maroto](/libraries/maroto/)** builds PDFs from rows and columns, a bit like Bootstrap. Pick it for invoices and reports.
+
+**[gopdf](/libraries/gopdf/)** is for drawing a PDF yourself, with Unicode text and images. Pick it to control where each thing goes.
+
+**[pdfcpu](/libraries/pdfcpu/)** edits existing PDFs: its README says it supports "validation, optimization, encryption, signing, document assembly, content extraction", and its example is `pdfcpu merge`. It's Go, and Apache-2.0.
+
+**[ledongthuc/pdf](/libraries/ledongthuc-pdf/)** pulls text out of a PDF, in pure Go under a BSD licence. Pick it when text is all you need and you don't want C or the AGPL.
+
+**[go-pdfium](/libraries/go-pdfium/)** renders and reads PDFs with PDFium, the engine in Chrome. Its README lists three ways to run it: two call PDFium through cgo and need it installed, and the third runs it as WebAssembly under wazero, with neither cgo nor an external library. It's MIT licensed. Pick it for rendering outside the AGPL. Its README says the WebAssembly version is about 2x as slow as native cgo, and can't give memory back until you close the instance.
+
+**[Gotenberg](/libraries/gotenberg/)** is a service you run, not a library you import. Its README calls it "a Docker-based API for PDF" that converts web pages and office documents to PDF, the opposite direction from go-fitz.
+
+**[UniPDF](/libraries/unipdf/)** is a full PDF toolkit for creating, reading and processing files. Its README says it's "a commercial product and requires a license code to operate", with a free tier you sign up for.
+
+## If an AI writes your go-fitz code
+
+An assistant will happily write a `fitz.New` and a loop over `Text`:
+
+```text title="AGENTS.md or CLAUDE.md"
+- go-fitz is AGPL-3.0. Do not add it to a closed-source project or service without asking me first.
+- Build with cgo on. CGO_ENABLED=0 compiles but panics at startup unless libmupdf.so is installed.
+- After fitz.New, if err is fitz.ErrNeedsPassword, stop and report it. The document is not nil, Text then returns "" with a nil error, and go-fitz has no way to give it a password.
+- An empty Text(n) with no error does not mean an empty page: it may be a scan that needs OCR.
+- Trim Metadata() values with strings.TrimRight(s, "\x00"). Use ImageDPI(n, dpi) with a dpi you chose, never Image(n), which defaults to 300.
+```
+
+## The health check, in full
+
+go-fitz and the seven alternatives above. Where the table says `unknown`, GitHub's hourly limit for requests without a token ran out. On 18 December `gh api` said go-fitz was not archived and was last pushed on 13 November. The others weren't archived either, with last pushes between 22 October and 18 December.
+
+<Session guide="libraries-go-fitz" run="health" />
+
+The table uses the newest major versions of Gotenberg and UniPDF (`v9` and `v5`).
+
+## Related on this site
+
+- [CGO_ENABLED](/tooling/go-command/#cgo_enabled), for what turning cgo off does to a package
+- [ledongthuc/pdf](/libraries/ledongthuc-pdf/), for reading PDF text in pure Go
+- [gopdf](/libraries/gopdf/) and [maroto](/libraries/maroto/), for making PDFs
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-fitz v1.28.3 on Linux (arm64), with cgo on except where a section says otherwise. Every program is complete and every output is from a real run. The PDFs are written by the `mkpdf` helper shown above and, for the password example, locked with `qpdf`. Not run: EPUB, MOBI, DOCX, XLSX and PPTX, the `nocgo` build with `libmupdf.so` installed, the `extlib` and `musl` tags, and concurrent use. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

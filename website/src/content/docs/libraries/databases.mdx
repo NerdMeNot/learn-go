@@ -1,0 +1,306 @@
+---
+title: "Go databases and SQL: database/sql, pgx, SQLite drivers, sqlc, sqlx, goose"
+description: "SQL in Go by running it: database/sql, pgx and lib/pq, modernc vs mattn SQLite and cgo, sqlc, sqlx, squirrel, and goose vs golang-migrate migrations."
+sidebar:
+  label: "Databases and SQL"
+library:
+  order: 2
+  group: "Build a service"
+  need: "Talk to a database"
+  libs:
+    - { name: "database/sql", at: "the-standard-library-first-databasesql", about: "The built-in interface. You add a driver for your database." }
+    - { name: "pgx", at: "postgresql-pgx", about: "Postgres, properly: its own pool, COPY, LISTEN/NOTIFY." }
+    - { name: "lib/pq", at: "libpq", about: "The older Postgres driver. Fine to keep if you already use it." }
+    - { name: "SQLite drivers", at: "sqlite-moderncorgsqlite-or-mattngo-sqlite3", about: "modernc if you want no cgo, mattn if cgo is fine." }
+    - { name: "sqlc", at: "sqlc-go-generated-from-your-sql", about: "You write the SQL, it writes the Go and checks it against your schema." }
+    - { name: "sqlx", at: "sqlx-databasesql-with-less-scan", about: "database/sql with much less scanning rows into structs by hand." }
+    - { name: "squirrel", at: "squirrel-sql-built-from-go-values", about: "Builds the query for you when the filters depend on user input." }
+    - { name: "goose", at: "goose", about: "Migrations in SQL or Go, with a CLI or from inside your app." }
+    - { name: "golang-migrate", at: "golang-migrate", about: "Migrations as up and down files, for a long list of databases." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+To talk to a SQL database from Go you need three things: the standard interface, a driver for your database, and a way to change the schema over time. Here you'll store the same small table of books with every tool: create the table, insert three rows in a transaction, read one by id, ask for an id that doesn't exist, and query a range.
+
+You'll start with the standard library's `database/sql`, then the drivers (two for SQLite, two for PostgreSQL). Next come the tools that help you write the SQL: sqlc, which generates Go from it, and sqlx and squirrel, which sit on top of `database/sql`. Last are schema migrations. The page covers SQL-first tools on purpose and doesn't cover ORMs.
+
+Every library is at its newest release on 28 November 2026 (the versions are in the note at the end), run with Go 1.27.5.
+
+Every SQLite run on this page is real, because SQLite runs inside the program. There's no PostgreSQL server in the runner image, though. The PostgreSQL programs are vetted and built against the real pgx and lib/pq APIs, and their runs show only what happens without a server: the connection error. Nothing on this page claims more than that about PostgreSQL.
+
+<Remember>Write SQL and run it with `database/sql` and a driver: pgx for PostgreSQL, modernc.org/sqlite for SQLite when you build without cgo. Add sqlc when you want the Go for your queries generated and checked, and goose for migrations.</Remember>
+
+## The standard library first: database/sql
+
+[`database/sql`](https://pkg.go.dev/database/sql) is the interface you use every SQL database through in Go: connections, queries, rows, transactions and a connection pool. It contains no database. A driver registers itself under a name when its package is imported, and `sql.Open` picks it by that name. So "standard library only" isn't possible here, and the first program uses the smallest honest addition: [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), in its own words "a sql/database driver using a CGo-free port of the C SQLite3 library". The C source was translated to Go, so the database runs inside the program and builds like any Go code.
+
+<Files guide="libraries-databases" dir="std" files={['main.go']} />
+<Session guide="libraries-databases" run="std" only={[0]} />
+
+What the program relies on, each from the [package docs](https://pkg.go.dev/database/sql):
+
+- **`sql.Open` does not connect.** "Open may just validate its arguments without creating a connection to the database. To verify that the data source name is valid, call DB.Ping." The returned `*sql.DB` "is safe for concurrent use by multiple goroutines and maintains its own pool of idle connections. Thus, the Open function should be called just once."
+- **A missing row is an error value**, `sql: no rows in result set`, which `errors.Is(err, sql.ErrNoRows)` recognises. `QueryRow` returns it from `Scan`.
+- **`defer tx.Rollback()` right after `BeginTx`** undoes the transaction on any early return, and does nothing once `Commit` has succeeded.
+- **`rows.Close` and `rows.Err`.** "If Rows.Next is called and returns false and there are no further result sets, the Rows are closed automatically and it will suffice to check the result of Rows.Err." A loop that returns early doesn't reach that point, which is the second gotcha below.
+- **A nullable column needs a nullable Go type.** `Rating` is a `sql.NullFloat64`, and book 2, which has no rating, printed `{Float64:0 Valid:false}`.
+
+The placeholders are `?` because that's SQLite's syntax. PostgreSQL numbers them (`$1`, `$2`), as the PostgreSQL programs below do. `database/sql` passes the query text to the driver as it is and doesn't translate between the two.
+
+### Gotcha: ":memory:" is a new database for every connection
+
+`*sql.DB` is a pool, and an SQLite `:memory:` database belongs to the connection that opened it. While a transaction holds one connection, a query on `db` takes another, and that one has an empty database of its own:
+
+<Files guide="libraries-databases" dir="snippet-std-memory" files={['main.go']} run="std-memory" />
+
+The table was created a few lines earlier, and the query says `no such table: books`. This is nasty because tests that happen to use one connection at a time pass. The bug appears later, when a concurrent request gets a second connection. Use a file (a temporary directory in tests), or call `db.SetMaxOpenConns(1)` so the pool has only the one connection.
+
+### Gotcha: rows that are never closed keep their connection
+
+`firstTitle` returns after the first row without closing `rows`, so its connection is never given back to the pool. With a pool of one, the second call waits:
+
+<Files guide="libraries-databases" dir="snippet-std-rows" files={['main.go']} run="std-rows" />
+
+Before the second call, one connection was in use, held by the rows of the first. The second call waited a second and returned `context deadline exceeded`. With the default pool (no limit on open connections) the same leak opens a new connection for every call instead, until the database refuses more.
+
+The third call shows what hides the bug. With a new context it worked, because when the first context ended, `database/sql` closed the rows that had been left open. A handler whose request context ends with each request leaks only for the length of the request, so you see the leak only under load. Write `defer rows.Close()` on the line after the error check, every time.
+
+### Gotcha: NULL into a string fails on that row only
+
+<Files guide="libraries-databases" dir="snippet-std-null" files={['main.go']} run="std-null" />
+
+Row 1 scanned into two strings. Row 2's `subtitle` is NULL, and `Scan` returned `converting NULL to string is unsupported`. The code is the same for both rows, so it passes your tests and fails the first time real data has a NULL in it. Any column without `NOT NULL` needs `sql.Null[T]` (generic, since Go 1.22), `sql.NullString` and friends, or a pointer.
+
+### When database/sql is enough
+
+For most programs. Hand-written SQL, `QueryRowContext` and `Scan`, and a small function per query are clear and fast, and nothing hides what runs against the database. Two jobs are left to you: the `Scan` calls (one argument per column, in order), and SQL strings built by hand when a query's shape depends on input. The tools below each take one of those jobs.
+
+## SQLite: modernc.org/sqlite or mattn/go-sqlite3
+
+[mattn/go-sqlite3](https://github.com/mattn/go-sqlite3) is the older and more used SQLite driver. It compiles SQLite's C source with cgo, and its README says so in bold: "because this is a `CGO` enabled package, you are required to set the environment variable `CGO_ENABLED=1` and have a `gcc` compiler present within your path" ([README, v1.14.53](https://github.com/mattn/go-sqlite3/blob/v1.14.53/README.md)). The site's runner image builds with `CGO_ENABLED=0`, as a container image without a C compiler does. Here is the same program with only the import and the driver name changed (`"sqlite3"` instead of `"sqlite"`):
+
+<Files guide="libraries-databases" dir="mattn" files={['main.go']} />
+<Session guide="libraries-databases" run="mattn" only={[0, 1, 2, 3, 4]} />
+
+### Gotcha: without cgo, mattn/go-sqlite3 builds and then fails at run time
+
+With cgo off, `go run .` compiled the program without a complaint, and the first database call failed: `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work. This is a stub`. The Windows build with cgo off also printed `built books.exe`: a program that can't open its database. So your CI can go green on a binary that's broken. With `CGO_ENABLED=1` the program worked, after the C compiler had built SQLite. Then cross-compiling for Windows with cgo on failed: the Linux `gcc` can't target Windows (`unrecognized command-line option '-m64'`). The README's answer is a cross-compiler per target ("In some cases you are required to the `CC` environment variable with the cross compiler").
+
+modernc.org/sqlite did both without a C compiler: the `std` session above built a Windows binary with one command. It has costs, though. The transpiled code "runs slower than the same C compiled natively", and "The gap is in CPU-bound work" (its [Performance section](https://pkg.go.dev/modernc.org/sqlite#hdr-Performance)), and it supports a fixed list of `GOOS`/`GOARCH` pairs ([Supported platforms](https://pkg.go.dev/modernc.org/sqlite#hdr-Supported_platforms_and_architectures)): the common Linux, macOS, Windows and BSD ones. The program is 3 MB larger, too ([the numbers](#dependencies)).
+
+The pick for SQLite here is **modernc.org/sqlite**, because it keeps `go build` working everywhere Go does, cross-compilation and scratch images included. Choose mattn/go-sqlite3 when you already build with cgo and SQLite's CPU-heavy work matters. A third option, [ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3), is also cgo-free ("It wraps a Wasm build of SQLite, and uses wasm2go to translate it to Go"). It's at v0.38.1, so it makes no stability promise yet, and this page doesn't run it.
+
+## PostgreSQL: pgx
+
+[pgx](/libraries/pgx/) is "a pure Go driver and toolkit for PostgreSQL". It has two interfaces. Its own (`pgx.Conn`, and `pgxpool` for a pool) exposes "PostgreSQL-specific features such as `LISTEN` / `NOTIFY` and `COPY`", and "It also includes an adapter for the standard `database/sql` interface" ([pgx README, v5.13.0](https://github.com/jackc/pgx/blob/v5.13.0/README.md)). The README says which to use: "The pgx interface is faster", and it "is recommended when: 1. The application only targets PostgreSQL. 2. No other libraries that require `database/sql` are in use."
+
+Here's the books store with pgx's own interface. `pgx.CollectRows` with `pgx.RowToStructByName` replaces the `Scan` loop and closes the rows itself, and `pgx.BeginFunc` commits or rolls back for you:
+
+<Files guide="libraries-databases" dir="pgx" files={['main.go']} />
+<Session guide="libraries-databases" run="pgx" only={[0, 1, 2]} />
+
+`go vet` passed and the program built, so the calls match pgx v5.13.0's API. Without a server, the run proves only how pgx reports a failed connection, but that shows something useful: it tried each address twice. With no `sslmode` in the URL, pgx "matches libpq and uses sslmode=prefer, which silently falls back to an unencrypted connection if the server does not offer TLS" ([pgconn docs](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn)): one attempt with TLS, one without. With `sslmode=disable`, the second run tried each address once. The default means a misconfigured server can quietly get an unencrypted connection. For a database across a network you don't trust, the same doc says to set `sslmode=verify-full` with a root certificate, so a connection that can't be verified is refused.
+
+### pgx through database/sql
+
+Libraries that take a `*sql.DB` (migration tools, sqlx, many test helpers) work with pgx through its `stdlib` package, which registers the driver as `"pgx"`. `conn.Raw` reaches the pgx connection underneath when you need `COPY` or another PostgreSQL feature:
+
+<Files guide="libraries-databases" dir="pgx-stdlib" files={['main.go']} />
+<Session guide="libraries-databases" run="pgx-stdlib" only={[0, 1]} />
+
+### lib/pq
+
+[lib/pq](/libraries/lib-pq/) is the older pure-Go PostgreSQL driver for `database/sql` (driver name `"postgres"`), and many tutorials still use it. Its status changed recently. Its README at v1.10.9 (April 2023) said "This package is currently in maintenance mode" and recommended pgx "For users that require new features or reliable resolution of reported bugs". Releases started again in 2026: v1.11.0 on 28 January, v1.12.0 on 18 March and v1.12.3 on 3 April (dates from proxy.golang.org), and the README at [v1.12.3](https://github.com/lib/pq/blob/v1.12.3/README.md) no longer has the maintenance-mode section. Its [changelog](https://github.com/lib/pq/blob/v1.12.3/CHANGELOG.md) for v1.12.0 adds features (protocol 3.2, `sslmode=prefer`) and warns that "The next release may change the default sslmode from `require` to `prefer`".
+
+<Files guide="libraries-databases" dir="pq" files={['main.go']} />
+<Session guide="libraries-databases" run="pq" only={[0, 1]} />
+
+It vets, builds and reports a refused connection with a shorter message than pgx's. For new code the pick is still **pgx**: it has both interfaces, PostgreSQL's own features, and the larger set of libraries built on it. Existing lib/pq code doesn't need to move in a hurry, since it's maintained again. Moving is mostly a change of import and driver name, plus a check of the code that depends on lib/pq's own error type (`*pq.Error`, where pgx has `*pgconn.PgError`).
+
+## sqlc: Go generated from your SQL
+
+[sqlc](/libraries/sqlc/) "generates **type-safe code** from SQL": "You write queries in SQL. You run sqlc to generate code with type-safe interfaces to those queries. You write application code that calls the generated code" ([sqlc README, v1.31.1](https://github.com/sqlc-dev/sqlc/blob/v1.31.1/README.md)). It's a tool, not a library: the program imports only the code it generates, and that code imports only `database/sql`. You give it the schema, the queries (each with a name and a result kind), and a config file:
+
+<Files guide="libraries-databases" dir="sqlc" files={['sqlc.yaml', 'schema.sql', 'query.sql']} />
+
+The session installs sqlc v1.31.1 with `go install` (its [install docs](https://docs.sqlc.dev/en/latest/overview/install.html) list Homebrew, snap, Docker and pre-built binaries too), generates, and runs the program:
+
+<Session guide="libraries-databases" run="sqlc" only={[1, 2, 3]} />
+
+The generated code, as sqlc wrote it in that run:
+
+<Files guide="libraries-databases" dir="sqlc" files={['db/query.sql.go', 'db/models.go', 'db/db.go']} />
+
+And the program that uses it:
+
+<Files guide="libraries-databases" dir="sqlc" files={['main.go']} />
+
+`CreateBookParams` and `Book` are typed from the schema, `Rating` became a `sql.NullFloat64` because the column allows NULL, and `CountByAuthor` returned a struct sqlc named from the query's columns (`Author`, `Books`). `New` takes a `DBTX`, an interface that both `*sql.DB` and `*sql.Tx` satisfy, so the same queries run inside a transaction with `q.WithTx(tx)`.
+
+### What sqlc catches: SQL that does not match the schema
+
+A typo in a column name in `query.sql`:
+
+<Session guide="libraries-databases" run="sqlc-typo" only={[1]} />
+
+`sqlc generate` refused, with the file, line and column of `yaer`. With hand-written SQL in `database/sql`, the same typo is a run-time error from the database, when that query first runs, which might be in production. This check is the main reason to use sqlc. It doesn't see every column unless you also give it a database to connect to ([here's a query that gets past it](/libraries/sqlc/#where-it-bites)). The cost is a generation step in the build. Queries whose shape depends on input (optional filters, user-chosen sort orders) also fit it badly. sqlc's answer is a query per shape, or `CASE` and `sqlc.narg` tricks in the SQL. A builder such as squirrel, below, handles that case better.
+
+### sqlc for PostgreSQL, built without cgo
+
+sqlc's PostgreSQL engine is built on PostgreSQL's own parser. This image builds with cgo off, so the session checks that the engine still works there. Here are the same queries with `$1` placeholders and `engine: "postgresql"`:
+
+<Session guide="libraries-databases" run="sqlc-pg" only={[1, 2]} />
+
+It generated code with cgo off. The page doesn't run the generated PostgreSQL code, for the same reason as before: there's no server. With `sql_package: "pgx/v5"` in `sqlc.yaml`, sqlc generates code for pgx's own interface instead of `database/sql`.
+
+## sqlx: database/sql with less Scan
+
+[sqlx](/libraries/sqlx/) "is a library which provides a set of extensions on go's standard `database/sql` library", whose types "all leave the underlying interfaces untouched, so that their interfaces are a superset on the standard ones" ([sqlx README, v1.4.0](https://github.com/jmoiron/sqlx/blob/v1.4.0/README.md)). You keep writing the SQL. sqlx scans rows into structs by their `db` tags, binds `:name` parameters from struct fields, and expands a slice into an `IN (?, ?)` list:
+
+<Files guide="libraries-databases" dir="sqlx" files={['main.go']} />
+<Session guide="libraries-databases" run="sqlx" only={[0]} />
+
+`NamedExecContext` with a slice of three books inserted all three, the README's "batch insert with structs". `sqlx.In` printed the query it built, `IN (?, ?)` for a slice of two, and `Rebind` would have turned the `?`s into `$1, $2` for PostgreSQL. A missing row is still `sql.ErrNoRows`.
+
+### Gotcha: SELECT * breaks when a column is added
+
+<Files guide="libraries-databases" dir="snippet-sqlx-missing" files={['main.go']} run="sqlx-missing" />
+
+The same query that worked before the migration failed after it with `missing destination name isbn in *main.Book`. Adding a nullable column is the safest schema change there is, yet every `SELECT *` into a struct without that field broke the moment it was deployed. `db.Unsafe()` ignores the extra column, at the price of no longer catching a real mismatch. Name the columns in queries that scan into structs.
+
+sqlx's newest release, v1.4.0, is from April 2024, and its repository was last pushed to in August 2024 ([the health table](#health-as-of-the-run)). It builds and runs with Go 1.27.5, and it's small and stable, but it isn't under active development.
+
+## squirrel: SQL built from Go values
+
+[squirrel](/libraries/squirrel/) builds SQL text and its arguments from method calls, and hands the query to `database/sql`. It earns its place when a query's shape depends on input, as in this search with optional filters:
+
+<Files guide="libraries-databases" dir="squirrel" files={['main.go']} />
+<Session guide="libraries-databases" run="squirrel" only={[0]} />
+
+Each filter added its own `WHERE` part with a placeholder and an argument. `sq.Eq` with a slice became `IN ($1,$2)` once the builder was set to `sq.Dollar` for PostgreSQL. Without that setting the placeholders are `?`, which PostgreSQL doesn't accept, so set it once on a `StatementBuilder` and build every query from that. Its README states the project's status at the top: "Squirrel is "complete". Bug fixes will still be merged (slowly). Bug reports are welcome, but I will not necessarily respond to them" ([squirrel README, v1.5.4](https://github.com/Masterminds/squirrel/blob/v1.5.4/README.md)). Its newest release is from March 2023.
+
+### Gotcha: OrderBy takes SQL, not a value
+
+`sq.Eq{"year": ...}` makes a placeholder. `OrderBy`, `Where("...")` and `Suffix` take SQL text and put it into the query as it is. So a sort order taken from a request goes straight into the SQL, which is SQL injection:
+
+<Files guide="libraries-databases" dir="snippet-squirrel-order" files={['main.go']} run="squirrel-order" />
+
+The second and third "sort orders" are subqueries against a table the endpoint never meant to expose. The order of the rows answers a yes-or-no question about the first character of a password hash. The third order is the reverse of the second, so the answer is "x". Repeated a character at a time, that reads out the whole column. The fix, at the end of the program, is to map the input onto column names you wrote. Nothing in squirrel's API marks which methods take values and which take SQL, so check each method's doc before passing it input.
+
+## Migrations: goose or golang-migrate
+
+A migration tool applies numbered schema changes in order and records in a table which ones have run. Both tools here run from their own command line or from your program. These programs embed the migration files in the binary with `embed`, so the program migrates its own database on start-up. Here are the migrations in goose's format (one file per version, with `Up` and `Down` sections):
+
+<Files guide="libraries-databases" dir="goose" files={['migrations/00001_create_books.sql', 'migrations/00002_add_isbn.sql']} />
+
+### goose
+
+[goose](/libraries/goose/) "is a database migration tool. Both a CLI and a library", for "Postgres, MySQL, MariaDB, Spanner, SQLite" and more ([goose README, v3.30.2](https://github.com/pressly/goose/blob/v3.30.2/README.md)). Its `Provider` takes a `*sql.DB` and an `fs.FS`:
+
+<Files guide="libraries-databases" dir="goose" files={['main.go']} />
+<Session guide="libraries-databases" run="goose" only={[0]} />
+
+Up applied both. A second Up had nothing to do and returned no error. Down undid the newest.
+
+### golang-migrate
+
+[golang-migrate](/libraries/golang-migrate/) does the same job with a pair of files per version (`000002_add_isbn.up.sql` and `.down.sql`) and a database URL. Its `database/sqlite` driver "Uses the `modernc.org/sqlite` sqlite db driver (pure Go)" ([its README, v4.20.1](https://github.com/golang-migrate/migrate/blob/v4.20.1/database/sqlite/README.md)). The same two migrations, the same steps:
+
+<Files guide="libraries-databases" dir="migrate" files={['main.go']} />
+<Session guide="libraries-databases" run="migrate" only={[0]} />
+
+The second Up returned `no change`. That's an error value (`migrate.ErrNoChange`) that every caller has to check for and ignore, or a routine restart looks like a failure.
+
+### Gotcha: a failed migration and what each tool does next
+
+The third migration adds a `rating` column and then, by mistake, `isbn` again. Its first statement works and its second fails. In goose:
+
+<Session guide="libraries-databases" run="goose-bad" />
+
+goose runs "all migrations ... within a transaction" by default (its README), and SQLite can roll back schema changes, so the failed migration left no `rating` column. The version stayed at 2, the error names the migration, and the next Up tries it again. Here's the same in golang-migrate:
+
+<Session guide="libraries-databases" run="migrate-bad" />
+
+Here too the transaction rolled back. The columns show no `rating`. But golang-migrate recorded version 3 as **dirty**, and from then on every command refused with `Dirty database version 3. Fix and force version.`, Down included. Its [getting-started guide](https://github.com/golang-migrate/migrate/blob/v4.20.1/GETTING_STARTED.md#forcing-your-database-version) explains: "You need to investigate the migration error - was your migration applied partially, or was it not applied at all? Once you know, you should force your database to a version reflecting it's real state", with `migrate force VERSION` (here `force 2`). On a database whose DDL can't be rolled back (MySQL, for one), that check is real work for either tool. The difference is that golang-migrate makes you do it before anything else runs, and goose leaves it to you.
+
+### Which migration tool
+
+The pick here is **goose**. Its migrations are one file per version, and it doesn't treat "nothing to do" as an error. It can also run migrations written as Go functions, and here a failed migration in a transaction left the database usable. golang-migrate is the right choice when you want its sources (S3, GitHub, Google Cloud Storage and more, listed in its README) or its strict stop after any failure. Look at the build list before you choose it as a library. Its `database/sqlite` package requires a modernc.org/sqlite from 2022:
+
+<Session guide="libraries-databases" run="migrate" only={[5]} />
+
+Go's minimal version selection used the v1.63.0 that this program requires itself. A program that took only golang-migrate's requirement would build with the 2022 SQLite. [Atlas](https://atlasgo.io/) is the third tool people compare. It works from the schema you want rather than from numbered steps, and plans the changes to get there. It isn't run on this page.
+
+## Dependencies
+
+Each session ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts). The takeaway: the driver decides most of the weight, and the query and migration tools add little to what's compiled in. Here's `database/sql` with modernc.org/sqlite:
+
+<Session guide="libraries-databases" run="std" only={[2, 3, 4, 5, 6]} />
+
+A "standard library" database program already compiles 9 modules, this one included. That's SQLite: `modernc.org/libc` is the C library the translated code calls, and the rest support it. For pgx:
+
+<Session guide="libraries-databases" run="pgx" only={[3, 4, 5, 6, 7]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| database/sql + modernc.org/sqlite v1.63.0 | 10,031,916 | 57 | 26 | 9 |
+| mattn/go-sqlite3 v1.14.53 (cgo) | 6,952,648 | 4 | 2 | 2 |
+| pgx v5.13.0 | 13,767,256 | 40 | 16 | 7 |
+| pgx v5.13.0 through database/sql | 13,866,581 | 40 | 16 | 7 |
+| lib/pq v1.12.3 | 7,823,195 | 4 | 2 | 2 |
+| sqlc v1.31.1 (generated code, on modernc) | 10,029,732 | 57 | 26 | 9 |
+| sqlx v1.4.0 (on modernc) | 10,223,392 | 62 | 31 | 10 |
+| squirrel v1.5.4 (on modernc) | 10,140,119 | 65 | 32 | 12 |
+| goose v3.30.2 (on modernc) | 11,809,233 | 157 | 108 | 13 |
+| golang-migrate v4.20.1 (on modernc) | 10,446,951 | 266 | 218 | 10 |
+
+A few of these numbers aren't what you'd guess:
+
+- **The pgx program is the largest**, at 13.8 MB, more than the SQLite programs, which contain a whole database. pgx compiles `golang.org/x/text` and its pool (`puddle`), and supports about 70 PostgreSQL types whether the program uses them or not. lib/pq is 7.8 MB and compiles nothing outside itself.
+- **modernc's SQLite costs 3 MB more than mattn's** (10.0 MB against 7.0 MB, built with cgo) and 8 modules (the C library it calls, `modernc.org/libc`, and its helpers). mattn/go-sqlite3's count of 2 leaves out the C code linked into it.
+- **sqlc adds nothing**: its generated code imports only `database/sql`, so the program is the size of the `database/sql` one. sqlx and squirrel each add under 0.2 MB.
+- **The migration tools have the largest graphs**: 157 lines for goose and 266 for golang-migrate, with 108 and 218 modules in their build lists, because each supports many databases. Only 13 and 10 modules are compiled in, since the drivers for databases a program doesn't use aren't.
+
+<Session guide="libraries-databases" run="mattn" only={[5, 6, 7, 8]} title="mattn/go-sqlite3 (cgo)" />
+<Session guide="libraries-databases" run="pgx-stdlib" only={[2, 3, 4, 5]} title="pgx through database/sql" />
+<Session guide="libraries-databases" run="pq" only={[2, 3, 4, 5]} title="lib/pq" />
+<Session guide="libraries-databases" run="sqlc" only={[4, 5, 6, 7]} title="sqlc (the generated code)" />
+<Session guide="libraries-databases" run="sqlx" only={[1, 2, 3, 4]} title="sqlx" />
+<Session guide="libraries-databases" run="squirrel" only={[1, 2, 3, 4]} title="squirrel" />
+<Session guide="libraries-databases" run="goose" only={[1, 2, 3, 4]} title="goose" />
+<Session guide="libraries-databases" run="migrate" only={[1, 2, 3, 4]} title="golang-migrate" />
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for every module this page runs, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-databases" run="health" />
+
+No advisories, nothing archived, all permissively licensed. modernc.org/sqlite is developed on GitLab, so GitHub's columns are `n/a` and deps.dev has no Scorecard for it (`none`). The two to note are sqlx and squirrel: neither has released or been pushed to since 2024. Both build and run on Go 1.27.5, as the sessions above show. squirrel says it's "complete", and sqlx is small and stable. Neither is archived, but don't expect either to change.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| SQL you write, run with no extra layer | `database/sql` and a driver |
+| PostgreSQL | pgx: its own interface (`pgxpool`) when only PostgreSQL is used, `pgx/v5/stdlib` when a library needs `*sql.DB` |
+| SQLite, with `go build` and cross-compiling working without a C compiler | modernc.org/sqlite |
+| SQLite's C build, and you already build with cgo | mattn/go-sqlite3 |
+| Go generated from your SQL, with the SQL checked against the schema | sqlc |
+| `database/sql` with struct scanning and named parameters | sqlx (columns named, not `SELECT *`) |
+| Queries whose shape depends on input | squirrel, with sort orders and raw fragments allow-listed |
+| Schema migrations | goose, or golang-migrate for its sources and its strict stop after a failure |
+
+The picks are **pgx** for PostgreSQL, **modernc.org/sqlite** for SQLite, **sqlc** for queries known when you write the code, and **goose** for migrations. Each of these leaves the SQL in view, keeps `database/sql` or pgx underneath, and is cheap to leave.
+
+## Read more
+
+- [database/sql](https://pkg.go.dev/database/sql) and the Go team's [Accessing relational databases](https://go.dev/doc/database/) guide. [encoding/json](/learn/encoding-json/) for JSON columns, and the [context lesson](/learn/context/) for the deadlines every `...Context` call takes.
+- [pgx](https://pkg.go.dev/github.com/jackc/pgx/v5), [pgxpool](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool), [lib/pq](https://pkg.go.dev/github.com/lib/pq), [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), [mattn/go-sqlite3](https://pkg.go.dev/github.com/mattn/go-sqlite3), [sqlc's docs](https://docs.sqlc.dev/), [sqlx](https://pkg.go.dev/github.com/jmoiron/sqlx), [squirrel](https://pkg.go.dev/github.com/Masterminds/squirrel), [goose](https://pkg.go.dev/github.com/pressly/goose/v3), [golang-migrate](https://pkg.go.dev/github.com/golang-migrate/migrate/v4).
+- [How this section picks libraries](/libraries/how-we-pick/) and [logging and observability](/libraries/logging-observability/).
+
+<Aside type="note" title="How this page was checked">
+On 28 November 2026 the newest releases of modernc.org/sqlite (v1.63.0), mattn/go-sqlite3 (v1.14.53), pgx (v5.13.0), lib/pq (v1.12.3), sqlc (v1.31.1), sqlx (v1.4.0), squirrel (v1.5.4), goose (v3.30.2) and golang-migrate (v4.20.1) were the newest on proxy.golang.org, and every program on this page ran against them in the site's runner image with Go 1.27.5. The versions are pinned in each folder's `go.mod` and `go.sum`, written by `go get` and `go mod tidy` in the same image, and sqlc's generated code is the output of `sqlc generate` in that image. Every output shown is from those runs. The runner image has no PostgreSQL server: the PostgreSQL programs were vetted and built, and their runs show the connection error only. The health table changes between runs and is one run. Quotations are from each project's README, changelog and docs at the pinned tag, and from the package docs at those versions. lib/pq's earlier status is quoted from its README at v1.10.9. The health table is re-run weekly. A newer release may change a detail here, and a detail found out of date is a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

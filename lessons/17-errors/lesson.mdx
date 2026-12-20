@@ -1,0 +1,207 @@
+## Sometimes the answer is "I couldn't"
+
+Say you're writing the program for a library's front desk. Somebody wants to borrow a book. Most days that's fine. Some days the book is already out, or the library doesn't own it, or the person typed "two weeks" into a box that wanted a number.
+
+A function has to be able to say that it couldn't do the job, and why. In Go it says so the same way it says anything else: by returning a value.
+
+## An error is a value you return
+
+`error` is a built-in type for "something went wrong". `errors.New` makes one from a message. When all is well you return `nil`, which here means "no error":
+
+<Snippet file="borrow.go" />
+
+Nothing was thrown, and nothing jumped anywhere. `borrow` handed back a value, and `main` got it like any other result.
+
+Underneath, `error` is an [interface](/learn/interfaces/) with a single method, `Error() string`, that gives the message.
+
+## if err != nil
+
+Often a function has an answer to give *or* a problem to report. Then it returns both, with the error last. `strconv.Atoi`, which turns text into a number, is one of those:
+
+<Snippet file="if-err.go" />
+
+The first call worked, so `err` was `nil`. The second didn't, and `days` came back as `0`. That `0` is filler. When the error isn't `nil`, don't use the other results unless the function's documentation says you can.
+
+So you check straight after the call. Very often all you do about it is pass it up to whoever called you:
+
+```go
+days, err := strconv.Atoi(text)
+if err != nil {
+	return err
+}
+```
+
+You'll see that shape all through Go code. It's longer than wrapping ten lines in a `try`, and that's on purpose: you can see every call that can fail, and what happens when it does is written right next to it ([Effective Go](https://go.dev/doc/effective_go#errors)).
+
+<Coming only="java kotlin csharp">
+There's no `throws` and no `catch`. The `if` after each call is your `catch`. For `finally`, Go has `defer`, which is [the next lesson](/learn/defer-panic-recover/).
+</Coming>
+
+<Coming only="c">
+You know this deal: return a status and check it. Here the status is its own result, not `-1` or `NULL` plus `errno`, and it carries a message.
+</Coming>
+
+## Go won't let you forget (mostly)
+
+Suppose you're in a hurry and only want the number:
+
+<Snippet file="two-results.fail.go" guess />
+
+Two results need two names. Fine, you take both and don't look at the second one:
+
+<Snippet file="unused-err.fail.go" />
+
+An `err` you never read is an unused variable, and Go won't build a program with one. There are holes in this net, and [Ignoring an error](#ignoring-an-error-what-the-tools-catch) further down shows them.
+
+## Sentinel errors: one value to compare against
+
+Printing a message is fine for a person. Your program needs more, because "it's on loan" and "we don't own it" call for different replies.
+
+The simplest answer is to make each error once, as a variable at the top of the package, and return that same variable. Then the caller can ask "is it that one?" with `errors.Is`:
+
+<Snippet file="sentinel.go" />
+
+An error value used like this is called a **sentinel error**. By custom their names start with `Err`. Their messages start with a lower-case letter and have no full stop, because they usually end up in the middle of a longer line ([Go code review comments](https://go.dev/wiki/CodeReviewComments#error-strings)).
+
+<details>
+<summary>The sentinel you'll meet first: io.EOF</summary>
+
+`io.EOF` means "no more input". It's how a loop that reads something knows to stop, so it isn't a failure at all:
+
+<Snippet file="eof.go" />
+
+</details>
+
+## Wrapping with %w, and errors.Is
+
+"already on loan" is not much to find in a log. Which book? Who was asking? So each function on the way up adds what *it* was doing to the front.
+
+`fmt.Errorf` builds a new error from a format string. The `%w` verb inside it does something special: it keeps the original error inside the new one. This is called **wrapping**. Before you look, what will `==` say this time?
+
+<Snippet file="wrap.go" guess />
+
+Picture an envelope. The message now reads from the outside in, `borrow "Dune": already on loan`, and the original error is still inside. `==` only looks at the envelope, which is a new value, so it says `false`. `errors.Is` opens envelope after envelope until it finds `ErrOnLoan` or runs out.
+
+That's why you compare errors with `errors.Is`. (`==` is fine with `io.EOF`, which readers return unwrapped by contract, as [its documentation](https://pkg.go.dev/io#EOF) explains.)
+
+## One letter that matters
+
+`%v` also puts an error into a message. It's the everyday verb for "print this value". So what's the difference?
+
+<Snippet file="percent-v.go" guess />
+
+The two messages look identical. But `%v` only copied the words, so there's nothing inside for `errors.Is` to find. It's copying out what a letter said and binning the letter.
+
+This slip is nasty because it compiles and reads well in the logs. Imagine a program that should fall back to default settings when its config file is missing. Wrap with `%v` and it gives up instead, and the comparison at the bottom of this page runs exactly that. Use `%w`, unless you mean to hide the cause from your caller.
+
+## Custom error types, and errors.As
+
+Sometimes "which error" isn't enough. "Dune is out" is less useful than "Dune is out, back in 3 days".
+
+Anything with an `Error() string` method is an `error`, so you can make a struct that carries the details. To get them back, `errors.As` searches the envelopes for an error of that type, and puts it in your variable:
+
+<Snippet file="custom-type.go" />
+
+Look at `&loan`. `loan` is already a pointer, a `*LoanError`, and you pass the address *of that variable* so `errors.As` can fill it in. `errors.Is` asks "is it this value?", and `errors.As` asks "is there one of this type?".
+
+## The nil error that is not nil
+
+Here's one that has caught a lot of good people. `check` declares a `*LoanError`, leaves it `nil` if the book is free, and returns it. You ask about Emma, which is free. What does `err == nil` say?
+
+<Snippet file="typed-nil.vet.go" mark={[12, 16]} guess />
+
+`false`! Your caller's `if err != nil` fires for a book with nothing wrong with it.
+
+An `error` is an interface value, and [an interface value is a pair](/learn/interfaces/#an-interface-value-is-a-pair): a type and a value. It equals `nil` only when both are empty. Here the value is a `nil` pointer, but the type says `*LoanError`, so the pair isn't empty.
+
+The rule is short: **when all is well, write `return nil`**. Don't collect the result in a variable of your own error type and return that. The line above the output comes from staticcheck, a popular extra checker, which noticed that `check` can never return `nil` ([SA4023](https://staticcheck.dev/docs/checks/#SA4023)).
+
+## Panic or error?
+
+You've seen programs **panic**: stop on the spot with a message and a list of the functions that were running. Why not do that instead?
+
+Ask whose fault it is. If the trouble comes from outside your program (what someone typed, a file, the network), return an error. If the program itself is wrong and can't sensibly carry on, panic.
+
+The standard library's `regexp` package, for searching text by pattern, shows the line nicely. `regexp.Compile` returns an error, for patterns that arrive while the program runs. `regexp.MustCompile` panics, for patterns you typed into the code yourself, where a bad one is a bug:
+
+<Snippet file="must.panic.go" />
+
+[Effective Go](https://go.dev/doc/effective_go#panic) says library code should avoid `panic`. The [next lesson](/learn/defer-panic-recover/) covers what happens during one.
+
+<Coming only="python ruby php typescript cpp">
+`panic` looks like your exceptions, and it's tempting to use it that way. Keep it for bugs. "File not found" is an `error` you return.
+</Coming>
+
+That's what you need to handle errors in everyday Go. The rest of the page is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Several errors at once
+
+A sign-up form can have three things wrong with it, and it'd be rude to report them one visit at a time. `errors.Join` combines several errors into one, and returns `nil` when there are none. `errors.Is` checks every one of them:
+
+<Snippet file="join.go" />
+
+## Newer: errors.AsType
+
+[Go 1.26](https://go.dev/doc/go1.26) added [`errors.AsType`](https://pkg.go.dev/errors#AsType). You name the type in square brackets (it's [generic](/learn/generics/)), and it hands back the match and a `bool`:
+
+<Snippet file="as-type.go" />
+
+There's no variable to declare first, and no `&` to get wrong. Getting it wrong with `errors.As` means passing the pointer itself instead of its address. `go vet`, Go's built-in checker, knows that mistake, and if you run the program anyway it panics:
+
+<Snippet file="as-target.vet.go" />
+
+## Opening the envelopes yourself
+
+Errors from the standard library arrive already wrapped, sometimes several deep. `errors.Unwrap` takes off one layer. This program tries to read a file that isn't there, adds two layers of its own, then peels them all, printing each one's type with `%T`. `fs.ErrNotExist` is the standard library's sentinel for "no such file":
+
+<Snippet file="unwrap.go" />
+
+Below your two layers sit the error from `os`, which records the path, and the operating system's own error number. You'll rarely need to walk the chain by hand, since `errors.Is` and `errors.As` do it for you.
+
+## Ignoring an error: what the tools catch
+
+The compiler catches an error you named and never read. It doesn't catch a call whose results you never took at all, or an error you overwrote before looking at it. All three are in here:
+
+<Snippet file="ignored.vet.go" mark={[10, 11, 19]} />
+
+It printed `sum: 2`. The first number was nonsense, the error saying so was overwritten by the next line, and the program cheerfully gave a wrong answer.
+
+| Code | Compiler | `go vet` | staticcheck |
+|---|---|---|---|
+| `n, err := f()` and `err` never read | refuses: `declared and not used` | | |
+| `x, err := f()` then `y, err := g()` before checking | builds | silent | SA4006: `this value of err is never used` |
+| `os.Remove(p)` with the result dropped | builds | silent | silent |
+| `_ = os.Remove(p)` | builds | silent | silent (and the `_` says it was on purpose) |
+
+For the dropped result there's [errcheck](https://github.com/kisielk/errcheck), a separate tool, often run through golangci-lint, which bundles many checkers.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test`.
+
+<Exercise name="parse-age" title="Parse an age, with wrapped errors">
+Somebody is going to type "banana" into the age box. Write `ParseAge(s)`, which returns an age or an error. Wrap every failure with `%w` and the input in the message, so that callers can use `errors.Is(err, ErrNegative)`, `errors.Is(err, ErrTooOld)`, or `errors.As` to reach `*strconv.NumError`, the error type `strconv.Atoi` returns. The tests check all three, and that 0 and 150 are valid.
+</Exercise>
+
+<Exercise name="validate" title="Validate a user, and return a real nil">
+Write `Validate(u)`, which returns a `*FieldError` for the first problem and `nil` when the user is valid. The tests wrap the error, as a caller would, and use `errors.As`. And yes, the nil that is not nil is in there waiting for you: one test checks that a valid user gives an error that is `== nil`.
+</Exercise>
+
+## What you can do now
+
+- Return an `error` from a function, and check it with `if err != nil`.
+- Add context with `%w`, and ask what's inside with `errors.Is` and `errors.As`.
+- Return a plain `nil` when all is well.
+
+Next up: [defer, panic and recover](/learn/defer-panic-recover/).
+
+## Read more
+
+- [Error handling and Go](https://go.dev/blog/error-handling-and-go) and [Errors are values](https://go.dev/blog/errors-are-values), from the Go blog.
+- [Working with errors in Go 1.13](https://go.dev/blog/go1.13-errors): wrapping, `%w`, `errors.Is` and `errors.As`.
+- [The `errors` package](https://pkg.go.dev/errors) and [`fmt.Errorf`](https://pkg.go.dev/fmt#Errorf).
+- [staticcheck's checks](https://staticcheck.dev/docs/checks/) and [errcheck](https://github.com/kisielk/errcheck).

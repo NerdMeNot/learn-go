@@ -1,0 +1,301 @@
+In [Generics](/learn/generics/) you wrote functions and types with a blank where a type goes. You met type parameters, constraints, `comparable` and `~`. Now let's use them on a real chore.
+
+You send invoices, some are paid, and you want to know how much you're still owed. That's three steps: keep the unpaid ones, take out their amounts, add them up. It would be nice to write those steps in a row, in the order you think of them.
+
+## A list with its own methods
+
+Start by making the list a type of our own, so it can have methods. `type List[T any] []T` is a slice of anything, and `Filter` keeps the items you say yes to:
+
+<Snippet file="chain-filter.go" />
+
+This uses only what you know. `Filter` takes items of type `T` and hands back items of type `T`, and it gets `T` from the list.
+
+## A method with its own blank
+
+The second step is different. We go in with invoices and want to come out with numbers. That needs a second blank, `U`, which belongs to the method and not to the list. Before [Go 1.27](https://go.dev/doc/go1.27) a method couldn't declare one. Now it can, in square brackets after its name:
+
+<Snippet file="chain.go" />
+
+Look at what the types do. `Filter` kept a list of invoices. `Map` made a list of `int`. Go worked out `U` from the function we passed, which returns an `int`. `Fold` goes one step further: it walks the list carrying a running value, here a sum, and hands back that value.
+
+`T` is fixed once you have the list. `U` and `A` are chosen afresh at every call. Because each step returns something with methods of its own, you can also write them as one chain, `all.Filter(...).Map(...).Fold(...)`.
+
+## A container of your own
+
+Lists are one kind of container. Another is a **heap**: a pile that always hands you the smallest item first, which is how you'd run a to-do list by urgency.
+
+The standard library has one, [`container/heap`](https://pkg.go.dev/container/heap), but it's older than generics, so it stores `any`. You've met what that costs. Here's a heap of `int`s, and someone pushes a piece of text into it:
+
+<Snippet file="container-heap.panic.go" guess />
+
+The push was accepted, and the crash came from inside your own `Push` method. A generic heap takes the element type as a blank, so the compiler would have stopped that line.
+
+Ours keeps its items in a slice with one rule: the item at position `i` is never smaller than its **parent** at `(i-1)/2`. So the smallest sits at position 0. `Push` adds at the end and swaps upwards while the new item beats its parent. `Pop` takes the top, moves the last item there, and swaps it downwards. The heap can't compare values of a type it has never heard of, so you give it a function, `cmp`, that returns a negative number when `a` comes first:
+
+<Snippet file="heap.go" />
+
+`Pop` hands you a `T` directly, with no type assertion. And `cmp.Compare[int]` is a ready-made generic function from the standard library that does the comparing for numbers.
+
+## When the method needs a pointer
+
+Last chore. Your temperatures arrive as text, and `Celsius` knows how to read itself, with a `Set` method. `Set` changes the value, so it has a pointer receiver. You want one `ParseAll` that works for any type like that.
+
+There are two obvious attempts, and this file makes both:
+
+<Snippet file="pointer-receiver.fail.go" guess />
+
+The second message is the one you know from [Methods](/learn/methods/#method-sets-why-a-value-doesnt-satisfy-the-interface): `Set` belongs to `*Celsius`, so a plain `Celsius` doesn't fit `Setter`. The first says that taking the address inside doesn't help, because a pointer to a blank has no methods.
+
+So give the function what fits, `*Celsius`. It builds. What happens now?
+
+<Snippet file="setter.panic.go" guess />
+
+It panics. With `T` as `*Celsius`, `make([]T, 2)` is a slice of two **pointers**, and an unset pointer is `nil`. There's no temperature for `Set` to write into.
+
+What we want is to store real `Celsius` values and call `Set` through their addresses. So we use two type parameters. `T` is the value, and `PT` is described as "a pointer to `T`, which has `Set`":
+
+<Snippet file="setter-fixed.go" />
+
+`PT(&out[i])` turns the address of a slot into a `PT`, and now `Set` can be called on it. You only write `ParseAll[Celsius]`, because Go works out from the `*T` in the constraint that `PT` is `*Celsius`.
+
+It looks odd the first time, and then it's a pattern you know. You'll often use it with [`encoding.TextUnmarshaler`](https://pkg.go.dev/encoding#TextUnmarshaler), an interface with one method, `UnmarshalText`, which reads a value from text. `netip.Addr` (an IP address) and `time.Time` have it on their pointer types.
+
+<Coming only="java kotlin csharp typescript">
+You'd normally hand in a factory or a constructor ([Java can't write `new T()`](https://docs.oracle.com/javase/tutorial/java/generics/restrictions.html#createObjects), [TypeScript passes the class](https://www.typescriptlang.org/docs/handbook/2/generics.html#using-class-types-in-generics)), or use C#'s [`new()` constraint](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/keywords/new-constraint). Go has no constructor constraint: `PT` points at a `T` that already exists, as its zero value.
+</Coming>
+
+That's the working core. The rest goes further into the edges, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## What a method's type parameters cannot do
+
+Your list has `Map`, so you go to add `Sum`. You can't. A method may add blanks of its own, but it may not ask more of the type's `T`. `List[T any]` says `T` can be anything, so inside its methods a `T` supports only what `any` allows. `Sum` needs `+`, `Contains` needs `==`, and neither builds:
+
+<Snippet file="method-needs-more.fail.go" />
+
+The way out is a package function, which declares its own `T` with the constraint it needs. A small `Then` method, which passes the list to a function you give it, keeps the chain going:
+
+<Snippet file="package-functions.go" />
+
+The [catena](https://github.com/NerdMeNot/catena) library, written by this site's author, makes the same split, because "a method on `Seq[T any]` may require nothing of `T`" ([concepts guide](https://github.com/NerdMeNot/catena/blob/main/docs/02-concepts.md)).
+
+There's a stranger limit too. A method that splits a list into chunks takes a `List[T]` and returns a `List[List[T]]`, which sounds reasonable:
+
+<Snippet file="instantiation-cycle.fail.go" />
+
+An **instantiation** is a generic type with its blanks filled in. Go compiles a generic type's methods for every instantiation you use. So `List[int]` needs a `Chunk`, which uses `List[List[int]]`, which needs its own `Chunk`, and so on forever. A package function is only compiled for the types you call it with, so it builds:
+
+<Snippet file="chunk.go" />
+
+Two more limits come from the [release notes](https://go.dev/doc/go1.27). A generic method never satisfies an interface's method (you saw that in [Generics](/learn/generics/#methods-with-their-own-type-parameters-go-127)), and an interface's methods can't declare blanks:
+
+<Snippet file="interface-generic-method.fail.go" />
+
+And **reflection**, the `reflect` package that lets a program look at its own types while running, can't see generic methods. There isn't one method to list, only a family of them:
+
+<Snippet file="reflect-methods.go" />
+
+## A method's blank can have a constraint
+
+A method's own type parameter can ask for something. `SortedBy[K cmp.Ordered]` needs `<` on the key and nothing from the element, so it sorts a list of anything by any ordered key. catena uses this shape for its lazy sequences. Ours is much smaller:
+
+<Snippet file="pipeline.go" />
+
+## Method values and method expressions
+
+You met both in [Methods](/learn/methods/#method-values-and-method-expressions). `c.Inc` is a **method value**, with the receiver already attached. `(*Counter).Inc` is a **method expression**, where the receiver becomes the first parameter. In generic code the second is handy, because it's often exactly the function type being asked for. `Invoice.IsPaid` is a `func(Invoice) bool`:
+
+<Snippet file="method-expressions.go" />
+
+On a generic type you name the filled-in version, `List[int].Len`, and a generic method needs its own type too, `List[int].Map[string]`. A pointer method must be reached through the pointer type:
+
+<Snippet file="method-expression-pointer.fail.go" />
+
+A method value also needs every type up front. You can't keep `l.Map` and let Go work out `U` later:
+
+<Snippet file="method-value-generic.fail.go" />
+
+One trap applies to every method value. With a value receiver, the receiver is copied at the moment you make the method value. So we make one, mark the invoice paid, and then call it:
+
+<Snippet file="method-value-copy.go" guess />
+
+Still due. It's holding the copy from before.
+
+<Coming only="java kotlin">
+`Invoice.IsPaid` looks like `Invoice::isPaid`, and mostly it is. It's an ordinary function value with one fixed type, though, not a lambda that adapts to whichever functional interface the context wants.
+</Coming>
+
+## Generic type aliases (Go 1.24)
+
+An **alias** is a second name for a type. With `type Set[T comparable] = map[T]struct{}`, `Set[string]` is the very same type as `map[string]struct{}`, so values move between the two with no conversion. Since [Go 1.24](https://go.dev/doc/go1.24) the alias can have blanks:
+
+<Snippet file="alias.go" />
+
+`%T` shows only the map. Go 1.21 wouldn't accept the declaration:
+
+<Snippet file="alias.go121.fail.go" />
+
+The `=` makes the whole difference. Without it, `type Set[T comparable] map[T]struct{}` is a new type, which can have methods. With it there's no new type, so there's nothing to hang a method on:
+
+<Snippet file="alias-methods.fail.go" />
+
+Aliases are mainly for moving a type to another package without breaking the people who use it ([What's in an (Alias) Name?](https://go.dev/blog/alias-names)).
+
+## Designing constraints
+
+A constraint is an interface, so it can ask for methods, types or both. Say you have several kinds of ID, all integers underneath, and you want to add to them **and** print them nicely. Each line of the constraint is a requirement that must be met, and a line with `|` is met by any one of its types:
+
+<Snippet file="constraint-both.go" />
+
+The quickest way to learn the rules for combining them is to break them all at once:
+
+<Snippet file="constraint-rules.fail.go" />
+
+So `|` can join types, and constraints made only of types, but not an interface with methods, and not `comparable`. Two lines no type can meet at once give an **empty type set**. And a listed type that lacks the method is told which one.
+
+<Coming only="java kotlin csharp">
+Your bounds are classes and interfaces. A Go constraint can also list concrete types, and that's how it gets operators: `+` is allowed because every type listed has it.
+</Coming>
+
+### comparable doesn't mean safe
+
+The [specification](https://go.dev/ref/spec#Type_constraints) separates two ideas. A type is **comparable** if `==` is allowed on it, and **strictly comparable** if `==` on it can never panic. Interface types are only the first, and since Go 1.20 `comparable` accepts them ([All your comparable types](https://go.dev/blog/comparable)). That can hide inside an innocent struct:
+
+<Snippet file="comparable-struct.panic.go" />
+
+`Key` builds, and `Count` works until one day `Extra` holds a slice. Keep interface fields out of your keys.
+
+### cmp.Ordered lets NaN in
+
+Floating point numbers are ordered, so `cmp.Ordered` accepts them. One of them is NaN, "not a number", and every comparison with it is false. Here is an obvious `Largest` written with `>`, given the same values twice with NaN in a different place:
+
+<Snippet file="ordered-nan.go" />
+
+The answer depends on where the NaN stood. [`cmp.Compare`](https://pkg.go.dev/cmp#Compare) and `slices.Sort` put NaN before every other value, and [`slices.Max`](https://pkg.go.dev/slices#Max) and `max` return NaN if any value is NaN. Those are defined answers. A hand-written `>` loop isn't, so if floats can reach your function, use `cmp.Compare` or `cmp.Less`.
+
+## Type inference: what Go works out, and what it does not
+
+**Inference** is Go filling in the blanks for you. It reads your ordinary arguments, including generic functions passed as arguments, and the constraints:
+
+<Snippet file="infer-args.go" />
+
+In `Convert[float64]` we gave the first type and let Go find the second, which is why a function whose result type can't be inferred lists that parameter first. With two untyped constants, as in `max(1, 2.5)`, the "larger" kind wins: since Go 1.21, `int`, then `rune`, `float64`, `complex` ([type inference](https://go.dev/blog/type-inference)).
+
+None of these infer:
+
+<Snippet file="infer.fail.go" />
+
+A type that appears only in the result has nothing to be inferred from. `nil` says nothing about a type. One `T` can't be two types. And once a variable makes `T` an `int`, `2.5` doesn't fit.
+
+A generic function used as a value takes its type from where you put it. Go 1.27 [extended this](https://go.dev/issue/77245) to struct fields and channel sends, among others:
+
+<Snippet file="infer-contexts.go" />
+
+<Snippet file="infer-contexts.go121.fail.go" />
+
+There's also a way to lose your methods without noticing. `Path` is a `[]string` with a `String` method. Pass it to a function that takes `[]E` and returns `[]E`, and you get back a plain `[]string`:
+
+<Snippet file="core-type.fail.go" />
+
+Give the slice itself a type parameter, `S ~[]E`, and you get a `Path` back. That's why `slices.Clone` and friends have two ([Deconstructing Type Parameters](https://go.dev/blog/deconstructing-type-parameters)):
+
+<Snippet file="core-type.go" />
+
+## Generics, interfaces or any
+
+You now have three ways to write code for more than one type. Here are the same jobs done all three ways:
+
+<Snippet file="three-ways.go" />
+
+Look at the `any` line. Searching for `int64(2)` among the `int`s said `false` without a word, because two `any` values are equal only when their types match too. The generic version refuses to build:
+
+<Snippet file="three-ways.fail.go" />
+
+The message is roundabout: Go took the element type to be `int64` from the second argument, and then `[]int` didn't fit. As a rule of thumb:
+
+- Same work for every type, or operators such as `+` and `<`: a type parameter.
+- Different behaviour per type, or mixed types in one list: an interface.
+- Types known only while running, such as decoded JSON: `any` with a type switch.
+
+## How Go compiles generics
+
+One way to build generics is a fresh copy of the code for each type, as C++ templates do. Another is to throw the types away and run one copy, as Java does ([type erasure](https://docs.oracle.com/javase/tutorial/java/generics/erasure.html)). Go sits in between ([design document](https://github.com/golang/proposal/blob/master/design/generics-implementation-dictionaries-go1.18.md)):
+
+- Types are grouped by **GC shape**. In the document's words, "two concrete types are in the same gcshape grouping if and only if they have the same underlying type or they are both pointer types." The compiler writes one copy of the function per shape.
+- Each call passes a hidden **dictionary** that says which types are really in use, including their method tables.
+
+You can watch it happen. `Code[T]` below reports where its own machine code starts, and we call it with 13 types. How many copies are there?
+
+<Snippet file="shapes.go" />
+
+Nine. `int` and `UserID` share one, as do `float64` and `Celsius`, and all pointer types share one.
+
+So is it fast? A method call on a `T` goes through the dictionary, so generic code isn't automatically faster than an interface. An operator such as `+` is the same instruction for every type in a shared copy. Let's time `Area` five ways and `+` two ways:
+
+<Snippet file="dispatch.bench_test.go" />
+
+This is one real run, and timings change between machines and runs, so don't lean on the exact numbers. When speed matters, measure your own code, as the [Testing](/learn/testing/) lesson shows.
+
+<Coming only="cpp c">
+Go makes one copy per GC shape and not per type, so your binary grows with the number of shapes in use.
+</Coming>
+
+## Smaller traps
+
+**Returning "nothing".** `return nil` and `return 0` don't build, because neither is a value of every type:
+
+<Snippet file="zero.fail.go" />
+
+Use `var zero T`, as `Pop` did, or `*new(T)` where you need it in one expression. A `nil` `error` is the zero value of its type, so `IsZero(err)` is true:
+
+<Snippet file="zero.go" />
+
+**A type switch on a `T`.** You can't write one directly, so people convert to `any` first. The cases then match exact types, and your `~int` constraint doesn't make `case int` match a `UserID`:
+
+<Snippet file="type-switch.go" />
+
+If behaviour has to differ by type, use an interface method.
+
+**On the type, or on the method?** If every value carries the type, as a cache does its keys, put the blank on the type. If one call needs it and the next might want another, put it on the method:
+
+<Snippet file="method-vs-type.go" />
+
+**Receiver names are declarations.** `func (b Box[int]) Text()` doesn't mean "a method for `Box[int]`". It declares a type parameter called `int`, which hides the real one:
+
+<Snippet file="receiver-names.fail.go" />
+
+Stick to `T`, `K` and `V`. A method also can't reuse the type's blank name for its own, or narrow it: there's no `func (l List[T comparable])`.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test`. You'll need Go 1.27, since the first uses generic methods.
+
+<Exercise name="list" title="Filter, Map and Fold">
+Write the three methods of `List[T]`: `Filter`, `Map[U any]` and `Fold[A any]`. The tests chain all three, use `Map` to change the element type (`List[int]` to `List[string]`) and `Fold` to build a string. A nil list, or a filter that keeps nothing, should give an empty, non-nil `List`, and `Fold` on an empty list returns its starting value.
+</Exercise>
+
+<Exercise name="heap" title="A generic heap">
+Write `Push` and `Pop` for `Heap[T]`, using the parent rule above. Going down, the children of position `i` are at `2i+1` and `2i+2`: swap with the smaller child while it beats the item. Popping an empty heap must give the zero value and `false`.
+</Exercise>
+
+<Exercise name="parse-lines" title="Parse lines into any type that can read itself">
+Write `ParseLines[T, PT]`, where `PT` is a pointer to `T` with `UnmarshalText`. It turns each non-blank line into a `T`. Split with `strings.Split` and trim with `strings.TrimSpace`. A bad second line gives an error starting `line 2: ` (use `%w`), and empty text gives an empty, non-nil slice.
+</Exercise>
+
+## What you can do now
+
+- Chain steps on your own types with generic methods.
+- Build a container that works for any element type.
+- Use the `PT` pattern when a method needs a pointer.
+
+Next up: [iterators](/learn/iterators/), for walking over values one at a time.
+
+## Read more
+
+- [Go 1.27 release notes](https://go.dev/doc/go1.27) (generic methods, [the proposal](https://go.dev/issue/77273)) and [Go 1.24](https://go.dev/doc/go1.24) (generic aliases).
+- The specification: [type constraints](https://go.dev/ref/spec#Type_constraints), [type inference](https://go.dev/ref/spec#Type_inference) and [method expressions](https://go.dev/ref/spec#Method_expressions).
+- The Go blog: [type inference](https://go.dev/blog/type-inference) and [Deconstructing Type Parameters](https://go.dev/blog/deconstructing-type-parameters).
+- Design documents: the [Type Parameters Proposal](https://github.com/golang/proposal/blob/master/design/43651-type-parameters.md) and [GC shape stenciling](https://github.com/golang/proposal/blob/master/design/generics-implementation-gcshape.md).

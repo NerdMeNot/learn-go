@@ -1,0 +1,163 @@
+---
+title: "Talk to MongoDB in Go with the MongoDB driver"
+description: "What the official MongoDB driver for Go does, a quick example on a real server, three places it bites (ids, times, updates), and the alternatives."
+sidebar:
+  label: "MongoDB driver"
+lib:
+  name: "MongoDB driver"
+  job: "talk-to-redis-search-or-object-storage"
+  facts:
+    what: 'The MongoDB driver is "the MongoDB supported driver for Go".'
+    source: "From its README. Building the example on this page also pulls in eight small modules, among them x/crypto, x/net and klauspost/compress."
+    repo: "https://github.com/mongodb/mongo-go-driver"
+    version: "v2.11.0"
+    released: "10 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You save a library member with the id `m-17`. Then you ask for `m-17` and MongoDB says nobody has that id. No error in the save, nothing odd in the struct, and the member is sitting right there in the collection. The id went somewhere else, and [we'll find it](#where-it-bites) below.
+
+</div>
+
+[The MongoDB driver](https://github.com/mongodb/mongo-go-driver) is, in its README's words, "the MongoDB supported driver for Go". MongoDB is a database that stores documents, which look like JSON with a few extra types (dates, 64-bit numbers, a built-in id type). Your program connects over the network and sends queries as documents too.
+
+## Why it makes sense
+
+MongoDB suits data that's a document by nature: a product with a different set of fields per category, an event with a payload that changes shape. You read and write the whole thing in one go, and there's no join to write. Go has nothing for MongoDB in the standard library, so the driver is the way in.
+
+You might not need it. If your data is rows that point at other rows, [Postgres with pgx](/libraries/pgx/) or the other tools on the [databases page](/libraries/databases/) give you joins and constraints that MongoDB mostly leaves to you. And it's one more server to run.
+
+The driver is one module plus eight small ones. Here's everything the example below pulls into your build:
+
+<Session guide="libraries-mongodb-driver" run="demo" only={[8]} />
+
+## Is anyone still looking after it?
+
+Yes. We used v2.11.0, from 10 December 2026, and the repository was pushed to on 18 December. It's Apache-2.0, not archived, with no known security advisories, as of 18 December. The README asks for Go 1.25 or newer and MongoDB 4.4 or newer, and we ran MongoDB 8.0.15. Old tutorials use the version 1 import path, `go.mongodb.org/mongo-driver`. Version 2 lives at `go.mongodb.org/mongo-driver/v2`, and the two don't mix. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Two questions before you look. If `FindOne` matches nothing, what do you get? And if `Find` matches nothing?
+
+<Files guide="libraries-mongodb-driver" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Every program on this page talks to a real MongoDB server, version 8.0.15, downloaded and started inside the same container just before the program runs. The one exception is the unreachable server in the first item below.
+
+<Session guide="libraries-mongodb-driver" run="demo" only={[2]} />
+
+A missing single document is an error, [`mongo.ErrNoDocuments`](https://pkg.go.dev/go.mongodb.org/mongo-driver/v2/mongo#ErrNoDocuments), so you check it with `errors.Is`. A query that matches nothing isn't an error, it's an empty list.
+
+## What's unusual about it
+
+**`Connect` doesn't connect.** It [checks your options and returns](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/mongo/client.go#L110-L113). Here it is pointed at a port nobody is listening on:
+
+<Session guide="libraries-mongodb-driver" run="demo" only={[3]} />
+
+A wrong address looks fine until the first command, and then you wait for the [server selection timeout, which is 30 seconds](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/x/mongo/driver/topology/topology_options.go#L221-L222) unless you passed a context with a shorter deadline. We gave `Ping` two seconds. The [docs for `Ping`](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/mongo/client.go#L491-L497) point out the other side of this: if you check at startup, a server that's briefly away fails your whole boot.
+
+**`bson.D` is a list, `bson.M` is a map.** Both write a document. [`D` keeps your order](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/bson/primitive.go#L194-L195), which matters for a sort on two fields and for commands. [`M` writes its keys in "an undefined, random order"](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/bson/primitive.go#L265-L268), because it's a Go map. We used `D` everywhere on this page and didn't test what `M` does to a two-field sort. That's the docs talking.
+
+**Numbers come back as the smallest type that fits.** A Go `int` is [written as 32 bits when it fits and 64 when it doesn't](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/bson/default_value_encoders.go#L124-L128). Read into a `bson.M` and you'll get both, so a type assertion to `int64` on a small number panics:
+
+<Session guide="libraries-mongodb-driver" run="demo" only={[4]} />
+
+<details>
+<summary>The program</summary>
+
+<Files guide="libraries-mongodb-driver" dir="ws" files={['kinds/main.go']} />
+
+</details>
+
+## Where it bites
+
+Three things that will get you. All of them compile, and `go vet` is fine with all of them.
+
+<details>
+<summary>The id you set isn't the id MongoDB uses</summary>
+
+A struct with a field called `ID` and no struct tags. We save it, then read the raw document back:
+
+<Session guide="libraries-mongodb-driver" run="demo" only={[5]} />
+
+Every document has a field called `_id`. The driver [lowercases field names](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/bson/doc.go#L68-L70) when you don't tag them, so `ID` is stored as `id`, and since the document has no `_id`, the driver [adds one of its own](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/mongo/collection.go#L417-L419). Two ids, and your lookup used the wrong one. The fix is a tag: ``ID string `bson:"_id"` ``.
+
+<Files guide="libraries-mongodb-driver" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A time comes back different</summary>
+
+You store a due date with nanoseconds, in a European time zone, and read it back:
+
+<Session guide="libraries-mongodb-driver" run="demo" only={[6]} />
+
+MongoDB's date type counts [milliseconds](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/bson/primitive.go#L86-L88), so the last six digits of the nanoseconds are gone. The driver [hands back UTC](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/bson/time_codec.go#L80-L82) unless you ask for local time. It's the same instant, one hour earlier on the clock, but `==` and `Equal` both say no. In a test, truncate to milliseconds before you save.
+
+<Files guide="libraries-mongodb-driver" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>An update that matches nothing succeeds</summary>
+
+Two mistakes with `UpdateOne`: leaving out the `$set` operator, and a typo in the filter ("dune" for "Dune"). Then the same update with the right filter:
+
+<Session guide="libraries-mongodb-driver" run="demo" only={[7]} />
+
+The first mistake is caught before anything is sent, with [an error](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/mongo/mongo.go#L193-L195) that says what to do. The second isn't an error at all: [the docs say](https://github.com/mongodb/mongo-go-driver/blob/v2.11.0/mongo/collection.go#L854-L857) that a filter matching nothing "will succeed" with a `MatchedCount` of 0. Your code carries on as if the book had been updated. Read the count.
+
+<Files guide="libraries-mongodb-driver" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+These are the neighbours on the index, for the other jobs of storing and finding data. None of them reads MongoDB.
+
+**[go-redis](/libraries/go-redis/)** is the official Redis client. Redis keeps small values in memory, which suits sessions, counters and caches rather than documents you want to query inside.
+
+**[rueidis](/libraries/rueidis/)** is a fast Redis client with automatic pipelining and client-side caching. Same server as go-redis, different trade-offs.
+
+**[Bleve](/libraries/bleve/)** is full-text search inside your program, with no search server to run.
+
+**[Meilisearch client](/libraries/meilisearch-client/)** is the official client for Meilisearch, a search server you run beside your program.
+
+**[Elasticsearch client](/libraries/elasticsearch-client/)** is the official client for Elasticsearch, for searching documents you've indexed in an Elasticsearch server.
+
+**[MinIO client](/libraries/minio-client/)** is for S3-compatible object storage: whole files, not documents with fields.
+
+## If an AI writes your MongoDB code
+
+An assistant will write this driver happily, and all three mistakes pass code review. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Put an explicit bson tag on every struct field. An untagged ID field is stored as "id", not "_id"; use `bson:"_id"` for the id.
+- Times come back as UTC with millisecond precision. Truncate to time.Millisecond before comparing a stored time with the original.
+- Check UpdateResult.MatchedCount after UpdateOne and DeleteResult.DeletedCount after DeleteOne. A filter that matches nothing is not an error.
+- Connect does not connect. Call client.Ping with a short context deadline at startup if you want to know the server is there.
+```
+
+## The health check, in full
+
+The MongoDB driver, with the six libraries named above for comparison. The GitHub columns say "unknown" because the check ran into GitHub's rate limit.
+
+<Session guide="libraries-mongodb-driver" run="health" />
+
+## Related on this site
+
+- [Databases](/libraries/databases/), for the SQL side of the same decision
+- [Errors](/learn/errors/), for `errors.Is` and the sentinel errors above
+- [Context and cancellation](/learn/context/), for the deadlines passed to every call
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and the MongoDB driver v2.11.0 on Linux (arm64), against MongoDB 8.0.15 started inside the same runner. Every program on the page is complete and every output is from a real run. Replica sets, transactions, auth and Atlas were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

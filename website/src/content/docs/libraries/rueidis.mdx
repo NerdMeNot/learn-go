@@ -1,0 +1,186 @@
+---
+title: "Talk to Redis in Go with rueidis"
+description: "What rueidis does for Go programs that use Redis: auto pipelining and client-side caching, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "rueidis"
+lib:
+  name: "rueidis"
+  job: "talk-to-redis-search-or-object-storage"
+  facts:
+    what: 'rueidis is "a fast Golang Redis client that does auto pipelining and supports server-assisted client-side caching".'
+    source: "From its README. Building the example on this page pulls in one other module, golang.org/x/sys. The other modules in its go.mod are only imported by tests."
+    repo: "https://github.com/redis/rueidis"
+    version: "v1.0.81"
+    released: "17 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+In most Go libraries, a value you build is yours to use twice. In rueidis, the Redis command you build is on loan. Send it once and it goes back to a pool, and if you send it again, your program panics. [We'll trigger the panic on purpose](#where-it-bites) below.
+
+</div>
+
+[rueidis](https://github.com/redis/rueidis) is, in the words of its README, "a fast Golang Redis client that does auto pipelining and supports server-assisted client-side caching". Redis is a server that keeps keys and values in memory and answers over the network.
+
+## Why it makes sense
+
+Redis earns its place when several programs need the same small, quickly-changing thing: a login session, a rate-limit counter, a shared cache.
+
+rueidis fits when Redis round trips are your cost. Many goroutines asking small questions get sent together, and keys read over and over can be kept in your program until Redis says they changed.
+
+You might not need it. With one copy of your program, a map or an in-process cache like [otter](/libraries/otter/) beats a trip over the network. Data you can't lose and want to query belongs in [Postgres](/libraries/databases/). And if your team knows [go-redis](/libraries/go-redis/) and Redis isn't your bottleneck, stay put.
+
+It's light. Here's everything the example pulls into your build:
+
+<Session guide="libraries-rueidis" run="demo" only={[8]} />
+
+## Is anyone still looking after it?
+
+Yes. We used v1.0.81, from 17 December 2026, and the last push was the same day. Apache-2.0, not archived, no known security advisories, as of 18 December. Every version on the proxy is `v1.0.x` or `v0.0.x`, so read the release notes. The README mentions Valkey as well as Redis; we ran everything against Redis 8.0.2. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+What do you get back for a key that was never set? And if you ask for three keys at once and one is missing, what happens to the other two?
+
+<Files guide="libraries-rueidis" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Every program here talks to a real Redis 8.0.2, except the flaky network in the last two gotchas.
+
+<Session guide="libraries-rueidis" run="demo" only={[2]} />
+
+A missing key is an error, `redis nil message`, and `rueidis.IsRedisNil(err)` tells it from a real failure. The three lookups came back as three separate results, and only number 2 carries the error.
+
+Look at how a command is built: `client.B().Set().Key("session:42").Value("priya").ExSeconds(600).Build()`. Each step returns its own type, and [`ExSeconds` is a method of the type that `Value` returns](https://github.com/redis/rueidis/blob/v1.0.81/internal/cmds/gen_string.go#L1998), so your editor only offers what Redis accepts next. `Do` hands back a result you read with a parser you pick: `ToString`, `AsInt64`, `AsStrMap`. The README admits [the response parser is "a little unfriendly"](https://github.com/redis/rueidis/blob/v1.0.81/README.md#command-response-cheatsheet): pick the wrong one and you get a parse error.
+
+## What's unusual about it
+
+**Commands from many goroutines share a connection.** The README says all [concurrent non-blocking commands are pipelined automatically](https://github.com/redis/rueidis/blob/v1.0.81/README.md#auto-pipelining): the client sends what's waiting in one go. Here are 100 goroutines doing 100 `GET`s each, with the defaults and then with `DisableAutoPipelining`. Redis counts the commands it ran and how many times it read from a socket.
+
+<Session guide="libraries-rueidis" run="demo" only={[4]} />
+
+By default, Redis ran 10,001 commands (the extra one is the `INFO` that asks) in 2,559 socket reads. With auto pipelining off it's one read per command. It's one run over loopback, not a speed test. The README has [its own benchmark tables](https://github.com/redis/rueidis/blob/v1.0.81/README.md#benchmark-comparison-with-go-redis-and-glide) against go-redis and GLIDE.
+
+<details>
+<summary>The program</summary>
+
+<Files guide="libraries-rueidis" dir="ws" files={['pipeline/main.go']} />
+
+</details>
+
+**It can keep answers in your program's memory.** This is [server-assisted client-side caching](https://github.com/redis/rueidis/blob/v1.0.81/README.md#server-assisted-client-side-caching): you read with `DoCache` and a client-side TTL, and reads come from memory until Redis says the key changed. One client reads a price twice, another changes it, and the first reads again.
+
+<Session guide="libraries-rueidis" run="demo" only={[3]} />
+
+The second read never left the process. After the other client wrote 12, the reader was told, dropped its copy, and asked again. It costs something: the server remembers who cached what, its own table shows [a miss costs more than a plain read](https://github.com/redis/rueidis/blob/v1.0.81/README.md#benchmark), and each connection's cache can use [up to 128 MiB](https://github.com/redis/rueidis/blob/v1.0.81/rueidis.go#L52-L53) by default.
+
+<details>
+<summary>The program</summary>
+
+<Files guide="libraries-rueidis" dir="ws" files={['cache/main.go']} />
+
+</details>
+
+The README also lists Pub/Sub, Streams, Lua scripts, Cluster, Sentinel and RedisJSON, which we haven't run.
+
+## Where it bites
+
+<details>
+<summary>A command you send twice panics</summary>
+
+One `GET`, used twice with `.Pin()`, and twice without:
+
+<Session guide="libraries-rueidis" run="demo" only={[5]} />
+
+The first `Do` [put the command back in a pool](https://github.com/redis/rueidis/blob/v1.0.81/internal/cmds/builder_put.go#L3-L9), emptied. The second `Do` found it empty and [panicked](https://github.com/redis/rueidis/blob/v1.0.81/internal/cmds/builder.go#L29-L33), with a confusing message about `Build()`. The README does warn: ["You SHOULD NOT reuse the command to another `client.Do()` or `client.DoMulti()` call"](https://github.com/redis/rueidis/blob/v1.0.81/README.md#developer-friendly-command-builder). `Pin()` keeps the command yours. Otherwise, build a new one each time. In a web server, the second use may happen on some later request.
+
+<Files guide="libraries-rueidis" dir="ws" files={['reuse/main.go']} />
+
+</details>
+
+<details>
+<summary>After a dropped connection, reads run again and writes don't</summary>
+
+Sometimes a connection dies after Redis has done the work and before you hear about it. As a stand-in, a small Go proxy sits between the client and the real Redis and hangs up the first time a command of our choosing goes by, after Redis has run it. Three tries: an `INCR`, a `GET`, and an `INCR` marked with `ToRetryable()`.
+
+<Session guide="libraries-rueidis" run="demo" only={[6]} />
+
+The `GET` was sent again, so Redis ran it twice. The `INCR` was not: [only commands marked retryable are retried](https://github.com/redis/rueidis/blob/v1.0.81/client.go#L59), and read-only ones are by default. So you get a bare `EOF`, and the counter is 1. The command ran, and the error doesn't say so.
+
+The README says to use `ToRetryable()` [only with idempotent operations](https://github.com/redis/rueidis/blob/v1.0.81/README.md#retryable-commands). We used it on `INCR`, which isn't one: the client said 2, with no error.
+
+<Files guide="libraries-rueidis" dir="ws" files={['retry/main.go']} />
+
+<Files guide="libraries-rueidis" dir="ws" files={['flaky/flaky.go']} />
+
+</details>
+
+<details>
+<summary>A read with no timeout can wait forever</summary>
+
+If the server goes away, what does a `GET` do? Same proxy, shut down, and three ways to ask: with `DisableRetry`, with a two second timeout, and with `context.Background()`.
+
+<Session guide="libraries-rueidis" run="demo" only={[7]} />
+
+`NewClient` with no server fails straight away, and with `DisableRetry` the `GET` fails at once. By default a read is retried with a [delay that grows to at most one second](https://github.com/redis/rueidis/blob/v1.0.81/retry.go#L20-L27), and it gives up only when the deadline is [closer than the next delay](https://github.com/redis/rueidis/blob/v1.0.81/retry.go#L75-L88). With a two second timeout it gave up early, with the last dial error. With no deadline, after three seconds it was still trying, and the program closed the client.
+
+So give every call a context with a deadline.
+
+<Files guide="libraries-rueidis" dir="ws" files={['down/main.go']} />
+
+</details>
+
+## What else is out there
+
+The job on the Libraries page is "talk to Redis, search or object storage", so the other Redis client comes first, then the others. The table at the bottom shows they're all active.
+
+**[go-redis](/libraries/go-redis/)** is the other Redis client, from the same GitHub organisation. Its README calls it "the official Redis client library for the Go programming language". Its calls are methods like `rdb.Get(ctx, "x")`, which looks like most Redis examples. rueidis's README lists an adapter, `rueidiscompat`, for moving a go-redis codebase over.
+
+**[Bleve](/libraries/bleve/)** is search inside your program. Its README calls it "a modern indexing + search library in GO". You index your own data and query it, with no server at all.
+
+**[Meilisearch client](/libraries/meilisearch-client/)** is the official client for Meilisearch, a separate search server. The README describes the server as "a search engine for fast, relevant full-text, semantic, and hybrid search". You run Meilisearch, or use their cloud, and this library talks to it.
+
+**[Elasticsearch client](/libraries/elasticsearch-client/)** is Elastic's own Go client, with a low-level and a typed API. Pick it when the search engine is already Elasticsearch.
+
+**[MinIO client](/libraries/minio-client/)** reads and writes files ("objects") in any S3 compatible object storage, as its README puts it. Use it for uploads, images and exports.
+
+**[MongoDB driver](/libraries/mongodb-driver/)** is "the MongoDB supported driver for Go", for storing documents you want to query inside.
+
+We didn't run any of the others.
+
+## If an AI writes your rueidis code
+
+All three gotchas compile and `go vet` says nothing. Tell your assistant:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Build a rueidis command with client.B() every time you send it. Sending the same one twice panics. If you must reuse one, call Pin() after Build().
+- An error from a write after a dropped connection does not mean it didn't run, and rueidis doesn't retry writes. Don't use ToRetryable() unless repeating the command is harmless.
+- Pass Do, DoMulti and DoCache a context with a deadline. Reads are retried until the context ends, so context.Background() can wait forever.
+- A missing key comes back as an error: check rueidis.IsRedisNil(err). DoMulti returns one result per command, so check each one.
+```
+
+## The health check, in full
+
+rueidis, with the other six libraries named above for comparison:
+
+<Session guide="libraries-rueidis" run="health" />
+
+The GitHub columns say "unknown" because GitHub's rate limit ran out. We asked GitHub's API directly on 18 December: none of the seven repositories is archived. The last pushes were on 17 December for rueidis, go-redis, Bleve and the Meilisearch client, 12 December for the Elasticsearch client, 14 December for MinIO and 18 December for the MongoDB driver.
+
+## Related on this site
+
+- [go-redis](/libraries/go-redis/), for the other Redis client, with the same kind of runs
+- [Caching](/libraries/caching/), for in-process caches that don't need a server at all
+- [Databases](/libraries/databases/), for data that has to survive and be queried
+- [Context](/learn/context/), for the deadline every call above should carry
+- [Defer, panic and recover](/learn/defer-panic-recover/), for what a panic does to your program
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and rueidis v1.0.81 on Linux (arm64), against Redis 8.0.2 from Debian's package. Every program on the page is complete and every output is from a real run of it, except that the retry and server-gone programs put a small Go proxy between the client and the server. Search and object-storage clients and the README's benchmarks were not run. The health table and the pipelining counts change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

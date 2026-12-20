@@ -1,0 +1,173 @@
+---
+title: "Keep users logged in on the server in Go with scs"
+description: "What scs gives net/http for server-side sessions, a quick example with login and an admin check, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "scs"
+lib:
+  name: "scs"
+  job: "decide-who-s-allowed-to-do-what"
+  facts:
+    what: 'scs is "HTTP Session Management for Go".'
+    source: "From its README title and repository description. The core package has no dependencies, and each session store is its own module."
+    repo: "https://github.com/alexedwards/scs"
+    version: "v2.9.0"
+    released: "17 Apr 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "19 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+On Monday you make Ada an admin. On Tuesday you take it back. On Wednesday she's still opening the admin page, and your database swears she's a viewer. Your code did exactly what you wrote: when she logged in, it copied her role into her session, and the session has a very good memory.
+
+</div>
+
+[scs](https://github.com/alexedwards/scs) keeps people logged in. Somebody logs in, scs hands their browser a cookie with a random token, and the data (who they are, what's in their basket) stays on your server under that token. The next request brings the token back.
+
+That's a different question from "what are they allowed to do?", which is the job this page sits under on the [libraries list](/libraries/). scs answers the first and leaves the second to you; [the libraries at the bottom](#what-else-is-out-there) are for the second.
+
+## Why it makes sense
+
+You could do this yourself: a random token, an `http.Cookie`, a `map` behind a mutex. Then you want sessions that expire after 20 minutes of inactivity, survive a restart, and work on two servers. Go's standard library has no session package, and scs has answers to those.
+
+You might not need it: for a JSON API called with a token in a header, look at [tokens and OAuth](/libraries/auth-tokens/) instead. And scs is `net/http` middleware, so [your handlers](/learn/net-http/) stay ordinary handlers.
+
+## Is anyone still looking after it?
+
+Yes, with one footnote. The newest release is v2.9.0 from 17 April 2025. On 18 December 2026 the repository was not archived, it was last pushed to on 19 November 2026, it's MIT licensed, and deps.dev lists no advisories for v2.9.0. (GitHub facts are from `gh api`.)
+
+The footnote: GitHub's compare view says `master` is 34 commits ahead of that release, including "Fix SetDeadline expiry handling" from November. The README on `master` has a [project status](https://github.com/alexedwards/scs#project-status) section calling the project "stable" and "actively maintained with ongoing bug fixes and essential updates", and the README at v2.9.0 says to [use versioned releases](https://github.com/alexedwards/scs/blob/v2.9.0/README.md#installation). We used v2.9.0. [The full table is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A tiny site with two users: Ada is an admin, Bob is a viewer. Everyone asks for `/admin`.
+
+<Files guide="libraries-scs" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-scs" run="run" />
+
+A stranger gets a 401. Bob gets a 403: "I know who you are, and no". Ada gets the page, and after she logs out the server tells the browser to delete the cookie. The token is 43 characters, and that's all the cookie holds. `HttpOnly` is on, so JavaScript can't read it, and `SameSite` is Lax. `Secure` is **false**, which we'll come back to.
+
+## What's unusual about it
+
+**The cookie is only a claim ticket.** [gorilla/sessions](https://github.com/gorilla/sessions) can keep sessions in (signed, optionally encrypted) cookies, so the data travels with the browser. scs generates [32 random bytes](https://github.com/alexedwards/scs/blob/v2.9.0/data.go#L618-L626) and the data stays in a store on your side. So you can end a session whenever you like, and the browser never holds what's in it.
+
+**The store is a swap-in part.** The default is in memory, and the README says that ["all session data will be lost when your application is stopped or restarted"](https://github.com/alexedwards/scs/blob/v2.9.0/README.md#configuring-the-session-store). Its table lists stores for Postgres, MySQL, Redis, SQLite, MongoDB and more, each [its own Go module](https://github.com/alexedwards/scs/blob/v2.9.0/redisstore/go.mod), so you only download the driver you use. The [core `go.mod`](https://github.com/alexedwards/scs/blob/v2.9.0/go.mod) requires nothing.
+
+**It all lives in the context.** `LoadAndSave` puts the session into the request's [context](/learn/context/), and every call (`Put`, `GetInt`, `Destroy`) takes `r.Context()`, so there's no session object to pass around. The downside is bite three.
+
+**Missing keys come back as zero.** [`GetInt` returns 0](https://github.com/alexedwards/scs/blob/v2.9.0/data.go#L379-L381) when the key isn't there, so the example's ids start at 1. If user 0 can exist, use `Exists`.
+
+## Where it bites
+
+<details>
+<summary>A login without RenewToken can be hijacked</summary>
+
+This is session fixation. An attacker gets a session cookie, the same cookie ends up in the victim's browser, and the victim logs in. If your login just does `Put("user", "ada")` on the session it already has, the attacker's copy is now logged in as Ada. We run it with a plain login and with [`RenewToken`](https://github.com/alexedwards/scs/blob/v2.9.0/data.go#L282-L305) first:
+
+<Session guide="libraries-scs" run="fixation" />
+
+Without `RenewToken` the attacker asks "who am I?" and gets "you are ada". With it, the old token is deleted and the victim gets a new one, so the attacker is nobody.
+
+Getting the cookie into the victim's browser is a separate hole, and the program skips it by copying the cookie by hand. [A token the store doesn't know is replaced](https://github.com/alexedwards/scs/blob/v2.9.0/data.go#L63-L68), so an attacker can't invent one. The README says to call `RenewToken` [after any change of privilege](https://github.com/alexedwards/scs/blob/v2.9.0/README.md#preventing-session-fixation), such as login and logout.
+
+<Files guide="libraries-scs" dir="ws" files={['fixation/main.go']} />
+
+</details>
+
+<details>
+<summary>A role copied into the session never gets updated</summary>
+
+Version A of `/admin` reads the role that login stored in the session. Version B stores only the user id and looks the role up on every request. Then somebody demotes user 1:
+
+<Session guide="libraries-scs" run="stale" />
+
+B says no after the demotion, and A still says "welcome, admin" until the session ends, by default [24 hours after it started](https://github.com/alexedwards/scs/blob/v2.9.0/session.go#L23-L27). A session is a copy, and copies go stale.
+
+Keep the id in the session and look up the rest. To get somebody out right now, the README shows how to [`Iterate` over every session and `Destroy` the ones for a user](https://github.com/alexedwards/scs/blob/v2.9.0/README.md#enumerate-all-sessions). Your store has to support that, or [`Iterate` panics](https://github.com/alexedwards/scs/blob/v2.9.0/data.go#L538-L541).
+
+<Files guide="libraries-scs" dir="ws" files={['stale/main.go']} />
+
+</details>
+
+<details>
+<summary>A login check outside LoadAndSave panics</summary>
+
+`requireLogin` reads the session. Do you wrap it in `LoadAndSave`, or wrap `LoadAndSave` in it? Both orders run below:
+
+<Session guide="libraries-scs" run="order" />
+
+With `requireLogin` outside, it runs before the session is loaded, with [nothing in the context yet](https://github.com/alexedwards/scs/blob/v2.9.0/data.go#L610-L616), so scs panics. `net/http` catches the panic and drops the connection, so the client sees a bare `EOF` and not a status code. (The log line is the first line of the server's real log, with the stack trace cut.)
+
+`LoadAndSave` goes first in your chain, with everything that reads the session inside it.
+
+<Files guide="libraries-scs" dir="ws" files={['order/main.go']} />
+
+</details>
+
+<details>
+<summary>Custom types need gob, and unexported fields vanish</summary>
+
+scs [encodes session data with `encoding/gob`](https://github.com/alexedwards/scs/blob/v2.9.0/codec.go#L16-L36), and custom types [must be registered](https://github.com/alexedwards/scs/blob/v2.9.0/README.md#working-with-session-data) first. The first `/user` request below doesn't register `User`; then we do and ask again; then an `Account` with an unexported `admin` field goes in and comes back:
+
+<Session guide="libraries-scs" run="gob" />
+
+First, with `User` unregistered the save fails, even with the in-memory store, because scs encodes before it stores. scs reported it through `ErrorFunc` (which we set, to print it) and the client got a 500, but `saved a User` is still in the body: the save happens [the first time the handler writes](https://github.com/alexedwards/scs/blob/v2.9.0/session.go#L232-L239), and the handler carried on.
+
+Second, silently: `admin: true` went in and `admin=false` came out. gob only sees exported fields, so `Email` made it and the unexported field was dropped.
+
+<Files guide="libraries-scs" dir="ws" files={['gob/main.go']} />
+
+</details>
+
+One more: `Secure` is [`false` by default](https://github.com/alexedwards/scs/blob/v2.9.0/session.go#L114-L123), and the doc comment [recommends setting it to true](https://github.com/alexedwards/scs/blob/v2.9.0/session.go#L83-L87) in production.
+
+## What else is out there
+
+scs answers "who is this?". These answer the questions around it.
+
+**[Casbin](/libraries/casbin/)** is an access control library that supports models "like ACL, RBAC, ABAC", according to its repository. You describe roles and rules, then ask whether this person may do that. The health table lists it as `github.com/casbin/casbin/v3`.
+
+**[OPA](/libraries/opa/)** is a "general-purpose policy engine" with its own language, Rego, a [Go SDK](https://www.openpolicyagent.org/docs/integration#integrating-with-the-go-sdk) and a REST API.
+
+**[OpenFGA](/libraries/openfga/)** is a permissions engine "inspired by Google Zanzibar", where access comes from relationships: Ada edits this folder, the folder contains this document, so she can edit it. Its README lists HTTP and gRPC APIs and says it can be embedded as a Go library.
+
+**[SpiceDB](/libraries/spicedb/)** is another Zanzibar-inspired system, a database "for scalably storing and querying fine-grained authorization data".
+
+**[Goth](/libraries/goth/)** handles the sign-in step: Google, GitHub and the long list of providers in its README.
+
+## If an AI writes your scs code
+
+An assistant will happily write all four bites above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Call sessionManager.RenewToken(r.Context()) before you Put the user id at login, and before Destroy at logout. A login that skips it can be hijacked with a pre-planted cookie.
+- Store only the user id in the session. Look up roles and permissions in the database on every request, or a changed role stays in force until the session ends.
+- Make sessionManager.LoadAndSave the outermost middleware. Anything that calls Get or Put outside it panics with "scs: no session data in context".
+- Register custom types with gob.Register before putting them in a session, and give them exported fields only. Set sessionManager.ErrorFunc so save errors are logged, and set Cookie.Secure = true when serving HTTPS.
+```
+
+## The health check, in full
+
+scs, the permission libraries and Goth:
+
+<Session guide="libraries-scs" run="health" />
+
+GitHub's limit stopped the last two columns filling in. From `gh api` on 18 December 2026: none of the six is archived. Last pushes were Casbin 15 Dec, OPA 18 Dec, OpenFGA 17 Dec, SpiceDB 17 Dec, and Goth 11 February 2026.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for handlers and middleware
+- [Context](/learn/context/), for how a value rides along with a request
+- [Tokens and OAuth](/libraries/auth-tokens/), for tokens in headers instead of cookies
+- [Security](/libraries/security/), for passwords and other things around a login
+- [chi](/libraries/chi/), for putting the session middleware on a group of routes
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and scs v2.9.0 on Linux (arm64). Every program is complete and every output is from a real run. Servers and clients run in one process with `httptest`; the cookie planted in the fixation run is copied by hand. Only the default in-memory store was run, no real database store. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

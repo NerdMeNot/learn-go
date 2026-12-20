@@ -1,0 +1,87 @@
+{
+ "id": "libraries-scs",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/cookiejar\"\n\t\"net/http/httptest\"\n\t\"net/url\"\n\t\"strings\"\n\t\"time\"\n\n\t\"github.com/alexedwards/scs/v2\"\n)\n\nvar sessions *scs.SessionManager\n\n// Our \"database\": who has which id, and what each id is allowed to do.\nvar ids = map[string]int{\"ada\": 1, \"bob\": 2}\nvar roles = map[int]string{1: \"admin\", 2: \"viewer\"}\n\n// userID is 0 when nobody is logged in, so real ids start at 1.\nfunc userID(r *http.Request) int {\n\treturn sessions.GetInt(r.Context(), \"userID\")\n}\n\nfunc requireLogin(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tif userID(r) == 0 {\n\t\t\thttp.Error(w, \"log in first\", http.StatusUnauthorized)\n\t\t\treturn\n\t\t}\n\t\tnext.ServeHTTP(w, r)\n\t})\n}\n\nfunc requireRole(role string, next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tif roles[userID(r)] != role {\n\t\t\thttp.Error(w, \"you need to be \"+role, http.StatusForbidden)\n\t\t\treturn\n\t\t}\n\t\tnext.ServeHTTP(w, r)\n\t})\n}\n\nfunc login(w http.ResponseWriter, r *http.Request) {\n\tid, ok := ids[r.FormValue(\"user\")]\n\tif !ok {\n\t\thttp.Error(w, \"no such user\", http.StatusUnauthorized)\n\t\treturn\n\t}\n\tif err := sessions.RenewToken(r.Context()); err != nil {\n\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\n\t\treturn\n\t}\n\tsessions.Put(r.Context(), \"userID\", id)\n\tfmt.Fprintln(w, \"hello\", r.FormValue(\"user\"))\n}\n\nfunc logout(w http.ResponseWriter, r *http.Request) {\n\tsessions.Destroy(r.Context())\n\tfmt.Fprintln(w, \"bye\")\n}\n\nfunc main() {\n\tsessions = scs.New()\n\tsessions.Lifetime = 12 * time.Hour\n\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"POST /login\", login)\n\tmux.HandleFunc(\"POST /logout\", logout)\n\tmux.Handle(\"GET /admin\", requireLogin(requireRole(\"admin\", http.HandlerFunc(\n\t\tfunc(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, \"the secret admin page\") }))))\n\n\tsrv := httptest.NewServer(sessions.LoadAndSave(mux))\n\tdefer srv.Close()\n\n\tjar, _ := cookiejar.New(nil)\n\tclient := &http.Client{Jar: jar}\n\tdo := func(method, path string) {\n\t\treq, _ := http.NewRequest(method, srv.URL+path, nil)\n\t\tresp, err := client.Do(req)\n\t\tif err != nil {\n\t\t\tfmt.Println(err)\n\t\t\treturn\n\t\t}\n\t\tdefer resp.Body.Close()\n\t\tbody, _ := io.ReadAll(resp.Body)\n\t\tfmt.Printf(\"%-20s %d %s\\n\", method+\" \"+path, resp.StatusCode, strings.TrimSpace(string(body)))\n\t\tfor _, c := range resp.Cookies() {\n\t\t\tfmt.Printf(\"  cookie %q: %d chars, HttpOnly=%v, Secure=%v, SameSite=%v\\n\",\n\t\t\t\tc.Name, len(c.Value), c.HttpOnly, c.Secure, c.SameSite == http.SameSiteLaxMode)\n\t\t}\n\t}\n\n\tdo(\"GET\", \"/admin\")\n\tdo(\"POST\", \"/login?user=bob\")\n\tdo(\"GET\", \"/admin\")\n\tdo(\"POST\", \"/login?user=ada\")\n\tdo(\"GET\", \"/admin\")\n\tdo(\"POST\", \"/logout\")\n\tdo(\"GET\", \"/admin\")\n\n\tu, _ := url.Parse(srv.URL)\n\tfmt.Println(\"cookies left in the jar:\", len(jar.Cookies(u)))\n}\n",
+   "fixation/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/cookiejar\"\n\t\"net/http/httptest\"\n\t\"net/url\"\n\t\"strings\"\n\n\t\"github.com/alexedwards/scs/v2\"\n)\n\nvar sessions = scs.New()\n\nfunc main() {\n\tmux := http.NewServeMux()\n\n\t// Any visit gets a session, so every visitor has a cookie before they log in.\n\tmux.HandleFunc(\"GET /\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsessions.Put(r.Context(), \"visited\", true)\n\t\tfmt.Fprintln(w, \"welcome, stranger\")\n\t})\n\tmux.HandleFunc(\"POST /login-plain\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsessions.Put(r.Context(), \"user\", \"ada\")\n\t\tfmt.Fprintln(w, \"ada is in\")\n\t})\n\tmux.HandleFunc(\"POST /login-renew\", func(w http.ResponseWriter, r *http.Request) {\n\t\tif err := sessions.RenewToken(r.Context()); err != nil {\n\t\t\thttp.Error(w, err.Error(), http.StatusInternalServerError)\n\t\t\treturn\n\t\t}\n\t\tsessions.Put(r.Context(), \"user\", \"ada\")\n\t\tfmt.Fprintln(w, \"ada is in\")\n\t})\n\tmux.HandleFunc(\"GET /whoami\", func(w http.ResponseWriter, r *http.Request) {\n\t\tif u := sessions.GetString(r.Context(), \"user\"); u != \"\" {\n\t\t\tfmt.Fprintln(w, \"you are\", u)\n\t\t\treturn\n\t\t}\n\t\tfmt.Fprintln(w, \"you are nobody\")\n\t})\n\n\tsrv := httptest.NewServer(sessions.LoadAndSave(mux))\n\tdefer srv.Close()\n\tu, _ := url.Parse(srv.URL)\n\n\tcall := func(c *http.Client, method, path string) string {\n\t\treq, _ := http.NewRequest(method, srv.URL+path, nil)\n\t\tresp, err := c.Do(req)\n\t\tif err != nil {\n\t\t\treturn err.Error()\n\t\t}\n\t\tdefer resp.Body.Close()\n\t\tbody, _ := io.ReadAll(resp.Body)\n\t\treturn strings.TrimSpace(string(body))\n\t}\n\n\tfor _, loginPath := range []string{\"/login-plain\", \"/login-renew\"} {\n\t\tfmt.Println(\"==\", loginPath)\n\n\t\t// The attacker visits the site and gets a session cookie.\n\t\tattackerJar, _ := cookiejar.New(nil)\n\t\tattacker := &http.Client{Jar: attackerJar}\n\t\tcall(attacker, \"GET\", \"/\")\n\n\t\t// Planting that cookie in the victim's browser is NOT shown here: it\n\t\t// takes a separate hole (XSS, a cookie set from a sibling subdomain).\n\t\t// We copy it over by hand and take it from there.\n\t\tvictimJar, _ := cookiejar.New(nil)\n\t\tvictimJar.SetCookies(u, attackerJar.Cookies(u))\n\t\tvictim := &http.Client{Jar: victimJar}\n\n\t\tfmt.Println(\"victim logs in:  \", call(victim, \"POST\", loginPath))\n\t\tfmt.Println(\"attacker asks:   \", call(attacker, \"GET\", \"/whoami\"))\n\t}\n}\n",
+   "go.mod": "module example.com/scsdemo\n\ngo 1.27\n\nrequire github.com/alexedwards/scs/v2 v2.9.0\n",
+   "go.sum": "github.com/alexedwards/scs/v2 v2.9.0 h1:xa05mVpwTBm1iLeTMNFfAWpKUm4fXAW7CeAViqBVS90=\ngithub.com/alexedwards/scs/v2 v2.9.0/go.mod h1:ToaROZxyKukJKT/xLcVQAChi5k6+Pn1Gvmdl7h3RRj8=\n",
+   "gob/main.go": "package main\n\nimport (\n\t\"encoding/gob\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/cookiejar\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\n\t\"github.com/alexedwards/scs/v2\"\n)\n\ntype User struct {\n\tName string\n\tRole string\n}\n\ntype Account struct {\n\tEmail string\n\tadmin bool\n}\n\nvar sessions = scs.New()\n\nfunc main() {\n\t// Account is registered with gob from the start. User, on purpose, is not.\n\tgob.Register(Account{})\n\n\tsessions.ErrorFunc = func(w http.ResponseWriter, r *http.Request, err error) {\n\t\tfmt.Println(\"scs error:\", err)\n\t\thttp.Error(w, \"Internal Server Error\", http.StatusInternalServerError)\n\t}\n\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"POST /user\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsessions.Put(r.Context(), \"user\", User{Name: \"ada\", Role: \"admin\"})\n\t\tfmt.Fprintln(w, \"saved a User\")\n\t})\n\tmux.HandleFunc(\"POST /account\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsessions.Put(r.Context(), \"account\", Account{Email: \"ada@example.com\", admin: true})\n\t\tfmt.Fprintln(w, \"saved an Account with admin: true\")\n\t})\n\tmux.HandleFunc(\"GET /account\", func(w http.ResponseWriter, r *http.Request) {\n\t\ta, ok := sessions.Get(r.Context(), \"account\").(Account)\n\t\tfmt.Fprintf(w, \"read back: ok=%v email=%q admin=%v\\n\", ok, a.Email, a.admin)\n\t})\n\n\tsrv := httptest.NewServer(sessions.LoadAndSave(mux))\n\tdefer srv.Close()\n\n\tjar, _ := cookiejar.New(nil)\n\tclient := &http.Client{Jar: jar}\n\tdo := func(method, path string) {\n\t\treq, _ := http.NewRequest(method, srv.URL+path, nil)\n\t\tresp, err := client.Do(req)\n\t\tif err != nil {\n\t\t\tfmt.Println(err)\n\t\t\treturn\n\t\t}\n\t\tdefer resp.Body.Close()\n\t\tbody, _ := io.ReadAll(resp.Body)\n\t\tfmt.Printf(\"%-14s %d %s\\n\", method+\" \"+path, resp.StatusCode, strings.TrimSpace(string(body)))\n\t}\n\n\tdo(\"POST\", \"/user\")\n\n\tfmt.Println(\"-- now registering User, as the README says --\")\n\tgob.Register(User{})\n\tdo(\"POST\", \"/user\")\n\n\tdo(\"POST\", \"/account\")\n\tdo(\"GET\", \"/account\")\n}\n",
+   "order/main.go": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\n\t\"github.com/alexedwards/scs/v2\"\n)\n\nvar sessions = scs.New()\n\nfunc requireLogin(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tif sessions.GetInt(r.Context(), \"userID\") == 0 {\n\t\t\thttp.Error(w, \"log in first\", http.StatusUnauthorized)\n\t\t\treturn\n\t\t}\n\t\tnext.ServeHTTP(w, r)\n\t})\n}\n\n// firstLine keeps the server's log to the part that matters: net/http prints a\n// whole stack trace for a panic, and we only want the message.\ntype firstLine struct{}\n\nfunc (firstLine) Write(p []byte) (int, error) {\n\tmsg := string(p)\n\tif i := strings.Index(msg, \"scs:\"); i >= 0 {\n\t\tmsg = msg[i:]\n\t}\n\tline, _, _ := strings.Cut(msg, \"\\n\")\n\tfmt.Println(\"server log:\", line)\n\treturn len(p), nil\n}\n\nfunc try(name string, h http.Handler) {\n\tsrv := httptest.NewServer(h)\n\tdefer srv.Close()\n\tsrv.Config.ErrorLog = log.New(firstLine{}, \"\", 0)\n\n\tresp, err := http.Get(srv.URL)\n\tif err != nil {\n\t\tfmt.Printf(\"%s: the client got an error: %v\\n\", name, errors.Unwrap(err))\n\t\treturn\n\t}\n\tdefer resp.Body.Close()\n\tbody, _ := io.ReadAll(resp.Body)\n\tfmt.Printf(\"%s: %d %s\\n\", name, resp.StatusCode, strings.TrimSpace(string(body)))\n}\n\nfunc main() {\n\thello := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintln(w, \"hello\")\n\t})\n\n\t// requireLogin looks at the session, but the session isn't loaded yet.\n\ttry(\"login check outside\", requireLogin(sessions.LoadAndSave(hello)))\n\n\t// The session is loaded first, then the check runs.\n\ttry(\"login check inside \", sessions.LoadAndSave(requireLogin(hello)))\n}\n",
+   "stale/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/cookiejar\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\n\t\"github.com/alexedwards/scs/v2\"\n)\n\nvar sessions = scs.New()\n\n// Our \"database\" of roles. An admin can change it at any time.\nvar roles = map[int]string{1: \"admin\"}\n\nfunc main() {\n\tmux := http.NewServeMux()\n\n\t// Login remembers who you are AND what you may do.\n\tmux.HandleFunc(\"POST /login\", func(w http.ResponseWriter, r *http.Request) {\n\t\tsessions.RenewToken(r.Context())\n\t\tsessions.Put(r.Context(), \"userID\", 1)\n\t\tsessions.Put(r.Context(), \"role\", roles[1])\n\t\tfmt.Fprintln(w, \"logged in as user 1\")\n\t})\n\n\t// Version A trusts the role that login copied into the session.\n\tmux.HandleFunc(\"GET /a/admin\", func(w http.ResponseWriter, r *http.Request) {\n\t\tif sessions.GetString(r.Context(), \"role\") != \"admin\" {\n\t\t\thttp.Error(w, \"no\", http.StatusForbidden)\n\t\t\treturn\n\t\t}\n\t\tfmt.Fprintln(w, \"welcome, admin\")\n\t})\n\n\t// Version B keeps only the id in the session and looks the role up every time.\n\tmux.HandleFunc(\"GET /b/admin\", func(w http.ResponseWriter, r *http.Request) {\n\t\tif roles[sessions.GetInt(r.Context(), \"userID\")] != \"admin\" {\n\t\t\thttp.Error(w, \"no\", http.StatusForbidden)\n\t\t\treturn\n\t\t}\n\t\tfmt.Fprintln(w, \"welcome, admin\")\n\t})\n\n\tsrv := httptest.NewServer(sessions.LoadAndSave(mux))\n\tdefer srv.Close()\n\n\tjar, _ := cookiejar.New(nil)\n\tclient := &http.Client{Jar: jar}\n\tdo := func(method, path string) {\n\t\treq, _ := http.NewRequest(method, srv.URL+path, nil)\n\t\tresp, err := client.Do(req)\n\t\tif err != nil {\n\t\t\tfmt.Println(err)\n\t\t\treturn\n\t\t}\n\t\tdefer resp.Body.Close()\n\t\tbody, _ := io.ReadAll(resp.Body)\n\t\tfmt.Printf(\"%-14s %d %s\\n\", method+\" \"+path, resp.StatusCode, strings.TrimSpace(string(body)))\n\t}\n\n\tdo(\"POST\", \"/login\")\n\tdo(\"GET\", \"/a/admin\")\n\tdo(\"GET\", \"/b/admin\")\n\n\tfmt.Println(\"-- someone changes user 1 to a viewer --\")\n\troles[1] = \"viewer\"\n\n\tdo(\"GET\", \"/a/admin\")\n\tdo(\"GET\", \"/b/admin\")\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "GET /admin           401 log in first\nPOST /login?user=bob 200 hello bob\n  cookie \"session\": 43 chars, HttpOnly=true, Secure=false, SameSite=true\nGET /admin           403 you need to be admin\nPOST /login?user=ada 200 hello ada\n  cookie \"session\": 43 chars, HttpOnly=true, Secure=false, SameSite=true\nGET /admin           200 the secret admin page\nPOST /logout         200 bye\n  cookie \"session\": 0 chars, HttpOnly=true, Secure=false, SameSite=true\nGET /admin           401 log in first\ncookies left in the jar: 0\n",
+    "exit": 0
+   }
+  ],
+  "fixation": [
+   {
+    "show": "$ go run ./fixation",
+    "cmd": "go run ./fixation",
+    "out": "== /login-plain\nvictim logs in:   ada is in\nattacker asks:    you are ada\n== /login-renew\nvictim logs in:   ada is in\nattacker asks:    you are nobody\n",
+    "exit": 0
+   }
+  ],
+  "order": [
+   {
+    "show": "$ go run ./order",
+    "cmd": "go run ./order",
+    "out": "server log: scs: no session data in context\nlogin check outside: the client got an error: EOF\nlogin check inside : 401 log in first\n",
+    "exit": 0
+   }
+  ],
+  "gob": [
+   {
+    "show": "$ go run ./gob",
+    "cmd": "go run ./gob",
+    "out": "scs error: gob: type not registered for interface: main.User\nPOST /user     500 Internal Server Error\nsaved a User\n-- now registering User, as the README says --\nPOST /user     200 saved a User\nPOST /account  200 saved an Account with admin: true\nGET /account   200 read back: ok=true email=\"ada@example.com\" admin=false\n",
+    "exit": 0
+   }
+  ],
+  "stale": [
+   {
+    "show": "$ go run ./stale",
+    "cmd": "go run ./stale",
+    "out": "POST /login    200 logged in as user 1\nGET /a/admin   200 welcome, admin\nGET /b/admin   200 welcome, admin\n-- someone changes user 1 to a viewer --\nGET /a/admin   200 welcome, admin\nGET /b/admin   403 no\n",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/alexedwards/scs/v2@v2.9.0 github.com/casbin/casbin/v3 github.com/open-policy-agent/opa github.com/openfga/openfga github.com/authzed/spicedb github.com/markbates/goth",
+    "cmd": "go run . -strict github.com/alexedwards/scs/v2@v2.9.0 github.com/casbin/casbin/v3 github.com/open-policy-agent/opa github.com/openfga/openfga github.com/authzed/spicedb github.com/markbates/goth",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                            USED    NEWEST   RELEASED    LICENCE                   ADVISORIES  SCORECARD  REPOSITORY                        ARCHIVED  LAST PUSH\ngithub.com/alexedwards/scs/v2     v2.9.0  v2.9.0   2025-04-17  MIT                       0           3.0        github.com/alexedwards/scs        unknown   unknown\ngithub.com/casbin/casbin/v3       -       v3.12.0  2026-11-21  Apache-2.0, MIT           0           4.3        github.com/casbin/casbin          unknown   unknown\ngithub.com/open-policy-agent/opa  -       v1.23.3  2026-12-16  Apache-2.0, BSD-3-Clause  0           7.4        github.com/open-policy-agent/opa  unknown   unknown\ngithub.com/openfga/openfga        -       v1.23.1  2026-12-10  Apache-2.0                0           9.5        github.com/openfga/openfga        unknown   unknown\ngithub.com/authzed/spicedb        -       v1.58.0  2026-12-14  Apache-2.0                0           7.6        github.com/authzed/spicedb        unknown   unknown\ngithub.com/markbates/goth         -       v1.82.0  2025-08-18  MIT                       0           4.0        github.com/markbates/goth         unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ]
+ }
+}

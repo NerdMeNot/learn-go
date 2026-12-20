@@ -1,0 +1,168 @@
+---
+title: "Push live updates to the browser in Go with Centrifuge"
+description: "What Centrifuge adds to a plain WebSocket in Go, a quick example that pushes score updates, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "Centrifuge"
+lib:
+  name: "Centrifuge"
+  job: "push-updates-to-the-browser"
+  facts:
+    what: 'Centrifuge is "a general purpose real-time messaging library for Go programming language".'
+    source: "From its README. Its go.mod requires Protobuf, Prometheus and Redis client packages, among others."
+    repo: "https://github.com/centrifugal/centrifuge"
+    version: "v0.40.1"
+    released: "20 Oct 2026"
+    licence: "MIT, BSD-2-Clause"
+    advisories: "0"
+    pushed: "14 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your app pushes a score to a channel, and two browsers light up. Then you start a second copy of the app behind your load balancer, and some of your users quietly stop getting scores. No error, no log line. 
+
+</div>
+
+[Centrifuge](https://github.com/centrifugal/centrifuge) sits on top of WebSockets and gives you things you'd otherwise build by hand: named channels that clients subscribe to, a list of who's in a channel (presence), a short memory of recent messages (history), and a way for a client that dropped off to catch up. It has client libraries for browsers and phones.
+
+## Why it makes sense
+
+A plain WebSocket library gives you a pipe. Who is connected, who's listening to what, and what happens when a phone goes into a tunnel and comes back are yours to build. Centrifuge's README lists them as the problems it solves: "scalability to many server nodes, proper persistent connection management and invalidation, subscription multiplexing, fast reconnect with message recovery".
+
+You might not need any of it. If updates only go from the server to the page, the standard library covers it: [`http.Flusher`](https://pkg.go.dev/net/http#Flusher) on the server and the browser's [`EventSource`](https://developer.mozilla.org/en-US/docs/Web/API/EventSource) on the page. If you run one copy of your app, one of the WebSocket libraries below and a `map` of connections will do. The README says Centrifuge "is not a framework to build chat applications". The same authors make [Centrifugo](https://github.com/centrifugal/centrifugo), a server built on this library, which I didn't run.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.40.1, released on 20 October 2026, and the last push was on 14 December. Not archived, no known advisories. GitHub says MIT, and deps.dev also lists BSD-2-Clause, which covers the Gorilla WebSocket code it carries inside. That's as of 18 December ([full check at the bottom](#the-health-check-in-full)).
+
+The README opens with a warning: "This library has no v1 release, API may change." Patch releases only fix things, but "minor version updates can have backwards-incompatible API changes", so read the release notes before moving from v0.40 to v0.41. Only the last two Go minor versions are supported. The README says Centrifugo and Grafana Live are built on it.
+
+## A quick example
+
+A tiny score service. One Go program starts the server, connects two clients standing in for browsers, and pushes two scores. The clients use Centrifuge's own Go client, [centrifuge-go](https://github.com/centrifugal/centrifuge-go). In a real page it would be [centrifuge-js](https://github.com/centrifugal/centrifuge-js), which I didn't run.
+
+<Files guide="libraries-centrifuge" dir="ws" files={['app/main.go', 'go.mod']} />
+
+`centrifuge.New` makes a `Node`, the object everything hangs off. `OnConnecting` decides who's allowed in (here, everyone). `OnConnect` runs for each new connection and attaches its handlers, like "may this client subscribe to this channel?" (always yes). `node.Publish("score", ...)` is the server pushing.
+
+<Session guide="libraries-centrifuge" run="run" />
+
+Both clients got both scores, in order.
+
+## What's unusual about it
+
+**It has its own protocol, so the browser needs its SDK.** A bare `new WebSocket(...)` can't talk to it. The README describes "a strict Protobuf schema" and lists official client SDKs for JavaScript, Go, Dart and Flutter, Swift, Java, Python and a work-in-progress C#, which handle "framing, reconnect with backoff, timeouts, multiplex channel subscriptions over single connection". It also lists [unidirectional examples](https://github.com/centrifugal/centrifuge/tree/v0.40.1/_examples/unidirectional_sse) that work without the SDK.
+
+**Everything is a callback, and so is the reply.** `OnSubscribe` doesn't return a decision. It gets a `cb` function you call with the answer, so you can ask a database first and reply from another goroutine. Handlers shouldn't block forever, so start a goroutine for anything slow.
+
+**It carries its own WebSocket code.** The `internal/websocket` folder is a ["Fork of Gorilla Websocket adapted for Centrifuge needs"](https://github.com/centrifugal/centrifuge/blob/v0.40.1/internal/websocket/README.md), with the copyright notices kept, which is why the licence line has two entries.
+
+## Where it bites
+
+Four bites. All compile and pass `go vet`.
+
+<details>
+<summary>A second copy of your app never hears from the first</summary>
+
+Two nodes, each with its own server, stand in for two copies of your app, and the browser is connected to B. First A publishes, then B does:
+
+<Session guide="libraries-centrifuge" run="twonodes" />
+
+When you call `centrifuge.New`, the node gets an in-memory broker and an in-memory presence manager ([node.go](https://github.com/centrifugal/centrifuge/blob/v0.40.1/node.go#L220-L236)). They only know about their own process, so a publish on A reaches only clients connected to A. `Publish` returns no error, because on A it worked.
+
+The fix, per the README, is "Built-in horizontal scalability with Redis PUB/SUB": you give every node a Redis broker and presence manager, as the [SSE example](https://github.com/centrifugal/centrifuge/blob/v0.40.1/_examples/unidirectional_sse/main.go) does with `NewRedisBroker`. I didn't run that: the runner has no Redis. Test with two copies of your app.
+
+<Files guide="libraries-centrifuge" dir="ws" files={['twonodes/main.go']} />
+
+</details>
+
+<details>
+<summary>A handler you didn't set is "not available"</summary>
+
+Three servers, each missing one thing:
+
+<Session guide="libraries-centrifuge" run="nohandler" />
+
+Without credentials, the client is disconnected with code 3501, "bad request". Centrifuge [looks for `Credentials`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/client.go#L3951-L3969) from `OnConnecting` or your HTTP middleware, and if it finds none it logs "client credentials not found" (once you've set a [log handler](https://github.com/centrifugal/centrifuge/blob/v0.40.1/README.md#logging)). Without an `OnSubscribe`, [every subscription is refused](https://github.com/centrifugal/centrifuge/blob/v0.40.1/client.go#L2951-L2953) with `ErrorNotAvailable`, the `108: not available`. Without an `OnPublish`, a client can't publish, [with the same error](https://github.com/centrifugal/centrifuge/blob/v0.40.1/client.go#L3243-L3245).
+
+`108` doesn't say *which* piece is missing. The README says: "If particular handler not set then client will get `ErrorNotAvailable` errors requesting it."
+
+<Files guide="libraries-centrifuge" dir="ws" files={['nohandler/main.go']} />
+
+</details>
+
+<details>
+<summary>Presence and history are empty until you turn them on</summary>
+
+One client is subscribed to `lobby` and `quiet`. We ask who's in each, then publish into each and ask what it remembers:
+
+<Session guide="libraries-centrifuge" run="presence" />
+
+Presence is a per-subscription switch. The `OnSubscribe` handler for `lobby` replied with `EmitPresence: true` and `quiet`'s didn't, so [the client was never added](https://github.com/centrifugal/centrifuge/blob/v0.40.1/client.go#L5225) to `quiet`'s list. History is a per-publish switch: `lobby`'s message used `WithHistory(10, time.Minute)`, which keeps the last ten messages for a minute, and `quiet`'s didn't. Neither call returned an error, and an empty list is also what an empty channel gives you, so a missing option looks like a quiet room.
+
+The README also says the in-memory history is "lost as soon as process restarts", and that the stream is "not meant to be used as the only source of missed Publications".
+
+<Files guide="libraries-centrifuge" dir="ws" files={['presence/main.go']} />
+
+</details>
+
+<details>
+<summary>A page on another port gets a 403</summary>
+
+Your front end is on `localhost:3000`, the Go server on `localhost:8000`. A browser adds an `Origin` header to the upgrade request, sent here by hand:
+
+<Session guide="libraries-centrifuge" run="origin" />
+
+By default Centrifuge only accepts a page from the same host as the server ([`sameHostOriginCheck`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/handler_websocket.go#L785-L809)), so a page on another port gets `403 Forbidden`. That guards against what the README calls "CSRF-like/WebSocket hijacking attacks" and links to [an explanation](https://portswigger.net/web-security/websockets/cross-site-websocket-hijacking). A request with no `Origin` header passes.
+
+The fix is `CheckOrigin` on `WebsocketConfig`, as in the second half of the run. List the origins you trust; returning `true` for everything switches the protection off.
+
+<Files guide="libraries-centrifuge" dir="ws" files={['origin/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[coder/websocket](/libraries/coder-websocket/)** is "a minimal and idiomatic WebSocket library for Go", with `context.Context` support and no dependencies. Coder took over maintaining it in 2024. The newest release is v1.8.16 from 4 December 2026, under the ISC licence. Pick it for a bare connection; you'll write the rooms.
+
+**[gorilla/websocket](/libraries/gorilla-websocket/)** is the one in most older Go code. Its README calls the API stable, and the newest release is v1.5.3 from June 2024, with the last push in March 2025. A quiet repository can be a finished one. Pick it when your codebase already uses it.
+
+**[melody](/libraries/melody/)** is "Minimalist websocket framework for Go", built on Gorilla's library. Its README lists broadcasting to selected sessions, safe concurrent writes and heartbeats. v1.4.0 came out on 28 October 2025. Pick it to "send this to everybody in the group" in one process; it has no presence or history.
+
+**[Datastar SDK](/libraries/datastar-sdk/)** is the Go side of [Datastar](https://github.com/starfederation/datastar), which streams HTML to the page over server-sent events. It's for one-way updates. The newest release is v1.2.2 from 2 June 2026, under MIT. Pick it when your server renders the page and should patch it as things change.
+
+## If an AI writes your Centrifuge code
+
+The README tutorial is a single node with every handler set, so an assistant copying it gives you something that works on your laptop only. Tell it what the tutorial leaves out:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Centrifuge's default broker and presence manager are in memory and per process. With more than one instance, every node needs the same Redis broker and presence manager. Test with two instances.
+- Set every handler a client will use inside node.OnConnect: OnSubscribe, and OnPublish only if clients may publish. A missing one answers "108: not available".
+- Give the connection Credentials in node.OnConnecting or in HTTP middleware. Without them the client is disconnected with "bad request".
+- Presence needs EmitPresence in the SubscribeReply options. History needs centrifuge.WithHistory(size, ttl) on every Publish. Neither returns an error when it's missing, just an empty result.
+- For pages on another origin, set WebsocketConfig.CheckOrigin to a list of trusted origins. Don't return true for everything.
+```
+
+## The health check, in full
+
+Centrifuge and the four above:
+
+<Session guide="libraries-centrifuge" run="health" />
+
+GitHub's rate limit was used up, so the table says `unknown` for archived and last push. I asked GitHub on 18 December 2026: none of the five is archived. Last pushes: Centrifuge 14 December 2026, coder/websocket 18 December 2026, gorilla/websocket 19 March 2025, melody 28 October 2025 and datastar-go 2 June 2026.
+
+## Related on this site
+
+- [chi](/libraries/chi/), for the HTTP around the WebSocket route
+- [coder/websocket](/libraries/coder-websocket/) and [gorilla/websocket](/libraries/gorilla-websocket/), for a bare connection
+- [Messaging and RPC](/libraries/messaging-rpc/), for messages between your own services
+- [net/http](/learn/net-http/), for handlers and `httptest`
+- [Goroutines](/learn/goroutines/), for why a blocking handler holds up a connection
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Centrifuge v0.40.1 on Linux (arm64). Every output is from a real run. The clients in the examples are Centrifuge's own Go client (centrifuge-go v0.13.0) standing in for a browser: no browser, centrifuge-js, Redis or Centrifugo was run, so the Redis fix comes from the README. The health table is one run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

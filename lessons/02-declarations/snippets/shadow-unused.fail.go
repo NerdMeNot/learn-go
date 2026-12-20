@@ -1,0 +1,12 @@
+package main
+
+import "fmt"
+
+func main() {
+	score := 90
+	medal := "none"
+	if score > 50 {
+		medal := "gold"
+	}
+	fmt.Println("medal:", medal)
+}

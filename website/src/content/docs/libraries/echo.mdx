@@ -1,0 +1,139 @@
+---
+title: "Serve a JSON API in Go with Echo"
+description: "What Echo v5 adds to net/http in Go: handlers that return errors, request binding and middleware, with two real gotchas run, and when chi or Gin fits better."
+sidebar:
+  label: "Echo"
+lib:
+  name: "Echo"
+  job: "serve-an-http-api"
+  facts:
+    what: 'Echo is a "High performance, extensible, minimalist Go web framework".'
+    source: "From its README. The core module compiles in no dependencies outside itself."
+    repo: "https://github.com/labstack/echo"
+    version: "v5.4.7 (run here; v5.5.0 is newer)"
+    released: "20 Nov 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You ask a bookshop API for `/books/1/`, with one slash too many. A router would normally say 404, or redirect you to `/books/1`. Echo does neither. It happily calls your handler and tells it the book's id is the text `1/`. Whether that's a bug depends entirely on what your handler does with the id, which is the kind of thing worth finding out on a Tuesday afternoon and not at 2am.
+
+</div>
+
+[Echo](https://github.com/labstack/echo) is a web framework. A request comes in, Echo finds the handler for its path, runs any middleware around it, and sends back whatever the handler produced. Middleware is code that sees a request before your handler does, to check a login or write a log line. Echo's twist is that handlers *return an error*, and one place turns every returned error into a response.
+
+## Why it makes sense
+
+You might not need it. Since Go 1.22 the standard library's [`ServeMux`](https://pkg.go.dev/net/http#ServeMux) does methods and `{id}` wildcards by itself, and for ten routes that's plenty.
+
+Echo starts to pay off when your handlers repeat the same chores: decode the JSON body, check it, write an error in the same shape as every other error. In Echo you write `c.Bind(&in)` and `return err`, and the repeated parts live in one place. Groups of routes can share middleware, too.
+
+The price is that your handlers are Echo handlers. They take a `*echo.Context` and not an `http.ResponseWriter` and `*http.Request`, so moving to another router means rewriting them. If you want middleware and route groups but plain `net/http` handlers, [chi](/libraries/chi/) is the closer fit.
+
+## Is anyone still looking after it?
+
+Yes. Echo v5.5.0 came out on 12 December 2026, and the repository was pushed to the same day. It's MIT licensed, not archived, and deps.dev lists no advisories for v5.4.7 or v5.5.0. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+Two version notes. The runs on this page use v5.4.7, because that was the newest on 28 November, when they were run, and v5.5.0 came later. Its [release notes](https://github.com/labstack/echo/releases/tag/v5.5.0) fix a stack overflow in `Response.Before` callbacks that has been there since v5.4.7, and list a few behaviour changes to read before you upgrade. I haven't re-run anything on v5.5.0.
+
+The other note is v4 versus v5. The README says "`v5` is the current major version, released on 2026-01-18" and that v4 "receives bug fixes until 2026-12-31 and security fixes until 2027-12-31". A tutorial from before 2026 is almost certainly v4, where a handler took an interface. Start new code on v5.
+
+## A quick example
+
+A small books API: `GET /books/{id}` returns a book and `POST /books` adds one. This is the Echo version, `main.go`. The `store` and `demo` pieces are the same in every program on the comparison page, so they're in the second box:
+
+<Files guide="libraries-web" dir="echo" files={['main.go', 'go.mod']} />
+
+<Files guide="libraries-web" dir="shared" files={['store.go', 'demo.go']} />
+
+`demo.go` starts the server with [`httptest.NewServer`](https://pkg.go.dev/net/http/httptest#NewServer) and sends nine requests. Here's what came back:
+
+<Session guide="libraries-web" run="echo" only={[0]} />
+
+Look at the POST handler. When the body is bad it just does `return err`, and a 400 comes out. The `*echo.Echo` at the bottom of `routes` is an ordinary `http.Handler`, so it plugs into `httptest` or any server you like. Echo's own 404 and 405 are JSON as well, which is what an API usually wants. The 405 even lists what you *can* do: `Allow: OPTIONS, GET`.
+
+## What's unusual about it
+
+**Errors are returned, not written.** Any handler or middleware can return an error, and a single [`HTTPErrorHandler`](https://github.com/labstack/echo/blob/v5.4.7/echo.go#L474) turns it into a status and a JSON body. If it carries a status code, as `Bind`'s errors do, that's the response. Anything else becomes a 500.
+
+**`e.Pre` runs before routing.** Normal middleware (`e.Use`) runs after Echo has picked a route. Middleware added with `Pre` runs first, so it can rewrite the path or method before the router sees them. The next section needs that.
+
+**The context is a struct now.** In v4, `echo.Context` was an interface. In v5, handlers take a `*echo.Context`. It's a small change in the signature that touches every handler you've got, which is why old tutorials don't compile.
+
+## Where it bites
+
+Two things I reproduced. Both compile and `go vet` is fine with them.
+
+<details>
+<summary>A trailing slash reaches your handler as part of the id</summary>
+
+Same route, `GET /books/:id`, same request, `GET /books/1/`. The first line is a plain `echo.New()`. The second adds Echo's `RemoveTrailingSlash` middleware with `e.Pre`:
+
+<Files guide="libraries-web" dir="snippet-echo-slash" files={['main.go']} run="echo-slash" />
+
+Plain Echo gave you `id="1/"` and a 200. In the books API above the number parser caught it and answered `bad id "1/"`. But a handler that uses the parameter as a string, a username or a slug or a filename, will look up the wrong thing without any complaint. [`RemoveTrailingSlash`](https://github.com/labstack/echo/blob/v5.4.7/middleware/slash.go#L94-L98) is documented as a "root level (before router) middleware", which is why it goes in `e.Pre`. If you add it with `e.Use`, the route has already been chosen.
+
+One more cost: `middleware` is a separate package, and importing it pulled in a module the core doesn't need:
+
+<Files guide="libraries-web" dir="snippet-echo-slash" files={['go.mod']} />
+
+</details>
+
+<details>
+<summary>The client gets "Bad Request", not the reason</summary>
+
+Look back at the run in the quick example, at the POST with a body cut off mid-JSON. The `net/http` version of this program answered `unexpected EOF`. The Echo one answered `{"message":"Bad Request"}`. The real error is still in there, wrapped inside Echo's `HTTPError`, but the default error handler leaves it out.
+
+That's a deliberate choice: [`DefaultHTTPErrorHandler(exposeError bool)`](https://github.com/labstack/echo/blob/v5.4.7/echo.go#L474) only adds the underlying error to the response when you pass `true`. It keeps parser messages and internal details away from strangers, and it also means a client developer sees nothing useful. Decide on purpose. I didn't run the `true` variant here, so check the output shape yourself before relying on it.
+
+</details>
+
+I also went looking for a route-conflict surprise like the one on [the chi page](/libraries/chi/), and for anything odd in how groups share middleware, but I didn't reproduce anything worth a box. This doesn't mean there's nothing there. It means I didn't find it.
+
+## What else is out there
+
+**[net/http on its own](/learn/net-http/)**: built in, with method and path routing. Start here, and leave only when you miss something.
+
+**[chi](/libraries/chi/)**: middleware and route groups, and your handlers stay plain `net/http`.
+
+**[Gin](/libraries/gin/)**: the one you'll see most in other people's code. Lots built in, heavier to depend on. Its own page is still being written.
+
+**[Fiber](/libraries/fiber/)**: feels like Express. It runs on fasthttp, so it isn't `net/http`. Its own page is still being written.
+
+
+## If an AI writes your Echo code
+
+An assistant trained mostly on older code will happily write Echo v4. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Use github.com/labstack/echo/v5. Handlers take *echo.Context and return error; do not write v4 code (echo.Context as an interface, github.com/labstack/echo/v4 imports).
+- Add middleware.RemoveTrailingSlash() with e.Pre, never e.Use, if "/x" and "/x/" should be the same route. Without it, "/books/1/" reaches the handler with id "1/".
+- Do not treat a path parameter as trusted. Validate it, even though the router matched it.
+- Echo's default error handler hides the cause of a returned error from the client. Do not expect err.Error() text in a 400 body unless exposeError is on.
+```
+
+## The health check, in full
+
+Echo, with the other frameworks from the comparison page. This run is from 28 November 2026, against v5.4.7:
+
+<Session guide="libraries-web" run="health" />
+
+Since then Echo has shipped v5.5.0 (12 December, no advisories on deps.dev). The health table is one run and changes between runs.
+
+## Related on this site
+
+- [chi](/libraries/chi/), for plain `net/http` handlers with groups and middleware
+- [net/http](/learn/net-http/), for handlers, servers and clients from the start
+- [Errors](/learn/errors/), for what returning an error from every handler is building on
+- [encoding/json](/learn/encoding-json/), for the struct tags behind `c.Bind`
+
+<Aside type="note" title="How this page was checked">
+The runs are the ones recorded for the comparison page: Go 1.27.5 and Echo v5.4.7 on Linux (arm64), on 19 December 2026. Nothing was re-run for this page. Version, licence, push date and advisories were read on 18 December 2026 from proxy.golang.org, the GitHub API and deps.dev. Quoted lines are from Echo's README and release notes. The `exposeError` behaviour comes from the source and was not run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,245 @@
+---
+title: "Go dependency injection: by hand, Wire, fx, dig and samber/do"
+description: "Dependency injection in Go, run for real: constructors wired in main first, then Wire's generated code, fx and dig at run time, and samber/do."
+sidebar:
+  label: "Dependency injection"
+library:
+  order: 5
+  group: "Build a service"
+  need: "Wire the app together"
+  libs:
+    - { name: "Wire", at: "wire-the-hand-written-code-generated", about: "Generates the wiring code you would have written by hand." }
+    - { name: "fx", at: "fx-an-application-framework-built-on-di", about: "Wires your app at startup and manages starting and stopping it." }
+    - { name: "dig", at: "dig-the-container-under-fx", about: "The container underneath fx, if you want it without the framework." }
+    - { name: "samber/do", at: "samberdo-a-container-with-generics", about: "A small container built on generics." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Dependency injection means a component is given what it needs instead of finding it itself. A handler is passed a service, a service is passed a store, and nothing reaches for a global. In Go that's a constructor with parameters, and most Go programs need nothing more.
+
+Here you'll wire one small application five ways. The first is by hand, in `main`. The others use the four libraries people compare: Google's Wire (code generation), Uber's fx and dig (reflection at run time) and samber/do (generics). You'll see each one run, each one fail when a dependency is missing, and what each adds to a build. Every library is at its newest release on 28 November 2026 (the versions are in the note at the end).
+
+<Remember>Write constructors that take their dependencies as parameters, and call them in order in `main`. A missing dependency is then a compile error. Reach for fx only when you also want its lifecycle and modules, and know that its mistakes show up at start-up, not at compile time.</Remember>
+
+## The application every version wires
+
+Five parts: a `Config`, a `*slog.Logger`, a `*Store` of users, a `*Greeter` that needs the config and the users, and an `http.ServeMux` that needs the greeter and the logger. The greeter asks for a `Users` interface, not a `*Store`, so a test can hand it a fake. Every constructor takes what it needs as parameters and nothing else. `demo.go` sends two requests to whichever server the program starts:
+
+<Files guide="libraries-dependency-injection" dir="shared" files={['app.go', 'demo.go']} />
+
+None of this code knows that a container exists. That's why every library on this page can wire these same constructors: "dependency injection" in Go is mostly this style of writing them, not a library.
+
+## By hand first: the composition root in main
+
+Go's own description of the technique is the [Wire blog post](https://go.dev/blog/wire) (2018): "Dependency injection is a standard technique for producing flexible and loosely coupled code, by explicitly providing components with all of the dependencies they need to work. In Go, this often takes the form of passing dependencies to constructors". `main` is the one place that knows every concrete type. It calls the constructors in order and passes each one what it needs:
+
+<Files guide="libraries-dependency-injection" dir="manual" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="manual" only={[0]} />
+
+That's the whole technique. The order is the dependency order, and it's written down where a reader can see it. An error from a constructor is an ordinary `if err != nil` in `main`. There is no reflection and no generated code, and nothing new to learn.
+
+### What it buys: a test passes a fake
+
+Taking an interface instead of a concrete store is what makes the greeter testable without a database. The test builds a `Greeter` with a map that satisfies `Users`:
+
+<Files guide="libraries-dependency-injection" dir="manual" files={['greeter_test.go']} />
+<Session guide="libraries-dependency-injection" run="manual" only={[1]} />
+
+The [test doubles lesson](/learn/test-doubles/) covers fakes, stubs and spies in depth, and [interfaces in practice](/learn/interfaces-in-practice/) covers why the interface belongs to the code that uses it (`Users` is declared beside `Greeter`, not beside `Store`).
+
+### A forgotten dependency does not compile
+
+Here `main` forgets to pass the store:
+
+<Files guide="libraries-dependency-injection" dir="snippet-manual-missing" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="manual-missing" />
+
+The compiler names the call, what it was given and what it wants. This is the baseline every library below is measured against. With hand wiring, a missing dependency, a wrong type, or a type that doesn't satisfy an interface is a compile error, and the program never starts.
+
+### When by hand is enough
+
+Almost always. The Wire post says when it stops being pleasant: "This technique works great at small scale, but larger applications can have a complex graph of dependencies, resulting in a big block of initialization code that's order-dependent but otherwise not very interesting." A service with twenty components has a `main` of perhaps forty lines. That's long, but every line is plain Go that your editor can jump through. Split it when it grows: a `newStorage(cfg)` function that returns the store and its cleanup, a `newHTTP(...)` that returns the handler. That's still hand wiring, in smaller pieces. The [constructors and options lesson](/learn/constructors-options/) covers writing the constructors themselves. The program has no dependencies at all ([the counts](#dependencies-side-by-side)).
+
+## Wire: the hand-written code, generated
+
+[Wire](/libraries/wire/) generates the `main` above instead of making you type it. You write an *injector*: a function whose body lists the providers (`wire.Build(...)`). The file has the `wireinject` build tag, so it is never compiled into the program. The `wire` command reads it and writes `wire_gen.go`.
+
+**Wire is no longer maintained.** Its README at v0.7.0 opens with a warning: "This project is no longer maintained. If you wish to update or extend wire, please do so in a fork." v0.7.0, released on 22 August 2025, is its last release, and the GitHub repository is archived (the [health check](#health-as-of-the-run) below reads both). It still works, as the runs here show, but no fix will come for a future Go change. It's here because many existing codebases use it, and because its output shows clearly what a DI tool does.
+
+The injector, and `main`, which calls it:
+
+<Files guide="libraries-dependency-injection" dir="wire" files={['wire.go', 'main.go']} />
+
+`wire.Bind` tells Wire that `*Store` is the `Users` the greeter needs: Wire matches types exactly and does not look for implementations itself. The `wire` command is a [tool dependency](https://go.dev/doc/modules/managing-dependencies#tools) of the module (`go get -tool github.com/google/wire/cmd/wire@v0.7.0`, Go 1.24+), so `go tool wire` runs the version pinned in `go.mod`:
+
+<Session guide="libraries-dependency-injection" run="wire" only={[0, 1, 2]} />
+
+Read `initMux` in the generated file. It's the hand-written `main` from the previous section, line for line: the constructors in dependency order, and an `if err != nil` after the one that can fail. That's Wire's strength. In the post's words, it "uses code generation rather than reflection or service locators". The result is code you could have written, and a reader, a debugger and the compiler all see it. The program compiles nothing from Wire: the `wire` package is imported only by `wire.go`, which the build tag leaves out.
+
+### Mistakes are found when wire runs
+
+Leave `NewStore` out of the list and the generator refuses, naming the line and the missing type:
+
+<Files guide="libraries-dependency-injection" dir="snippet-wire-missing" files={['wire.go']} />
+<Session guide="libraries-dependency-injection" run="wire-missing" />
+
+### Gotcha: the old wire_gen.go still builds
+
+Look at the second step above. `go tool wire` failed, yet `go build .` succeeded. The broken `wire.go` is left out of the build by its tag, and the `wire_gen.go` from the last good run is still there, so the program builds with the old wiring. Nothing in `go build` or `go test` runs Wire. So if you change the providers and forget to regenerate, nothing tells you until someone runs the generator. The usual guard is a CI step that runs `go generate ./...` (the generated file carries a `//go:generate` line) and fails if `git diff --exit-code` finds a change.
+
+### Gotcha: a provider nothing needs is an error
+
+Wire is strict in the other direction too. A provider in the list that no part of the graph uses fails generation:
+
+<Files guide="libraries-dependency-injection" dir="snippet-wire-unused" files={['metrics.go']} />
+<Session guide="libraries-dependency-injection" run="wire-unused" />
+
+That keeps the list honest. But it means a provider set shared between several injectors can't carry extras that one injector doesn't use. fx behaves the opposite way, as the next section shows.
+
+### What Wire adds to the module
+
+The tool dependency puts the `wire` command's own requirements (`golang.org/x/tools`, `google/subcommands` and others) into `go.mod`, so the graph grew from 2 lines to 22 and the build list to 12 modules, while the program still compiles only itself:
+
+<Session guide="libraries-dependency-injection" run="wire" only={[3, 4, 5, 6]} />
+
+## fx: an application framework built on DI
+
+[fx](/libraries/fx/) is "a dependency injection system for Go", and its README says it is "the backbone of nearly all Go services at Uber". It does more than wire constructors. It owns the application's lifecycle: constructors register `OnStart` and `OnStop` hooks, and fx runs the start hooks in dependency order and the stop hooks in reverse. That's the reason to use it. The doc of `fx.Provide` says constructors "should avoid spawning goroutines. Things like server listen loops, background timer loops, and background processing goroutines should instead be managed using Lifecycle callbacks." This program adds one constructor written for fx, `NewServer`, which hooks the test server's `Start` and `Close` into the lifecycle:
+
+<Files guide="libraries-dependency-injection" dir="fx" files={['main.go']} />
+
+`fx.Annotate(NewStore, fx.As(new(Users)))` does what `wire.Bind` did. `fx.Populate(&srv)` asks for the server, so fx builds it and everything it needs. A real service would call `app.Run()`, which starts, waits for a signal, and stops. This one starts, sends the two requests and stops. The output is fx's default logger, on standard error, interleaved with the program's own:
+
+<Session guide="libraries-dependency-injection" run="fx" only={[0]} />
+
+Every `PROVIDE` line is a constructor registered, `RUN` is one being called, with its time, and the `HOOK` lines are the lifecycle. This log is how an fx application explains itself. Without it, the order in which things were built is not visible in the code. Pass `fx.NopLogger`, or `fx.WithLogger` with an `fxevent.Logger` of your own, to quiet it or route it to your logger.
+
+### A missing dependency compiles, then fails at start-up
+
+Leave `NewStore` out of `fx.Provide`. The program builds, because the compiler cannot see the graph that fx resolves at run time. It fails when it starts:
+
+<Files guide="libraries-dependency-injection" dir="snippet-fx-missing" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="fx-missing" />
+
+The message is good. It walks the chain from the server down to `NewGreeter`, names the file and line of each constructor, and ends with `missing type: main.Users (did you mean to Provide it?)`. But it arrives when the program starts, not when it compiles, and only for the paths that start-up actually builds. The usual guard is a test that calls `fx.New` with the application's options and checks `app.Err()` (fx also has [`fx.ValidateApp`](https://pkg.go.dev/go.uber.org/fx#ValidateApp) for that), so CI catches what the compiler cannot.
+
+### Gotcha: a constructor nothing asks for never runs
+
+`fx.Provide` only records constructors. Its doc: "Constructors are called only if one or more of their returned types are needed, and their results are cached for reuse". That's a feature: it makes it "perfectly reasonable to Provide a large number of constructors even if only a fraction of them are used". It's also a trap when a constructor has a side effect the program relies on, such as registering metrics or a route:
+
+<Files guide="libraries-dependency-injection" dir="snippet-fx-lazy" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="fx-lazy" />
+
+The first application had `NewMetrics` and no error, and `metrics registered` never printed. Only an `fx.Invoke` of a function that takes `*Metrics` (or another constructor that needs it) made fx call it. Wire, as above, refuses an unused provider instead. With hand wiring the question does not arise: a constructor you call runs.
+
+### What fx pulls in
+
+fx is built on dig and logs through zap, and both are compiled in:
+
+<Session guide="libraries-dependency-injection" run="fx" only={[5]} />
+
+`golang.org/x/sys` comes from zap. The built program is 1.4 MB larger than the hand-wired one ([the numbers](#dependencies-side-by-side)), and the graph lists the requirements of all four of those modules.
+
+## dig: the container under fx
+
+[dig](/libraries/dig/) is "a reflection based dependency injection toolkit for Go", and its README is unusually direct about where it belongs. It is "Good for: Powering an application framework, e.g. Fx" and "Resolving the object graph during process startup", and "Bad for: Using in place of an application framework, e.g. Fx", "Resolving dependencies after the process has already started" and "Exposing to user-land code as a Service Locator". Used on its own, it is a container without fx's lifecycle or logging:
+
+<Files guide="libraries-dependency-injection" dir="dig" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="dig" only={[0]} />
+
+`Provide` returns an error for a bad constructor (a function with no results, a type provided twice), so each one has to be checked. `Invoke` builds what its function's parameters ask for. dig compiles in itself and nothing else.
+
+### Gotcha: a type that satisfies the interface is not used for it
+
+The compiler knows that `*Store` satisfies `Users`. dig does not look: it matches types exactly. Provide `NewStore` without `dig.As(new(Users))`, and the program compiles and then fails:
+
+<Files guide="libraries-dependency-injection" dir="snippet-dig-missing" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="dig-missing" />
+
+`missing type: main.Users (did you mean *main.Store?)`: dig noticed the near miss and said so, which is as good as a run-time error gets. The same is true of fx (`fx.As`), Wire (`wire.Bind`) and samber/do (`do.As`). You have to tell each container which concrete type stands for each interface: one line per interface that hand wiring doesn't need.
+
+And `dig.As` replaces the type rather than adding to it. Its doc: the values "will be then available in the container as implementations of all of those interfaces, but not as the value itself". After `dig.As(new(Users))`, nothing can ask for `*Store` any more.
+
+## samber/do: a container with generics
+
+[samber/do](/libraries/samber-do/) describes itself as "A dependency injection toolkit based on Go 1.18+ Generics", and says it "may replace the fantastic `uber/dig` package" ([README, v2.1.0](https://github.com/samber/do/blob/v2.1.0/README.md)). Version 2 is a separate module path, `github.com/samber/do/v2`. Instead of reading constructor signatures by reflection, each provider is a `func(do.Injector) (T, error)` that asks the injector for what it needs:
+
+<Files guide="libraries-dependency-injection" dir="do" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="do" only={[0]} />
+
+`do.MustInvoke[*Greeter](i)` is typed, so the result needs no type assertion. The cost is that every provider is a small wrapper that pulls its dependencies out of the injector by type. That's the "service locator" style dig's README warns against: the providers depend on the container, not only on their parameters.
+
+samber/do also does what fx does for lifecycle (services that implement a shutdown or health-check interface are called in dependency order) and more (named services, scopes, transient services, a web UI to inspect the graph).
+
+### A missing dependency is a panic
+
+Leave the store out. The program compiles, and the `Must` call panics when the mux is first asked for:
+
+<Files guide="libraries-dependency-injection" dir="snippet-do-missing" files={['main.go']} />
+<Session guide="libraries-dependency-injection" run="do-missing" />
+
+The message lists the services the injector has and the path that led to the missing one. Use `do.Invoke` (which returns an error) instead of `do.MustInvoke` in `main` if the program should exit cleanly. Inside providers, `Must` is the common style, and the panic is the error report.
+
+The README lists "Lightweight, no dependencies" among its features. The build compiles one module besides samber/do itself, `samber/go-type-to-string`, which is the same author's:
+
+<Session guide="libraries-dependency-injection" run="do" only={[5]} />
+
+## Dependencies side by side
+
+Each session above ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts), run in that version's module. None of the containers is heavy, so weight isn't what decides here. By hand:
+
+<Session guide="libraries-dependency-injection" run="manual" only={[2, 3, 4, 5]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| By hand | 9,867,325 | 2 | 1 | 1 |
+| Wire v0.7.0 | 9,867,010 | 22 | 12 | 1 |
+| fx v1.24.0 | 11,230,168 | 32 | 12 | 6 |
+| dig v1.19.0 | 10,368,056 | 7 | 6 | 2 |
+| samber/do v2.1.0 | 10,481,095 | 5 | 3 | 3 |
+
+<Session guide="libraries-dependency-injection" run="fx" only={[1, 2, 3, 4]} title="fx" />
+<Session guide="libraries-dependency-injection" run="dig" only={[1, 2, 3, 4]} title="dig" />
+<Session guide="libraries-dependency-injection" run="do" only={[1, 2, 3, 4]} title="samber/do" />
+
+Wire's program is the hand-wired one, a few bytes apart; its graph lines are the generator's, which the module records but never compiles in. The size isn't what matters most. What matters is the last column, and the one no table shows: which mistakes the compiler catches.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for the run-time containers, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-dependency-injection" run="health" />
+
+Wire has a table of its own, without `-strict`, because its archived repository would fail that check. That's the point of the check: a page can't recommend it without saying so.
+
+<Session guide="libraries-dependency-injection" run="health-wire" />
+
+fx and dig are maintained by Uber, though neither has released since May 2025. On 28 November 2026 pkg.go.dev listed 3,083 known modules importing fx, 966 importing dig, 188 importing samber/do v2 and 2,527 importing Wire ([fx "Imported by"](https://pkg.go.dev/go.uber.org/fx?tab=importedby)).
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| Any service of ordinary size | Constructors with parameters, called in order in `main` |
+| A `main` that has grown long | The same, split into functions that each build one part and return its cleanup |
+| Generated wiring in a codebase that already uses it | Wire, knowing it is archived; run `go generate` in CI and fail on a diff |
+| Lifecycle hooks in dependency order and modules shared across many services | fx, with a test that builds the app and checks `app.Err()` |
+| A container to build a framework of your own on | dig |
+| A container with typed lookups, scopes and health checks | samber/do v2 |
+
+The Go community leans strongly to the first row, and so does this page. Hand wiring is the only version where the compiler checks the whole graph. The containers trade that check for less code in `main`, and turn a missing or mistyped dependency into an error at start-up.
+
+Containers help in three cases: the graph is large and changes often; many teams share components that must be assembled the same way (the reason fx exists at Uber); or ordered start-up and shutdown of many parts is real work. If none of that is true, a long `main` is cheaper than any of them. If you're coming from Spring, .NET or Angular, where a container is the default, start without one and wait for the pain before adding it.
+
+## Read more
+
+- [The Wire blog post](https://go.dev/blog/wire) (2018), which explains the problem well, whatever tool solves it. [Wire's user guide](https://github.com/google/wire/blob/v0.7.0/docs/guide.md) and [best practices](https://github.com/google/wire/blob/v0.7.0/docs/best-practices.md).
+- [fx](https://pkg.go.dev/go.uber.org/fx) and its [documentation site](https://uber-go.github.io/fx/), [dig](https://pkg.go.dev/go.uber.org/dig), [samber/do v2](https://pkg.go.dev/github.com/samber/do/v2).
+- On this site: [constructors and options](/learn/constructors-options/), [interfaces](/learn/interfaces/), [interfaces in practice](/learn/interfaces-in-practice/), [test doubles](/learn/test-doubles/).
+- [How this section picks libraries](/libraries/how-we-pick/) and the [command line and configuration page](/libraries/cli-config/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 in the site's runner image with Go 1.27.5, against the newest releases on proxy.golang.org on 28 November 2026: Wire v0.7.0, fx v1.24.0, dig v1.19.0 and samber/do v2.1.0. The versions are pinned in each folder's `go.mod` and `go.sum` (`go get -tool` for the `wire` command). `wire_gen.go` was written by `go tool wire` in that image, and the session writes it again. Every output shown is from those runs. The health tables change between runs, are one run each, and are re-run weekly. Quotations are from each project's README and package docs at the pinned versions and from the Go blog. The "Imported by" counts are from pkg.go.dev on the same day. A newer release may change a detail here; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

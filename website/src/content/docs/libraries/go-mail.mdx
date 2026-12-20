@@ -1,0 +1,172 @@
+---
+title: "Send email with attachments in Go using go-mail"
+description: "What go-mail adds to Go's net/smtp: a quick example with an attachment, four places it bites with real runs, and when go-imap or Resend's SDK fits better."
+sidebar:
+  label: "go-mail"
+lib:
+  name: "go-mail"
+  job: "send-an-email"
+  facts:
+    what: 'go-mail is "a modern, feature-rich library for composing and sending mail with Go".'
+    source: "From its README. Two dependencies outside the standard library: golang.org/x/crypto and golang.org/x/text."
+    repo: "https://github.com/wneessen/go-mail"
+    version: "v0.8.2"
+    released: "8 Nov 2026"
+    licence: "MIT, BSD-3-Clause"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your program emails Grace a report. You typed `reprot.pdf`, which is not a file. Does the send fail? It does not. Grace gets a message that says "the report is attached", with nothing attached, and your program logs a success. go-mail is a well-kept library, and this is the first thing to see before you trust it with invoices.
+
+</div>
+
+[go-mail](https://github.com/wneessen/go-mail) writes email and sends it over SMTP. You describe the message (from, to, a plain-text body, an HTML version, attachments), point a client at a mail server and call `DialAndSend`. It builds the MIME structure, encodes the headers and handles TLS and login.
+
+## Why it makes sense
+
+The standard library has [`net/smtp`](https://pkg.go.dev/net/smtp), and for one plain-text line to one person it's fine. But `smtp.SendMail` takes the finished message as bytes. The `From:` header, line endings, the encoding of an accented subject and the multipart boundary for attachments are all yours to write. Its doc says it ["is frozen and is not accepting new features"](https://pkg.go.dev/net/smtp). go-mail's `smtp` package began as a copy of it and kept going, and its [README](https://github.com/wneessen/go-mail/blob/v0.8.2/README.md) lists several login mechanisms, DKIM signing, templates and writing messages to `.eml` files.
+
+You might not need SMTP at all: if your provider has an HTTP API and an SDK, like Resend below, sending is a function call.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.8.2, released 8 November 2026. The last push was 16 December, the repository isn't archived, and the licence is MIT (its `smtp` package, forked from the standard library, is BSD-3-Clause). No known advisories, as of 18 December ([the full check is at the bottom](#the-health-check-in-full)).
+
+It's version 0.x, and the [semver rules](https://semver.org/#spec-item-4) say that for 0.x, "anything MAY change at any time". Pin the version and read the release notes when you bump it.
+
+## A quick example
+
+There's no mail server here, so this page uses a stand-in: `fakesmtp`, under 200 lines of Go that listen on a local port, say the right SMTP words and keep what they're sent (second tab). Everything in the first tab is go-mail.
+
+Ada writes to Grace, copies Hopper and quietly bcc's her boss.
+
+<Files guide="libraries-go-mail" dir="ws" files={['app/main.go', 'fakesmtp/fakesmtp.go', 'go.mod']} />
+
+<Session guide="libraries-go-mail" run="run" />
+
+Three people are on the envelope, the list the server delivers to. The headers only name two, because bcc is never written out: [the loop that writes the address headers](https://github.com/wneessen/go-mail/blob/v0.8.2/msgwriter.go#L121) only has `To`, `Cc` and `ReplyTo`. The message arrived in three parts: plain text, HTML, and the attachment.
+
+Against a real server, use something like `mail.NewClient("smtp.example.com", mail.WithPort(587), mail.WithSMTPAuth(mail.SMTPAuthAutoDiscover), mail.WithUsername(...), mail.WithPassword(...))`. Not run, because it needs an account.
+
+## What's unusual about it
+
+**A message can write itself.** `*mail.Msg` has a [`WriteTo`](https://pkg.go.dev/github.com/wneessen/go-mail@v0.8.2#Msg.WriteTo), so you can see what would go on the wire, or save it, with no server involved:
+
+<Session guide="libraries-go-mail" run="preview" />
+
+That accented subject became `=?UTF-8?q?...?=`, which is how email gets non-ASCII text through a header. (We turned off the `User-Agent` header it adds by default, `go-mail v0.8.2 // https://github.com/wneessen/go-mail`, to keep the output short. [Here's where it's added](https://github.com/wneessen/go-mail/blob/v0.8.2/msg.go#L2990-L2999).) It's just an `io.WriterTo` (see [os and io](/learn/os-io/)).
+
+**One bad address sinks the whole message.** Grace and Linus have mailboxes. Typo doesn't.
+
+<Session guide="libraries-go-mail" run="rcpt" />
+
+Nobody gets it. The server accepted Grace and Linus, but go-mail, on any refusal, [resets the session](https://github.com/wneessen/go-mail/blob/v0.8.2/client.go#L1759-L1776) without sending. The error is a `*mail.SendError`, which you can pull out with `errors.As` (see the [errors lesson](/learn/errors/)). It tells you the SMTP code, and whether a retry might work (`IsTemp`).
+
+## Where it bites
+
+<details>
+<summary>AttachFile with a typo sends the email anyway</summary>
+
+A typo'd path, the right path, and `AttachFromIOFS` with the same typo.
+
+<Session guide="libraries-go-mail" run="attach" />
+
+[`AttachFile`](https://github.com/wneessen/go-mail/blob/v0.8.2/msg.go#L2164-L2170) has no return value, and if [the file isn't there](https://github.com/wneessen/go-mail/blob/v0.8.2/msg.go#L3080-L3085) it returns without adding anything. The send then succeeds, and its doc comment doesn't mention this. `AttachFromIOFS` and `AttachReader` do return an error. Use one of those, or check `len(m.GetAttachments())` after you attach.
+
+<Files guide="libraries-go-mail" dir="ws" files={['attach/main.go']} />
+
+</details>
+
+<details>
+<summary>A send that fails can still deliver half the email</summary>
+
+The one that worries us most. `AttachFile` checks that the file exists, but it's only *read* when you send. What if something tidies up your temp folder in between?
+
+<Session guide="libraries-go-mail" run="half" />
+
+`DialAndSend` returned an error, and `IsDelivered()` says false. The server has the message, though: the headers, the body, and the start of the attachment. When writing the attachment fails, go-mail closes the connection with `QUIT` ([`CloseWithSMTPClient`](https://github.com/wneessen/go-mail/blob/v0.8.2/client.go#L1326-L1340) does that on the way out), and in Go's `textproto`, [sending any command ends the message being written](https://github.com/golang/go/blob/go1.27.4/src/net/textproto/writer.go#L29-L34). To the server, the message was just a short one, and it said `250 queued`. go-mail expected `221` (goodbye) back from its `QUIT`, got `250 queued` instead, and reports that as the second line of the error.
+
+This is a stand-in server, and it doesn't check that the MIME is complete. A real server might refuse a message that stops mid-attachment, and it might not; we haven't tested one. A quick search of the repository's issues found nothing about it.
+
+So open attachments yourself and pass the bytes to `AttachReader`, which [reads everything into memory at that moment](https://github.com/wneessen/go-mail/blob/v0.8.2/msg.go#L2188), so a missing file fails before you've dialled anyone. If you retry after a "sending message content" error, the first try may have gone out, cut off.
+
+<Files guide="libraries-go-mail" dir="ws" files={['half/main.go']} />
+
+</details>
+
+<details>
+<summary>On a local test server, the default client won't send. And a password alone logs nobody in.</summary>
+
+Both show up the first time you point go-mail at a local server. First, a dev server with no TLS, with the default settings and then with `NoTLS`:
+
+<Session guide="libraries-go-mail" run="tls" />
+
+The default policy is [`TLSMandatory`](https://github.com/wneessen/go-mail/blob/v0.8.2/client.go#L38-L39): if the server doesn't offer STARTTLS, go-mail refuses to talk. That's the right default for the open internet, and the error says what's wrong. For a `localhost` server you control, say `mail.WithTLSPolicy(mail.NoTLS)`. The doc comment on `WithTLSPolicy` says it is [recommended to use `WithTLSPortPolicy` instead](https://pkg.go.dev/github.com/wneessen/go-mail@v0.8.2#WithTLSPolicy).
+
+Second, a server that wants you to log in, with a username and password and nothing else, and then with an auth type:
+
+<Session guide="libraries-go-mail" run="auth" />
+
+[`WithUsername`'s doc comment](https://github.com/wneessen/go-mail/blob/v0.8.2/client.go#L584-L589) says setting a username "alone does NOT enable SMTP authentication". Without `WithSMTPAuth`, go-mail logs in as nobody and finds out when the server refuses.
+
+<Files guide="libraries-go-mail" dir="ws" files={['tls/main.go', 'auth/main.go']} />
+
+</details>
+
+<details>
+<summary>Sending the same Msg twice sends the same Message-ID twice</summary>
+
+Three people to email: one message with `To` changed in a loop, next to a new message each time. The Message-ID is the label every email carries, and each message is supposed to have its own. Which ones share?
+
+<Session guide="libraries-go-mail" run="reuse" />
+
+go-mail [only makes a `Message-ID` (and a `Date`) if the message doesn't have one](https://github.com/wneessen/go-mail/blob/v0.8.2/msg.go#L3012-L3019), so your second email is the first one's twin. [RFC 5322](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.4) says "a message identifier pertains to exactly one version of a particular message". We haven't tested what any mail client does with duplicates. Build a new `Msg` per email; it's cheap.
+
+<Files guide="libraries-go-mail" dir="ws" files={['reuse/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[net/smtp](https://pkg.go.dev/net/smtp)**, from the standard library, is enough for a short plain-text message to a few people if you're happy to write the headers yourself. It's frozen, so it won't learn attachments.
+
+**[go-imap](/libraries/go-imap/)** reads a mailbox over IMAP: the receiving half, where go-mail sends. Its README says v2, "an IMAP4rev2 library for Go", ["is still in development"](https://github.com/emersion/go-imap/blob/v2/README.md). The newest v2 tag is v2.0.0-beta.10 from 11 December 2026, and v1 (v1.2.1) is from May 2022. Not run, because it needs a mail account.
+
+**[Resend's Go SDK](/libraries/resend-sdk/)** is the official client for Resend users. It calls Resend's HTTP API with an API key rather than talking SMTP, and only works with that service. The README example is `client.Emails.Send(params)`. The module path is now `/v4` (v4.18.0, 17 December 2026). Not run, because it needs an account and a key.
+
+## If an AI writes your go-mail code
+
+An assistant will write a clean-looking `DialAndSend` and move on:
+
+```text title="AGENTS.md or CLAUDE.md"
+- AttachFile ignores a path that doesn't exist and returns nothing. Use AttachReader or AttachFromIOFS, which return errors, or check len(m.GetAttachments()) afterwards.
+- Read attachment files yourself and pass the bytes to AttachReader. A file that vanishes between AttachFile and DialAndSend makes the send fail after the server has already accepted a cut-off message.
+- Build a new mail.Msg for every email. A reused Msg keeps its first Message-ID and Date.
+- WithUsername and WithPassword do not log in by themselves. Add WithSMTPAuth. Keep the default TLSMandatory for real servers and use NoTLS only for a local dev server.
+- One refused recipient fails the whole message. Remove it and send again.
+```
+
+## The health check, in full
+
+go-mail and the two libraries above (net/smtp is part of Go, so it isn't in the table):
+
+<Session guide="libraries-go-mail" run="health" />
+
+GitHub's rate limit for requests without a token ran out, so the last two columns say "unknown". On 18 December, from `gh api repos/wneessen/go-mail`: not archived, last pushed 16 December 2026, MIT. For go-imap, not archived, last pushed 11 December. For resend-go, not archived, last pushed 17 December. The table's v4 line is the one the SDK's README tells you to install, and `-strict` passed.
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for `io.WriterTo` and what a message that "writes itself" is
+- [Errors](/learn/errors/), for `errors.As` and `SendError`
+- [Test doubles](/learn/test-doubles/), for the idea behind `fakesmtp`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-mail v0.8.2 on Linux (arm64). Every program is complete and every output is from a real run. All the sending was to `fakesmtp`; no real mail server, account or password was used, so how real servers react to the cut-off message and to a reused Message-ID is untested. go-imap and the Resend SDK were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

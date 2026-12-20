@@ -1,0 +1,650 @@
+---
+title: "You probably don't need that interface"
+description: "A Go API with an interface for every layer and mocks for every test, then the same API without them: what each one costs, and when an interface is right."
+sidebar:
+  label: "You probably don't need that interface"
+read:
+  order: 21
+  shelf: "The ones with opinions"
+  dek: "Every test is green and the signup form is throwing away people's phone numbers. Let's find out how, and then delete some code."
+  cover: "--- PASS: TestGetShowsPhone (0.00s)\n--- PASS: TestFindReturnsPhone (0.00s)\n$ curl -s localhost:8080/users/1\n{\"id\":1,\"email\":\"ada@example.com\",\"phone\":\"\"}"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session, Tree } from '../../../components/guide'
+import Click from '../../../components/read/stop-making-interfaces/Click.astro'
+import Edits from '../../../components/read/stop-making-interfaces/Edits.astro'
+import Joins from '../../../components/read/stop-making-interfaces/Joins.astro'
+import Phone from '../../../components/read/stop-making-interfaces/Phone.astro'
+import Trip from '../../../components/read/stop-making-interfaces/Trip.astro'
+import When from '../../../components/read/stop-making-interfaces/When.astro'
+
+The ticket says "add a phone number to signup". You add the field. There are tests for it. You run them.
+
+<Session guide="articles-stop-making-interfaces" run="opening" only={[0]} />
+
+All green. There's a test called `TestGetShowsPhone`, which is about as on the nose as a test can be, and it passed.
+
+You're about to open the pull request, and then, for no particular reason, you do the unprofessional thing and try it. You start the app, sign up, and ask for the user back.
+
+<Session guide="articles-stop-making-interfaces" run="opening" only={[2, 3, 4]} />
+
+Look at the last three characters of that last line. `"phone":""`.
+
+The signup said 555-0142. A moment later the same app, asked about the same user, has never heard of a phone number. And the test whose entire job is to check that we show the phone number is sitting up there going PASS.
+
+This post is about how a codebase gets into a state where both of those things are true at once. The short version is that it has an interface for everything, which a lot of us were taught is what clean code looks like. I think it's a bad default, and I'd like to talk you out of it. We'll read this app, change it, fix the bug three times, and then delete about a third of it. After that I'll argue the other side, because there are places where an interface is exactly right. (If you do hexagonal architecture and you can already feel a comment forming, [there's a section for you](#but-i-do-hexagonal).)
+
+If you know what a struct and a method are, and you've written `if err != nil`, you know enough.
+
+## The app
+
+It's a signup API. You can create a user and you can fetch a user. That's the whole product. Here's how it's laid out:
+
+<Tree guide="articles-stop-making-interfaces" dir="layered" name="signup" hide={['go.sum']} notes={{ 'handler/user.go': 'HTTP', 'service/user.go': 'the rules', 'repository/user.go': 'the SQL', 'model/user.go': 'what a user is' }} />
+
+If you've worked on a backend with other people, you have seen this before and you could probably have drawn it from memory. The handler deals with HTTP. The service holds the business rules. The repository talks to the database. And between each of them there's an interface.
+
+In case that word is still a bit slippery: an interface is a job advert. It's a list of things somebody needs to be able to do, with no word on who does them.
+
+```go
+type UserRepository interface {
+	// "Wanted: someone who can save a user, and someone who can fetch one."
+	Create(ctx context.Context, u model.User) (int64, error)
+	Get(ctx context.Context, id int64) (model.User, error)
+}
+```
+
+There's no code in there. No SQL, no database. In Go you don't even apply for the job. Any type that happens to have those two methods, with those signatures, [is automatically a `UserRepository`](https://go.dev/doc/faq#implements_interface).
+
+We have one type that does, and it's where the SQL lives:
+
+```go
+func (r *sqliteRepository) Create(ctx context.Context, u model.User) (int64, error) {
+	res, err := r.db.ExecContext(ctx,
+		`INSERT INTO users ...`, // the actual work
+```
+
+The service doesn't know that type exists. It only knows the advert:
+
+```go
+type userService struct {
+	repo repository.UserRepository // somebody who can Create and Get. no idea who.
+}
+```
+
+And the handler does the same trick one level up, with a `UserService` interface. So a signup arrives over HTTP and goes on a little journey. Follow it down once, because the rest of the post is about this shape:
+
+<Trip
+  scene="layered"
+  title="One signup, on its way to one INSERT"
+  caption="A drawing of the call path through the code above, slowed down."
+/>
+
+Why would anybody build it like this? For a few reasons that all sound good. You can swap the database later. Each layer can be understood on its own. And the big one: **you can test each layer without the others**, by handing it a fake.
+
+That fake is called a mock, and there's one per interface. This is the entire mock repository:
+
+```go
+type UserRepository struct {
+	CreateFunc func(ctx context.Context, u model.User) (int64, error)
+	GetFunc    func(ctx context.Context, id int64) (model.User, error)
+}
+
+func (m *UserRepository) Create(ctx context.Context, u model.User) (int64, error) {
+	return m.CreateFunc(ctx, u) // do whatever the test said to do
+}
+
+func (m *UserRepository) Get(ctx context.Context, id int64) (model.User, error) {
+	return m.GetFunc(ctx, id) // same
+}
+```
+
+It has a `Create` and a `Get`, so it gets the job. What it does when you call it is whatever the test tells it to do. Keep half an eye on that.
+
+<details>
+<summary>Want to read the whole app? It's about five minutes</summary>
+
+<Files guide="articles-stop-making-interfaces" dir="layered" files={['handler/user.go', 'service/user.go', 'repository/user.go', 'model/user.go', 'cmd/server/main.go', 'mocks/repository.go', 'mocks/service.go']} />
+
+</details>
+
+## Try to read it
+
+Before we fix anything, let's do the most ordinary thing you ever do to a codebase. You're new, or you wrote it eight months ago, which is the same. You want to know what happens when somebody signs up.
+
+So you open the handler and find this on line 31:
+
+```go
+	u, err := h.svc.SignUp(r.Context(), u)
+```
+
+Great, a function called `SignUp`. You cmd-click it.
+
+Your editor asks a program called [gopls](https://go.dev/gopls/) where that's defined, and gopls has a command line, so we can ask it the same question and see what it says. File, line, column:
+
+<Session guide="articles-stop-making-interfaces" run="definition" only={[1]} />
+
+`service/user.go`, line 10. Which is the line in the interface. You clicked on a function call to see what the function does, and you've been delivered to a place that contains no function.
+
+gopls isn't wrong. From where the handler stands, that's all `SignUp` is. But you still have your question, so you ask the follow-up: fine, who *implements* this?
+
+<Session guide="articles-stop-making-interfaces" run="definition" only={[2]} />
+
+Two answers. One is in `service/user.go`, and that's the real one. The other is in `mocks/`.
+
+So the reason you can't click through to the code is that there might be more than one thing on the other end. And the only reason there's more than one thing on the other end is that we wrote a second one, ourselves, so that there could be.
+
+It only costs you ten seconds or so. But you pay it at every layer, every time you read the code.
+
+## Try to change it
+
+Next most ordinary thing: a new endpoint. People want to delete their account. `DELETE /users/42`.
+
+The actual work here is one line of SQL, `DELETE FROM users WHERE id = ?`. Before you read on, have a guess at how many edits it takes to get that line into this app.
+
+Let's do it outside in and let the compiler tell us what's next. We add the route and a handler for it, which calls `h.svc.Delete`, and we build:
+
+<Session guide="articles-stop-making-interfaces" run="cancel" only={[0]} />
+
+Of course, it's not in the interface. **Edit two**, add `Delete` to `UserService`. Build again:
+
+<Session guide="articles-stop-making-interfaces" run="cancel" only={[1]} />
+
+Now we've promised something we can't do. **Edit three**, write `userService.Delete`, whose body is one line that calls `s.repo.Delete`. Build:
+
+<Session guide="articles-stop-making-interfaces" run="cancel" only={[2]} />
+
+You can see where this is going. **Edit four** is the other interface:
+
+<Session guide="articles-stop-making-interfaces" run="cancel" only={[3]} />
+
+**Edit five.** At last, we write the line of SQL. It builds! We run the tests:
+
+<Session guide="articles-stop-making-interfaces" run="cancel" only={[4]} />
+
+The mocks. They answered the job advert back when the job was two things, and now it's three, so they're unqualified and none of the tests compile. Not the tests for deleting, which don't exist. *All* of them. **Edit six**, the mock repository:
+
+<Session guide="articles-stop-making-interfaces" run="cancel" only={[5]} />
+
+One down. **Edit seven**, the mock service:
+
+<Session guide="articles-stop-making-interfaces" run="cancel" only={[6]} />
+
+Seven edits, in five files, to deliver one line of SQL. We haven't written a test for the new endpoint yet. Every one of those passing tests is about code that was already there.
+
+Now, typing is cheap, and your editor or your AI will happily generate five of those seven. If that were the whole cost I wouldn't be writing this. You could look at it and say: fine, it's tedious, but that's the price of having such good tests.
+
+So let's look at the tests.
+
+## How did that pass?
+
+Back to the phone number. Here's `TestFindReturnsPhone`, one of the tests that passed at the top of the post. Read it slowly.
+
+```go
+func TestFindReturnsPhone(t *testing.T) {
+	repo := &mocks.UserRepository{
+		GetFunc: func(ctx context.Context, id int64) (model.User, error) {
+			// when asked for a user, say their phone number is 555-0142
+			return model.User{ID: 1, Email: "ada@example.com", Phone: "555-0142"}, nil
+		},
+	}
+	u, err := New(repo).Find(t.Context(), 1)
+	// is their phone number 555-0142?
+	if err != nil || u.Phone != "555-0142" {
+		t.Fatalf("got %+v, %v", u, err)
+	}
+}
+```
+
+There's nothing sneaky in it. It's a completely standard unit test. But follow the phone number. Where does it start, and where does it end up?
+
+<Phone
+  scene="mock"
+  title="We told it the answer, then asked it the answer"
+  caption="A drawing of TestFindReturnsPhone, slowed down."
+/>
+
+It's like putting your own mobile number down as your reference on a job application. They'll ring up, somebody will say you're excellent, and everything about the process will have worked.
+
+To be fair to the test, it does prove something. It proves that `Find` returns what the repository returns. `Find` is one line long and that line is `return s.repo.Get(ctx, id)`, so I hope we're all very reassured.
+
+## Fix one: test it harder
+
+The natural reaction to a bug the tests missed is to write the missing test. And there's an obvious one. We test reading the phone number, but nothing tests that signing up *saves* it.
+
+Mocks can do that. We have the mock hold on to whatever it's given, and then we inspect it:
+
+```go
+func TestSignUpSavesPhone(t *testing.T) {
+	var saved model.User
+	repo := &mocks.UserRepository{
+		CreateFunc: func(ctx context.Context, u model.User) (int64, error) {
+			saved = u // keep whatever the service hands us
+			return 1, nil
+		},
+	}
+	_, err := New(repo).SignUp(t.Context(), model.User{Email: "ada@example.com", Phone: "555-0142"})
+	if err != nil || saved.Phone != "555-0142" {
+		t.Fatalf("saved %+v, %v", saved, err)
+	}
+}
+```
+
+If we're dropping the phone number on the way in, this will catch us. Run it:
+
+<Session guide="articles-stop-making-interfaces" run="mocktest" only={[0]} />
+
+It passes. The service really does hand the phone number to the repository.
+
+So it's fixed? Let's sign up again, and this time skip the app and ask the database what it's got:
+
+<Session guide="articles-stop-making-interfaces" run="mocktest" only={[2, 3, 4]} />
+
+That last line is the row. An id, an email, and after the final `|`, nothing at all.
+
+We now have *more* tests about the phone number, all passing, and the program is exactly as broken as it was. So go and look at the one place neither test has ever been:
+
+```go
+	res, err := r.db.ExecContext(ctx,
+		`INSERT INTO users (email) VALUES (?)`,
+		u.Email)
+```
+
+There it is. We added the column to the table, the field to the struct, the key to the JSON. We never added it to the INSERT. The signup response looked right because we were echoing back the struct we'd been sent.
+
+<Phone
+  scene="real"
+  title="The same phone number, without the stunt double"
+  caption="A drawing of the run above, slowed down."
+/>
+
+No mock test could have found this, however many we wrote. The bug is in a string of SQL, the only thing that knows whether a string of SQL is right is a database, and the mock's one job is to make sure a database is never involved.
+
+## Fix two: give it a database
+
+I think people reach for a mock here because "test against a real database" sounds like a week of work. Containers, seed scripts, somebody called Dave who owns the staging server.
+
+This app uses SQLite. A SQLite database is a file. Go's testing package will [give you a temporary folder and delete it afterwards](https://pkg.go.dev/testing#T.TempDir). The entire setup is this:
+
+```go
+func newRepo(t *testing.T) UserRepository {
+	// a real database, all of our own, gone when the test ends
+	repo, err := NewSQLite(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo
+}
+```
+
+And then the test says what we actually care about. Save a user with a phone number, get them back, is it still there?
+
+```go
+	id, err := repo.Create(t.Context(), model.User{Email: "ada@example.com", Phone: "555-0142"})
+	// ...
+	u, err := repo.Get(t.Context(), id)
+	// ...
+	if u.Phone != "555-0142" {
+		t.Fatalf("saved phone %q, got back %q", "555-0142", u.Phone)
+	}
+```
+
+While we're in there, we'll add one for the other thing this table promises. The email column is `UNIQUE`, so signing up twice with one email had better fail. Now run everything:
+
+<Session guide="articles-stop-making-interfaces" run="realtest" />
+
+Oh, that's satisfying. Handler: ok. Service: ok. And then, first time it has ever been run: `saved phone "555-0142", got back ""`. That's the whole bug, in one line of test output.
+
+The fix is as boring as it should be:
+
+```go
+		`INSERT INTO users (email, phone) VALUES (?, ?)`,
+		u.Email, u.Phone)
+```
+
+## Now every layer is tested
+
+Look at what we've got. The handler is tested against a mock service. The service is tested against a mock repository. The repository is tested against a real database. This is the textbook picture, fully assembled.
+
+<Session guide="articles-stop-making-interfaces" run="joins" only={[0]} />
+
+Seven passes, and look what some of them are called. In the handler there's a `TestSignUpEmailTaken`, which checks that a taken email gets a `409 Conflict`. In the service there's another one, which checks that a taken email comes back as `ErrEmailTaken`. And the repository has `TestCreateEmailTaken`, against actual SQLite, also green.
+
+That's three tests, at three layers, for one scenario. So have a guess before you scroll. We start the app and sign up twice with the same email. What does the second one get?
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="articles-stop-making-interfaces" run="joins" only={[2, 3, 4, 5]} />
+
+</details>
+
+A 500. "Something went wrong." The single most predictable thing that can happen to a signup form, with three tests dedicated to it, and we serve the error page.
+
+The log on the last line says why. SQLite returned its own error, `UNIQUE constraint failed` ([code 2067](https://sqlite.org/rescode.html#constraint_unique)). Somebody was supposed to turn that into our `ErrEmailTaken`, and nobody does. It was even written down! It's right there on the interface:
+
+```go
+	// Create saves u and returns its ID.
+	// It returns model.ErrEmailTaken if the email is already registered.
+	Create(ctx context.Context, u model.User) (int64, error)
+```
+
+But that's a comment. The compiler checks that `Create` takes a user and returns an `int64` and an `error`. It has no opinion on *which* error. So the mock obeyed the comment, because we wrote the mock while looking at the comment, and the real repository didn't, and each test checked its own side:
+
+<Joins
+  title="Every piece was tested. Nobody tested the joins."
+  caption="The three tests and the error message are from the run above."
+/>
+
+A mock is a copy of what you *believe* the other code does. When you test against one, you're checking your code against your beliefs, and a bug where the belief itself is wrong walks straight past.
+
+## Fix three: stop testing the pieces
+
+So let's test the thing we ship. `main` builds the app in one line: a handler, around a service, around a repository. A test can write the same line.
+
+```go
+func newApp(t *testing.T) http.Handler {
+	repo, err := repository.NewSQLite(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler.New(service.New(repo)) // exactly what main does
+}
+```
+
+Then the tests read like the bug reports. Sign up twice, expect a 409:
+
+```go
+func TestEmailTaken(t *testing.T) {
+	app := newApp(t)
+	send(app, "POST", "/users", `{"email":"ada@example.com"}`)
+
+	res := send(app, "POST", "/users", `{"email":"ada@example.com"}`)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("got %d, want 409", res.Code)
+	}
+}
+```
+
+(`send` is three lines around [`httptest`](https://pkg.go.dev/net/http/httptest), which calls a handler as if a request had come in. No port, no network.)
+
+We write one more like it for the phone number. Two tests. And to see what they're worth, let's run them against the *original* code, from the very top of the post, with neither bug fixed and none of the tests we've added since:
+
+<Session guide="articles-stop-making-interfaces" run="whole" />
+
+Both bugs. First try. There's the empty phone number, there's the 500, with the SQLite error logged right above it. And further down, `ok signup/handler` and `ok signup/service`, the mock tests, continuing to have a lovely time.
+
+The second fix is four lines in the repository:
+
+```go
+	var se *sqlite.Error
+	if errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+		return 0, model.ErrEmailTaken
+	}
+```
+
+<Session guide="articles-stop-making-interfaces" run="whole-fixed" />
+
+<Remember>A test against a mock tells you your code agrees with your mock. If you want to know whether it agrees with the database, ask the database.</Remember>
+
+## So what are the interfaces for?
+
+I want to be careful here, because there's a cheat available to me. We did not have to delete a single interface to write those two tests. They run against the layered app exactly as it is. If you take one thing to work tomorrow and it's "write that kind of test", you can stop reading and you've had most of the value.
+
+But now ask the next question. We test the app with the real service and the real repository. So what are the mocks for?
+
+Nothing. And what are the interfaces for? They were there so we could have mocks.
+
+This is, almost word for word, a thing the Go team tells reviewers to look out for. From [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments#interfaces), on the official wiki:
+
+> Do not define interfaces on the implementor side of an API "for mocking"; instead, design the API so that it can be tested using the public API of the real implementation.
+
+And two lines later:
+
+> Do not define interfaces before they are used: without a realistic example of usage, it is too difficult to see whether an interface is even necessary, let alone what methods it ought to contain.
+
+Google's Go style guide has a section called [Avoid unnecessary interfaces](https://google.github.io/styleguide/go/best-practices#avoid-unnecessary-interfaces), which opens with "The most common mistake is creating an interface before a real need exists", and then names our exact situation: designing a "service" or a "repository" doesn't mean you need an interface type called one.
+
+So let's delete them. Both interfaces, both mocks, the tests that only talked to the mocks. Once the interfaces are gone, the service turns out to be an `if` and two function calls, so it moves in with the SQL. Once the mocks are gone, nothing needs to be in a separate package to be swapped out. We end up here:
+
+<Tree guide="articles-stop-making-interfaces" dir="flat" name="signup" hide={['go.sum']} notes={{ 'handler.go': 'HTTP', 'users.go': 'the rules and the SQL', 'users_test.go': 'against a real database' }} />
+
+The middle of it is one struct with a database handle in it:
+
+```go
+type Users struct {
+	db *sql.DB
+}
+
+func (s *Users) SignUp(ctx context.Context, u User) (User, error) {
+	if u.Email == "" {
+		return User{}, ErrNoEmail // the business logic. all of it.
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO users (email, phone) VALUES (?, ?)`,
+		u.Email, u.Phone)
+	// ... and the UNIQUE check from before
+}
+```
+
+And the handler takes a `*Users`. The actual type. Like an animal.
+
+<details>
+<summary>The whole app, without the interfaces</summary>
+
+<Files guide="articles-stop-making-interfaces" dir="flat" files={['users.go', 'handler.go', 'main.go', 'users_test.go']} />
+
+</details>
+
+Same endpoints, same status codes, same SQL. The tests are the ones we just wrote, plus one for a missing email:
+
+<Session guide="articles-stop-making-interfaces" run="flat" only={[0]} />
+
+As for size, this is every line that isn't a test, before:
+
+<Session guide="articles-stop-making-interfaces" run="lines-layered" />
+
+and after:
+
+<Session guide="articles-stop-making-interfaces" run="flat" only={[1]} />
+
+244 lines to 149, and nothing the product does is missing. What went was interfaces, mocks and methods whose whole job was to call another method.
+
+## The same signup, again
+
+Remember our little journey down through the layers? Here it is now.
+
+<Trip
+  scene="flat"
+  title="The same signup, without the interfaces"
+  caption="A drawing of the call path through the flat version, slowed down."
+/>
+
+And the cmd-click that landed us on a job advert? Same click, on `users.SignUp` in the new handler:
+
+<Session guide="articles-stop-making-interfaces" run="definition-flat" only={[1]} />
+
+`func (s *Users) SignUp`. A function, with a body, with the code in it. There's no follow-up question to ask.
+
+<Click
+  title="Where cmd-click takes you"
+  caption="File and line numbers from the two gopls runs. The code is abridged."
+/>
+
+And that delete endpoint that took seven edits. Same feature, same method. Add the route, build:
+
+<Session guide="articles-stop-making-interfaces" run="cancel-flat" only={[0]} />
+
+It wants a `Delete`. We write the `Delete`. There is no third step.
+
+<Session guide="articles-stop-making-interfaces" run="cancel-flat" only={[1]} />
+
+<Edits
+  title="The same feature, twice"
+  caption="Each row is one of the edits from the two sets of runs above."
+/>
+
+## Okay, now let me argue with myself
+
+If you came away from all that thinking interfaces are bad I'd have done something terrible, because they might be the best idea in Go. Here are two I would fight you to keep. Both run.
+
+The first: we want to export our users as CSV.
+
+```go
+// exportUsers writes the users as CSV. It has no idea where to.
+func exportUsers(w io.Writer) {
+	fmt.Fprintln(w, "id,email,phone")
+	fmt.Fprintln(w, "1,ada@example.com,555-0142")
+}
+```
+
+(Two hard-coded lines, so we can look at the interesting part.)
+
+That parameter is [`io.Writer`](https://pkg.go.dev/io#Writer), an interface with one method: "wanted, someone I can write bytes to". Now watch who applies. Without changing a character of `exportUsers`, we hand it the terminal, then a gzip compressor pointed at a file, then an HTTP response:
+
+<Session guide="articles-stop-making-interfaces" run="export" />
+
+That's one function doing three jobs, and the people who wrote `os`, `compress/gzip` and `net/http` have never heard of us. I love this. I will never stop loving this.
+
+Compare it with `UserService`. They're the same language feature. The difference is that `io.Writer` has a crowd of real things on the other end *today*, and `UserService` had one real thing and a puppet.
+
+There's an old rule of thumb for this, from Jack Lindamood, [by way of Dave Cheney](https://dave.cheney.net/2016/08/20/solid-go-design): **accept interfaces, return structs**. `exportUsers` accepts an interface, so callers can bring whatever they like. `Open` in our flat app returns a `*Users`, a struct, so callers get the real thing and can click on it.
+
+## And the one where I want the fake
+
+The second case is harder for my argument, because it's about testing, and I've just spent a while being rude about fakes.
+
+We launch a paid plan. There's an upgrade button, it charges a card through a payments company, and we have a little client for them. The code that uses it has three ways to end:
+
+```go
+	err := u.Cards.Charge(900)
+	switch {
+	case err == nil:
+		return "you're on Pro"
+	case errors.Is(err, cards.ErrDeclined):
+		return "your card was declined, try another one"
+	default:
+		return "we don't know if that went through. please DON'T click again"
+	}
+```
+
+That last branch might be the most important line in the company. If the connection drops after we've asked for the money and before we hear back, and we cheerfully say "try again", we charge people twice.
+
+I want a test for it. How? With the database I could have the real thing and make it misbehave: sign up twice and it fails on command. I cannot ring up a payments company and ask them to drop the line at the right moment in CI.
+
+So this is where I make an interface. And I want to show you how much work that is, because it's the reason I don't make them in advance. Until today, `Cards` was a `*cards.Client`, the concrete type. Here's the full diff:
+
+<Session guide="articles-stop-making-interfaces" run="upgrade" only={[0]} />
+
+Three lines added, one changed, all in the file that *uses* the client. The `cards` package wasn't opened. `*cards.Client` already had a `Charge` method with that signature, so it already had the job, retroactively, without being told. In Java or C# you'd be going back to the class to write `implements`. In Go **you can add the interface on the day you need it**, which takes away most of the reason to add it before.
+
+Notice the shape of it, too. It's lowercase, so it's private to this package. It lives next to the code that needs it. It has one method, the one we call, even if the client grows forty.
+
+And the fake is small enough to take in at a glance:
+
+```go
+// answer is a card company that says whatever we need it to say.
+type answer struct{ err error }
+
+func (a answer) Charge(int) error { return a.err }
+```
+
+<Session guide="articles-stop-making-interfaces" run="upgrade" only={[1]} />
+
+Look at the third one. We just tested a network failure in no time at all, with no network.
+
+(This is a stand-in for the failure, to be clear. It proves our code does the right thing *when `Charge` returns that error*. It proves nothing about whether the real client returns an error when the real line drops. That's a separate test, against the client.)
+
+So what's the difference between this fake and the mock that lied to us about the phone number? The mock was standing in for the part we wanted to know about. The bug was in the SQL and we'd mocked out the SQL. This fake stands in for something we *don't* control, so that we can test a decision we *do*. That's a good trade.
+
+If you want it as something to hold up against a pull request, it's two questions:
+
+<When title="Unless one of these is a yes, you want the struct" />
+
+<Remember>Start with the struct. Add an interface when a second real thing shows up, or a failure you can't cause, in the package that needs it, as small as it can be.</Remember>
+
+## But I do hexagonal
+
+Then you have interfaces on purpose. You call them ports, your core talks to the outside world through them, and one of the big selling points is that you can test the core with fakes plugged in. I've just spent a whole post being rude about that, so am I telling you to rip them out?
+
+No. Take two ports that you almost certainly have:
+
+```go
+type Payments interface {
+	Charge(amount int) error
+}
+
+type UserRepo interface {
+	Save(u User) error
+}
+```
+
+They look like the same idea, and in the architecture diagram they're the same shape. In a test they behave very differently.
+
+**Fake `Payments` all day.** This is the upgrade button again. You don't control what's on the other side, you can't make it time out when you'd like it to, and the interesting question is what *your* code does when *their* system misbehaves. A fake answers that question completely.
+
+**Keep `UserRepo`, and don't let the fake be its only test.** This is the phone number again. A fake `UserRepo` is usually a map. You hand it a `User`, it keeps the whole struct and hands the whole struct back, so it will remember a phone number that your `INSERT` has never heard of. Your core tests can go on using the map, because they're asking about the core. But somewhere you also need a few tests that run the real adapter against the real database, because that's the only place the question "did we save it?" can be answered.
+
+So the port stays. What goes is the belief that a green test against the fake tells you anything about the adapter. If you already have adapter tests against a real Postgres, this post has very little to say to you. Carry on.
+
+And the reason you chose hexagonal matters. If HTTP, gRPC and a Kafka consumer all drive the same core, and the core has real rules in it, the boundary is doing a job every day. The app in this post has one way in and its business logic is an `if`. Giving *that* a port on each side is the thing I'm arguing with.
+
+## Where this advice goes wrong
+
+I said it was an opinion, so here's where I'd expect to lose.
+
+**If your database is Postgres,** "just use a real one" costs more. You'll want a container in CI, a schema per test or a transaction you roll back, and the suite will be slower. I still think it's worth it, for the same reason: your bugs are in your SQL. But "it's only a temp file" is a SQLite argument and I shouldn't get to smuggle it into your Postgres app.
+
+**If you have a lot of logic between the handler and the database,** pricing rules or a scheduler or a permissions system, you will want fast tests for that with no database at all. I agree! I just don't think an interface is the first tool. Pull the logic into functions that take values and return values, and test those. `func price(plan Plan, seats int) int` doesn't need a mock of anything.
+
+**If two packages need each other,** an interface can be how you break the import cycle. That's a legitimate use, and it's on [Google's list](https://google.github.io/styleguide/go/best-practices#avoid-unnecessary-interfaces), right next to a warning that it's often a sign the packages are split in the wrong place.
+
+**If you really are going to have two databases,** because you sell software that customers run on their own Postgres or their own MySQL, then you have two real things today and the first question already said yes. "We might switch one day" is different. When that day comes you'll be rewriting the SQL regardless, and the interface will have been shaped by the database you're leaving.
+
+**And if you already work in the layered codebase,** please don't open a 200-file pull request called "delete interfaces" and tell them I sent you. It works. People know where things are. Write the whole-app test for the next bug you fix, stop adding new interface-and-mock pairs by reflex, and let the old ones retire when you're in there anyway.
+
+## If you keep three things
+
+**Have at least one test that runs what you ship.** Real handler, real SQL, a real database. It was two short tests here and they caught both bugs that the mocks waved through.
+
+**Don't make an interface so that you can make a mock.** If the only two implementations are the code and the fake of the code, you've added a layer to read, a place to edit and a way for your tests to lie.
+
+**Make the interface late, small, and where it's used.** Go lets you add one to code that's already written without touching that code. Use that.
+
+There's plenty our little app still doesn't do. Nobody's validating that email or that phone number. And if this had really been running in production, adding `phone` to a `CREATE TABLE IF NOT EXISTS` would have done nothing to the table that already existed. You'd want a [migration](/tooling/database-workflow/), and, delightfully, a fresh temp database in a test would not have told you.
+
+If you want to go deeper on the pieces, we have lessons on [interfaces](/learn/interfaces/), [interfaces in practice](/learn/interfaces-in-practice/), [test doubles](/learn/test-doubles/) (which is kinder to fakes than I've been) and [package design](/learn/package-design/).
+
+Anyway. There was a ticket. Add a phone number to signup. Let's try the unprofessional thing one more time, on the version without the interfaces:
+
+<Session guide="articles-stop-making-interfaces" run="closing" only={[1, 2, 3, 4]} />
+
+It kept the number. It even knows we've met.
+
+You can open the pull request now.
+
+## Run it yourself
+
+<details>
+<summary>The tests, the edits and the versions</summary>
+
+The mock tests the app started with, and the tests we added along the way:
+
+<Files guide="articles-stop-making-interfaces" dir="layered" files={['handler/user_test.go', 'service/user_test.go']} />
+
+<Files guide="articles-stop-making-interfaces" dir="snippet-realtest" files={['repository/user_test.go']} />
+
+<Files guide="articles-stop-making-interfaces" dir="snippet-wholetest" files={['cmd/server/user_test.go']} />
+
+The upgrade button, with its interface and its test:
+
+<Files guide="articles-stop-making-interfaces" dir="due" files={['cards/cards.go', 'upgrade/after/upgrade.go', 'upgrade/after/upgrade_test.go']} />
+
+<Session guide="articles-stop-making-interfaces" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code on 19 December 2026, with Go 1.27.5 on Linux (64-bit ARM), [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) v1.63.0 and gopls v0.25.0. Where a sequence of builds shows one edit at a time, each edit was applied to the code in order before the command ran. The card company is never called: that test uses the fake shown. The animations and diagrams are drawings of what the code does, slowed down so you can follow them.
+</Aside>

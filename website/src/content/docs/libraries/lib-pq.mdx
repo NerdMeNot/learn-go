@@ -1,0 +1,141 @@
+---
+title: "Connect to PostgreSQL in Go with lib/pq"
+description: "What lib/pq is, whether it's still maintained, a database/sql example with a real run, two places it bites, and when pgx is the better PostgreSQL driver."
+sidebar:
+  label: "lib/pq"
+lib:
+  name: "lib/pq"
+  job: "databases"
+  facts:
+    what: 'pq is "a Go PostgreSQL driver for database/sql".'
+    source: "From its README at v1.12.3. Its module has no dependencies outside the standard library."
+    repo: "https://github.com/lib/pq"
+    version: "v1.12.3"
+    released: "3 Apr 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your program calls `sql.Open` on a database that isn't there, and gets back no error. It says nothing at all, in fact. The error turns up later, on the first query, which may be the middle of someone's request. That surprises people the first time, and it happens with every driver, lib/pq included.
+
+</div>
+
+[lib/pq](https://github.com/lib/pq) (people say "pq") is a driver: the piece that teaches Go's built-in `database/sql` package to speak PostgreSQL. You import it for its side effect, register it under the name `"postgres"`, and then everything you write is plain `database/sql`. It's written in Go with no C, and it's been around long enough that most older tutorials use it.
+
+## Why it makes sense
+
+You can't talk to PostgreSQL with `database/sql` alone. The standard library only defines the interface, so you always need a driver, and pq is one of two main choices. The other is [pgx](/libraries/pgx/).
+
+pq fits when you already have it. If a codebase uses pq through `database/sql`, there's no deadline on moving. It also fits when you want the smallest dependency story: the comparison page measured it at 7.8 MB for the example below, with 2 modules in the build and nothing compiled from outside pq itself.
+
+It doesn't fit when you want PostgreSQL's own features or a pool that's more than `database/sql`'s. pgx has `COPY` and its own pool, and a large set of libraries are built on it. For a new project, the [comparison page](/libraries/databases/#libpq) picks pgx, and I agree with it.
+
+Switching is a cheap decision either way. Your queries stay the same and the changes are an import, a driver name, and any code that reads `*pq.Error`, which pgx spells `*pgconn.PgError`.
+
+## Is anyone still looking after it?
+
+Yes, again. For a while it wasn't: the README at v1.10.9 (April 2023) said "This package is currently in maintenance mode" and pointed people at pgx. Then releases restarted in 2026: v1.11.0 on 28 January, v1.12.0 on 18 March and v1.12.3 on 3 April. The v1.12.3 README no longer has that section.
+
+As of 18 December the newest release is still v1.12.3, and someone pushed to the repository on 16 November. It's not archived and has no known security advisories. The licence is MIT: GitHub's detector shows "NOASSERTION", but [the LICENSE file](https://github.com/lib/pq/blob/v1.12.3/LICENSE) is the MIT text, and deps.dev reports MIT. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This is the whole program. It connects, pings, and asks for one row:
+
+<Files guide="libraries-databases" dir="pq" files={['main.go', 'go.mod']} />
+
+`sql.Open("postgres", url)` is where pq comes in, and the blank import above it is what registers the name. After that it's `database/sql` all the way down: `PingContext`, then `QueryRowContext` with `$1` as the placeholder.
+
+Here's the run. **There's no PostgreSQL server in the runner, so this is the one thing we can show: what happens when there's nothing to connect to.** Nothing on this page claims more than that about talking to a real server.
+
+<Session guide="libraries-databases" run="pq" only={[0, 1]} />
+
+`go vet` passes, so the calls match pq's real API. The run fails, as it should, with a short and readable message: the address, and "connection refused". Compare that with pgx's version of the same failure, which lists every address it tried.
+
+## What's unusual about it
+
+**It's light.** Same program, measured:
+
+<Session guide="libraries-databases" run="pq" only={[2, 3, 4, 5]} title="lib/pq program size and modules" />
+
+The `go list` lines say 2 modules compiled in: your program and pq. That's the pure-Go, no-dependencies claim, checked.
+
+**Errors from the server have their own type.** The README says errors from PostgreSQL come back as [`pq.Error`](https://pkg.go.dev/github.com/lib/pq#Error), and a `pq.As` helper plus a `pqerror` package of error codes (added in v1.12.0, per the [changelog](https://github.com/lib/pq/blob/v1.12.3/CHANGELOG.md)) lets you ask "was this a unique violation?" without comparing strings. Not run here, since it needs a server to produce one.
+
+**`LISTEN`/`NOTIFY` is built in.** [`pq.Listener`](https://pkg.go.dev/github.com/lib/pq#Listener) hands you notifications on a channel. Also not run here.
+
+## Where it bites
+
+There are two things here. I looked for a third that could be reproduced without a server and couldn't find one; the README's other caveat, that `LastInsertId` isn't supported and you should use `RETURNING`, needs a real insert to show.
+
+<details>
+<summary>Open succeeds and nothing is checked</summary>
+
+You saw it in the run above, so let's read it properly. `sql.Open` returned without an error, and the failure came from `PingContext`. The pq README says the same thing in a comment: `db.Open()` "only creates a connection pool, and doesn't actually establish a connection". A wrong host, a wrong port and a database that's down all look fine until you use the connection.
+
+The fix is the line this example already has: ping when the program starts, with a context that has a timeout, and refuse to boot if it fails. Otherwise your first customer finds out.
+
+</details>
+
+<details>
+<summary>The default sslmode is "require", and a plan to change it</summary>
+
+pq's documented default is `sslmode=require`, where libpq's is `prefer` ([source, line 304](https://github.com/lib/pq/blob/v1.12.3/connector.go#L304-L305)). In practice that means a connection to a server that has no TLS fails, and pq exports the error for it: [`ErrSSLNotSupported`](https://github.com/lib/pq/blob/v1.12.3/conn.go#L36), "pq: SSL is not enabled on the server". A local Postgres in a container often has no TLS, so people add `sslmode=disable` to the URL, usually without a second thought.
+
+The v1.12.0 changelog says "The next release may change the default sslmode from `require` to `prefer`", and the issue for it ([#1271](https://github.com/lib/pq/issues/1271)) is closed. Nothing has been released since v1.12.3, so at the pinned version the default is still `require`. **Not run here**: it needs a server with and without TLS.
+
+The takeaway is to name `sslmode` in your connection string instead of relying on the default. Use `verify-full` across a network you don't control, and `disable` only where you mean it. Then a default changing under you can't change what your program does.
+
+</details>
+
+## What else is out there
+
+**[database/sql](/libraries/database-sql/)** is the built-in interface. You add a driver for your database, and pq is one of those drivers.
+
+**[pgx](/libraries/pgx/)** is Postgres, properly: its own pool, `COPY`, `LISTEN`/`NOTIFY`. It also works through `database/sql`.
+
+**[SQLite drivers](/libraries/sqlite-drivers/)** are for when the database is a file: modernc if you want no cgo, mattn if cgo is fine.
+
+**[sqlc](/libraries/sqlc/)** has you write the SQL, and it writes the Go and checks it against your schema.
+
+**[sqlx](/libraries/sqlx/)** is `database/sql` with much less scanning of rows into structs by hand.
+
+**[squirrel](/libraries/squirrel/)** builds the query for you when the filters depend on user input.
+
+**[goose](/libraries/goose/)** does migrations in SQL or Go, from a CLI or inside your app.
+
+**[golang-migrate](/libraries/golang-migrate/)** does migrations as up and down files, for a long list of databases.
+
+## If an AI writes your lib/pq code
+
+Assistants still reach for pq because so much older code does. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- sql.Open with lib/pq does not connect. After it, call db.PingContext with a timeout and exit if it fails.
+- Always set sslmode explicitly in the connection string. lib/pq defaults to "require" at v1.12.3, and the default may change.
+- Use "postgres" as the driver name with lib/pq. If the project already imports pgx, don't add lib/pq alongside it.
+```
+
+## The health check, in full
+
+lib/pq, with the other libraries from the comparison page. This run is from 28 November 2026; the version and dates in the table above and on this page were re-read on 18 December.
+
+<Session guide="libraries-databases" run="health" />
+
+## Related on this site
+
+- [Go databases and SQL](/libraries/databases/), for every driver and tool above run on the same table of books
+- [pgx](/libraries/pgx/), for the other PostgreSQL driver
+- [Context and cancellation](/learn/context/), for the timeout on that first ping
+- [Errors](/learn/errors/), for `errors.As` and reading an error's type
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and lib/pq v1.12.3 on Linux (arm64). The program and its outputs are the recorded runs from the comparison page. There's no PostgreSQL server in the runner, so only the failed connection was run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

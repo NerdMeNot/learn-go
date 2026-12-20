@@ -1,0 +1,177 @@
+---
+title: "Read CSV and write Parquet in Go with Arrow"
+description: "Apache Arrow's official Go library: read CSV into typed columns, write Parquet, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "Arrow"
+lib:
+  name: "Arrow"
+  job: "work-with-excel-and-csv"
+  facts:
+    what: 'Arrow for Go is the "Official Go implementation of Apache Arrow".'
+    source: "From the repository's description and README. It needs Go 1.26 or later, and it reads CSV and Parquet but not Excel files."
+    repo: "https://github.com/apache/arrow-go"
+    version: "v18.9.0"
+    released: "13 Nov 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Five orders in a CSV file, and Grace's amount is blank. You loop over the file with Arrow's CSV reader and count what comes out. You get two orders. There's no panic and no error on screen, the loop just stops, and the three rows you never got were perfectly fine.
+
+</div>
+
+[Arrow](https://github.com/apache/arrow-go) is a library about *columns*. Its README describes the format as "a standardized language-independent columnar memory format for flat and hierarchical data, organized for efficient analytic operations on modern hardware". Picture a spreadsheet stored one column at a time instead of one row at a time. "Add up the amounts" then means reading one tidy run of numbers and never touching the names. The same library reads and writes Parquet, a file format that stores data the same way.
+
+It doesn't open Excel files. We searched the v18.9.0 source for `xlsx` and found nothing, so for those you want [excelize](/libraries/excelize/).
+
+## Why it makes sense
+
+Go's [`encoding/csv`](https://pkg.go.dev/encoding/csv) hands you a `[][]string`, and for most files that's all you need. Turn the strings into numbers yourself, loop, done. If your rows map neatly onto a struct, the CSV libraries further down will do that conversion for you.
+
+Arrow starts to pay off when the data is big enough that you care what's in memory, when you want real types (a `date32` is a date, not a string that looks like one), or when you need Parquet files, which are a format other languages read too.
+
+It's a big library, though. The `go.mod` we ended up with, after `go mod tidy`, lists 18 indirect modules, and you'll be writing builders and schemas where `csv.Unmarshal` would have been one line.
+
+## Is anyone still looking after it?
+
+Yes. It's an Apache Software Foundation project, and we used v18.9.0, from 13 November 2026. Somebody pushed to the repository on 17 December. Apache-2.0, not archived, no known security advisories. The health table at the bottom couldn't reach GitHub on our run (rate limited), so the pushed and archived facts here are from `gh api` on 18 December. ([More at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's read three orders from a CSV, with one blank amount, add them up, write the lot to Parquet, and read it back. What would you expect the blank amount to turn into?
+
+<Files guide="libraries-arrow" dir="ws" files={['app/main.go', 'go.mod']} />
+
+You tell Arrow the types up front with a schema, and `NewReader` does the rest. `WithChunk(-1)` means "the whole file as one batch", and `WithNullReader(true)` is what lets a blank cell become a null (we'll come back to that one).
+
+<Session guide="libraries-arrow" run="run" />
+
+The blank became a real null: `(null)` on the way in, and one null on the way back out of Parquet. The total ignores it, 45.75 from two amounts.
+
+## What's unusual about it
+
+**It reads columns, and it can skip the ones you don't want.** We wrote 200,000 rows of five number columns to a Parquet file, then read it back twice: one column, then all five. The program counts how many bytes it asks the disk for.
+
+<Session guide="libraries-arrow" run="columns" />
+
+One column cost about a fifth of the file. (The numbers are scrambled on purpose so they don't compress well, and it's one run in Docker on a shared machine, so treat the exact figures as an example.) If your Parquet file has fifty columns and you want three, that's the point of the format.
+
+<Files guide="libraries-arrow" dir="ws" files={['columns/main.go']} />
+
+**You do the memory bookkeeping.** Everything Arrow gives you from a function named `New...` is yours, and you must call `Release` when you're done with it. The README says so, in a section on [reference counting](https://github.com/apache/arrow-go/blob/v18.9.0/README.md#reference-counting). A checked allocator can show you what that looks like:
+
+<Session guide="libraries-arrow" run="refs" />
+
+Builder, then array, then back to zero. The last line is what happens when you forget one `Release`. In an ordinary build this costs you nothing visible, because the default allocator [uses the Go heap and its `Free` does nothing](https://github.com/apache/arrow-go/blob/v18.9.0/arrow/memory/go_allocator.go#L19-L22), so the garbage collector cleans up anyway. If you build with the `mallocator` tag and cgo, [the default switches to C memory](https://github.com/apache/arrow-go/blob/v18.9.0/arrow/memory/default_mallocator.go#L17-L30), and then forgotten releases are real leaks. We didn't run that build here (the runner has cgo off). Write the `Release` calls from day one, or you'll be adding them to a whole codebase later.
+
+<Files guide="libraries-arrow" dir="ws" files={['refs/main.go']} />
+
+## Where it bites
+
+<details>
+<summary>A blank cell in a number column ends the loop</summary>
+
+That's our lede. Same five orders, read twice: once with the default options, once with `WithNullReader(true)`.
+
+<Session guide="libraries-arrow" run="truncate" />
+
+The first reader hit Grace's blank amount, couldn't turn `""` into a float, and stopped. The [documentation for `Next`](https://github.com/apache/arrow-go/blob/v18.9.0/arrow/csv/reader.go#L255-L260) says this is what happens: a parse failure puts a null in that row, the following calls to `Next` return false, and you're expected to check `Err()`. A plain `for rdr.Next()` loop never does. You get the first two rows and a clean exit.
+
+The comment on `WithNullReader` says "Numeric columns will be checked for nulls in all cases", which reads as if blanks in numbers were always fine. What we saw is that they aren't. [`isNull`](https://github.com/apache/arrow-go/blob/v18.9.0/arrow/csv/reader.go#L411-L420) only recognises the strings in a list that's empty until you pass the option. Passing `true` also lets string columns be null, with `""`, `NULL` and `null` as the [default null values](https://github.com/apache/arrow-go/blob/v18.9.0/arrow/csv/common.go#L137-L139), so a customer actually named `null` is in for a day.
+
+Always check `rdr.Err()` after the loop, and pass `WithNullReader` when a cell can be blank.
+
+<Files guide="libraries-arrow" dir="ws" files={['truncate/main.go']} />
+
+</details>
+
+<details>
+<summary>NewInferringReader decides every type from the first row</summary>
+
+If you don't want to write a schema, `NewInferringReader` will work one out for you. Here are three parcels. The zip code in the first row is `02134`, and the weight is `5`:
+
+<Session guide="libraries-arrow" run="infer" />
+
+The type of each column is [worked out from the first data row and never revisited](https://github.com/apache/arrow-go/blob/v18.9.0/arrow/csv/reader.go#L378-L392). So `02134` became the integer `2134`, and nothing complained. That's a zip code with a digit missing, and nothing will tell you. The `5` made `weight` an integer too, so `5.50` on the second row failed, the row got a null, and the third row never arrived.
+
+If you must infer, give it the types of the awkward columns with `WithColumnTypes`, as in the second half of the run. For anything you'd keep, write the schema.
+
+<Files guide="libraries-arrow" dir="ws" files={['infer/main.go']} />
+
+</details>
+
+<details>
+<summary>Parquet isn't compressed unless you ask</summary>
+
+Here's the same 200,000 orders as a CSV, and as Parquet four ways. Customers, statuses, amounts and dates all repeat a lot, which is typical for orders but is our data, not yours:
+
+<Session guide="libraries-arrow" run="size" />
+
+Parquet with no options at all is already smaller than the CSV, but it's [not compressed](https://github.com/apache/arrow-go/blob/v18.9.0/parquet/writer_properties.go#L121). What saves the space is that [dictionary encoding is on by default](https://github.com/apache/arrow-go/blob/v18.9.0/parquet/writer_properties.go#L38): the seven customer names are stored once and every row just points at one. Turn that off, and the file ends up bigger than the CSV. Ask for Snappy or Zstd and it drops again, to a tenth of the CSV with Zstd on this data.
+
+Pick a codec on purpose.
+
+<Files guide="libraries-arrow" dir="ws" files={['size/main.go']} />
+
+</details>
+
+<details>
+<summary>The import path an AI remembers stops at v17</summary>
+
+Arrow's Go code has been published under two module paths: `github.com/apache/arrow/go` and `github.com/apache/arrow-go`. Which versions exist at each?
+
+<Session guide="libraries-arrow" run="oldpath" />
+
+The old path has v17.0.0, and its `v18` is a name with no versions behind it. The v18 releases are at `github.com/apache/arrow-go/v18`. Code written for v17 or earlier, which is what older posts and an assistant's memory are likely to be full of, imports the old path, so there's nothing at v18 to fetch there.
+
+</details>
+
+## What else is out there
+
+**[encoding/csv](https://pkg.go.dev/encoding/csv)** is the standard library, and it's where you start for any one-file job.
+
+**[gocsv](/libraries/gocsv/)** reads CSV rows into structs and writes them back. Its README says it "aims to provide easy serialization and deserialization functions to use CSV in Golang", and you steer it with tags like `csv:"client_name"`. The repository has no tagged releases, so you'll pin a pseudo-version, such as the `v0.0.0-20261212214654-b282c2f0144e` the Go proxy gave us. It fits when each row is a struct and the file is a normal size.
+
+**[csvutil](/libraries/csvutil/)** does the same job from the other direction. It describes itself as "fast, idiomatic, and dependency free" and is built on `encoding/csv`'s reader and writer, so you can swap in a different one if you need to. Its newest release is v1.10.2, from 21 November 2026. It fits when you want struct mapping and no new dependencies.
+
+**[parquet-go](/libraries/parquet-go/)** is a library for Parquet files only. You describe a file with a Go struct and `parquet:"id,delta"` style tags. It's pre-v1, and its README says the maintainers can break compatibility. v0.34.0 is from 15 December 2026. It fits when you have structs and want Parquet files without learning builders.
+
+**[excelize](/libraries/excelize/)** is the one on this list that opens `.xlsx` files, which Arrow can't.
+
+## If an AI writes your Arrow code
+
+All four bites above compile and behave on a small, tidy test file, which is the file an assistant will try. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/apache/arrow-go/v18, never github.com/apache/arrow/go/..., which stops at v17.
+- Read CSV with csv.NewReader and an explicit schema, add csv.WithNullReader(true) when cells can be blank, and always check rdr.Err() after the Next loop. The reader stops at the first bad cell.
+- Do not use csv.NewInferringReader on real data. Give csv.WithColumnTypes for any column with leading zeros or mixed integers and decimals, because the first row decides the type.
+- Write Parquet with an explicit codec, for example parquet.WithCompression(compress.Codecs.Zstd). The default is uncompressed.
+- Release every builder, array, record batch and table you create. In tests, build with memory.NewCheckedAllocator and check CurrentAlloc() is 0.
+```
+
+## The health check, in full
+
+Arrow, with the three libraries named above for comparison:
+
+<Session guide="libraries-arrow" run="health" />
+
+The GitHub columns are "unknown" because the unauthenticated rate limit was used up. Run on 18 December with `gh api`, the repositories said: arrow-go pushed 17 December, gocsv 12 December, csvutil 12 December, parquet-go 16 December; none archived.
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for readers, writers and the files these libraries read from
+- [Errors](/learn/errors/), for why a reader that stops quietly is so easy to miss
+- [Garbage collector](/learn/garbage-collector/), for what the Go heap cleans up on its own
+- [excelize](/libraries/excelize/), for real Excel files
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and arrow-go v18.9.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The byte counts are from one run on a shared VM with synthetic data. We did not run the `mallocator` build, and what it does comes from the source. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

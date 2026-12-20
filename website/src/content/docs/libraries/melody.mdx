@@ -1,0 +1,165 @@
+---
+title: "Push updates to the browser in Go with melody"
+description: "What melody adds to gorilla/websocket for broadcasting in Go, a quick chat-room example, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "melody"
+lib:
+  name: "melody"
+  job: "push-updates-to-the-browser"
+  facts:
+    what: 'melody is a "minimalist websocket framework for Go", built on gorilla/websocket.'
+    source: "From its README and go.mod. It needs gorilla/websocket; testify is only for its tests."
+    repo: "https://github.com/olahol/melody"
+    version: "v1.4.0"
+    released: "28 Oct 2025"
+    licence: "BSD-2-Clause"
+    advisories: "0"
+    pushed: "28 Oct 2025"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your chat room works perfectly in testing, because everybody types "hi". Then a real person pastes in a paragraph, and their connection closes. Your server doesn't log anything, doesn't return an error, doesn't even notice. The page just goes quiet.
+
+</div>
+
+[melody](https://github.com/olahol/melody) is a layer over [gorilla/websocket](/libraries/gorilla-websocket/) for the "send this to everybody" part of a WebSocket app. You say what should happen when a page connects, when it sends something and when it leaves, and you call `Broadcast` when you've got news. It looks after the connections, the buffers and the heartbeats.
+
+## Why it makes sense
+
+WebSockets are fiddly in the same few places every time. Only one goroutine may write to a connection at once, so a broadcast from one goroutine and a reply from another need some arrangement. Dead connections have to be noticed. And somebody has to keep the list of who's connected. The melody README says it handles exactly this: "message buffers making concurrent writing safe", "ping/pong heartbeats that timeout broken sessions", and "a simple way to broadcast to all or selected connected sessions".
+
+If you'd rather write that part yourself, that's reasonable too, and the other libraries below let you. And you might not need a WebSocket at all. If the page only *listens*, plain `net/http` can hold a response open and write [server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events) into it, and the browser's `EventSource` reads them. The [coder/websocket page](/libraries/coder-websocket/) runs three updates that way with no library. A WebSocket earns its place when the page talks back on the same connection, like a chat box.
+
+## Is anyone still looking after it?
+
+It's quiet. We used v1.4.0, released on 28 October 2025, and that's also the day of the last push: the three newest commits on the repository are all from that day, and the newest is "Update changelog". That's about 14 months before this check. It's BSD-2-Clause, not archived, and has no known security advisories. `gh api` says there are 15 open issues and pull requests.
+
+Quiet isn't broken. The library is small, and v1.4.0 added [per-message write deadlines](https://github.com/olahol/melody/blob/v1.4.0/CHANGELOG.md). But if you hit a bug, plan to read the source (about 770 lines) rather than wait for a fix.
+
+It also leans on gorilla/websocket, whose last push was 19 March 2025, and which isn't archived. Here's what the module actually resolves to:
+
+<Session guide="libraries-melody" run="deps" />
+
+melody asks for gorilla v1.5.0, and Go picks the [lowest version](https://go.dev/ref/mod#minimal-version-selection) that satisfies everyone, so that's what you get. gorilla's newest release is v1.5.3. If you want it, `go get github.com/gorilla/websocket@v1.5.3`. (That's as of 18 December; [the full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's build a chat room. Alice connects, then Bob. Bob says hello, everybody sees it, and Alice leaves. A browser would do this with `new WebSocket(...)`; there's no browser in the runner, so a Go client stands in for each page, and the server is an `httptest` server in the same program.
+
+<Files guide="libraries-melody" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Look at the three `Handle...` calls at the top. You set them once, on the `melody` value, and they run for every page. What makes a page *this* page is the session: `s.Get("name")` reads a value we stored when the connection arrived.
+
+<Session guide="libraries-melody" run="run" />
+
+Alice heard that Bob joined, because we used `BroadcastOthers` and left Bob out. Then "hello!" went to both of them, and when Alice left, Bob was told.
+
+## What's unusual about it
+
+**`HandleRequest` doesn't come back until the page leaves.** Look at its [source](https://github.com/olahol/melody/blob/v1.4.0/melody.go#L145-L183): it upgrades the connection, calls your connect handler, starts the write loop in a goroutine and then runs the *read* loop right there, in your HTTP handler's goroutine. It only returns after the page has gone and the disconnect handler has run. `net/http` gives you a goroutine per request anyway, so that's fine. It does mean code you put after `HandleRequest` runs at disconnect, not at connect.
+
+**There are no rooms.** The `Melody` value is one big list of sessions. For "only the people in room 7", you store the room on the session with `Set` and send with `BroadcastFilter`, which takes a function that picks sessions. It's simple, and every broadcast looks at every session.
+
+**It lives in one process.** The list of sessions is [a map in memory](https://github.com/olahol/melody/blob/v1.4.0/hub.go#L8-L12). Two copies of your server don't know about each other's pages, so a broadcast on one reaches only the people connected to that one.
+
+**One handler can stall a page.** By default, melody handles one message at a time per session, and its [docs](https://github.com/olahol/melody/blob/v1.4.0/melody.go#L90-L96) say that a handler running longer than `Config.PongWait` (a minute by default) will time out the session. `Config.ConcurrentMessageHandling` turns that off. I didn't reproduce this one; I'm quoting the source.
+
+## Where it bites
+
+Two of these three come from defaults that are fine for a demo and surprising in production.
+
+<details>
+<summary>The default message limit is 512 bytes, and going over closes the connection</summary>
+
+Here's the same program twice: it sends a 100 byte message, then a 600 byte one. The first time with melody's defaults, then with `MaxMessageSize` raised. Guess what happens to the 600.
+
+<Session guide="libraries-melody" run="size" />
+
+The [default is 512 bytes](https://github.com/olahol/melody/blob/v1.4.0/config.go#L15-L22), and it's passed on as a [read limit](https://github.com/olahol/melody/blob/v1.4.0/session.go#L119) on the connection. Your message handler never sees the long message. The client gets a close with code 1009, "message too big", and that's it.
+
+Your server found out too, but only through `HandleError`, which does nothing until you set it. I put a handler there so the run could print it. Without one, you get exactly the quiet page from the top of this page.
+
+Set `m.Config.MaxMessageSize` to what your app really needs, and set a `HandleError` that logs.
+
+<Files guide="libraries-melody" dir="ws" files={['size/main.go']} />
+
+</details>
+
+<details>
+<summary>melody.New() accepts connections from any website</summary>
+
+When a browser opens a WebSocket, it sends an `Origin` header saying which site's page is doing it. Here a client claims to be a page from `https://evil.example`, once with no header, once from the server's own address:
+
+<Session guide="libraries-melody" run="origin" />
+
+With `melody.New()` all three get in. That's on purpose: its [constructor sets](https://github.com/olahol/melody/blob/v1.4.0/melody.go#L51-L57) `CheckOrigin` to a function that always returns true. gorilla's own default does the opposite. Its [docs](https://pkg.go.dev/github.com/gorilla/websocket@v1.5.0#hdr-Origin_Considerations) say browsers will open a WebSocket to any host and "it's up to the server to enforce an origin policy", and that a nil `CheckOrigin` means "fail the handshake if the Origin request header is present and the Origin host is not equal to the Host request header".
+
+The melody README has a FAQ for people who get a `403`. You won't get one from `New()`, because it already lets everything in. That's fine for a public ticker and worth a second look if your `/ws` endpoint decides who someone is from a cookie.
+
+Setting `m.Upgrader.CheckOrigin = nil` gets gorilla's same-site check back, as the second half of the run shows. Our client set the header by hand; I couldn't run a real browser here.
+
+<Files guide="libraries-melody" dir="ws" files={['origin/main.go']} />
+
+</details>
+
+<details>
+<summary>A broadcast to a page that can't keep up is dropped, and Broadcast says nil</summary>
+
+Every session has a buffer of messages waiting to be written, 256 by default. When it's full, the next message is [thrown away](https://github.com/olahol/melody/blob/v1.4.0/session.go#L24-L35). The config comment says so: "before it starts dropping them".
+
+To make a slow page reproducible, this program makes the buffer two messages long and holds the session's write loop inside `HandleSentMessage`, which [runs in that loop](https://github.com/olahol/melody/blob/v1.4.0/session.go#L99-L101). That's a stand-in for a slow connection, not a real one. Then it broadcasts ten messages. Guess how many arrive.
+
+<Session guide="libraries-melody" run="drop" />
+
+One message was being written, two were waiting, and seven were dropped. Every `Broadcast` call returned `nil`. The only trace is `ErrMessageBufferFull` going to `HandleError`.
+
+If every message matters, a broadcast can't be fire and forget. Count the drops in `HandleError`, and decide what a page that's fallen behind should get: a fresh snapshot, or a disconnect.
+
+<Files guide="libraries-melody" dir="ws" files={['drop/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[coder/websocket](/libraries/coder-websocket/)** is a small, context-aware WebSocket library with no broadcasting built in. You write the list of connections yourself, which is more code and more control. Its newest release is v1.8.16 from 4 December 2026, and its last push was 18 December.
+
+**[gorilla/websocket](/libraries/gorilla-websocket/)** is what melody is built on, and the library in most existing Go code. Use it directly when you want every read and write under your own hands. Its newest release is v1.5.3 from June 2024, and its last push was 19 March 2025.
+
+**[Centrifuge](/libraries/centrifuge/)** adds channels, presence and history on top of WebSockets. That's where to look if you need what melody doesn't have, like a feed that remembers or more than one server. Its newest release is v0.40.1 from 20 October 2026, and its last push was 14 December.
+
+**[Datastar SDK](/libraries/datastar-sdk/)** streams HTML and state to the page over server-sent events, so the browser doesn't need a WebSocket. Its newest release is v1.2.2 from 2 June 2026.
+
+melody fits a chat room, a live dashboard or a notification feed in one process, where "send this to everyone, or to the ones that match" covers it and you'd like to write very little code. Look elsewhere if you run several servers, or a late joiner needs what they missed.
+
+## If an AI writes your melody code
+
+The examples in melody's README are short and don't set any of this. Unless you tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Set m.Config.MaxMessageSize explicitly. The default is 512 bytes and a larger message closes the connection with code 1009.
+- Set m.Upgrader.CheckOrigin explicitly. melody.New() accepts every Origin; nil gives gorilla's same-origin check.
+- Always set m.HandleError and log or count what it gets. Dropped messages (ErrMessageBufferFull) and read-limit errors reach nothing else, and Write and Broadcast return nil for a dropped message.
+- HandleRequest blocks until the page disconnects. Put per-connection setup in HandleConnect, not after the call.
+```
+
+## The health check, in full
+
+melody, with the four libraries named above for comparison:
+
+<Session guide="libraries-melody" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the handlers and servers melody sits inside
+- [Goroutines](/learn/goroutines/), for what the read loop and the write loop are
+- [Channels](/learn/channels/), for the buffered queue each session writes through
+- [coder/websocket](/libraries/coder-websocket/) and [gorilla/websocket](/libraries/gorilla-websocket/), for the WebSocket layer without the broadcasting
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and melody v1.4.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. There's no browser in the runner, so a Go client built on gorilla/websocket stands in for the page, and the "slow page" is simulated by holding the write loop. The slow-handler timeout is quoted from the docs, not run. The health table is one run and changes between runs; GitHub's rate limit left its repository columns as unknown, so the archived and last-push facts above come from `gh api` on the same day. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

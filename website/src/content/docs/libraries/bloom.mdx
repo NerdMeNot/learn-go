@@ -1,0 +1,158 @@
+---
+title: "Check set membership in tiny memory in Go with bloom"
+description: "What the bloom package gives Go: a set that answers 'definitely not' or 'probably', in 1.2 MB instead of 87.6 MB. Real runs, two gotchas, alternatives."
+sidebar:
+  label: "bloom"
+lib:
+  name: "bloom"
+  job: "reach-for-another-data-structure"
+  facts:
+    what: 'bloom is a "Go package implementing Bloom filters, used by many important systems".'
+    source: "From its GitHub description. It depends on bitset and murmur3, nothing else."
+    repo: "https://github.com/bits-and-blooms/bloom"
+    version: "v3.7.2"
+    released: "19 Nov 2026"
+    licence: "BSD-2-Clause"
+    advisories: "0"
+    pushed: "19 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A crawler has fetched a million pages and wants to know whether the next link is one of them. Keep the URLs in a `map[string]struct{}` and the answer costs 87.6 MB. Keep them in a Bloom filter and it costs 1.2 MB. That's about seventy times less memory. The catch: when the filter says "yes, seen it", it's wrong about one time in a hundred.
+
+</div>
+
+A Bloom filter is a set that has given up on remembering what's in it. Add a string and it flips a few bits. Ask about one and it checks them: any bit off means "definitely not", all on means "probably", because other strings may have flipped them. [bloom](https://github.com/bits-and-blooms/bloom) is the Go package most people reach for.
+
+## Why it makes sense
+
+Use it as a front door. The question is expensive to answer properly (read a file, hit a database, fetch a page), so you ask the filter first. A "no" you can trust completely, and you skip the work. A "yes" means "go and check", and about 1% of the time the filter was bluffing, which costs one wasted lookup.
+
+It's a poor fit when you can't afford a wrong "yes". A crawler that skips a page the filter wrongly called "seen" never gets it back, which is acceptable for a crawler and not for a payments system.
+
+You might not need it at all. A plain `map` gives exact answers, and if it fits in memory comfortably, use it. In our run a million URLs took 87.6 MB, which is nothing on a server and a lot in a phone app or a process holding a hundred of these. It gets interesting when the map doesn't fit, or when you want to ship the set to another machine as 1.2 MB of bytes.
+
+## Is anyone still looking after it?
+
+Quietly, yes. We used v3.7.2, released on 19 November 2026, and `gh api` on 18 December showed the last push was the same day. BSD-2-Clause, not archived, no known advisories. The health table couldn't ask GitHub (its rate limit ran out), so the push date and archived flag come from `gh api`.
+
+A month without a push isn't alarming for a library this small: its own [AGENTS.md](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/AGENTS.md) says "stability and backward compatibility matter more than new features". [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A tiny crawler: `TestOrAddString` asks "have I seen this?" and writes it down if not, in one call. Then a filter sized for a million URLs at 1%, with a million added, a million checked, and a million it has never heard of.
+
+<Files guide="libraries-bloom" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+<Session guide="libraries-bloom" run="run" />
+
+The crawler skipped the repeats. At a million, it never forgot a URL we added (0 of 1,000,000, which the package [promises](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/bloom.go#L197-L199)), and it falsely claimed 10,055 strangers, which is 1.01%. The whole filter is 9,585,059 bits, about 1.2 MB.
+
+Now the memory comparison, measured by reading the heap before and after each one:
+
+<Session guide="libraries-bloom" run="memory" />
+
+## What's unusual about it
+
+**You size it up front, from two numbers.** Give it how many items and what false-positive rate you can live with, and [`NewWithEstimates`](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/bloom.go#L139-L144) works out the number of bits and hash functions. For 100,000 items, with the rate measured by the package's own `EstimateFalsePositiveRate`:
+
+<Session guide="libraries-bloom" run="sizing" />
+
+Memory per item depends only on the rate you ask for: 9.6 bits at 1%, 14.4 at 0.1%. Ten times fewer mistakes costs about five more bits per item.
+
+The README says that "estimating the FP rate will clear the Bloom filter". We ran it on a live filter, the last lines above, and alice and bob were still there: the [source](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/bloom.go#L289-L309) builds a fresh temporary filter, so the README sentence looks out of date. It is slow, as the docs say, so use it once.
+
+**There's no remove.** Bits are shared between items, so switching one off would break others. The API has [`ClearAll`](https://pkg.go.dev/github.com/bits-and-blooms/bloom/v3@v3.7.2#BloomFilter.ClearAll) and nothing smaller. If things expire, you rebuild.
+
+**Filters combine and travel.** [`Merge`](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/bloom.go#L170-L183) ORs two filters together, so ten workers can each build their own. `WriteTo` and `ReadFrom` turn a filter into bytes and back, and the maintainers' notes say [changes to the hashing or byte order aren't accepted within v3, and the serialization format has to stay compatible](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/AGENTS.md).
+
+<Session guide="libraries-bloom" run="merge" />
+
+The last two lines show the limits: `Merge` refuses filters of different sizes, so you can't grow a full filter by merging it into a bigger one, and `ApproximatedSize` estimates how many items you've added from how many bits are on (4,988 for 5,000 here).
+
+<Files guide="libraries-bloom" dir="ws" files={['merge/main.go', 'sizing/main.go']} />
+
+## Where it bites
+
+<details>
+<summary>Add more than you planned for and it slowly stops saying no</summary>
+
+You build a filter for 1,000 users at 1%. Then the product does well:
+
+<Session guide="libraries-bloom" run="undersized" />
+
+At twice the planned size, one "yes" in six is wrong. At five times, it's five in six, and by 100,000 users every question gets "probably". Every bit is on, so there's nothing left for a "no" to be built from.
+
+The README [warns about it](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/README.md): call `NewWithEstimates` conservatively, because too small a number of elements can exceed the false-positive bound. `ApproximatedSize` gave 1,002 at 1,000 items, which works as a fuel gauge, but at the end it printed 4294967295. That's [documented](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/bloom.go#L311-L334): a full filter returns `math.MaxUint32`.
+
+So size it for what you'll have at the end, and watch `ApproximatedSize` against that number. A filter can't grow in place, so build a bigger one and refill it from your real data.
+
+<Files guide="libraries-bloom" dir="ws" files={['undersized/main.go']} />
+
+</details>
+
+<details>
+<summary>Two goroutines adding at once can make it forget</summary>
+
+A Bloom filter promises "if you added it, I'll never say no". Eight goroutines share one filter, 50,000 keys each, and we check every key afterwards. The second run puts a `sync.Mutex` around each `AddString`:
+
+<Session guide="libraries-bloom" run="shared" only={[0]} />
+
+Without the lock, 48 keys we had added came back as "definitely not here". The [README is upfront about this](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/README.md#goroutine-safety): a filter isn't safe to modify from several goroutines. [`bitset.Set`](https://github.com/bits-and-blooms/bitset/blob/v1.24.4/bitset.go#L263-L269) is a plain read-modify-write on a 64-bit word, so two goroutines hitting the same word can overwrite each other's bit. Which keys get lost changes on every run.
+
+The race detector sees it straight away, even with two goroutines:
+
+<Session guide="libraries-bloom" run="shared" only={[1]} />
+
+Reading from many goroutines is fine as long as nobody's writing. Once anybody writes, use a mutex (a `sync.RWMutex` if reads dominate), or give each goroutine its own filter and `Merge` afterwards.
+
+<Files guide="libraries-bloom" dir="ws" files={['shared/main.go', 'racy/main.go']} />
+
+</details>
+
+The README's "estimating clears the filter" claim isn't a bite in v3.7.2. I didn't test hash-flooding attacks.
+
+## What else is out there
+
+**[golang-set](/libraries/golang-set/)** is a generic set with exact answers, in a thread-safe or a non-thread-safe version, with union and intersection. It's the one if you just want a set. Its README says v3 needs Go 1.25 or newer.
+
+**[gods](/libraries/gods/)** is a whole shelf: lists, stacks, queues, trees, heaps, ordered maps and sets. Its newest release is v1.18.1 from April 2022, the last push was in March 2025, and the generic v2 only exists as an alpha from January 2024. Its README says thread safety isn't a concern of the project.
+
+**[roaring](/libraries/roaring/)** is for sets of integers, such as row or document IDs. It's compressed, answers exactly, and is built around fast set operations. If your keys are numbers and you can't tolerate a wrong "yes", look here first.
+
+**[xsync](/libraries/xsync/)** is concurrent data structures (a map, counters and queues) designed to scale across cores. It fits when many goroutines share a set and a mutex is the bottleneck.
+
+## If an AI writes your bloom code
+
+Older code uses `github.com/willf/bloom`, which still resolves on the module proxy but stops at v2.0.3 from May 2017 (we checked):
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/bits-and-blooms/bloom/v3. Never github.com/willf/bloom, which stopped at v2.0.3+incompatible in 2017.
+- Create filters with bloom.NewWithEstimates(n, p), where n is the largest count we expect, not today's. A filter can't grow. Compare ApproximatedSize() to n, and rebuild before it gets there.
+- A "true" from a Bloom filter means "probably". Never skip, reject or delete something only because Test returned true, unless a wrong "true" is acceptable.
+- A BloomFilter is not safe for concurrent writes: guard Add and Test with a mutex, or give each goroutine its own filter and Merge.
+```
+
+The repo has an `AGENTS.md` of its own, about the maintainers' time. It asks agents not to open issues, pull requests or comments unless a person explicitly asks, and to show that person the exact text first. If your assistant has GitHub access, [read that file](https://github.com/bits-and-blooms/bloom/blob/v3.7.2/AGENTS.md).
+
+## The health check, in full
+
+bloom, with the four libraries named above. For gods it checks the stable v1 module, since the generic one is still an alpha. GitHub's rate limit ran out, so the last two columns say "unknown". `gh api` on 18 December gave these pushed dates: bloom 19 November 2026, golang-set 2 October 2026, gods 12 March 2025, roaring 12 December 2026, xsync 13 December 2026, none archived.
+
+<Session guide="libraries-bloom" run="health" />
+
+## Related on this site
+
+- [Maps](/learn/maps/), for the exact set you get from `map[string]struct{}`
+- [The crawler that wouldn't stop](/articles/crawler-that-wouldnt-stop/), for a "seen" set built from a plain map
+- [The race detector](/learn/race-detector/), for reading the report above
+- [sync](/learn/sync/), for the mutex that fixes the second bite
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and bloom v3.7.2 on Linux (arm64). Every program on the page is complete and every output is from a real run. The memory figures, the lost-key count, the race report and the health table change between runs. The sibling libraries were not run: what the page says about them comes from their READMEs and the module proxy. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

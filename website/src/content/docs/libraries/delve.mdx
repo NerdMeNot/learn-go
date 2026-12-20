@@ -1,0 +1,155 @@
+---
+title: "Debug a Go program with Delve"
+description: "What Delve, the Go debugger, does that fmt.Println can't: breakpoints, conditions and tracing, with real runs, and the three ways a session goes wrong."
+sidebar:
+  label: "Delve"
+lib:
+  name: "Delve"
+  job: "keep-the-code-healthy"
+  facts:
+    what: 'Delve is "a debugger for the Go programming language".'
+    source: "From its README. It is a command you install, not a package you import."
+    repo: "https://github.com/go-delve/delve"
+    version: "v1.27.2"
+    released: "9 Sep 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You put a breakpoint on `summarise`, and Delve says `Breakpoint 1 set`. You run the program. It stops, but on a line inside `main`, a function you never asked about. You ask for the variable you came for and get `(unreadable could not find loclist entry ...)`. Nothing is broken. Your build rearranged your code before Delve ever saw it, and the fix is one flag.
+
+</div>
+
+[Delve](https://github.com/go-delve/delve) is a debugger. You run your program under it, tell it "stop at this line", and then you can look at your variables and walk forward one line at a time. It's a command called `dlv`, so you install it and run it. You don't import it.
+
+## Why it makes sense
+
+First, a confession: you might not need this. `fmt.Println`, a test that reproduces the bug, and a bit of patience fix most problems. Plenty of Go programmers go years without opening a debugger.
+
+A debugger earns its place when you don't know yet what you want to print. Which of the 5,000 orders in this batch is the broken one? What is this goroutine waiting for? With prints you guess, rebuild, run and guess again. With a debugger you stop the program where it is and look around. Delve also has `dlv test` for stopping inside a test, and `dlv attach` for a process that's already running (the docs list both; we only ran the first kind below).
+
+You may have used it already without knowing. Go for Visual Studio Code and GoLand are both on [Delve's list of editor integrations](https://github.com/go-delve/delve/blob/v1.27.2/Documentation/EditorIntegration.md), so a breakpoint set in either one is Delve underneath. (We didn't run an editor here.)
+
+## Is anyone still looking after it?
+
+Yes. We used v1.27.2, released on 9 September 2026, and someone pushed to the repository on the day we checked, 18 December. It's MIT licensed, not archived and has no known security advisories. The last tagged release is three months old, but commits keep landing on the main branch. (As of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Here's an order with three items. `summarise` adds up the prices, and `price` looks each one up. Below it is the list of things we'll ask Delve to do:
+
+<Files guide="libraries-delve" dir="ws" files={['app/main.go', 'scripts/quick.dlv']} />
+
+At your own keyboard you'd type `dlv debug ./app` and enter those commands one at a time. We can't type into a terminal here, so the commands sit in a file and `--init` plays them back. (`--allow-non-terminal-interactive` is only there for the same reason.)
+
+<Session guide="libraries-delve" run="dlv" only={[0, 1, 2]} />
+
+Walk down it. We stopped at the top of `summarise` and printed the whole order. Then we set a second breakpoint on `price` with a condition written in Go: `item == "cake"`. The program went past the first `tea` without stopping and halted on `cake`. `up` stepped out to the caller, where `sum` was 2.5, which is the tea we skipped.
+
+That condition is the useful part. Putting an `if` and a `Println` in your code to catch one bad item in a loop means editing, rebuilding and remembering to take it out again.
+
+## What's unusual about it
+
+**It's a server, and your editor is one of its clients.** `--headless` starts Delve listening and doing nothing else, and `dlv connect` is a client for it. Your editor does the same thing over the Debug Adapter Protocol (`dlv dap`). Here both halves run on the same machine:
+
+<Session guide="libraries-delve" run="dlv" only={[11, 12]} />
+
+By default it listens on `127.0.0.1` and only accepts connections from the user who started it (`--only-same-user`, from `dlv --help`). Keep it that way, because whoever connects can run things as you.
+
+**You can watch a program without stopping it.** [`dlv trace`](https://github.com/go-delve/delve/blob/v1.27.2/Documentation/usage/dlv_trace.md) puts a tracepoint on every function matching a regular expression and prints each call with its arguments and what it returned. It's like adding a `Println` to a function you haven't edited:
+
+<Session guide="libraries-delve" run="dlv" only={[10]} />
+
+## Where it bites
+
+Three things that will get you. None of them is a bug in Delve, but all three look like one.
+
+<details>
+<summary>A plain `go build` binary has the variables optimised away</summary>
+
+This is the opening of the page. We built the same program twice, once with plain `go build` and once with the flags Delve itself uses, and ran the same breakpoint script against both:
+
+<Session guide="libraries-delve" run="dlv" only={[3, 4, 5, 6]} />
+
+In the first run the breakpoint on `summarise` landed in `main.main`, because the compiler had copied the small function into its caller. `o` couldn't be found, and `sum` was unreadable. Delve did say `Warning: debugging optimized function`, but it's one line in a lot of output. In the second run, built with `-gcflags='all=-N -l'` (optimisations and inlining off), it all works.
+
+`dlv debug` and `dlv test` add those flags themselves, [in this line](https://github.com/go-delve/delve/blob/v1.27.2/pkg/gobuild/gobuild.go#L83). It only goes wrong when you debug a binary you built some other way: `dlv exec`, or one from your CI. If you're curious what the compiler does with small functions, [the inlining lesson](/learn/inlining-pgo/) has the details.
+
+</details>
+
+<details>
+<summary>Long slices and strings are cut off, and it looks like data is missing</summary>
+
+This program has a slice of 100 ints and a string of 80 characters. We print each, then raise two limits and print them again:
+
+<Session guide="libraries-delve" run="dlv" only={[7]} />
+
+The first `print readings` stops at 63 with `...+36 more`. The string stops after 64 characters with `...+16 more`. Nothing was missing from the program; Delve just doesn't show more than that by default. `config max-array-values` and `config max-string-len` raise the limits, and the second pair of prints shows everything. It's easy to waste an hour hunting for the "bug" that only exists in the display.
+
+<Files guide="libraries-delve" dir="ws" files={['readings/main.go', 'scripts/readings.dlv']} />
+
+</details>
+
+<details>
+<summary>Your program's own flags need a `--`</summary>
+
+The `readings` program has an `-n` flag. Passing it the way you would at a shell prompt fails, because Delve reads it as one of its own flags. The [getting started guide](https://github.com/go-delve/delve/blob/v1.27.2/Documentation/cli/getting_started.md) says to separate them with `--`:
+
+<Session guide="libraries-delve" run="dlv" only={[8, 9]} />
+
+The first command is Delve's complaint, trimmed to its first three lines. The second gets through, and `print *n` shows 7 inside the program.
+
+</details>
+
+## What else is out there
+
+Delve is the one debugger in this group. The rest are other ways to keep your code healthy, and they answer different questions, so this is less a choice than a list of things that sit alongside it.
+
+**[golangci-lint](/libraries/golangci-lint/)** runs dozens of linters behind one command. We have [a page for it](/libraries/golangci-lint/) with its own runs.
+
+**[staticcheck](/libraries/staticcheck/)** is the linter to add first, if you add only one.
+
+**[gofumpt](/libraries/gofumpt/)** is a stricter `gofmt`: same job, more opinions.
+
+**[Air](/libraries/air/)** rebuilds and restarts your app when you save a file, which is handy while you're developing a server.
+
+**[Task](/libraries/task/)** is a task runner that reads a YAML file instead of a Makefile. We have [a page on Taskfiles](/tooling/taskfile/) too.
+
+**[gotestsum](/libraries/gotestsum/)** gives you readable test output, and JUnit files for CI. Its last release was 11 September 2025, though its repository was pushed to in April 2026.
+
+## If an AI writes your Delve code
+
+An assistant can drive Delve, but the first two findings above will trip it exactly as they trip you. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- To debug a binary, use `dlv debug` or build with `go build -gcflags='all=-N -l'`. A plain `go build` binary is inlined and its variables come back unreadable.
+- Give the program's own flags to dlv after `--`: `dlv debug ./cmd/app -- -n 7`.
+- If a printed slice or string ends in `...+N more`, that is Delve's display limit, not missing data. Raise it with `config max-array-values N` and `config max-string-len N`.
+- With no terminal (CI, an agent), put the commands in a file ending in `exit` and run `dlv debug ./pkg --init file.dlv --allow-non-terminal-interactive`.
+```
+
+## The health check, in full
+
+Delve, with the other tools named above for comparison:
+
+<Session guide="libraries-delve" run="health" />
+
+The GitHub columns say `unknown` because GitHub's hourly limit for requests without a login ran out during the run. We asked GitHub directly instead: Delve is not archived, and its last push was 18 December 2026.
+
+## Related on this site
+
+- [Inlining, bounds checks and PGO](/learn/inlining-pgo/), for why the compiler folded `summarise` into `main`
+- [Goroutines](/learn/goroutines/), for what Delve's `goroutines` command lists (we didn't run it here)
+- [Testing](/learn/testing/), for the test you'd run under `dlv test`
+- [golangci-lint](/libraries/golangci-lint/), for the lint side of keeping code healthy
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Delve v1.27.2 on Linux (arm64), in Docker. Every program and script on the page is complete and every output is from a real run of it. Not run here: macOS and Windows (the docs install it with `brew install delve` on a Mac), `dlv attach`, `dlv core`, `dlv test`, and any editor. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,188 @@
+---
+title: "Add full-text search to a Go program with Bleve"
+description: "What Bleve does for search inside a Go program, a quick example that runs, four places it bites (stemming, order numbers, ten hits, locks) and alternatives."
+sidebar:
+  label: "Bleve"
+lib:
+  name: "Bleve"
+  job: "talk-to-redis-search-or-object-storage"
+  facts:
+    what: 'Bleve is, in its README, "a modern indexing + search library in GO".'
+    source: "From its README, go.mod and source. The example on this page pulls in 25 other modules and needs no server."
+    repo: "https://github.com/blevesearch/bleve"
+    version: "v2.6.4"
+    released: "25 Nov 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You've built a help centre with five articles and put a search box on it. One is called "Running the server". Someone types `run` and gets nothing back. They type `running` and there it is. Nobody told Bleve those two words are related, and you have to.
+
+</div>
+
+[Bleve](https://github.com/blevesearch/bleve) is a search engine you import. You hand it documents (a Go struct will do), it builds an index in a folder on disk, and then you ask it questions: which documents mention "settings", best match first? There's no server to run. The search runs inside your program.
+
+## Why it makes sense
+
+Say you have a few hundred articles and you want a search box. A loop with `strings.Contains` over a slice does that, and it has no index to keep in step with your data. Start there.
+
+Bleve earns its keep when you want what a loop doesn't give you: results ranked by how well they match, words broken up properly, and a way to say "search the title, and also the body". Its [README](https://github.com/blevesearch/bleve/blob/v2.6.4/README.md) also lists numeric, date and geographic queries. It's a good fit when you don't want another server: the alternatives below sit next to your program, and Bleve lives inside it.
+
+It's a poor fit if several copies of your program need to share one index: the index is a folder, and the last bite is what a second `Open` does. The README also lists vector search, which I didn't run. [Its documentation](https://github.com/blevesearch/bleve/blob/v2.6.4/docs/vectors.md) says it needs a C++ library (FAISS) and a `vectors` build tag, so it isn't part of a plain `go build`.
+
+Everything the example below pulls into your build:
+
+<Session guide="libraries-bleve" run="run" only={[1]} />
+
+## Is anyone still looking after it?
+
+Yes. We used v2.6.4, from 25 November 2026. The last push was on 17 December, and on 18 December it wasn't archived. Apache-2.0, no known security advisories. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Five help articles, indexed into a folder and searched. "email" is in the first article's body and the fourth one's title. The billing article says "emailed". Will it show up? And what do `run` and `the` give you?
+
+<Files guide="libraries-bleve" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-bleve" run="run" only={[0]} />
+
+The two "settings" articles come back with the same score. Billing didn't turn up for "email", because "emailed" and "email" are different words to Bleve. `running` finds its article and `run` finds nothing, and `the` finds nothing, even though three articles contain it.
+
+The last lines show that an index is a folder with a metadata file and a `store`. We closed it, reopened it with `bleve.Open`, and all five articles were there.
+
+## What's unusual about it
+
+**You choose how words are chopped up.** Before a word goes into the index, it passes through an *analyzer*, which splits the text into words, lowercases them and throws some away. The default, `standard`, is [three steps](https://github.com/blevesearch/bleve/blob/v2.6.4/analysis/analyzer/standard/standard.go#L28-L45): a unicode tokenizer, a lowercase filter, and an English stop-word filter. Stop words are little ones like "the". Nothing cuts "running" down to "run".
+
+An English analyzer does that, and you switch it on in the mapping. The same documents indexed both ways:
+
+<Session guide="libraries-bleve" run="english" />
+
+With the English analyzer, `run` finds "Running", `invoice` finds "invoices" and `email` finds "emailed". It's one line, `english.DefaultAnalyzer = en.AnalyzerName`.
+
+<details>
+<summary>The program</summary>
+
+<Files guide="libraries-bleve" dir="ws" files={['english/main.go']} />
+
+</details>
+
+**Search hands back IDs, and you say which fields you want.** A hit is an ID, a score and, only if you set `req.Fields`, the stored values you asked for. In the example, the title came back because the request said `req.Fields = []string{"title"}`. You can keep your real data elsewhere and use the IDs from the hits to fetch the rest.
+
+**The query string is a small language.** `NewQueryStringQuery` understands field names, quotes and `+` and `-` ([documented here](http://www.blevesearch.com/docs/Query-String-Query/)). The third bite is about giving it whatever a user typed.
+
+## Where it bites
+
+Four of these, all of which compile and sit quietly until they matter.
+
+<details>
+<summary>Order numbers, dates and versions are split up like sentences</summary>
+
+You index orders, each with a code (`ORD-1042`, `ORD-1043`), a date and a version number. You search for the code of an order that doesn't exist, `ORD-9999`, with the default mapping and then with the code field set as a keyword:
+
+<Session guide="libraries-bleve" run="ids" />
+
+With the default mapping, `ORD-9999` found two orders. The tokenizer splits on the hyphen, so the code is the words `ord` and `1042`, and a match query finds any document with *either*. Every order has `ord`.
+
+The date is the other surprise: `2026-12-18` found nothing, in a field that plainly contains it. With no explicit mapping, Bleve [first tries to parse a string as a date](https://github.com/blevesearch/bleve/blob/v2.6.4/mapping/document.go#L566-L583), and if it works the field is indexed as a date and not as text. A text query has nothing to find.
+
+For codes, SKUs and emails, which should match as a whole, give the field the `keyword` analyzer (the second half of the output).
+
+<Files guide="libraries-bleve" dir="ws" files={['ids/main.go']} />
+
+</details>
+
+<details>
+<summary>A search returns ten hits, however many there are</summary>
+
+<Session guide="libraries-bleve" run="size" />
+
+Twenty-five articles match, and you got ten. [`NewSearchRequest` sets the size to 10](https://github.com/blevesearch/bleve/blob/v2.6.4/search.go#L461-L463). `Total` is the real count, but if you loop over `res.Hits` and show "all results" you're showing the first page. `NewSearchRequestOptions` takes the size and the offset; the second line is the third page of ten.
+
+<Files guide="libraries-bleve" dir="ws" files={['size/main.go']} />
+
+</details>
+
+<details>
+<summary>What a user types goes straight into a query language</summary>
+
+Four things somebody might type into your search box, sent as a query string and as a match query (which treats the whole thing as words):
+
+<Session guide="libraries-bleve" run="input" />
+
+`"password` has a quote that never closes, so `Search` returns `unterminated quote`. The second reads `billing:` as "look in a field called billing"; there isn't one, so nothing is found and nothing is reported. The third was read as "settings, but not security", so you got an empty list.
+
+For a search box, a match query is the safer start. If you offer the syntax, check for the error and tell the user their query didn't parse.
+
+<Files guide="libraries-bleve" dir="ws" files={['input/main.go']} />
+
+</details>
+
+<details>
+<summary>A second Open of the same index waits, and doesn't say so</summary>
+
+We open an index, then open the same folder again, with the second `Open` in a goroutine so the program can give up on it:
+
+<Session guide="libraries-bleve" run="lock" />
+
+We waited three seconds and it never returned. Bleve's default store takes a file lock on the folder and [waits for it with no time limit](https://github.com/blevesearch/bleve/blob/v2.6.4/index/scorch/scorch.go#L376-L404) unless told otherwise (`bolt_timeout` is the only thing that changes bbolt's defaults). The lock comes from [bbolt](https://github.com/etcd-io/bbolt/blob/v1.4.0/db.go#L1274-L1276), where a timeout of zero means it "will wait indefinitely". With `bolt_timeout` set, `OpenUsing` gave up after one second and returned `timeout`.
+
+We only tried this inside one program. The lock is on a file, so a second program should wait the same way, but I didn't run that. Open the index once at startup, share it, and close it on the way out.
+
+<Files guide="libraries-bleve" dir="ws" files={['lock/main.go']} />
+
+</details>
+
+## What else is out there
+
+Most of these are clients for something you'd run next to your program.
+
+**[go-redis](/libraries/go-redis/)** is the official Redis client. Redis is a server that keeps keys and values in memory, for small, fast-changing data shared between programs, like sessions and counters.
+
+**[rueidis](/libraries/rueidis/)** is another Redis client, with client-side caching and auto pipelining. Look at it if you've measured your Redis traffic and want batching.
+
+**[Meilisearch's Go client](/libraries/meilisearch-client/)** is for Meilisearch, a search server you run separately, so several copies of your program can search the same index.
+
+**[Elasticsearch's Go client](/libraries/elasticsearch-client/)** is the official client for Elasticsearch, another search server. It fits when search is a big part of your work and a cluster is already running.
+
+**[MinIO's Go client](/libraries/minio-client/)** talks to S3-compatible object storage. It stores and fetches files without searching inside them.
+
+**[The MongoDB driver](/libraries/mongodb-driver/)** is the official driver for MongoDB, a JSON-like document database. Pick it if you need a place to keep and query your data, with search a smaller part.
+
+## If an AI writes your Bleve code
+
+An assistant will write the README example, and it will compile. Each item here is a way it can still go wrong:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Bleve's default analyzer does not stem ("run" does not find "running") and drops English stop words ("the" finds nothing). Set DefaultAnalyzer to en.AnalyzerName if users type natural words.
+- Fields that must match as a whole (order numbers, SKUs, emails, dates stored as strings) need a text field mapping with the keyword analyzer. The default mapping splits "ORD-1042" into two words and indexes date-like strings as dates.
+- NewSearchRequest returns 10 hits. Use res.Total for the count and NewSearchRequestOptions for size and from.
+- Do not pass user input to NewQueryStringQuery without handling its parse error. NewMatchQuery treats the text as words.
+- Open each index once, share it, and close it. A second Open of the same folder waits with no limit unless bolt_timeout is set.
+```
+
+## The health check, in full
+
+Bleve and the six above:
+
+<Session guide="libraries-bleve" run="health" />
+
+GitHub's rate limit left the last two columns empty, so these come from asking GitHub on 18 December 2026. None of the seven repositories is archived. The last pushes were: Bleve 17 December, go-redis 17 December, rueidis 17 December, meilisearch-go 17 December, go-elasticsearch 12 December, minio-go 14 December and mongo-go-driver 18 December.
+
+## Related on this site
+
+- [go-redis](/libraries/go-redis/), for the Redis client in the same group
+- [fuzzy](/libraries/fuzzy/), for matching a few typed letters against a short list
+- [Databases](/libraries/databases/), for storing the data that Bleve searches
+- [Files and I/O](/learn/os-io/), for the folder an index lives in
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Bleve v2.6.4 on Linux (arm64). Every output is from a real run, inside the program with no server. Vector search and opening one index from two programs were not run. The health table is one run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

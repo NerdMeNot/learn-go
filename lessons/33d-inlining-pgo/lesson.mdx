@@ -1,0 +1,215 @@
+Here are two functions that make a `Point` and hand back a pointer to it. Apart from their names, the only difference is one comment above the second. Do they cost the same?
+
+The cost to watch is memory on the **heap**, the part the garbage collector has to clean up. Putting a value there is called an **allocation**. `testing.AllocsPerRun` counts allocations per call, so let's count them for both.
+
+<Snippet file="two-points.go" guess />
+
+The first costs nothing on the heap. The second allocates once per call. The only difference is `//go:noinline`, which tells the compiler not to **inline** that function. So what's inlining, and why does it have any say over memory?
+
+## Inlining is copy and paste
+
+Where your code says "call `NewPoint`", the compiler can delete the call and paste in the body of `NewPoint` instead. That's inlining. It saves the call itself, which is a tiny amount of time. The bigger prize is what the compiler can see afterwards.
+
+Stand where the compiler stands. While `NewPoint` is a real call, the function hands a pointer to whoever called it, so the `Point` has to outlive the function. The safe place for it is the heap.
+
+Once the body has been pasted into the caller, the compiler sees the `Point`'s whole life in one place: made here, read here, never used again. So it can stay on the **stack**, the scratch space that belongs to the running function and is free to clean up. [Allocations and escape analysis](/learn/allocations-escape-analysis/) is all about that choice.
+
+Go decides this while building your program, not while it runs. There's no `inline` keyword. The compiler decides, and you can ask it what it did.
+
+## Ask the compiler
+
+`go build` and `go test` take `-gcflags`, which passes options on to the compiler. The option `-m` means "tell me your decisions". Written as `-gcflags=example/points=-m`, it applies to that one package, which saves you a flood of lines about the standard library.
+
+Here are both functions in a small package, with a `Sum` that calls them:
+
+<Snippet file="points" />
+
+Each line is one decision, with the file, line and column. Look for these:
+
+- `can inline NewPoint` and, inside `Sum`, `inlining call to NewPoint`.
+- `escapes to heap` means a value has to go on the heap. `does not escape` means it can stay on the stack.
+- The `&Point{...}` written inside `NewPoint` escapes. The pasted copy of it, inside `Sum`, does not escape.
+
+That last pair is the whole story of the first program. The same line of code gets a different answer depending on where it ends up.
+
+## Too big to paste
+
+The compiler won't paste just anything, or your program would balloon. It gives each function a **cost**, roughly how much code is in it, and inlines it only if the cost is 80 or less. Ask with `-m=2` and it tells you the cost and the reason for each refusal. Four functions, four answers. Which do you think it will refuse?
+
+<Snippet file="inline-report" />
+
+It's a noisy report, so read only the `can inline` and `cannot inline` lines:
+
+- `Area` is tiny, cost 4.
+- `Fit` is only `if`s and arithmetic, but there's enough of it to cost 85, which is over the budget of 80.
+- `Pinned` asked to be left alone.
+- `Counted` is tiny and got refused anyway, because it has a `defer`.
+
+That last one deserves a closer look.
+
+## One defer, one allocation per call
+
+In Go 1.27 the inliner gives up on any function containing `defer` or `go` ([the source](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/cmd/compile/internal/inline/inl.go) lists them). Back to `NewPoint`. You want to count how many points get made, so you add `defer count()`, a perfectly reasonable thing to write. What happens to the allocation count?
+
+<Snippet file="defer-point.go" guess />
+
+One per call. With the `defer`, `NewPoint` can't be inlined, so the compiler can't see where the pointer goes, so the `Point` goes to the heap.
+
+Nothing warns you. The fix here is to call `count()` before the `return`, because nothing in between can panic or return early. If the cleanup has to happen on every path, such as unlocking a lock or closing a file, keep the `defer`. Being correct comes first. To stop this sneaking back into code where it matters, [pin the count down with a test](/learn/benchmarks-profiles/#counting-allocations-in-a-test).
+
+## Switching inlining off
+
+`//go:noinline` goes directly above a function, with no space after `//`. The [compiler's documentation](https://pkg.go.dev/cmd/compile#hdr-Compiler_Directives) says it "is typically only needed for special runtime functions or when debugging the compiler". In your own code, use it for a short experiment, like the one at the start of this page, and then take it out. Leave it in and you're quietly paying for a call and perhaps an allocation.
+
+<Coming only="java kotlin csharp">
+You're used to a JIT that inlines hot methods while the program runs. Go does it once, at build time, from the size of the code, and `-gcflags=-m` prints every decision. There's no way to force it, only `//go:noinline` to forbid it.
+</Coming>
+
+## Every index is checked
+
+Ask for `s[10]` when the slice has five elements and Go panics with `index out of range`. To do that, it has to check the index before reading. That's a **bounds check**, one comparison for every `s[i]`.
+
+When the compiler can prove an index is always fine, it drops the check. You can ask which checks are left, with `-gcflags=<package>=-d=ssa/check_bce`. Every `Found` line below is a check that stayed.
+
+The first two functions join four bytes into one number, lowest byte first. That order is called **little-endian**. `<<` shifts a byte up into its place and `|` glues the pieces together.
+
+<Snippet file="bce" />
+
+Match the line numbers against the code:
+
+- `Uint32` keeps four checks, on line 5. Any of the four reads might be the one past the end.
+- `Uint32Hint` keeps one, on line 10. `_ = b[3]` looks like it does nothing, but it asks the hardest question first. Once it passes, the compiler knows `b[0]` to `b[3]` all exist.
+- `Sum` has none. `range` only hands out indexes that exist.
+- `SumFirst` keeps its check inside the loop, because `n` might be bigger than the slice. `SumFirstHint` cuts the slice with `xs[:n]` first, so `n` is checked once and the loop is free.
+
+Please don't go sprinkling hints around. One check is cheap, and it only matters in a tight loop that a [profile](/learn/profiling-in-depth/) has pointed at, the kind you find in parsers and encoders.
+
+<Coming only="c cpp">
+There's no `inline` keyword and nothing like `always_inline`: the compiler decides by cost, and `//go:noinline` is your only say. Every index is also checked, unless the compiler can prove the check isn't needed.
+</Coming>
+
+That's the part you'll use. The rest looks further into the compiler, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Calls inside calls
+
+A function doesn't have to be at the bottom of the chain to be inlined. Here `Report` is one line long, and it calls `Pinned`, which stays a real call:
+
+<Snippet file="midstack" />
+
+`Report` costs 64, because making a real call is charged 57 by itself ([the source](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/cmd/compile/internal/inline/inl.go) sets that number). That still fits, so `Total` gets a copy of `Report` with the call to `Pinned` inside it. This is called **mid-stack inlining**. `Sum` has a loop and is inlined too, which has been possible [since Go 1.16](https://go.dev/doc/go1.16#compiler).
+
+## Stack traces and debuggers
+
+If functions are pasted into each other, do crash reports turn to mush? Here `first` is inlined into `main`, and then it panics:
+
+<Snippet file="inline-trace.panic.go" />
+
+It still names `main.first`, with the right file and line, because the runtime keeps a table of what was pasted where. The `(...)` where the arguments would be, and the missing `+0x` offset, mark an inlined frame ([`runtime/traceback.go`](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/traceback.go)).
+
+A debugger is another matter. `-gcflags=-l` turns inlining off for a build, and `-gcflags=all="-N -l"` turns off optimisation as well, which the [GDB guide](https://go.dev/doc/gdb) recommends so that every variable and function you step through is really there.
+
+## More about bounds checks
+
+A hint also moves the panic. With `_ = b[3]` first, a short slice fails on that line, before any byte is read:
+
+<Snippet file="bce-hint.panic.go" />
+
+The standard library uses the same hint in `encoding/binary` ([source](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/encoding/binary/binary.go)). And when the index is a constant and the array's length is part of its type, there's nothing left to check while running. The program doesn't build:
+
+<Snippet file="const-index.fail.go" />
+
+## Devirtualisation: skipping the lookup
+
+When you call `s.Area()` on an interface value, the program looks up which `Area` to run at that moment, depending on the type inside. The compiler can't paste in a function when it doesn't know which function it is.
+
+Sometimes it does know. If it can see which type is inside, it turns the call into a direct one, and a direct call can be inlined. That's **devirtualisation**:
+
+<Snippet file="devirt" />
+
+In `Known`, a `Square` goes in on one line and `Area` is called on the next, so you get `devirtualizing s.Area to Square`. In `Total`, `shapes` could hold anything, so there's no such line. Keep `Total` in mind.
+
+## Profile-guided optimisation
+
+The budget of 80 is the same for a function that runs once and a function that runs a billion times. The compiler can't tell them apart by reading your code, but a CPU [profile](/learn/profiling-in-depth/) of your program doing its real work can. Giving that profile to the compiler is **profile-guided optimisation**, or **PGO** ([guide](https://go.dev/doc/pgo)):
+
+1. Build and release your program as usual.
+2. Collect CPU profiles from it in production.
+3. Put one in the main package's folder, named `default.pgo`, and build the next release.
+4. Repeat.
+
+That's all the setup. `go build` finds `default.pgo` by itself. That's the flag `-pgo=auto`, the default since Go 1.21, and `-pgo=off` switches it off. The profile is an ordinary CPU profile, and the guide recommends committing it to your repository, since it's part of the build.
+
+Let's try it. `app` counts keys into buckets. Its busy loop calls a `Hasher` through an interface, and a function called `spread` that costs more than 80. The test builds it without a profile and with one, and prints only the compiler's lines that differ:
+
+<Snippet file="pgo" />
+
+Six new lines, each following from the one before:
+
+- `PGO devirtualizing interface call h.Sum to FNV.Sum`. The profile said `h` nearly always holds an `FNV`, so the compiler bets on it, with a check in front. If some other hasher turns up, it makes the ordinary interface call ([Go blog](https://go.dev/blog/pgo)).
+- `inlining call to FNV.Sum`, now that the call is direct.
+- `can inline spread` and `can inline count`, then the calls to them. Both cost well over 80, but their calls are **hot**, meaning they're among the calls that make up the top 99% of the profile's call weight. Hot calls get a budget of 2000 instead.
+
+We didn't change a character of the source.
+
+### Does it run faster?
+
+The [PGO guide](https://go.dev/doc/pgo#overview) says: "As of Go 1.22, benchmarks for a representative set of Go programs show that building with PGO improves performance by around 2-14%". Here we time our own app: the plain build, the PGO build, and the plain build a second time, keeping the best of five runs of each.
+
+<Snippet file="pgo-speed" />
+
+Why the plain build twice? Look at it compared with itself. It's the same program doing the same work, so if that number isn't 1.00, the difference is noise. On a busy machine the noise can be as big as the gain you're looking for. The compiler report above is what shows PGO did something. To find out whether it helps *your* program, [compare benchmarks](/learn/benchmarks-profiles/#comparing-results-honestly) on a quiet machine, or compare measurements from production.
+
+PGO also costs a little. The first build with a new profile rebuilds every package, and the binary comes out slightly larger.
+
+### The wrong profile
+
+The compiler believes your profile. So what if it comes from a test setup that uses the other hasher, `-hash=bytes`?
+
+<Snippet file="pgo-wrong" />
+
+It carefully optimised for `Bytes`, which production never uses. Production's `FNV` now takes the ordinary interface call, and there was no warning. The [PGO FAQ](https://go.dev/doc/pgo#faq) says an unrepresentative profile "should not make hot parts of the application slower". It just won't help them.
+
+Profiles also go stale. Samples are matched to code by function name and by line position inside the function ([source stability](https://go.dev/doc/pgo#source-stability)), so renaming or editing a hot function can lose the match without a word. Collect fresh profiles now and then. You can merge several into one with `go tool pprof -proto a.pprof b.pprof > merged.pprof`.
+
+## The short version
+
+| You want to | Use |
+|---|---|
+| see what was inlined | `go build -gcflags=-m`, or `-m=2` for reasons and costs |
+| find out why something allocates | look for `escapes to heap`, then for a `cannot inline` |
+| stop a function being inlined, briefly | `//go:noinline` |
+| see which bounds checks are left | `-d=ssa/check_bce` |
+| have the busy paths optimised harder | a production profile saved as `default.pgo` |
+
+Most code needs none of this. Write it clearly, measure, and come here when a measurement points at a particular function.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+This time you write code *for* the compiler. Put each exercise's file and its test file in a folder, run `go mod init example` once, and run `go test`. Add `-gcflags=example=-m` to see what the compiler decided about your answer.
+
+<Exercise name="new-range" title="A constructor that stays off the heap">
+Write `NewRange(start, end)`, which returns a `*Range` and swaps the two numbers if they come the wrong way round. One test checks the result, including an empty range and negative numbers. The other requires 0 allocations for a caller that only reads the result, so `NewRange` has to be inlined. Keep it small, and leave `defer` out.
+</Exercise>
+
+<Exercise name="sum-words" title="Read four bytes with one check">
+Write `SumWords(b)`, which treats `b` as a row of little-endian 4-byte numbers, adds them up, and ignores up to 3 bytes left over at the end. The tests include an empty slice, a short one, leftover bytes and a total too big for a `uint32`, which wraps around. Loop while `len(b) >= 4`, check once with `_ = b[3]`, join the four bytes as `Uint32` did, then move on with `b = b[4:]`.
+</Exercise>
+
+## What you can do now
+
+- Say what inlining is, and why it can decide between the stack and the heap.
+- Ask the compiler with `-gcflags=-m` what it inlined and what went to the heap.
+- Spot the `defer` that stops a small function being inlined, and know when to keep it anyway.
+
+Next, a few tools for working *with* the garbage collector: [unique, weak pointers and cleanups](/learn/unique-weak-cleanup/).
+
+## Read more
+
+- [Profile-guided optimization](https://go.dev/doc/pgo), and the Go blog's [PGO in Go 1.21](https://go.dev/blog/pgo).
+- [`cmd/compile`](https://pkg.go.dev/cmd/compile): the `-m` and `-l` flags and the [compiler directives](https://pkg.go.dev/cmd/compile#hdr-Compiler_Directives).
+- The inliner's source, [`inline/inl.go`](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/cmd/compile/internal/inline/inl.go): the budget, the cost of a call and the budget for hot calls.
+- Release notes: [Go 1.21](https://go.dev/doc/go1.21#compiler) and [Go 1.22](https://go.dev/doc/go1.22#compiler), on PGO and devirtualisation.

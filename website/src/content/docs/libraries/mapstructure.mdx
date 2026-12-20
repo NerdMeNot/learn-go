@@ -1,0 +1,168 @@
+---
+title: "Decode maps into structs in Go with mapstructure"
+description: "How mapstructure turns a map[string]any into a Go struct: a quick example, four real places it bites (silent misses, numbers, defaults), and the alternatives."
+sidebar:
+  label: "mapstructure"
+lib:
+  name: "mapstructure"
+  job: "convert-copy-and-merge-values"
+  facts:
+    what: 'mapstructure is "a Go library for decoding generic map values to structures and vice versa, while providing helpful error handling".'
+    source: "From its README. It has no dependencies of its own: go mod tidy added only mapstructure to go.sum."
+    repo: "https://github.com/go-viper/mapstructure"
+    version: "v2.5.0"
+    released: "12 Jan 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "1 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You write `prt: 8080` in a config file. Your program starts, no error, no warning, and `Port` is 0. Nothing is broken, exactly. A library read your map, found no key called `port`, and decided that was fine.
+
+</div>
+
+[mapstructure](https://github.com/go-viper/mapstructure) takes a `map[string]any`, the thing you get when you decode JSON or YAML without knowing the shape, and fills in a struct from it. It also goes the other way. Most of this page is about the part where it says nothing.
+
+## Why it makes sense
+
+Go's [`encoding/json`](https://pkg.go.dev/encoding/json) already decodes straight into a struct, and when you know the shape up front that's what you want. Part of a document can be kept raw with [`json.RawMessage`](https://pkg.go.dev/encoding/json#RawMessage) and decoded once you've peeked at a `type` field. For plenty of programs that's the end of the story.
+
+mapstructure is for when the map is already there. It came out of a config file, or an `any` field in somebody else's struct, or a different decoder (YAML, TOML), and you'd like typed fields without encoding it all to JSON and back. The README makes the same case: you read a `map[string]interface{}`, look at one key, then decode it into the right struct. It also reads tags, hooks in your own conversions (`"30s"` into a `time.Duration`), and can hand back the keys it didn't use.
+
+You'd skip it if the input is JSON and the shape is known. Then `json.Unmarshal` into the struct is one fewer dependency.
+
+## Is anyone still looking after it?
+
+Yes, with a caveat about names. The original, `mitchellh/mapstructure`, is archived, and its last push was 25 June 2024. This one is the fork the README calls ["blessed"](https://github.com/go-viper/mapstructure#migrating-from-githubcommitchellhmapstructure), and the import path is `github.com/go-viper/mapstructure/v2`. Viper depends on it: [v1.21.0's go.mod](https://github.com/spf13/viper/blob/v1.21.0/go.mod) requires v2.4.0.
+
+We used v2.5.0, released 12 January 2026. The repository's last push was 1 December 2026, a merged pull request that hasn't been released yet. Releases come a few times a year (v2.3.0 in June 2025, v2.4.0 in July, v2.5.0 in January). MIT, not archived, no advisories. The details are as of 18 December, and [the health check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's a config as JSON, turned into a map, then into a struct. One field is a `time.Duration` and the input says `"30s"`. Before you look: does a plain `Decode` manage that?
+
+<Files guide="libraries-mapstructure" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-mapstructure" run="run" />
+
+It doesn't, and the error is clear about why. A `Decoder` with a hook for durations does it. The `port` in the map was a `float64` because that's what `encoding/json` gives you for any number, and mapstructure was fine turning it into an `int`.
+
+`owner` wasn't in the struct, so the field tagged `,remain` collected it. Going back to a map, the nested struct becomes a nested map and `remain` flows back out as a top-level key.
+
+## What's unusual about it
+
+**Matching ignores case, not underscores.** A field called `Username` matches the key `username` ([the package docs say so](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L12-L17)), by way of [`strings.EqualFold`](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L510-L512). A key called `read_timeout` doesn't match `ReadTimeout`. Tag it.
+
+**Anything beyond the basic conversions comes from hooks.** There's one for durations, and others for `time.Time`, `net.IP`, `url.URL` and more. You can chain them with `ComposeDecodeHookFunc`. If a string isn't turning into the type you wanted, it's probably a hook you haven't added.
+
+**Unmatched is not an error.** The package docs: ["mapstructure by default will silently ignore them"](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L90-L94). Three switches, `ErrorUnused`, `ErrorUnset` and `Metadata`, turn the silence into an error or a list. All of the bites below start from the same place.
+
+## Where it bites
+
+<details>
+<summary>Keys that don't match are skipped without a word</summary>
+
+Three keys: a typo (`prt`), a snake_case key (`read_timeout`) and one in capitals (`DEBUG`). Which ones land? Then try the two strict switches. The last part is an embedded struct with flat input.
+
+<Session guide="libraries-mapstructure" run="bite1" />
+
+`DEBUG` found `Debug`, the other two didn't, and the plain `Decode` returned `nil` anyway. `ErrorUnused: true` names the keys nobody used. `ErrorUnset: true` names the struct fields nobody set. They catch different mistakes. The typo shows up in both, as an unused key and as an unset field. A field that's meant to be optional shows up only in the second, so `ErrorUnset` suits structs where everything is required.
+
+An embedded struct counts as a field with its own name, so the flat `{"id": 7}` found nothing to put in `Nested` and the `ID` stayed 0, again with no error. `,squash` is the fix. The [package docs](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L36-L60) describe this behaviour, and `squash` is what turns the other one off.
+
+<Files guide="libraries-mapstructure" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>Numbers that don't fit are cut down, not rejected</summary>
+
+JSON numbers arrive as `float64`. What happens to a `3.9` going into an `int`? And what about `300` into an `int8`, and `70000` into a `uint16`? Then a negative number and some strings.
+
+<Session guide="libraries-mapstructure" run="bite2" />
+
+`3.9` became 3: [the float case](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L792-L793) is a plain `int64(...)` conversion. `300` became 44 and `70000` became 4464, both wrapped around, and `err` was `nil`. The library does check some things: `-1` into a `uint` is an error, and so is the string `"12"` into an `int`, and both errors came back in one message, one line per field.
+
+Weak mode, `WeakDecode`, is more forgiving, and it's worth reading its list in the [`DecoderConfig` docs](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L287-L304) before you reach for it. It decoded `-1` into a `uint` as 18446744073709551615. An empty string became 0 because [the code turns `""` into `"0"`](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L800-L804) first. If a blank `count=` in an env file shouldn't mean zero, don't use weak mode on it, and check ranges after decoding.
+
+<Files guide="libraries-mapstructure" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Defaults leak into list items, and maps merge</summary>
+
+You set defaults first, then decode the config on top. That's a common way to use it. The defaults here have two servers on port 8443 with TLS on, and the file has one server with only a `host`. Guess what the list looks like, then what ends up in `Labels`.
+
+<Session guide="libraries-mapstructure" run="bite3" />
+
+You get one server, which is right, but `c.example` came with port 8443 and TLS on. The decoder [reuses the existing slice](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L1409-L1416), cuts it to the new length and decodes into each existing element, so keys the file doesn't mention keep the old values. The map merged too: `team` is still there and `env` is `prod`.
+
+Sometimes that's what you want. When it isn't, `ZeroFields: true` starts the lists and maps fresh. Note what the second line shows: the first server's `Port` and `TLS` are gone as well, so with that setting your defaults for items in a list don't survive at all.
+
+<Files guide="libraries-mapstructure" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>A time.Time becomes an empty map on the way out</summary>
+
+Going from a struct to a map, the same field written as `time.Time` and `*time.Time`:
+
+<Session guide="libraries-mapstructure" run="bite4" />
+
+mapstructure treats a nested struct as something to turn into a nested map, [recursively](https://github.com/go-viper/mapstructure/blob/v2.5.0/mapstructure.go#L1224-L1257). `time.Time` is a struct, and it has no exported fields, so what comes out is `map[]`. The pointer came through as a real time, and `encoding/json` handles both. If you're building a map to log or to send, look at what your timestamps turned into.
+
+<Files guide="libraries-mapstructure" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+## What else is out there
+
+These solve nearby problems, so they aren't strict replacements. Which one you want depends on what's on each side of the arrow.
+
+**[cast](/libraries/cast/)** converts one value at a time: a string to an `int`, an `any` to a `bool`. Its README says that if the input can't be converted "the 0 or nil value for that type will be returned", with `To...E` variants that also return the error. It was written for Hugo's front matter. If you have a few values and not a struct, it's smaller.
+
+**[mergo](/libraries/mergo/)** (module `dario.cat/mergo`) merges two values of the same type, filling zero-valued fields with defaults. The README calls it "stable and frozen" with no new features accepted. It fits the defaults-then-config job from the third bite, and it doesn't convert types.
+
+**[copier](/libraries/copier/)** copies between structs whose fields have matching names, and can copy slice to slice and struct to slice. Its last release is v0.4.0 from August 2023, and the repository was pushed to in March 2026.
+
+**[goverter](/libraries/goverter/)** generates the conversion code instead of running reflection. Its README presents it as an alternative to copier that doesn't use reflection at runtime, and it errors at generation time when a target field has no source. That gives you the opposite of this page's problem, a loud failure, at the price of a code generation step.
+
+## If an AI writes your mapstructure code
+
+The AI will import the old repository, and it won't turn on the switches that make mistakes visible. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/go-viper/mapstructure/v2. The mitchellh/mapstructure repository is archived.
+- Use NewDecoder with ErrorUnused: true for config and request data. Plain Decode ignores keys that match no field and returns nil.
+- Tag every field whose key has an underscore: matching ignores case but not underscores.
+- Decode does not reject numbers that don't fit: 300 into an int8 is 44 and 3.9 into an int is 3. Check ranges after decoding.
+- Avoid WeakDecode on user input. It turns "" into 0 and -1 into a huge uint.
+- Decoding on top of defaults merges maps and reuses existing list items. Set ZeroFields: true if the input should replace them.
+- Strings need a DecodeHook (StringToTimeDurationHookFunc and friends) to become durations, IPs and URLs. Struct to map turns a time.Time field into an empty map: use *time.Time or encoding/json.
+```
+
+## The health check, in full
+
+mapstructure, with the four libraries named above for comparison. mergo's row points at `github.com/imdario/mergo`, the address its older releases were published under. The GitHub columns say "unknown" because the unauthenticated rate limit ran out during this run. From `gh api` on 18 December 2026: mapstructure is not archived and was last pushed on 1 December 2026; the original `mitchellh/mapstructure` is archived, last pushed on 25 June 2024.
+
+<Session guide="libraries-mapstructure" run="health" />
+
+## Related on this site
+
+- [encoding/json](/learn/encoding-json/), for decoding into a struct when you know the shape
+- [Maps](/learn/maps/), for what a `map[string]any` is and why its keys come out in no order
+- [Structs and embedding](/learn/structs-embedding/), for why an embedded struct is also a field
+- [CLI and config libraries](/libraries/cli-config/), for Viper, which uses mapstructure underneath
+- [Serialization libraries](/libraries/serialization/), for YAML and TOML, which give you the same kind of map
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and mapstructure v2.5.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

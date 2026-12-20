@@ -1,0 +1,430 @@
+---
+title: "200 milliseconds: a voice agent in Go"
+description: "Put a voice on gohelp, with a stand-in model and stand-in speech: audio frames, knowing when the caller is done, starting early, stopping when interrupted."
+sidebar:
+  label: "200 milliseconds: a voice agent"
+read:
+  order: 4
+  shelf: "Build the real thing"
+  dek: "On average people answer a yes/no question about 200 ms after it ends. Our first voice agent took 5.5 seconds and talked over the caller. A pretend call (scripted caller, stand-in model, a hum for a voice) to find where the time went."
+  cover: "  0.0s  you    \"What is a goroutine?\"\n  6.1s  you    \"Hello? Is anyone there?\"\n  6.6s  agent  starts talking\nYou and the agent were both talking for 0.6s."
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Bars from '../../../components/read/Bars.astro'
+import Cut from '../../../components/read/voice-agent-livekit/Cut.astro'
+import Latency from '../../../components/read/voice-agent-livekit/Latency.astro'
+import Patience from '../../../components/read/voice-agent-livekit/Patience.astro'
+import AiPath from '../../../components/ai/AiPath.astro'
+
+<AiPath id="voice-agent" />
+
+You ring the swimming pool, and a computer picks up.
+
+You ask it, "What time do you close today?"
+
+Nothing. One second goes by. Two. Three. You look at your phone to check the call is still connected. Four. Five. "Hello? Is anyone there?"
+
+And right at the end of the word *there*, it starts talking over you. It tells you the pool closes at nine, which is correct. Then it keeps going. Weekday opening times. Saturday opening times. Sunday. You say "okay, thanks, great, bye", and it carries on regardless, because it isn't listening to you at all.
+
+Every piece of that call worked. The answer was right, the voice was fine, nothing crashed. What went wrong is the *when*.
+
+When people answer a yes/no question, the gap before the answer averages about 200 milliseconds. (That's from a ten-language study, and we'll meet it again near the end.) The first voice agent we build on this page leaves 5,550 milliseconds, then talks over the caller's "hello?" for 0.6 seconds. The last one leaves 1,930, ignores a cough, and stops when you cut in. The delays inside are stand-ins I chose, so read those numbers as a shape, not a benchmark. It never reaches 200, and the page says where the other 1,700 went.
+
+We're giving gohelp a voice, and the first version does that pool call to you, with a goroutine in place of the swimming pool. A pretend call, to be plain about it: the caller is a script, the voice is a hum and the model is a stand-in. What's real is the timing. By the end you'll know where each of those seconds went, and why the long pause and the talking-over-you have the same root.
+
+## Where gohelp is, and what's pretend
+
+You've built four pages of gohelp. It [streams answers and survives a bad network](/ai/first-call/), [reads your repo and fixes a failing test](/articles/coding-agent-is-a-for-loop/) after asking, [looks up real `go doc` output through an MCP server](/ai/mcp-server/), and [answers from your own docs with a search you can measure](/ai/rag/). This page starts from a snapshot that already has `internal/voice`, the *seam* between a speech pipeline and the agent: timing rules, no audio. We build the audio around it, so gohelp **hears a call** (20-millisecond frames arrive, and it decides when the caller has finished), **starts answering early**, and **stops dead** when the caller talks over it. If you know what a goroutine and a channel are, you know enough. The caller keeps asking "What is a goroutine?", because gohelp can answer that one.
+
+A voice agent needs three paid services: speech-to-text, a language model and text-to-speech. No key exists for any of them here, so this is what actually ran. **Real:** the agent session and streaming client from the earlier pages, the voice seam, the turn detector, the 20ms clock, and the audio itself (the caller's questions are recordings of a robot voice, [espeak-ng](https://github.com/espeak-ng/espeak-ng), saved as telephone audio). **Stand-ins**, with every delay one I picked:
+
+- **The model** is `fakeclaude`, the local server from page 1 that speaks the Messages API and says what a script in `scenarios/voice-*.json` tells it to. A real model never said anything. The scripts hold the headers back for 500 ms (a model thinking) and then write a word every 40 ms.
+- **Speech-to-text** looks up which recording it just heard, then waits 700 ms (or 150 ms, if it's the kind that listens as you talk).
+- **Text-to-speech** doesn't speak. It makes a hum: a burst of tone for each word, enough to have loud bits, quiet bits and 20ms frames. It waits 250 ms before the first sound and makes audio six times faster than you can say it.
+- **The phone line** is a pair of Go channels. The address of this page says `livekit`, but the step 5 snapshot has no [LiveKit](https://livekit.io) in it. The line is where a LiveKit room would go, and nothing here has touched LiveKit, WebRTC, a microphone or a speaker. Where I quote LiveKit below, it is from their documentation, read on 18 December 2026.
+
+So "gohelp answers in speech" really means "gohelp produces a hum with the right shape". What the stand-ins can't fake is how the pieces are wired and when each one may start and stop, and that's real code, run for real.
+
+To see what the caller feels, `gohelp call` plays the caller: it joins the line, plays recordings into the agent's ear on a script ("ask", "interrupt", "cough"), and listens to what comes back. Every time it prints is when something *reached the caller*, which is where you'd feel it. Every call below starts a brand new fakeclaude (`with-fake.sh`), so each scenario begins at its first turn. I show only the `gohelp` part of each command.
+
+<Session guide="gohelp-5-voice" run="voice" only={[0, 1]} />
+
+## The obvious agent
+
+Now the pipeline. Somebody finishes talking. Turn their voice into words. Give the words to gohelp. Turn the reply into a voice. Play it. Four steps, each one a call. Here's the whole main loop of the first version, `phone.Naive`:
+
+```go
+turns := listen(d, 800*time.Millisecond, 0)
+for heard := range turns {
+	d.mark("turn")
+
+	question := speech.Transcribe(ctx, heard)
+	d.mark("stt")
+
+	reply, _ := d.Session.Answer(ctx, question, nil) // gohelp, with nobody listening to the pieces
+	d.mark("llm")
+
+	voice := speech.Synthesize(ctx, reply)
+	d.mark("tts")
+
+	play(d.Line, voice)
+}
+```
+
+`turns` is a **channel**, a pipe: a goroutine that listens drops each finished question in one end, and this loop picks them out of the other. I like this code. You can read it out loud. (`listen` is the turn detector, which decides when the caller has finished. We open it up right after this run.)
+
+Notice the `nil`. `Session.Answer` has handed out the answer a word at a time since page 1, and we've thrown that away by asking for the reply in one piece.
+
+Let's ring it. The caller asks its question, and if it hears nothing for five seconds it says "hello?". Then it stays on the line until the agent has been quiet for six seconds.
+
+<Session guide="gohelp-5-voice" run="voice" only={[8]} />
+
+There's the pool. Look at the line near the bottom that says **You waited 5.55s for an answer**, and the list under it. Nothing in that list is slow by itself. Waiting to be sure you'd finished took 0.79 seconds. The stand-in speech-to-text took 0.7. gohelp and fakeclaude took 1.79, because the scripted answer is 32 words and it writes one every 40 milliseconds after the first half second. The stand-in voice took 2.25, because it makes the *whole* reply before it hands over anything. And the line, the one stage you might expect to be slow, added 0.02.
+
+Add them up and you get a silence long enough that you gave up and said hello. The agent treated "hello" as a brand new question and (look at the bars) answered it *after* it had finished the goroutine lecture. It can only do one thing at a time, and it was busy. The last line of the output is the other half of the opening scene: for 0.6 seconds it talked over your "hello".
+
+No line of the loop is wrong. Each one waits for the one before it to finish completely: the voice can't start until gohelp has written the last word, and gohelp can't start until the speech-to-text has handled the whole recording, so the delays stack instead of overlapping.
+
+## Audio is numbers, fifty times a second
+
+So what is the agent listening to? This plays the recording of "What is a goroutine?" down the line and prints what arrives, packet by packet:
+
+<Session guide="gohelp-5-voice" run="voice" only={[6]} />
+
+Audio is a long list of numbers: 8,000 a second, each one how far the air is from its resting place. The network bundles them 160 at a time, which is 20 milliseconds of sound, fifty packets a second. The second half of the output is the loudness of every fourth packet, and you can read the question off it: bursts where a word is, dips between the words. Each number is one byte because I used **PCMU**, the old telephone format, which unwraps in a few lines of Go (`audio.Sample`, in the files at the bottom). Nothing in the timing story depends on the codec. Our entire ear is one line:
+
+```go
+// Loud reports whether there's probably somebody talking in this frame.
+func Loud(frame []byte) bool { return Level(frame) > 500 }
+```
+
+`Level` is the average distance of the 160 samples from zero.
+
+## "Have you finished?"
+
+**Nobody sends a message saying "I'm done talking."** There's no end-of-sentence packet. The only evidence you ever get that somebody has finished is that they went quiet, and people go quiet in the middle of sentences all the time.
+
+So we guess, with a stopwatch: count quiet packets in a row, and when the count gets high enough, call the turn over. This is the heart of `internal/turn`:
+
+```go
+if audio.Loud(frame) {
+	d.loud++
+	d.quiet = 0
+} else if d.loud > 0 {
+	d.quiet++
+}
+// ...
+if d.quiet >= d.patience {
+	// they've finished: hand over everything we heard
+}
+```
+
+How long should the stopwatch run? The caller in this run asks "Is a channel... safe to close... twice?", with a short breath after *channel* and a long pause after *close*, like someone double-checking. Three listeners hear the same call and differ only in `patience`:
+
+<Session guide="gohelp-5-voice" run="voice" only={[7]} />
+
+Patience is a dial, and both ends of it are broken. At 0.2 seconds the agent butts in three times and answers three half-questions. At 1.2 seconds it hears the whole thing, and sits in silence for 1.2 seconds after everything you say.
+
+<Patience
+  title="The same call, three amounts of patience"
+  caption="A drawing of the run above, at a quarter of its real speed. The pauses (0.3 s and 0.9 s) are ones I put in the recording on purpose."
+/>
+
+That's the first place the clock leaks: **every 100 milliseconds of patience is 100 milliseconds added to every answer.** LiveKit's own agent framework has this exact dial. Its [documented default](https://docs.livekit.io/reference/agents/turn-handling-options/) is 0.5 seconds (`min_delay`), or 0.3 if you also use their multimodal turn-detector model. The naive agent used 0.8, because we're being careful, and we'll come back to it.
+
+## What step 5 already does: stop, completely
+
+Before we fix that pile-up, here's what the seam already gives us. `gohelp talk` is the seam with a keyboard for a microphone: each line you type is something said, the answer is printed as it's written, and a new line mid-answer is you talking over it. We type a question, wait 1.2 seconds, and change our mind:
+
+<Session guide="gohelp-5-voice" run="voice" only={[2, 3]} />
+
+Look at the second line: `[interrupted]` is printed in the middle of a sentence, and the new answer is complete. That's barge-in. The model server recorded every request it got, so we can check what gohelp told it:
+
+<Session guide="gohelp-5-voice" run="voice" only={[4]} />
+
+The interrupted question is in the first request only. The second request doesn't mention it at all. When the answer is cut, gohelp rolls the whole exchange back: the history is as if you had never asked. That rule is there because the real API refuses a conversation with a half-finished tool call in it, and we'll come back to what it costs.
+
+This is `voice.Responder`, and it makes promises a speaker needs. They're in the repo's tests, run here with the race detector on:
+
+<Session guide="gohelp-5-voice" run="voice" only={[5]} />
+
+The three that matter for us: after `Interrupt()` returns, **no word of the old answer arrives** (`TestNoWordIsDeliveredAfterCancelReturns`); the old answer is completely over before the new one starts (`TestTheNewTurnWaitsForTheOldOneToFinish`); and each turn ends with exactly one `OnDone`, interrupted or not. Take out the line that does the waiting (`<-prev.done`) and the second test fails:
+
+<Session guide="gohelp-5-voice" run="nowait" />
+
+That's the new answer starting while the old one is still unwinding, which in a phone call is two voices at once. The seam stops the *words*. It doesn't know a speaker exists, and the second half of this page happens in that gap.
+
+## Start before the last one finishes
+
+Think of an interpreter at a conference. They don't wait for a twenty-minute speech to finish before translating. They start a few words behind and keep going, so the translation is a little late instead of twenty minutes late.
+
+We can do the same, and this is where the seam earns its place. gohelp already writes its answer a word at a time (that's the `OnDelta` of `voice.Responder`). A sentence is a convenient size to say out loud, so as soon as the model has produced one whole sentence, the voice can start on it while gohelp carries on writing the next. And the voice makes audio a bit at a time, so we can start sending it before the whole sentence is made. Here's the function that does it, `say` in `internal/phone`:
+
+```go
+sentences := make(chan string, 100)
+var parts speech.Sentences
+first := true
+_, err := d.Resp.Ask(ctx, question, voice.Handler{
+	OnDelta: func(piece string) {
+		if s, ok := parts.Push(piece); ok {
+			if first {
+				d.mark("llm")
+				first = false
+			}
+			sentences <- s
+		}
+	},
+	OnDone: func(string, error) {
+		if s, ok := parts.Flush(); ok {
+			sentences <- s
+		}
+		close(sentences)
+	},
+})
+```
+
+`parts` collects words until one ends a sentence, and that sentence goes down the `sentences` channel to the voice, which turns each into frames as it arrives. `OnDone` flushes what's left and closes the channel. The handler runs on the seam's own goroutine, which is why it only drops things in a channel and returns.
+
+One more change: a streaming speech-to-text has been listening while you talked, so when you stop it only has the tail to finish, which the stand-in models as 0.15 seconds (`speech.Finish`, not `speech.Transcribe`). Same call as before:
+
+<Session guide="gohelp-5-voice" run="voice" only={[9]} />
+
+The wait is down from 5.55 seconds to 2.18. The "gohelp and fakeclaude" line says 0.99 instead of 1.79, because that's the time to the *first sentence*. gohelp is still writing the rest while you listen to the start.
+
+<Latency
+  title="Same question, same stand-ins. One of them starts talking more than three seconds sooner."
+  caption="The stage times are from the two runs above, measured from the moment the caller stopped talking. Speech to text and text to speech are the stand-ins' configured delays, and the model's are fakeclaude's script. The clock is slowed to half speed. In the streaming agent, gohelp and the voice are still working while you listen."
+/>
+
+Now read the last line of that output again, because I skipped it. **The answer is 11.9s of audio. It reached you in 3.0s.**
+
+## The clock we threw away
+
+Almost twelve seconds of speech arrived in three.
+
+What happened is that I deleted a line. Here's the `play` function from the first agent:
+
+```go
+for frame := range slices.Chunk(voice, audio.FrameSize) {
+	<-tick.C // one frame every 20ms, like a microphone
+	l.Write(frame)
+}
+```
+
+And here's the streaming loop, which has no `tick.C`:
+
+```go
+for frame := range d.say(ctx, question) {
+	d.Line.Write(frame)
+}
+```
+
+I took it out. The frames now arrive on a channel from the voice, so surely the voice decides when they arrive?
+
+It does. The stand-in voice makes audio six times faster than you can listen to it, and `Write` sends a frame the moment you hand it one. In this version of the page the line is a Go channel, which holds what it's given and paces nothing. A microphone produces one frame every 20ms because that's how fast time goes by. Real-time audio only works when the sender is the clock.
+
+<Bars
+  title="11.9 seconds of speech took how long to arrive?"
+  caption="From the stream and paced runs: the same audio, with and without the 20ms ticker."
+  rows={[
+    { label: 'Streamed, no clock', value: 3.0, text: '3.0 s' },
+    { label: 'Streamed, one frame every 20ms', value: 11.9, text: '11.9 s' },
+  ]}
+/>
+
+I haven't tested what a phone or a browser does with that. A WebRTC listener keeps a small buffer to smooth out network wobble, and it will not be happy about nine seconds of audio arriving ahead of time.
+
+There's a second problem, and it matters more than the buffer. Once audio has left your program, you can't take it back, so the only way to be able to stop talking is not to have said it yet. The clock has to go back in, and the sender has to keep it (`phone.Paced`):
+
+```go
+tick := ticker()
+for frame := range d.say(ctx, question) {
+	<-tick.C // we are the microphone now
+	d.Line.Write(frame)
+}
+tick.Stop()
+```
+
+<Session guide="gohelp-5-voice" run="voice" only={[10]} />
+
+Same wait, and now the 11.9 seconds takes 11.9 seconds.
+
+<Remember>Real-time audio has a clock, and the sender has to be it. Anything you send early, you can't take back.</Remember>
+
+## Shut up
+
+Now the other half of the pool call. You've got your answer, or enough of it, and you want to say something else. People call this a **barge-in**.
+
+Here the caller listens to three seconds of the answer and then says "No wait, what is a channel?", as we typed earlier. The agent is the one we've just built, which doesn't listen while it's talking:
+
+<Session guide="gohelp-5-voice" run="voice" only={[11]} />
+
+It kept talking for another 8.87 seconds, and *then* answered the new question. That's the pool call from the top.
+
+This is a job for the seam, and for `context`. Picture a director on a film set who can shout "cut!", with every goroutine working on that take keeping one ear out for it. The turn detector now reports two events, "they've started" and "they've finished", and on "started" we stop the old answer. Here's `phone.Cancel`, trimmed:
+
+```go
+case turn.Started: // they have opened their mouth
+	d.mark("cancel")
+	d.Resp.Interrupt() // the model: no more words, and gohelp forgets the question
+	stop()             // the voice: no more audio is made
+
+case turn.Ended: // they have finished. our go.
+	d.mark("turn")
+	<-finished // one voice at a time
+	// ... start a new answer on its own context
+```
+
+`Interrupt` is the step 5 seam doing what it promised: when it returns, no word of the old answer is delivered or will be. `stop()` cancels the voice's context. That should do it:
+
+<Session guide="gohelp-5-voice" run="voice" only={[12]} />
+
+It kept talking for 8.00 seconds. Cancelling saved us under a second. (When I ran it again to check, it saved nothing: 8.87 seconds, the same as the agent that cancels nothing.)
+
+gohelp did stop, right on time. The seam kept its promise: no *word* arrived after the interruption. But by the time you spoke, three seconds into the answer, the voice (six times faster than speech) had already made nearly all of it. The saving was the tail it hadn't finished yet. The rest was sitting in a channel, finished, and nobody had told the loop that plays it.
+
+<Cut
+  title="The agent cancelled everything except the thing that was talking"
+  caption="A drawing of the two runs (cancel and barge). The 8.00 s and the 0.00 s are measured; how fast the queue fills is drawn. The times are slowed down."
+/>
+
+The seam stops words, and audio that's already been made is not words. The player is the stage actually making noise, and it was the one place I hadn't given a `ctx`. The fix is a `select`, which is Go for "wait for any of these, and do whichever happens first" (`phone.Barge`):
+
+```go
+for frame := range d.say(vctx, question) {
+	select {
+	case <-vctx.Done(): // cut!
+		return
+	case <-tick.C:
+		d.Line.Write(frame)
+	}
+}
+```
+
+<Session guide="gohelp-5-voice" run="voice" only={[13]} />
+
+It stopped the moment the caller started: 0.00 seconds. (The rig counts up to the last loud packet the agent sent and never shows less than zero, so 0.00 means the agent's last sound had already arrived by the time the caller started.) The new answer comes after the caller has finished their question, and it answers the thing they actually said.
+
+<Remember>Cancel has to reach the end of the pipe. The stage that's making the noise is the one that most needs to hear it.</Remember>
+
+One thing to notice about gohelp's memory. The seam rolls the interrupted answer back completely, so gohelp now believes you never asked about goroutines at all, even though you heard three seconds of the answer. LiveKit's agents, [according to their docs](https://docs.livekit.io/agents/logic/turns/), truncate their history to the part of the speech you heard instead. gohelp doesn't, and we'll come back to that at the end.
+
+That fixes the pool call. It also has a flaw: it's far too eager.
+
+## You coughed
+
+An agent that shuts up the instant it hears *anything* is at the mercy of a cough, a door, your dog. This time the caller coughs, three seconds into the answer. It's 0.2 seconds of generated noise:
+
+<Session guide="gohelp-5-voice" run="voice" only={[14]} />
+
+It stopped, and it never spoke again. The speech-to-text found no words in the cough, so there was nothing to say, and the agent gave up on the answer it was in the middle of, for good.
+
+So how long does a noise have to last before it counts as somebody starting to talk? It's the same dial as before: a longer wait shrugs off coughs, and also keeps talking over somebody who really has started. The new detector counts loud packets and says "started" only after 300 milliseconds of them. A noise that never gets there is thrown away. That's all `phone.Final` changes, and the whole of it is two numbers: a patience of 0.5 seconds (down from 0.8) and a 300 millisecond minimum for speech:
+
+```go
+func Final(ctx context.Context, d Deps) { serve(ctx, d, 500*time.Millisecond, 300*time.Millisecond) }
+```
+
+<Session guide="gohelp-5-voice" run="voice" only={[15, 16]} />
+
+The cough is ignored and the answer plays to the end. The real interruption still works, and you can see the price on the "kept talking" line: 0.26 seconds, about the time it spent making sure.
+
+Here's the original question once more, to the final agent:
+
+<Session guide="gohelp-5-voice" run="voice" only={[17]} />
+
+1.93 seconds from the end of your question to the first word, down from 5.55. With the runs above, that's a call you could live with: it answers quickly, and if you say something halfway through, it stops.
+
+## Back at the pool
+
+The long silence was four stages, each waiting for the one before it to finish completely, with the wait for you to stop talking in front of them. You said "hello?" into that gap, and since the agent can only do one thing at a time, your hello became a second question and got its answer after the first one. It read you the timetable because nothing in the loop listened to you while it was talking. And when we gave it ears, it kept going anyway until we gave the *speaker* a `ctx` too.
+
+Ring the same pool with the final agent. The five and a half seconds of silence are 1.93, so the caller never gets as far as "hello?". Cut in halfway through and it stops 0.26 seconds after you start. Cough, and it carries on.
+
+## So where did the 200 go?
+
+The title promises 200 milliseconds, and we're at 1,930. Where's the rest?
+
+The 200 comes from a well-known study of how fast people take turns: Stivers and ten co-authors, [*Universals and cultural variation in turn-taking in conversation*](https://pubmed.ncbi.nlm.nih.gov/19553212/) (PNAS, 2009). I read the full paper to get this right. They recorded conversations in ten languages and measured one thing: after somebody asked a yes/no question, how long between the end of the question and the start of the answer (sometimes the answer started early, on top of the end of the question). Across all ten languages the average gap was 208 milliseconds, the median was 100 and the most common gap was zero. The averages for single languages ran from 7 milliseconds (Japanese) to 469 (Danish). So "200" is a fair summary of the average, for yes/no questions. It is not a rule for every answer.
+
+Either way, our patience alone is 500, and the whole call is 1,930.
+
+Nobody can notice you've finished and *then* think of an answer in a couple of hundred milliseconds. The paper's own explanation is that speakers use grammar, tone and context to project when a turn is about to end. It follows (my reading, not something the study measured) that the listener is already preparing a reply before the speaker stops. An agent can try the same trick: start the model early, and throw the result away if you carry on. LiveKit's agents do this and call it [preemptive generation](https://docs.livekit.io/agents/logic/turns/tuning/): by their docs (read on 18 December 2026) it is on by default, the model starts as soon as the speech-to-text has a final transcript, before the turn is confirmed, and the early answer is cancelled if the transcript changes. Only the language model runs early by default, not the voice. We haven't built it, but it needs a pipeline whose stages can start early and be cancelled fast: the two halves of this page again.
+
+## What to remember
+
+**Audio is a clock.** The sender keeps time, and once a packet has gone, it's gone.
+
+**"Finished talking" is a guess,** a dial between "butts in" and "awkward silence", and whatever you set it to gets added to every single answer. The same goes for "started talking", where the price is paid when someone really does interrupt.
+
+**Cancel has to reach the end of the pipe.** The last stage, the one that's actually making noise, is the one that most needs to hear it.
+
+If you want to go deeper on the Go underneath, we have lessons on [goroutines](/learn/goroutines/), [channels](/learn/channels/), [select](/learn/select/), [context](/learn/context/), [pipelines](/learn/worker-pools-pipelines/) and [time](/learn/time/).
+
+## What gohelp is now, and what it still isn't
+
+That's the fifth piece. Put together, gohelp streams an answer with sensible retries and timeouts, reads your code and runs your tests after asking, looks up real `go doc` output through an MCP server it starts, answers from your own docs with a search you scored, and can be rung up: a recorded caller's question goes in as 20ms frames, the answer comes out as a hum, it starts before it's done thinking, and it stops the instant it's talked over.
+
+What it isn't:
+
+- **Nothing here has met a real model.** Every answer on the five gohelp pages came from fakeclaude, which is written from the API documentation and says what a script tells it to. The wire format, the token counts and the dollar amounts are the stand-in's. Whether a real model behaves as the scripts do (does it fix the bug? does it edit the test instead?) is not something these pages measured.
+- **Nobody can actually talk to it.** There's no microphone, speaker, real speech-to-text, real text-to-speech, LiveKit or WebRTC. A hum is not speech.
+- **In voice mode it has no hands.** Nobody can say yes to "may I run the tests?" out loud, so `gohelp talk` and `gohelp call` run with tools off.
+- **It forgets what you interrupted.** An interrupted answer is rolled back whole, so a follow-up like "what was the last thing you said?" has nothing to refer to.
+- **It would hear itself.** On a speakerphone its own voice would come back down the line and count as an interruption: there's no echo cancellation here. It also speaks only PCMU, so a browser needs an Opus decoder in front of it.
+- **It's English, and it's a toy at the edges.** The speech-to-text understands seven recordings, and the sentence splitter would cut "e.g." in half.
+
+This gohelp knows when to start and when to stop, and that's most of a conversation. The rest is real services, which go in at the places this page marked as stand-ins. No real model said a word of any of it. What's real is the Go around the model: the retries, the question before the tests run, the MCP server, the search you measured, and the clock. With a key, the first move is to point it at the real API and see which of these pages' stand-in numbers survive.
+
+Next time a phone menu talks over your "hello?", you'll have a decent guess which of its stages wasn't listening.
+
+## Run it yourself
+
+The code is in `guides/gohelp-5-voice/work` in the learn-go repository: gohelp is the step 5 snapshot plus the files below, `fakeclaude` is its stand-in model server, and `scenarios/` are its scripts. You need Go 1.27. The first build downloads two modules (`pgx` and `golang.org/x/text`), because gohelp's page 4 code is part of the same program.
+
+```
+cd work/gohelp
+go build -o ../bin/ ./cmd/gohelp ./labs/look ./labs/patience
+cd ../fakeclaude && go build -o ../bin/ . && cd ..
+bin/look
+sh with-fake.sh voice-ask bin/gohelp call -agent naive ask
+sh with-fake.sh voice-interrupt bin/gohelp call interrupt
+```
+
+Then turn the dial yourself: change the `500*time.Millisecond` in `phone.Final`, rebuild, and ring it again with `interrupt` and `cough`.
+
+<details>
+<summary>What this page added to gohelp, and the versions of the loop</summary>
+
+On top of step 5: `internal/audio`, `internal/line`, `internal/turn`, `internal/speech` (the stand-ins and the recordings), `internal/phone` (one file per version of the loop), `internal/caller` (the rig), and `cmd/gohelp/call.go`. The two experiments before the agent are in `labs/`.
+
+<Files guide="gohelp-5-voice" dir="work" files={['gohelp/internal/phone/phone.go', 'gohelp/internal/phone/naive.go', 'gohelp/internal/phone/stream.go', 'gohelp/internal/phone/paced.go', 'gohelp/internal/phone/cancel.go', 'gohelp/internal/phone/barge.go', 'gohelp/internal/phone/final.go']} />
+
+</details>
+
+<details>
+<summary>The audio, the turn detector and the stand-ins</summary>
+
+<Files guide="gohelp-5-voice" dir="work" files={['gohelp/internal/audio/audio.go', 'gohelp/internal/line/line.go', 'gohelp/internal/turn/turn.go', 'gohelp/internal/speech/speech.go', 'scenarios/voice-interrupt.json']} />
+
+</details>
+
+<details>
+<summary>The seam from step 5 (unchanged), and the test rig</summary>
+
+<Files guide="gohelp-5-voice" dir="work" files={['gohelp/internal/voice/voice.go', 'gohelp/cmd/gohelp/call.go', 'gohelp/internal/caller/caller.go', 'gohelp/labs/look/main.go', 'gohelp/labs/patience/main.go', 'with-fake.sh']} />
+
+</details>
+
+<details>
+<summary>The versions this ran with</summary>
+
+<Session guide="gohelp-5-voice" run="voice" only={[18, 19]} />
+
+</details>
+
+<Aside type="note" title="How this page was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5 on Linux (64-bit ARM, 4 CPUs), on 19 December 2026. The agent is gohelp, the step 5 code plus the files listed above, and its model is fakeclaude, which answers from a script, so no real model said anything on this page. Speech-to-text and text-to-speech are stand-ins too, and the phone line is a pair of Go channels, not LiveKit. The recordings were made with espeak-ng (version 1.52.0; the script is `mk/make.sh`) and stored as 8 kHz mu-law. espeak-ng is released under the GPL, version 3 or later; the repository holds only the audio it produced, not its code, and I have not looked into whether that audio carries any licence conditions, so check before you reuse the recordings. The cough is generated noise. Every number labelled "stand-in" comes from delays I chose and says nothing about real services. I did not test a browser, a phone, a microphone or a speaker. Timings change from run to run, and each output shows one run. The animations are drawings of what the code did, slowed down. The tests of the seam, the turn detector, the audio and the stand-ins pass with the race detector on. The LiveKit claims (0.5 s end-of-turn delay, or 0.3 s with their multimodal turn detector; preemptive generation on by default and running only the model; history truncated to what you heard) are from LiveKit's documentation, read on 18 December 2026. The Stivers figures are from the full paper (PNAS, 2009). Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

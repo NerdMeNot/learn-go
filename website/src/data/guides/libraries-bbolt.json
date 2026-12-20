@@ -1,0 +1,96 @@
+{
+ "id": "libraries-bbolt",
+ "files": {
+  "ws": {
+   "app/main.go": "// A visit counter that survives restarts: one file, one bucket, big-endian numbers as values.\npackage main\n\nimport (\n\t\"encoding/binary\"\n\t\"fmt\"\n\t\"log\"\n\t\"time\"\n\n\tbolt \"go.etcd.io/bbolt\"\n)\n\nfunc main() {\n\t// The Timeout matters: without it, Open waits forever if another process has the file.\n\tdb, err := bolt.Open(\"visits.db\", 0o600, &bolt.Options{Timeout: time.Second})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\n\t// Update is one read-write transaction. Everything inside it lands together, or not at all.\n\terr = db.Update(func(tx *bolt.Tx) error {\n\t\tb, err := tx.CreateBucketIfNotExists([]byte(\"visits\"))\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tfor _, page := range []string{\"/\", \"/about\", \"/\"} {\n\t\t\tn := uint64(0)\n\t\t\tif v := b.Get([]byte(page)); v != nil {\n\t\t\t\tn = binary.BigEndian.Uint64(v)\n\t\t\t}\n\t\t\tnext := binary.BigEndian.AppendUint64(nil, n+1)\n\t\t\tif err := b.Put([]byte(page), next); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t\treturn nil\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t// View is a read-only transaction. Keys come back in byte order.\n\terr = db.View(func(tx *bolt.Tx) error {\n\t\treturn tx.Bucket([]byte(\"visits\")).ForEach(func(k, v []byte) error {\n\t\t\tfmt.Printf(\"%-7s %d\\n\", k, binary.BigEndian.Uint64(v))\n\t\t\treturn nil\n\t\t})\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n}\n",
+   "bite1/main.go": "// Two Opens of the same file, the second with a timeout so it can say no.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"path/filepath\"\n\t\"time\"\n\n\tbolt \"go.etcd.io/bbolt\"\n)\n\nfunc main() {\n\tdir, err := os.MkdirTemp(\"\", \"lock\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer os.RemoveAll(dir)\n\tpath := filepath.Join(dir, \"app.db\")\n\n\tfirst, err := bolt.Open(path, 0o600, nil)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tstart := time.Now()\n\t_, err = bolt.Open(path, 0o600, &bolt.Options{Timeout: 500 * time.Millisecond})\n\tfmt.Printf(\"second open while the first is alive: %v (waited about %s)\\n\", err, time.Since(start).Round(100*time.Millisecond))\n\n\tfirst.Close()\n\tsecond, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: 500 * time.Millisecond})\n\tfmt.Printf(\"second open after the first is closed: %v\\n\", err)\n\tsecond.Close()\n}\n",
+   "bite2/main.go": "// Reuse one buffer for every Put in a transaction, then read the values back.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"path/filepath\"\n\n\tbolt \"go.etcd.io/bbolt\"\n)\n\nfunc main() {\n\tdir, err := os.MkdirTemp(\"\", \"buffer\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer os.RemoveAll(dir)\n\tdb, err := bolt.Open(filepath.Join(dir, \"app.db\"), 0o600, nil)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\n\tnames := []string{\"ada\", \"grace\", \"edsger\"}\n\tbuf := make([]byte, 0, 16)\n\terr = db.Update(func(tx *bolt.Tx) error {\n\t\tb, err := tx.CreateBucket([]byte(\"people\"))\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tfor i, name := range names {\n\t\t\tbuf = append(buf[:0], name...) // reuse the same memory each time round\n\t\t\tif err := b.Put(fmt.Appendf(nil, \"id-%d\", i), buf); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t\treturn nil\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\terr = db.View(func(tx *bolt.Tx) error {\n\t\treturn tx.Bucket([]byte(\"people\")).ForEach(func(k, v []byte) error {\n\t\t\tfmt.Printf(\"%s = %s\\n\", k, v)\n\t\t\treturn nil\n\t\t})\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n}\n",
+   "bite3/main.go": "// Fill a database, delete everything, and look at the file size. Then compact into a new file.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"path/filepath\"\n\n\tbolt \"go.etcd.io/bbolt\"\n)\n\nfunc size(path string) string {\n\tinfo, err := os.Stat(path)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\treturn fmt.Sprintf(\"%d KB\", info.Size()/1024)\n}\n\nfunc main() {\n\tdir, err := os.MkdirTemp(\"\", \"shrink\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer os.RemoveAll(dir)\n\tpath := filepath.Join(dir, \"app.db\")\n\tdb, err := bolt.Open(path, 0o600, nil)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\tvalue := make([]byte, 1024)\n\tif err := db.Update(func(tx *bolt.Tx) error {\n\t\t_, err := tx.CreateBucket([]byte(\"b\"))\n\t\treturn err\n\t}); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfor batch := 0; batch < 20; batch++ {\n\t\terr = db.Update(func(tx *bolt.Tx) error {\n\t\t\tb := tx.Bucket([]byte(\"b\"))\n\t\t\tfor i := 0; i < 1000; i++ {\n\t\t\t\tif err := b.Put(fmt.Appendf(nil, \"key-%02d-%04d\", batch, i), value); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}\n\t\t\t}\n\t\t\treturn nil\n\t\t})\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t}\n\tfmt.Println(\"20,000 values of 1 KB:\", size(path))\n\n\terr = db.Update(func(tx *bolt.Tx) error {\n\t\treturn tx.DeleteBucket([]byte(\"b\"))\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"after deleting all of them:\", size(path))\n\n\t// Compact copies what is live into a fresh file.\n\tsmaller, err := bolt.Open(filepath.Join(dir, \"compact.db\"), 0o600, nil)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := bolt.Compact(smaller, db, 65536); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tsmaller.Close()\n\tdb.Close()\n\tfmt.Println(\"compacted copy:\", size(filepath.Join(dir, \"compact.db\")))\n}\n",
+   "go.mod": "module example.com/bbolt\n\ngo 1.27\n\nrequire go.etcd.io/bbolt v1.5.1\n\nrequire golang.org/x/sys v0.45.0 // indirect\n",
+   "go.sum": "github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngo.etcd.io/bbolt v1.5.1 h1:v4da8N7R61m6hI4G2EsIU+ulvUSwtYwH9KYUuQZMX+U=\ngo.etcd.io/bbolt v1.5.1/go.mod h1:wJ+gvLWjH/eyjGJU4UIt+a8xdTsqv5uk8W8XrutjDN8=\ngolang.org/x/sync v0.20.0 h1:e0PTpb7pjO8GAtTs2dQ6jYa5BWYlMuX047Dco/pItO4=\ngolang.org/x/sync v0.20.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/sys v0.45.0 h1:dO4czNzziLiiXplLQgBCEpCvXQ3dnkn0SdaZSYdQ+FY=\ngolang.org/x/sys v0.45.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ rm -f visits.db",
+    "cmd": "rm -f visits.db",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "/       2\n/about  1\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "/       4\n/about  2\n",
+    "exit": 0
+   }
+  ],
+  "bite1": [
+   {
+    "show": "$ go run ./bite1",
+    "cmd": "go run ./bite1",
+    "out": "second open while the first is alive: timeout (waited about 500ms)\nsecond open after the first is closed: <nil>\n",
+    "exit": 0
+   }
+  ],
+  "bite2": [
+   {
+    "show": "$ go run ./bite2",
+    "cmd": "go run ./bite2",
+    "out": "id-0 = eds\nid-1 = edsge\nid-2 = edsger\n",
+    "exit": 0
+   }
+  ],
+  "bite3": [
+   {
+    "show": "$ go run ./bite3",
+    "cmd": "go run ./bite3",
+    "out": "20,000 values of 1 KB: 52908 KB\nafter deleting all of them: 52908 KB\ncompacted copy: 32 KB\n",
+    "exit": 0
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/bbolt\n\ngo 1.27\n\nrequire go.etcd.io/bbolt v1.5.1\n\nrequire golang.org/x/sys v0.45.0 // indirect\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict go.etcd.io/bbolt@v1.5.1 github.com/cockroachdb/pebble/v2 github.com/dgraph-io/badger/v4 github.com/duckdb/duckdb-go/v2",
+    "cmd": "go run . -strict go.etcd.io/bbolt@v1.5.1 github.com/cockroachdb/pebble/v2 github.com/dgraph-io/badger/v4 github.com/duckdb/duckdb-go/v2",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                            USED    NEWEST      RELEASED    LICENCE                        ADVISORIES  SCORECARD  REPOSITORY                     ARCHIVED  LAST PUSH\ngo.etcd.io/bbolt                  v1.5.1  v1.5.1      2026-12-07  MIT                            0           7.3        github.com/etcd-io/bbolt       no        2026-12-17\ngithub.com/cockroachdb/pebble/v2  -       v2.1.7      2026-08-24  BSD-3-Clause, Apache-2.0, MIT  0           3.6        github.com/cockroachdb/pebble  no        2026-12-18\ngithub.com/dgraph-io/badger/v4    -       v4.9.6      2026-08-05  Apache-2.0                     0           6.0        github.com/dgraph-io/badger    no        2026-12-09\ngithub.com/duckdb/duckdb-go/v2    -       v2.20001.0  2026-11-23  MIT                            0           none       github.com/duckdb/duckdb-go    no        2026-12-17\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

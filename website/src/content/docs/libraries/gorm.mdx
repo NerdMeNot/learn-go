@@ -1,0 +1,181 @@
+---
+title: "Use an ORM instead of SQL in Go with GORM"
+description: "What GORM does for Go and SQL, a quick example, four places it bites with real runs (zero values, hidden errors, soft delete), and the alternatives."
+sidebar:
+  label: "GORM"
+lib:
+  name: "GORM"
+  job: "use-an-orm-instead-of-sql"
+  facts:
+    what: 'GORM is "the fantastic ORM library for Golang, aims to be developer friendly".'
+    source: "From its README. It needs a separate driver module for each database."
+    repo: "https://github.com/go-gorm/gorm"
+    version: "v1.31.2"
+    released: "22 Jun 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "9 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You want to deactivate a user, so you write the obvious line: `db.Model(&user).Updates(User{Active: false})`. No error, no panic, no warning in the log. You look in the table, and the user is still active.
+
+</div>
+
+[GORM](https://github.com/go-gorm/gorm) is an ORM, an object-relational mapper: you work with structs and it writes the SQL. You describe a `User`, GORM makes the table, and `Create`, `Where`, `Find` and `Updates` turn into `INSERT`, `SELECT` and `UPDATE` behind your back. This page runs it against SQLite, so there's no server to set up.
+
+## Why it makes sense
+
+Without an ORM you'd use [`database/sql`](https://pkg.go.dev/database/sql), in the standard library. You write the SQL, and for every query you also write the code that copies each column into a struct field. That's explicit, and a lot of typing when your app mostly does "add one, find one, change one, list some".
+
+With GORM the struct is the table and the boring parts are gone. Its README also lists associations, hooks, `Preload`, transactions and auto migrations. It's a reasonable pick when most of your queries are simple and you want to move fast.
+
+You might not want it if you like writing SQL, or have a handful of queries you know ahead of time. [sqlc](/libraries/sqlc/) turns SQL you wrote into Go functions, and [pgx](/libraries/pgx/) is a plain Postgres driver. Some of what GORM does for you it does by guessing, which is most of "Where it bites".
+
+## Is anyone still looking after it?
+
+Yes, at a gentle pace. We used v1.31.2, the newest, from 22 June 2026. The one before it was v1.31.1 from 2 November 2025. The repository was last pushed to on 9 December, though the newest commit on its default branch that we found was from 23 October, a CI tooling bump. It's MIT, not archived, with no known security advisories, and GitHub's open-issues count (which includes pull requests) was 583, as of 18 December ([full check at the bottom](#the-health-check-in-full)).
+
+The database driver is a separate module (`gorm.io/driver/sqlite` here), and its newest release is from June 2025.
+
+## A quick example
+
+One file: create a table from a struct, add a user, add two more in one go, then find, filter and change some, and ask GORM to show the SQL it would run, which is the best way to stop it feeling like magic.
+
+<Files guide="libraries-gorm" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-gorm" run="run" />
+
+`AutoMigrate` made a `users` table, with its name and columns from `User` and its fields. `Create` filled in `alice.ID` by reading the new ID back, and `Create(&others)` took a slice. The last line is `ToSQL`, which prints the statement without running it.
+
+## What's unusual about it
+
+**Almost everything is a `*gorm.DB`.** You start with one, and `Where`, `Order` and `Model` each hand you back another with a bit more query in it. Then `First`, `Find`, `Create` or `Updates` runs it. The [docs call these chain methods and finisher methods](https://gorm.io/docs/method_chaining.html). It reads nicely, but those in-between values carry state.
+
+**The error is a field, not a return value.** GORM gives you a `*gorm.DB` and the error sits on its `.Error`, and nothing makes you look at it. Since v1.30.0 there's also a [generics API](https://gorm.io/docs/method_chaining.html), `gorm.G[User](db)`, which the docs say "returns errors directly from operation methods". Both show up in the runs below.
+
+**Your struct is the schema.** Field names become column names, and tags like `gorm:"uniqueIndex"` add to them. Embed [`gorm.Model`](https://github.com/go-gorm/gorm/blob/v1.31.2/model.go#L11-L16) and you get an ID, two timestamps and a `DeletedAt`, which is the third bite.
+
+## Where it bites
+
+Four from GORM, and a fifth that's about the driver. None stop the program compiling or running.
+
+<details>
+<summary>Updates with a struct skips zero values</summary>
+
+That's the one from the top. Here we deactivate Alice five ways and see what the table says.
+
+<Session guide="libraries-gorm" run="bite1" />
+
+Only the struct version does nothing: no error, and `rows=0` is the only clue. The [update docs](https://gorm.io/docs/update.html) say it: "When updating with struct, GORM will only update non-zero fields." In the [source](https://github.com/go-gorm/gorm/blob/v1.31.2/callbacks/update.go#L294) a field is only written if it was named or isn't zero, and `false` is the zero value of a bool, so GORM can't tell "set it to false" from "didn't mention it". The same goes for `0` and `""`, and for the generics API, as the last line shows.
+
+Use a map, `Select("Active")` to name the fields you mean, or `Update("active", false)` for a single column, and look at `RowsAffected`.
+
+<Files guide="libraries-gorm" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>A failed Create looks exactly like a good one</summary>
+
+Two people sign up with the same email, and the table says emails are unique. The code ignores what `Create` returns. Then someone looks for a user who isn't there.
+
+<Session guide="libraries-gorm" run="bite2" />
+
+The second `Create` failed, and the only sign is `ID: 0`, because nothing was inserted. The error was sitting on the result we threw away, and the next line shows it when we ask.
+
+A missing user looks the same. `Find` is happy with zero rows: `error=<nil>`, `rows=0` and an empty struct. `First` is the one that returns [`gorm.ErrRecordNotFound`](https://github.com/go-gorm/gorm/blob/v1.31.2/finisher_api.go#L139), and the generics version returns it as a normal error.
+
+One caveat: GORM's [default logger](https://github.com/go-gorm/gorm/blob/v1.31.2/logger/logger.go#L76-L81) does print failed statements, so in development you'd probably spot the first one. This program turns it off (`logger.Silent`) so you see only what the code gets back.
+
+Check `.Error` every time, and use `First` when "not found" matters, testing with `errors.Is(err, gorm.ErrRecordNotFound)`.
+
+<Files guide="libraries-gorm" dir="ws" files={['silent/main.go']} />
+
+</details>
+
+<details>
+<summary>Delete doesn't delete, and your unique index knows</summary>
+
+A user leaves, you delete their account, and a week later they sign up again with the same email.
+
+<Session guide="libraries-gorm" run="bite3" />
+
+Embedding `gorm.Model` gave `Account` a `DeletedAt` field, and the [delete docs](https://gorm.io/docs/delete.html) say what that means: "the record WON'T be removed from the database, but GORM will set the DeletedAt's value to the current time". GORM hides the row from its own queries, so `Count` says zero, but the table still has it, and a unique index doesn't care what GORM can see.
+
+`Unscoped().Delete` really deletes, as the last line shows. You can leave `gorm.Model` out and write your own `ID` and timestamps, or keep soft delete and follow the docs, which suggest `gorm.io/plugin/soft_delete` with the delete flag in the unique index (not run here).
+
+<Files guide="libraries-gorm" dir="ws" files={['softdelete/main.go']} />
+
+</details>
+
+<details>
+<summary>A query you keep in a variable keeps every Where</summary>
+
+Three active users, aged 28, 31 and 45. You build "active users" once and reuse it. How many are 30 or over, and how many under 30? That should be 2 and 1.
+
+<Session guide="libraries-gorm" run="bite4" />
+
+The second answer is 0, because `Where` doesn't copy. In [`getInstance`](https://github.com/go-gorm/gorm/blob/v1.31.2/gorm.go#L448-L475), a value that's already been through a chain method is returned as is, so `active` quietly became `active AND age >= 30 AND age < 30`. The [docs call this out](https://gorm.io/docs/method_chaining.html): after a chain method the `*gorm.DB` "is not safe for reuse as it may carry over conditions from previous operations". End the chain with `Session(&gorm.Session{})` and each use starts fresh (the second line).
+
+<Files guide="libraries-gorm" dir="ws" files={['reuse/main.go']} />
+
+</details>
+
+<details>
+<summary>The SQLite driver needs cgo (that's the driver, not GORM)</summary>
+
+Not GORM's fault, but you'll meet it with SQLite. It's the first program again, run with cgo turned off, as on a machine with no C compiler.
+
+<Session guide="libraries-gorm" run="bite5" />
+
+It compiles, and fails when you open the database. `gorm.io/driver/sqlite` is built on [mattn/go-sqlite3](https://github.com/mattn/go-sqlite3), whose README says "this is a `CGO` enabled package" and asks for `CGO_ENABLED=1` and a `gcc`. [The databases page](/libraries/databases/) covers the same problem, with a pure Go alternative. (The timestamp comes from `log.Fatal`, so this run varies.)
+
+</details>
+
+## What else is out there
+
+Same job, with different views on how much the library should do for you.
+
+**[ent](/libraries/ent/)** describes your schema in Go code and generates a typed client from it. Its README promises an "explicit API using code generation" that's "100% statically typed", so a misspelled field is a compile error, at the cost of a generate step.
+
+**[Bun](/libraries/bun/)** calls itself a "SQL-first Golang ORM": a thin layer on `database/sql` that "embraces SQL rather than hiding it". It suits people who want an ORM whose queries still look like SQL.
+
+**[Bob](/libraries/bob/)** is a query builder with code generation that reads your database, and you can adopt it a layer at a time, "from raw SQL query strings, to fully typed queries with models and factories". Its README links a [comparison with GORM](https://bob.stephenafamo.com/vs/gorm), written by Bob's side.
+
+**[go-jet](/libraries/go-jet/)** is a type-safe SQL builder generated from your schema. Its README says: "Jet is __not__ an ORM." It maps the rows back onto your structs.
+
+None of the four is archived or has a known advisory, in [the table at the bottom](#the-health-check-in-full).
+
+## If an AI writes your GORM code
+
+The bites above all read well and compile, so an assistant won't notice them:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never update with a struct when a field might be zero (false, 0, ""). Use a map, Select("Field") or Update("column", value), and check RowsAffected.
+- Always check the .Error on the result of Create, Updates, Delete and every other GORM call. Use First, not Find, when a missing row is an error, and test it with errors.Is(err, gorm.ErrRecordNotFound).
+- Do not embed gorm.Model on a table with a unique column unless soft delete is wanted. Delete then hides the row but keeps its unique value.
+- Never keep a *gorm.DB from Where or Model in a variable and reuse it. Add Session(&gorm.Session{}) at the end of the chain first.
+```
+
+## The health check, in full
+
+GORM, with the four libraries named above:
+
+<Session guide="libraries-gorm" run="health" />
+
+## Related on this site
+
+- [Errors](/learn/errors/), for why a function that returns an `error` is hard to forget about
+- [Structs and embedding](/learn/structs-embedding/), for what embedding `gorm.Model` does to your struct
+- [Pointers](/learn/pointers/), for why a `*gorm.DB` can carry conditions from one call to the next
+- [Databases](/libraries/databases/), for `database/sql`, drivers and the cgo gotcha
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, GORM v1.31.2 and gorm.io/driver/sqlite v1.6.0 on Linux (arm64). Every program is complete and every output is from a real run, against an SQLite file in a temporary folder. Nothing was run against PostgreSQL or MySQL. The health table is one run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

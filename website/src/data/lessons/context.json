@@ -1,0 +1,350 @@
+{
+ "id": "context",
+ "title": "Context and cancellation",
+ "seo_title": "Go context: WithCancel, WithTimeout, ctx.Done, cancel and context values",
+ "part": "concurrency",
+ "description": "Go context for programmers from other languages: timeouts, cancellation, ctx.Done in select, the cancel you must call, and context values, run for real.",
+ "layout": "steps",
+ "intro": "Someone searches your site, gets bored and closes the tab, and your server is still busy looking. This lesson is how you tell all that work to stop.",
+ "coming_from": {
+  "python": "You know how `asyncio.timeout(0.1)` just cancels the task at its next `await`? Go won't do that for you. It cancels nothing by itself. All a context does is close a channel, `ctx.Done()`, and each function has to watch for that and return.",
+  "typescript": "You already know this one, under another name. `context.Context` is an `AbortSignal`, and `context.WithTimeout` is `AbortSignal.timeout`. Same deal as `fetch(url, { signal })`: it only works if each function passes it on and listens. A `select` on `ctx.Done()` is your `\"abort\"` listener.",
+  "ruby": "You're used to `Timeout.timeout`, which interrupts the block by raising inside it. Go has no way to interrupt a goroutine from outside at all. A context is a signal that the code itself has to check, and you pass it as the first argument, `ctx`, to every call that might take long.",
+  "php": "PHP has no standard cancellation: a script ends at `max_execution_time` or when it finishes. So imagine a deadline you pass down to your functions, plus a channel that closes when the deadline passes or someone cancels. That's a context.",
+  "java": "Think `CancellationToken` and put `Thread.interrupt()` out of your mind, because nothing gets interrupted. Where you had `Future.get(timeout)` and `cancel(true)` you'll have `WithTimeout` and `cancel()`, and where the worker caught `InterruptedException` it now watches `ctx.Done()`.",
+  "kotlin": "It's the `Job` of structured concurrency, except you pass it by hand. Cancelling a parent cancels its children, and `withTimeout` is `context.WithTimeout`. The one that'll get you is `time.Sleep`. It looks like `delay` and it doesn't check for cancellation, so your code has to select on `ctx.Done()` itself.",
+  "csharp": "This is a `CancellationToken` and its `CancellationTokenSource` rolled into one value. `WithTimeout` is `new CancellationTokenSource(timeout)`, and `cancel()` is `Cancel()`. The main thing your fingers need to learn is the position: `ctx` goes first, where .NET passes the token last.",
+  "c": "You've done this by hand: pass a deadline or a flag down and check it, because C has no cancellation in its standard library. A context is that, standardised. You get a deadline, a cancel signal as a channel, and a function to release its timer, `cancel`, which you must call.",
+  "cpp": "Take C++20's `std::stop_token` and add a deadline. Cancelling a parent stops its children, and the work checks `ctx.Done()` or `ctx.Err()` the way your thread checks `stop_requested()`. Nothing is stopped from outside."
+ },
+ "notes": [
+  "`context.WithTimeout(parent, d)` gives you two things back: a child context and a `cancel` function. The child's `Done()` channel closes after `d`, when `cancel` is called, or when the parent ends, whichever comes first.",
+  "Look at `fetch`. It takes `ctx context.Context` as its first parameter and selects on `<-ctx.Done()` beside the thing it's waiting for, which is the pattern for anything that can block. `ctx.Err()` then says why it ended: `context.DeadlineExceeded` or `context.Canceled`.",
+  "There's one context for the whole request. So the slow call above didn't get 100 milliseconds of its own. It got whatever was left of the 100 milliseconds.",
+  "Write `defer cancel()` right after `WithTimeout` or `WithCancel`, every time. It frees the context's timer and resources, and `go vet` will tell you off for a `cancel` that is never called."
+ ],
+ "gotcha": {
+  "title": "A function that takes ctx and never looks at it",
+  "kind": "wrong",
+  "expected": "err: context deadline exceeded\nstopped near the 100ms deadline: true",
+  "looks_fine": "`process` takes a context. The caller sets a 100ms timeout, and even remembers to `defer cancel()`. It has all the right parts, and in Python's asyncio or Ruby's `Timeout` this much would be enough for the timeout to stop the work.",
+  "go_does": "Nothing stops. The context's `Done()` channel dutifully closes at 100ms, `process` never once looks at it, and so all ten jobs run (about 500ms) and it returns `nil`. You had a timeout, and it was completely decorative.",
+  "why": "Go can't stop a goroutine from outside. There's no `Thread.stop`, no interrupt, no exception thrown into it. Cancellation is a message, and only code that reads the message stops. So the fix selects on `ctx.Done()` beside the work, and `process` returns `ctx.Err()` at the deadline. If your code only computes, have it check `ctx.Err()` every so often.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// process handles the jobs one by one. It takes a context, as a Go function\n// that does slow work should.\nfunc process(ctx context.Context, jobs []string) error {\n\tfor range jobs {\n\t\ttime.Sleep(50 * time.Millisecond) // the work for one job\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)\n\tdefer cancel()\n\n\tstart := time.Now()\n\terr := process(ctx, make([]string, 10))\n\tfmt.Println(\"err:\", err)\n\tfmt.Println(\"stopped near the 100ms deadline:\", time.Since(start) < 200*time.Millisecond)\n}\n",
+   "cmd": "$ go run .",
+   "out": "err: <nil>\nstopped near the 100ms deadline: false\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// process handles the jobs one by one, and stops as soon as ctx is done.\nfunc process(ctx context.Context, jobs []string) error {\n\tfor range jobs {\n\t\tselect {\n\t\tcase <-time.After(50 * time.Millisecond): // the work for one job\n\t\tcase <-ctx.Done():\n\t\t\treturn ctx.Err()\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)\n\tdefer cancel()\n\n\tstart := time.Now()\n\terr := process(ctx, make([]string, 10))\n\tfmt.Println(\"err:\", err)\n\tfmt.Println(\"stopped near the 100ms deadline:\", time.Since(start) < 200*time.Millisecond)\n}\n",
+   "cmd": "$ go run .",
+   "out": "err: context deadline exceeded\nstopped near the 100ms deadline: true\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "runs",
+    "says": "asyncio stops it for you. `wait_for` cancels the task, and the cancellation is raised inside `process` at its next `await`. Nothing in `process` had to check.",
+    "code": "import asyncio\nimport time\n\n\nasync def process(jobs):\n    for _ in jobs:\n        await asyncio.sleep(0.05)  # the work for one job\n\n\nasync def main():\n    start = time.monotonic()\n    err = None\n    try:\n        await asyncio.wait_for(process([None] * 10), timeout=0.1)\n    except TimeoutError:\n        err = \"TimeoutError\"\n    print(\"err:\", err)\n    print(\"stopped near the 100ms deadline:\", time.monotonic() - start < 0.2)\n\n\nasyncio.run(main())\n",
+    "cmd": "$ python3 main.py",
+    "out": "err: TimeoutError\nstopped near the 100ms deadline: True\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "You can fall into exactly the same hole. An `AbortSignal` is a message too: `process` takes it and never listens, so all ten waits run and nothing is thrown.",
+    "code": "const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));\n\n// process takes a signal, as a function that does slow work should.\nasync function process(signal: AbortSignal, jobs: string[]): Promise<void> {\n  for (const _job of jobs) {\n    await sleep(50); // the work for one job\n  }\n}\n\nasync function main() {\n  const signal = AbortSignal.timeout(100);\n  const start = performance.now();\n  let err: string | null = null;\n  try {\n    await process(signal, new Array(10).fill(\"\"));\n  } catch (e) {\n    err = (e as Error).name;\n  }\n  console.log(\"err:\", err);\n  console.log(\"stopped near the 100ms deadline:\", performance.now() - start < 200);\n}\n\nmain();\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "err: null\nstopped near the 100ms deadline: false\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "It stops at 100ms without checking anything, because `Timeout.timeout` raises `Timeout::Error` inside the block from another thread.",
+    "code": "require \"timeout\"\n\ndef process(jobs)\n  jobs.each { sleep 0.05 } # the work for one job\nend\n\nstart = Process.clock_gettime(Process::CLOCK_MONOTONIC)\nerr = nil\nbegin\n  Timeout.timeout(0.1) { process(Array.new(10)) }\nrescue Timeout::Error => e\n  err = e.message\nend\nputs \"err: #{err.inspect}\"\nputs \"stopped near the 100ms deadline: #{Process.clock_gettime(Process::CLOCK_MONOTONIC) - start < 0.2}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "err: \"execution expired\"\nstopped near the 100ms deadline: true\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "PHP has no standard cancellation to ignore. Pass a deadline by hand and never check it, though, and it would fail the same way."
+   },
+   "java": {
+    "status": "runs",
+    "says": "`cancel(true)` interrupts the worker thread, `Thread.sleep` throws `InterruptedException`, and the loop stops. Don't feel too safe: a loop that never sleeps or checks `Thread.interrupted()` would run on, as in Go.",
+    "code": "import java.util.concurrent.*;\n\npublic class Main {\n    static void process(int jobs) throws InterruptedException {\n        for (int i = 0; i < jobs; i++) {\n            Thread.sleep(50); // the work for one job\n        }\n    }\n\n    public static void main(String[] args) throws Exception {\n        var pool = Executors.newSingleThreadExecutor();\n        long start = System.nanoTime();\n        Future<?> f = pool.submit(() -> { process(10); return null; });\n        String err = \"null\";\n        try {\n            f.get(100, TimeUnit.MILLISECONDS);\n        } catch (TimeoutException e) {\n            err = \"TimeoutException\";\n            f.cancel(true); // interrupt the worker\n        }\n        pool.shutdown();\n        pool.awaitTermination(5, TimeUnit.SECONDS); // wait for the worker to really stop\n        System.out.println(\"err: \" + err);\n        System.out.println(\"stopped near the 100ms deadline: \" + ((System.nanoTime() - start) / 1_000_000 < 200));\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "err: TimeoutException\nstopped near the 100ms deadline: true\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "`withTimeout(100)` cancels the coroutine, and `delay`, like every suspending function in kotlinx.coroutines, checks for cancellation and throws, so the loop stops at the deadline. You're one step away from Go's bug, though: with `Thread.sleep` or a computing loop that never checks `isActive`, the timeout waits for the work (run under \"Cancellation is cooperative\").",
+    "code": "import kotlinx.coroutines.TimeoutCancellationException\nimport kotlinx.coroutines.delay\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.withTimeout\n\nsuspend fun process(jobs: Int) {\n    repeat(jobs) { delay(50) } // the work for one job\n}\n\nfun main() = runBlocking {\n    val start = System.nanoTime()\n    var err = \"null\"\n    try {\n        withTimeout(100) { process(10) }\n    } catch (e: TimeoutCancellationException) {\n        err = \"TimeoutCancellationException\"\n    }\n    println(\"err: $err\")\n    println(\"stopped near the 100ms deadline: ${(System.nanoTime() - start) / 1_000_000 < 200}\")\n}\n",
+    "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+    "out": "err: TimeoutCancellationException\nstopped near the 100ms deadline: true\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "Same hole as Go. `Process` takes the token, then calls `Task.Delay(50)` without passing it on, so all ten delays run and nothing is cancelled.",
+    "code": "using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));\nvar sw = System.Diagnostics.Stopwatch.StartNew();\nstring err = \"null\";\ntry\n{\n    await Process(10, cts.Token);\n}\ncatch (OperationCanceledException e)\n{\n    err = e.Message;\n}\nConsole.WriteLine($\"err: {err}\");\nConsole.WriteLine($\"stopped near the 100ms deadline: {sw.ElapsedMilliseconds < 200}\");\n\n// Process takes a token, as a method that does slow work should.\nstatic async Task Process(int jobs, CancellationToken ct)\n{\n    for (int i = 0; i < jobs; i++)\n    {\n        await Task.Delay(50); // the work for one job\n    }\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "err: null\nstopped near the 100ms deadline: False\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "none",
+    "says": "C has no standard cancellation. A deadline or flag that you pass by hand and never check fails the same way."
+   },
+   "cpp": {
+    "status": "wrong",
+    "says": "This fails like Go does. The `std::jthread` gets a stop request at 100ms, but `process` never asks `stop_requested()`, so it sleeps through all ten jobs. g++ does at least warn you that the token is unused.",
+    "code": "#include <chrono>\n#include <iostream>\n#include <stop_token>\n#include <thread>\n\nusing namespace std::chrono_literals;\n\n// process takes a stop token, as a function that does slow work should.\nvoid process(std::stop_token st, int jobs) {\n    for (int i = 0; i < jobs; i++) {\n        std::this_thread::sleep_for(50ms); // the work for one job\n    }\n}\n\nint main() {\n    auto start = std::chrono::steady_clock::now();\n    {\n        std::jthread worker(process, 10);\n        std::this_thread::sleep_for(100ms);\n        worker.request_stop();\n        std::cout << \"stop requested: true\\n\";\n    } // the jthread joins here, waiting for process to return\n    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);\n    std::cout << \"stopped near the 100ms deadline: \" << std::boolalpha << (ms < 200ms) << \"\\n\";\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "warnings": "main.cpp: In function ‘void process(std::stop_token, int)’:\nmain.cpp:9:30: warning: unused parameter ‘st’ [-Wunused-parameter]\n    9 | void process(std::stop_token st, int jobs) {\n      |              ~~~~~~~~~~~~~~~~^~",
+    "out": "stop requested: true\nstopped near the 100ms deadline: false\n",
+    "exit": 0
+   }
+  }
+ },
+ "order": 30,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// fetch stands in for a call to a slow service. It gives up as soon as ctx is\n// cancelled or its deadline passes.\nfunc fetch(ctx context.Context, name string, took time.Duration) (string, error) {\n\tselect {\n\tcase <-time.After(took):\n\t\treturn name + \": done\", nil\n\tcase <-ctx.Done():\n\t\treturn \"\", ctx.Err()\n\t}\n}\n\nfunc main() {\n\t// One deadline, 100ms from now, for everything this request does.\n\tctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)\n\tdefer cancel()\n\n\tcalls := []struct {\n\t\tname string\n\t\ttook time.Duration\n\t}{\n\t\t{\"fast\", 10 * time.Millisecond},\n\t\t{\"slow\", 500 * time.Millisecond},\n\t}\n\tfor _, c := range calls {\n\t\tres, err := fetch(ctx, c.name, c.took)\n\t\tif err != nil {\n\t\t\tfmt.Println(c.name+\":\", err)\n\t\t\tcontinue\n\t\t}\n\t\tfmt.Println(res)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "fast: done\nslow: context deadline exceeded\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import asyncio\n\n\nasync def fetch(name, took):\n    await asyncio.sleep(took)\n    return f\"{name}: done\"\n\n\nasync def main():\n    # One deadline, 100ms from now, for everything inside the block.\n    try:\n        async with asyncio.timeout(0.1):\n            print(await fetch(\"fast\", 0.01))\n            print(await fetch(\"slow\", 0.5))\n    except TimeoutError:\n        print(\"slow: TimeoutError\")\n\n\nasyncio.run(main())\n",
+   "cmd": "$ python3 main.py",
+   "out": "fast: done\nslow: TimeoutError\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// fetchIt stands in for a slow call. It gives up when the signal aborts.\nfunction fetchIt(signal: AbortSignal, name: string, took: number): Promise<string> {\n  return new Promise((resolve, reject) => {\n    if (signal.aborted) return reject(signal.reason);\n    const t = setTimeout(() => resolve(`${name}: done`), took);\n    signal.addEventListener(\"abort\", () => {\n      clearTimeout(t);\n      reject(signal.reason);\n    }, { once: true });\n  });\n}\n\nasync function main() {\n  // One deadline, 100ms from now, for everything that gets this signal.\n  const signal = AbortSignal.timeout(100);\n  for (const [name, took] of [[\"fast\", 10], [\"slow\", 500]] as const) {\n    try {\n      console.log(await fetchIt(signal, name, took));\n    } catch (e) {\n      console.log(`${name}: ${(e as Error).name}`);\n    }\n  }\n}\n\nmain();\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "fast: done\nslow: TimeoutError\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "require \"timeout\"\n\ndef fetch(name, took)\n  sleep took\n  \"#{name}: done\"\nend\n\n# One deadline, 100ms from now, for everything inside the block.\nbegin\n  Timeout.timeout(0.1) do\n    puts fetch(\"fast\", 0.01)\n    puts fetch(\"slow\", 0.5)\n  end\nrescue Timeout::Error => e\n  puts \"slow: #{e.message}\"\nend\n",
+   "cmd": "$ ruby main.rb",
+   "out": "fast: done\nslow: execution expired\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP has no built-in cancellation, so the deadline is passed in and checked.\nfunction fetch(float $deadline, string $name, float $took): string\n{\n    $end = microtime(true) + $took;\n    while (microtime(true) < $end) {\n        if (microtime(true) >= $deadline) {\n            throw new RuntimeException(\"deadline exceeded\");\n        }\n        usleep(5000);\n    }\n    return \"$name: done\";\n}\n\n$deadline = microtime(true) + 0.1;\nforeach ([[\"fast\", 0.01], [\"slow\", 0.5]] as [$name, $took]) {\n    try {\n        echo fetch($deadline, $name, $took), \"\\n\";\n    } catch (RuntimeException $e) {\n        echo \"$name: \", $e->getMessage(), \"\\n\";\n    }\n}\n",
+   "cmd": "$ php main.php",
+   "out": "fast: done\nslow: deadline exceeded\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.concurrent.*;\n\npublic class Main {\n    static String fetch(String name, long tookMs) throws InterruptedException {\n        Thread.sleep(tookMs);\n        return name + \": done\";\n    }\n\n    record Call(String name, long took) {}\n\n    public static void main(String[] args) throws Exception {\n        var pool = Executors.newVirtualThreadPerTaskExecutor();\n        // One deadline, 100ms from now; each wait gets what is left of it.\n        long deadline = System.nanoTime() + 100_000_000L;\n        for (var c : new Call[] {new Call(\"fast\", 10), new Call(\"slow\", 500)}) {\n            Future<String> f = pool.submit(() -> fetch(c.name(), c.took()));\n            try {\n                System.out.println(f.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS));\n            } catch (TimeoutException e) {\n                f.cancel(true); // interrupts the sleeping task\n                System.out.println(c.name() + \": TimeoutException\");\n            }\n        }\n        pool.shutdown();\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "fast: done\nslow: TimeoutException\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import kotlinx.coroutines.TimeoutCancellationException\nimport kotlinx.coroutines.delay\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.withTimeout\n\n// fetch stands in for a call to a slow service. delay gives up as soon as the\n// coroutine is cancelled, so fetch needs no cancellation code of its own.\nsuspend fun fetch(name: String, tookMs: Long): String {\n    delay(tookMs)\n    return \"$name: done\"\n}\n\nfun main() = runBlocking {\n    val calls = listOf(\"fast\" to 10L, \"slow\" to 500L)\n    try {\n        withTimeout(100) { // one deadline, 100ms from now, for everything in the block\n            for ((name, took) in calls) {\n                println(fetch(name, took))\n            }\n        }\n    } catch (e: TimeoutCancellationException) {\n        println(\"${e::class.simpleName}: ${e.message}\")\n    }\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "fast: done\nTimeoutCancellationException: Timed out waiting for 100 ms\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "// One deadline, 100ms from now, for everything that gets this token.\nusing var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));\n\nforeach (var (name, took) in new[] { (\"fast\", 10), (\"slow\", 500) })\n{\n    try\n    {\n        Console.WriteLine(await Fetch(name, took, cts.Token));\n    }\n    catch (OperationCanceledException e)\n    {\n        Console.WriteLine($\"{name}: {e.Message}\");\n    }\n}\n\nstatic async Task<string> Fetch(string name, int took, CancellationToken ct)\n{\n    await Task.Delay(took, ct);\n    return $\"{name}: done\";\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "fast: done\nslow: A task was canceled.\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n#include <time.h>\n\n// C has no cancellation in its standard library: the deadline is passed in and checked.\nstatic double now(void) {\n    struct timespec ts;\n    clock_gettime(CLOCK_MONOTONIC, &ts);\n    return ts.tv_sec + ts.tv_nsec / 1e9;\n}\n\n// fetch returns 0 when done, -1 when the deadline passed first.\nstatic int fetch(double deadline, double took) {\n    double end = now() + took;\n    struct timespec step = {0, 5000000};\n    while (now() < end) {\n        if (now() >= deadline) return -1;\n        nanosleep(&step, NULL);\n    }\n    return 0;\n}\n\nint main(void) {\n    double deadline = now() + 0.1;\n    const char *names[] = {\"fast\", \"slow\"};\n    double took[] = {0.01, 0.5};\n    for (int i = 0; i < 2; i++) {\n        if (fetch(deadline, took[i]) == 0) printf(\"%s: done\\n\", names[i]);\n        else printf(\"%s: deadline exceeded\\n\", names[i]);\n    }\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "fast: done\nslow: deadline exceeded\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <chrono>\n#include <condition_variable>\n#include <iostream>\n#include <mutex>\n#include <stop_token>\n#include <string>\n#include <thread>\n#include <utility>\n\nusing namespace std::chrono_literals;\n\n// fetch waits `took`, or less if a stop is requested on its token.\nstd::string fetch(std::stop_token st, std::string name, std::chrono::milliseconds took) {\n    std::mutex m;\n    std::condition_variable_any cv;\n    std::unique_lock lock(m);\n    cv.wait_for(lock, st, took, [] { return false; });\n    if (st.stop_requested()) return name + \": stop requested\";\n    return name + \": done\";\n}\n\nint main() {\n    std::stop_source src;\n    // A timer thread asks everything holding this source's token to stop after 100ms.\n    std::jthread timer([&src] {\n        std::this_thread::sleep_for(100ms);\n        src.request_stop();\n    });\n    for (auto [name, took] : {std::pair{\"fast\", 10ms}, std::pair{\"slow\", 500ms}}) {\n        std::cout << fetch(src.get_token(), name, took) << \"\\n\";\n    }\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "fast: done\nslow: stop requested\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "after-func.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\nfunc main() {\n\tctx, cancel := context.WithCancel(context.Background())\n\n\tdone := make(chan struct{})\n\t// Run this, in its own goroutine, once ctx is done.\n\tstop := context.AfterFunc(ctx, func() {\n\t\tfmt.Println(\"cleanup ran:\", ctx.Err())\n\t\tclose(done)\n\t})\n\n\tcancel()\n\t<-done\n\tfmt.Println(\"stop() after it ran:\", stop()) // false: too late to stop it\n\n\t// Registered, then stopped before the context ends: it never runs.\n\tctx2, cancel2 := context.WithCancel(context.Background())\n\tstop2 := context.AfterFunc(ctx2, func() { fmt.Println(\"never printed\") })\n\tfmt.Println(\"stop() before cancel:\", stop2()) // true: it will not run\n\tcancel2()\n}\n",
+   "cmd": "$ go run .",
+   "out": "cleanup ran: context canceled\nstop() after it ran: false\nstop() before cancel: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "background.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\nfunc main() {\n\t// The root of every context tree: never cancelled, no deadline, no values.\n\tctx := context.Background()\n\tfmt.Println(\"ctx:\", ctx)\n\tfmt.Println(\"Done() is nil (never closes):\", ctx.Done() == nil)\n\tfmt.Println(\"Err():\", ctx.Err())\n\t_, ok := ctx.Deadline()\n\tfmt.Println(\"has a deadline:\", ok)\n\n\t// The same thing, under a name that says \"a real context goes here later\".\n\tfmt.Println(\"todo:\", context.TODO())\n}\n",
+   "cmd": "$ go run .",
+   "out": "ctx: context.Background\nDone() is nil (never closes): true\nErr(): <nil>\nhas a deadline: false\ntodo: context.TODO\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cancel-by-send.fail.go": {
+   "code": "package main\n\nimport \"context\"\n\nfunc main() {\n\tctx, cancel := context.WithCancel(context.Background())\n\tdefer cancel()\n\tctx.Done() <- struct{}{} // trying to cancel by sending on Done\n}\n",
+   "error": "# example\n./main.go:8:2: invalid operation: cannot send to receive-only channel <-chan struct{} ctx.Done() (value of type <-chan struct{})",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "cancel-cause.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"time\"\n)\n\nvar errShutdown = errors.New(\"server shutting down\")\n\nfunc main() {\n\tctx, cancel := context.WithCancelCause(context.Background())\n\tcancel(errShutdown)\n\n\tfmt.Println(\"Err():  \", ctx.Err())          // still the generic error\n\tfmt.Println(\"Cause():\", context.Cause(ctx)) // the reason given to cancel\n\tfmt.Println(\"is errShutdown:\", errors.Is(context.Cause(ctx), errShutdown))\n\n\t// The same for a timeout: say why the deadline was set.\n\ttctx, tcancel := context.WithTimeoutCause(context.Background(), 10*time.Millisecond,\n\t\terrors.New(\"lookup took longer than 10ms\"))\n\tdefer tcancel()\n\t<-tctx.Done()\n\tfmt.Println(\"Err():  \", tctx.Err())\n\tfmt.Println(\"Cause():\", context.Cause(tctx))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Err():   context canceled\nCause(): server shutting down\nis errShutdown: true\nErr():   context deadline exceeded\nCause(): lookup took longer than 10ms\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "cancel-check.kt": {
+   "code": "import kotlinx.coroutines.CoroutineScope\nimport kotlinx.coroutines.Dispatchers\nimport kotlinx.coroutines.isActive\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.withContext\nimport kotlinx.coroutines.withTimeoutOrNull\n\nfun countPrimes(limit: Int, keepGoing: () -> Boolean): Int {\n    var count = 0\n    for (n in 2 until limit) {\n        if (n % 10_000 == 0 && !keepGoing()) break\n        var prime = true\n        var d = 2\n        while (d * d <= n) {\n            if (n % d == 0) { prime = false; break }\n            d++\n        }\n        if (prime) count++\n    }\n    return count\n}\n\n// tryIt runs work with a 20ms timeout and says whether it stopped close to the deadline.\nsuspend fun tryIt(name: String, work: suspend CoroutineScope.() -> Unit) {\n    val start = System.nanoTime()\n    withTimeoutOrNull(20) { withContext(Dispatchers.Default) { work() } }\n    println(\"$name: stopped within 100ms: ${(System.nanoTime() - start) / 1_000_000 < 100}\")\n}\n\nfun main() = runBlocking {\n    withContext(Dispatchers.Default) {} // start the thread pool before timing anything\n    tryIt(\"Thread.sleep(300)\") { Thread.sleep(300) } // blocks the thread: cancellation waits\n    tryIt(\"a loop that never checks\") { countPrimes(5_000_000) { true } }\n    tryIt(\"a loop that checks isActive\") { countPrimes(1_000_000_000) { isActive } }\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "Thread.sleep(300): stopped within 100ms: false\na loop that never checks: stopped within 100ms: false\na loop that checks isActive: stopped within 100ms: true\n",
+   "exit": 0,
+   "lang": "kotlin"
+  },
+  "cpu-loop.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// countPrimes does pure computation, with no channel to select on, so it asks\n// ctx.Err() every so often instead.\nfunc countPrimes(ctx context.Context, limit int) (int, error) {\n\tcount := 0\n\tfor n := 2; n < limit; n++ {\n\t\tif n%10_000 == 0 {\n\t\t\tif err := ctx.Err(); err != nil {\n\t\t\t\treturn count, err\n\t\t\t}\n\t\t}\n\t\tprime := true\n\t\tfor d := 2; d*d <= n; d++ {\n\t\t\tif n%d == 0 {\n\t\t\t\tprime = false\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif prime {\n\t\t\tcount++\n\t\t}\n\t}\n\treturn count, nil\n}\n\nfunc main() {\n\tn, err := countPrimes(context.Background(), 100_000)\n\tfmt.Println(\"primes below 100,000:\", n, \"err:\", err)\n\n\tctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)\n\tdefer cancel()\n\t_, err = countPrimes(ctx, 1_000_000_000)\n\tfmt.Println(\"below a billion, 20ms deadline: err:\", err)\n}\n",
+   "cmd": "$ go run .",
+   "out": "primes below 100,000: 9592 err: <nil>\nbelow a billion, 20ms deadline: err: context deadline exceeded\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "http-timeout.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n)\n\nfunc main() {\n\t// A server that takes 300ms to answer, and stops early if the client goes away.\n\tslow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tselect {\n\t\tcase <-time.After(300 * time.Millisecond):\n\t\t\tfmt.Fprintln(w, \"hello\")\n\t\tcase <-r.Context().Done(): // the client gave up\n\t\t}\n\t}))\n\tdefer slow.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)\n\tdefer cancel()\n\n\treq, err := http.NewRequestWithContext(ctx, http.MethodGet, slow.URL, nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tstart := time.Now()\n\t_, err = http.DefaultClient.Do(req)\n\tfmt.Println(\"request failed:\", err != nil)\n\tfmt.Println(\"because of the deadline:\", errors.Is(err, context.DeadlineExceeded))\n\tfmt.Println(\"gave up well before 300ms:\", time.Since(start) < 200*time.Millisecond)\n}\n",
+   "cmd": "$ go run .",
+   "out": "request failed: true\nbecause of the deadline: true\ngave up well before 300ms: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "looks.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// checkSites stops as soon as ctx is done.\nfunc checkSites(ctx context.Context) error {\n\tfor site := 1; site <= 5; site++ {\n\t\tselect {\n\t\tcase <-ctx.Done():\n\t\t\treturn ctx.Err()\n\t\tcase <-time.After(100 * time.Millisecond): // asking one site\n\t\t\tfmt.Println(\"checked site\", site)\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)\n\tdefer cancel()\n\n\tfmt.Println(\"error:\", checkSites(ctx))\n}\n",
+   "cmd": "$ go run .",
+   "out": "checked site 1\nchecked site 2\nerror: context deadline exceeded\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "lostcancel.vet.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// The cancel function is thrown away.\nfunc ping() error {\n\tctx, _ := context.WithTimeout(context.Background(), time.Second)\n\treturn ctx.Err()\n}\n\n// The cancel function is called on one path but not the other.\nfunc load(id int) error {\n\tctx, cancel := context.WithTimeout(context.Background(), time.Second)\n\tif id < 0 {\n\t\treturn errors.New(\"bad id\")\n\t}\n\tdefer cancel()\n\treturn ctx.Err()\n}\n\nfunc main() {\n\tfmt.Println(\"ping:\", ping())\n\tfmt.Println(\"load:\", load(-1))\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:12:7: the cancel function returned by context.WithTimeout should be called, not discarded, to avoid a context leak\nmain.go:18:2: the cancel function is not used on all paths (possible context leak)\nmain.go:20:3: this return statement may be reached without using the cancel var defined on line 18",
+   "out": "ping: <nil>\nload: bad id\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "vet"
+  },
+  "never-looks.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// checkSites takes a context, as slow work should.\nfunc checkSites(ctx context.Context) error {\n\tfor site := 1; site <= 5; site++ {\n\t\ttime.Sleep(100 * time.Millisecond) // asking one site\n\t\tfmt.Println(\"checked site\", site)\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)\n\tdefer cancel()\n\n\tfmt.Println(\"error:\", checkSites(ctx))\n}\n",
+   "cmd": "$ go run .",
+   "out": "checked site 1\nchecked site 2\nchecked site 3\nchecked site 4\nchecked site 5\nerror: <nil>\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "shared-budget.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// ask asks one booking site, which takes a while to answer.\nfunc ask(ctx context.Context, site string, takes time.Duration) error {\n\tselect {\n\tcase <-time.After(takes):\n\t\tfmt.Println(site, \"answered\")\n\t\treturn nil\n\tcase <-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}\n\nfunc search(ctx context.Context) error {\n\tif err := ask(ctx, \"the quick site\", 10*time.Millisecond); err != nil {\n\t\treturn err\n\t}\n\treturn ask(ctx, \"the slow site\", 500*time.Millisecond)\n}\n\nfunc main() {\n\tctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)\n\tdefer cancel()\n\n\terr := search(ctx)\n\tfmt.Println(\"search:\", err)\n\tfmt.Println(\"out of time:\", errors.Is(err, context.DeadlineExceeded))\n}\n",
+   "cmd": "$ go run .",
+   "out": "the quick site answered\nsearch: context deadline exceeded\nout of time: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "string-key.vet.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\n// Two pieces of code, written apart, that both chose the key \"id\".\nfunc withUserID(ctx context.Context, id int) context.Context {\n\treturn context.WithValue(ctx, \"id\", id)\n}\n\nfunc withTraceID(ctx context.Context, id string) context.Context {\n\treturn context.WithValue(ctx, \"id\", id)\n}\n\nfunc main() {\n\tctx := withUserID(context.Background(), 7)\n\tctx = withTraceID(ctx, \"trace-9f2\")\n\n\t// The user id is still in the chain, but the nearer \"id\" hides it.\n\tuserID, ok := ctx.Value(\"id\").(int)\n\tfmt.Println(\"user id:\", userID, \"found:\", ok)\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:10:32: should not use built-in type string as key for value; define your own type to avoid collisions (SA1029)\nmain.go:14:32: should not use built-in type string as key for value; define your own type to avoid collisions (SA1029)",
+   "out": "user id: 0 found: false\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "vet"
+  },
+  "tree.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\nfunc main() {\n\troot, cancelRoot := context.WithCancel(context.Background())\n\tdefer cancelRoot()\n\ta, cancelA := context.WithCancel(root)\n\tdefer cancelA()\n\tb, cancelB := context.WithCancel(root)\n\tdefer cancelB()\n\ta1, cancelA1 := context.WithCancel(a)\n\tdefer cancelA1()\n\n\tcancelA() // cancel one branch\n\tfmt.Println(\"after cancelling a:\")\n\tfmt.Println(\"  root:\", root.Err())\n\tfmt.Println(\"  a:   \", a.Err())\n\tfmt.Println(\"  a1:  \", a1.Err(), \"(a's child)\")\n\tfmt.Println(\"  b:   \", b.Err(), \"(a's sibling)\")\n\n\tcancelRoot() // cancel the whole tree\n\tfmt.Println(\"after cancelling root:\")\n\tfmt.Println(\"  b:   \", b.Err())\n}\n",
+   "cmd": "$ go run .",
+   "out": "after cancelling a:\n  root: <nil>\n  a:    context canceled\n  a1:   context canceled (a's child)\n  b:    <nil> (a's sibling)\nafter cancelling root:\n  b:    context canceled\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "value-panic.panic.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\ntype ctxKey int\n\nconst userKey ctxKey = 0\n\nfunc handle(ctx context.Context) {\n\tuser := ctx.Value(userKey).(string) // the one-result assertion panics on nil\n\tfmt.Println(\"user:\", user)\n}\n\nfunc main() {\n\thandle(context.WithValue(context.Background(), userKey, \"ana\"))\n\thandle(context.Background()) // a caller that forgot to set the user\n}\n",
+   "cmd": "$ go run .",
+   "out": "user: ana\npanic: interface conversion: interface {} is nil, not string\n\ngoroutine 1 [running]:\nmain.handle({0x············?, 0x············?})\n\t/home/you/example/main.go:13 +0xb4\nmain.main()\n\t/home/you/example/main.go:19 +0x64\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "values.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\n// An unexported key type: no other package can make a key equal to this one.\ntype ctxKey int\n\nconst requestIDKey ctxKey = 0\n\n// WithRequestID and RequestID are the only way in and out, so the key stays private.\nfunc WithRequestID(ctx context.Context, id string) context.Context {\n\treturn context.WithValue(ctx, requestIDKey, id)\n}\n\nfunc RequestID(ctx context.Context) (string, bool) {\n\tid, ok := ctx.Value(requestIDKey).(string)\n\treturn id, ok\n}\n\nfunc handle(ctx context.Context) {\n\tif id, ok := RequestID(ctx); ok {\n\t\tfmt.Println(\"handling request\", id)\n\t} else {\n\t\tfmt.Println(\"handling a request with no id\")\n\t}\n}\n\nfunc main() {\n\tctx := WithRequestID(context.Background(), \"req-42\")\n\thandle(ctx)\n\thandle(context.Background())\n\n\t// A plain int 0 is not the key: the type is part of the key.\n\tfmt.Println(\"Value(0):\", ctx.Value(0))\n}\n",
+   "cmd": "$ go run .",
+   "out": "handling request req-42\nhandling a request with no id\nValue(0): <nil>\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "with-cancel.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// search checks one booking site after another until ctx says stop.\nfunc search(ctx context.Context) error {\n\tfor site := 1; ; site++ {\n\t\tselect {\n\t\tcase <-ctx.Done():\n\t\t\treturn ctx.Err()\n\t\tcase <-time.After(100 * time.Millisecond): // asking one site\n\t\t\tfmt.Println(\"checked site\", site)\n\t\t}\n\t}\n}\n\nfunc main() {\n\tctx, cancel := context.WithCancel(context.Background())\n\tgo func() {\n\t\ttime.Sleep(250 * time.Millisecond)\n\t\tcancel() // the user closed the tab\n\t}()\n\n\tfmt.Println(\"search stopped:\", search(ctx))\n}\n",
+   "cmd": "$ go run .",
+   "out": "checked site 1\nchecked site 2\nsearch stopped: context canceled\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "with-deadline.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc main() {\n\t// WithDeadline takes a point in time; WithTimeout(d) is WithDeadline(time.Now().Add(d)).\n\tparent, cancel := context.WithDeadline(context.Background(), time.Now().Add(100*time.Millisecond))\n\tdefer cancel()\n\n\t// A child asks for 10 seconds, but cannot outlive its parent.\n\tchild, cancelChild := context.WithTimeout(parent, 10*time.Second)\n\tdefer cancelChild()\n\n\tpd, _ := parent.Deadline()\n\tcd, _ := child.Deadline()\n\tfmt.Println(\"child's deadline is the parent's:\", cd.Equal(pd))\n\n\t// A child with a shorter timeout keeps its own, earlier deadline.\n\tshort, cancelShort := context.WithTimeout(parent, 10*time.Millisecond)\n\tdefer cancelShort()\n\tsd, _ := short.Deadline()\n\tfmt.Println(\"short child's deadline is earlier:\", sd.Before(pd))\n}\n",
+   "cmd": "$ go run .",
+   "out": "child's deadline is the parent's: true\nshort child's deadline is earlier: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "with-timeout.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// search checks one booking site after another until ctx says stop.\nfunc search(ctx context.Context) error {\n\tfor site := 1; ; site++ {\n\t\tselect {\n\t\tcase <-ctx.Done():\n\t\t\treturn ctx.Err()\n\t\tcase <-time.After(100 * time.Millisecond): // asking one site\n\t\t\tfmt.Println(\"checked site\", site)\n\t\t}\n\t}\n}\n\nfunc main() {\n\tctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)\n\tdefer cancel()\n\n\tfmt.Println(\"search stopped:\", search(ctx))\n}\n",
+   "cmd": "$ go run .",
+   "out": "checked site 1\nchecked site 2\nsearch stopped: context deadline exceeded\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "without-cancel.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\ntype ctxKey int\n\nconst userKey ctxKey = 0\n\nfunc main() {\n\treq, cancel := context.WithCancel(context.WithValue(context.Background(), userKey, \"ana\"))\n\n\t// Work that must finish even if the request is cancelled: an audit log write.\n\taudit := context.WithoutCancel(req)\n\n\tcancel() // the client hung up\n\tfmt.Println(\"request Err():\", req.Err())\n\tfmt.Println(\"audit Err():  \", audit.Err())\n\t_, hasDeadline := audit.Deadline()\n\tfmt.Println(\"audit has a deadline:\", hasDeadline)\n\tfmt.Println(\"audit still sees the user:\", audit.Value(userKey))\n}\n",
+   "cmd": "$ go run .",
+   "out": "request Err(): context canceled\naudit Err():   <nil>\naudit has a deadline: false\naudit still sees the user: ana\n",
+   "exit": 0,
+   "lang": "go"
+  }
+ },
+ "exercises": {
+  "retry": {
+   "starter": "package retry\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Do calls f up to attempts times, waiting `wait` between attempts, until f\n// returns nil. It returns nil on the first success. If every attempt fails, it\n// returns the last error. If ctx ends first (before an attempt, or during a\n// wait), it stops and returns ctx.Err(). f gets ctx too, so it can stop early.\nfunc Do(ctx context.Context, attempts int, wait time.Duration, f func(context.Context) error) error {\n\tpanic(\"TODO: loop attempts times: check ctx.Err() first, call f, return on nil; between attempts select on time.After(wait) and ctx.Done()\")\n}\n",
+   "test": "package retry\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"testing\"\n\t\"time\"\n)\n\nvar errFlaky = errors.New(\"flaky\")\n\nfunc TestSucceedsOnThirdTry(t *testing.T) {\n\tcalls := 0\n\terr := Do(context.Background(), 5, time.Millisecond, func(context.Context) error {\n\t\tcalls++\n\t\tif calls < 3 {\n\t\t\treturn errFlaky\n\t\t}\n\t\treturn nil\n\t})\n\tif err != nil || calls != 3 {\n\t\tt.Fatalf(\"got err %v after %d calls, want nil after 3\", err, calls)\n\t}\n}\n\nfunc TestGivesUpWithLastError(t *testing.T) {\n\tcalls := 0\n\terr := Do(context.Background(), 3, time.Millisecond, func(context.Context) error {\n\t\tcalls++\n\t\treturn errFlaky\n\t})\n\tif !errors.Is(err, errFlaky) || calls != 3 {\n\t\tt.Fatalf(\"got err %v after %d calls, want errFlaky after 3\", err, calls)\n\t}\n}\n\nfunc TestStopsDuringTheWait(t *testing.T) {\n\tctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)\n\tdefer cancel()\n\tcalls := 0\n\tstart := time.Now()\n\terr := Do(ctx, 10, time.Hour, func(context.Context) error {\n\t\tcalls++\n\t\treturn errFlaky\n\t})\n\tif !errors.Is(err, context.DeadlineExceeded) {\n\t\tt.Fatalf(\"got %v, want context.DeadlineExceeded\", err)\n\t}\n\tif calls != 1 || time.Since(start) > time.Second {\n\t\tt.Fatalf(\"made %d calls in %v; want 1 call, then stop at the deadline\", calls, time.Since(start))\n\t}\n}\n\nfunc TestCancelledBeforeTheFirstTry(t *testing.T) {\n\tctx, cancel := context.WithCancel(context.Background())\n\tcancel()\n\tcalls := 0\n\terr := Do(ctx, 3, time.Millisecond, func(context.Context) error {\n\t\tcalls++\n\t\treturn nil\n\t})\n\tif !errors.Is(err, context.Canceled) || calls != 0 {\n\t\tt.Fatalf(\"got err %v after %d calls, want context.Canceled and no calls\", err, calls)\n\t}\n}\n\nfunc TestNoWaitAfterTheLastTry(t *testing.T) {\n\tstart := time.Now()\n\t_ = Do(context.Background(), 1, time.Hour, func(context.Context) error { return errFlaky })\n\tif time.Since(start) > time.Second {\n\t\tt.Fatal(\"Do waited after the last attempt\")\n\t}\n}\n",
+   "starter_run": {
+    "code": "package retry\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Do calls f up to attempts times, waiting `wait` between attempts, until f\n// returns nil. It returns nil on the first success. If every attempt fails, it\n// returns the last error. If ctx ends first (before an attempt, or during a\n// wait), it stops and returns ctx.Err(). f gets ctx too, so it can stop early.\nfunc Do(ctx context.Context, attempts int, wait time.Duration, f func(context.Context) error) error {\n\tpanic(\"TODO: loop attempts times: check ctx.Err() first, call f, return on nil; between attempts select on time.After(wait) and ctx.Done()\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestSucceedsOnThirdTry (0.00s)\npanic: TODO: loop attempts times: check ctx.Err() first, call f, return on nil; between attempts select on time.After(wait) and ctx.Done() [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Do(...)\n\t/home/you/example/retry.go:13\nexample.TestSucceedsOnThirdTry(0x············?)\n\t/home/you/example/retry_test.go:14 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.004s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package retry\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Do calls f up to attempts times, waiting `wait` between attempts, until f\n// returns nil. It returns nil on the first success. If every attempt fails, it\n// returns the last error. If ctx ends first (before an attempt, or during a\n// wait), it stops and returns ctx.Err(). f gets ctx too, so it can stop early.\nfunc Do(ctx context.Context, attempts int, wait time.Duration, f func(context.Context) error) error {\n\tvar last error\n\tfor i := 0; i < attempts; i++ {\n\t\tif err := ctx.Err(); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif last = f(ctx); last == nil {\n\t\t\treturn nil\n\t\t}\n\t\tif i == attempts-1 {\n\t\t\tbreak\n\t\t}\n\t\tselect {\n\t\tcase <-time.After(wait):\n\t\tcase <-ctx.Done():\n\t\t\treturn ctx.Err()\n\t\t}\n\t}\n\treturn last\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.038s\n",
+    "exit": 0
+   }
+  },
+  "sleep": {
+   "starter": "package wait\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Sleep waits for d, or less if ctx is done first. It returns nil after a full\n// wait, and ctx.Err() when the context ended the wait early. A context that is\n// already done returns at once.\nfunc Sleep(ctx context.Context, d time.Duration) error {\n\tpanic(\"TODO: make a time.NewTimer(d), defer its Stop, then select on the timer's channel and ctx.Done()\")\n}\n",
+   "test": "package wait\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestFullWait(t *testing.T) {\n\tstart := time.Now()\n\tif err := Sleep(context.Background(), 20*time.Millisecond); err != nil {\n\t\tt.Fatalf(\"Sleep with a background context = %v, want nil\", err)\n\t}\n\tif time.Since(start) < 20*time.Millisecond {\n\t\tt.Fatal(\"Sleep returned before the time was up\")\n\t}\n}\n\nfunc TestDeadlineCutsItShort(t *testing.T) {\n\tctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)\n\tdefer cancel()\n\tstart := time.Now()\n\terr := Sleep(ctx, 5*time.Second)\n\tif !errors.Is(err, context.DeadlineExceeded) {\n\t\tt.Fatalf(\"Sleep(5s) with a 20ms deadline = %v, want context.DeadlineExceeded\", err)\n\t}\n\tif time.Since(start) > time.Second {\n\t\tt.Fatal(\"Sleep did not stop at the deadline\")\n\t}\n}\n\nfunc TestAlreadyCancelled(t *testing.T) {\n\tctx, cancel := context.WithCancel(context.Background())\n\tcancel()\n\tstart := time.Now()\n\terr := Sleep(ctx, 5*time.Second)\n\tif !errors.Is(err, context.Canceled) {\n\t\tt.Fatalf(\"Sleep with a cancelled context = %v, want context.Canceled\", err)\n\t}\n\tif time.Since(start) > time.Second {\n\t\tt.Fatal(\"Sleep with a cancelled context should return at once\")\n\t}\n}\n\nfunc TestZeroDuration(t *testing.T) {\n\tif err := Sleep(context.Background(), 0); err != nil {\n\t\tt.Fatalf(\"Sleep(0) = %v, want nil\", err)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package wait\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Sleep waits for d, or less if ctx is done first. It returns nil after a full\n// wait, and ctx.Err() when the context ended the wait early. A context that is\n// already done returns at once.\nfunc Sleep(ctx context.Context, d time.Duration) error {\n\tpanic(\"TODO: make a time.NewTimer(d), defer its Stop, then select on the timer's channel and ctx.Done()\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestFullWait (0.00s)\npanic: TODO: make a time.NewTimer(d), defer its Stop, then select on the timer's channel and ctx.Done() [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Sleep(...)\n\t/home/you/example/sleep.go:12\nexample.TestFullWait(0x············?)\n\t/home/you/example/sleep_test.go:12 +0x34\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.003s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package wait\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Sleep waits for d, or less if ctx is done first. It returns nil after a full\n// wait, and ctx.Err() when the context ended the wait early. A context that is\n// already done returns at once.\nfunc Sleep(ctx context.Context, d time.Duration) error {\n\tt := time.NewTimer(d)\n\tdefer t.Stop()\n\tselect {\n\tcase <-t.C:\n\t\treturn nil\n\tcase <-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.043s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

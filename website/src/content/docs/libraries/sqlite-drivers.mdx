@@ -1,0 +1,133 @@
+---
+title: "Use SQLite from Go with modernc.org/sqlite or mattn/go-sqlite3"
+description: "Two SQLite drivers for Go's database/sql, one built with cgo and one without: what each costs, real runs of both, and the build that goes green and breaks."
+sidebar:
+  label: "SQLite drivers"
+lib:
+  name: "SQLite drivers"
+  job: "databases"
+  facts:
+    what: 'modernc.org/sqlite is "a sql/database driver using a CGo-free port of the C SQLite3 library". mattn/go-sqlite3 is the older driver, built on SQLite''s C source with cgo.'
+    source: "From the package docs of modernc.org/sqlite and the README of mattn/go-sqlite3."
+    repo: "https://gitlab.com/cznic/sqlite"
+    version: "modernc.org/sqlite v1.64.0, mattn/go-sqlite3 v1.14.55"
+    released: "1 Dec 2026 and 13 Dec 2026"
+    licence: "BSD-3-Clause and MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026 (both)"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your tests pass. CI builds the Windows binary, prints "built", and goes green. Then someone opens the program and the first database call says `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work. This is a stub`. The build never told you. Which SQLite driver you pick decides whether that can happen to you.
+
+</div>
+
+SQLite is a database that lives inside your program, in one file. Go's [`database/sql`](https://pkg.go.dev/database/sql) talks to it through a driver, and there are two popular ones. [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) is SQLite translated into Go, so the whole database compiles like any other Go code. [mattn/go-sqlite3](https://github.com/mattn/go-sqlite3) wraps SQLite's C source, so it needs cgo, which means a C compiler on the machine that builds you.
+
+## Why it makes sense
+
+If your data is one file, one user at a time, or a test suite that wants a real database without a server, SQLite is hard to beat. You don't run anything, and you back it up by copying a file.
+
+You can't skip a driver, though. `database/sql` ships with no database in it, so "standard library only" isn't on the menu. The only decision is which driver.
+
+Pick modernc when you build in a plain container, cross-compile, or just don't want a C toolchain in the loop. Pick mattn when you already build with cgo and the heavy CPU work inside SQLite matters to you. You wouldn't need either if your database is PostgreSQL or MySQL, which have their own drivers (see below).
+
+## Is anyone still looking after it?
+
+Both are. On 18 December 2026 the newest modernc.org/sqlite is v1.64.0 (1 December, BSD-3-Clause) and the newest mattn/go-sqlite3 is v1.14.55 (13 December, MIT). Neither has an advisory on deps.dev, mattn's repository isn't archived, and both had commits on 17 December. modernc is developed on [GitLab](https://gitlab.com/cznic/sqlite), so don't look for it on GitHub. (The runs below used v1.63.0 and v1.14.53, the newest on 28 November. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+A small books table: three inserts in one transaction, one book by id, a missing id, and a range query. This is the whole program, on modernc:
+
+<Files guide="libraries-databases" dir="std" files={['main.go', 'go.mod']} />
+
+Notice there's no `modernc` anywhere except the blank import. It registers itself under the name `"sqlite"`, and `sql.Open("sqlite", ...)` finds it. Here's the run, plus the Windows build:
+
+<Session guide="libraries-databases" run="std" only={[0, 1]} />
+
+Book 2 has no rating, so it arrives as `{Float64:0 Valid:false}`: a nullable column needs a nullable Go type. Book 42 doesn't exist, and `errors.Is(err, sql.ErrNoRows)` says so.
+
+The mattn version of this program differs in two lines: the import is `github.com/mattn/go-sqlite3`, and the driver name is `"sqlite3"`. Everything else, every query, stays as it is. That makes switching later a small job.
+
+## What's unusual about it
+
+**One driver needs a C compiler and the other carries its own libc.** modernc's SQLite is a translation of the C code, and the translated code calls [`modernc.org/libc`](https://pkg.go.dev/modernc.org/libc), a C library written in Go. In our run that made the program 10.0 MB, against 7.0 MB for mattn built with cgo, and 9 modules compiled in against 2. mattn's 2 leaves out the C code linked into it.
+
+**modernc is fussy about one dependency.** Its package docs have a section called "Fragile modernc.org/libc dependency": "you should use in your go.mod file the exact same version of modernc.org/libc as seen in the go.mod file of this repository". Go will happily pick a newer libc for you, which is the case that sentence is warning about.
+
+**modernc supports a fixed list of platforms.** The [docs list them](https://pkg.go.dev/modernc.org/sqlite#hdr-Supported_platforms_and_architectures): the common Linux, macOS, Windows and BSD pairs, and a few unusual ones like `linux/riscv64` and `illumos/amd64`. mattn goes wherever your C compiler can.
+
+## Where it bites
+
+Two things, one for each driver's habits.
+
+<details>
+<summary>mattn/go-sqlite3 builds without cgo and then can't open a database</summary>
+
+The runner image has no C compiler, so it builds with `CGO_ENABLED=0`, the same as a lot of container builds. This is the same program on mattn:
+
+<Files guide="libraries-databases" dir="mattn" files={['main.go']} />
+<Session guide="libraries-databases" run="mattn" only={[0, 1, 2, 3, 4]} />
+
+With cgo off, `go run .` compiled without a complaint and the first database call failed with the stub message. The Windows build printed `built books.exe` for a program that can't open its database, which is how CI goes green on a broken binary. With `CGO_ENABLED=1` it worked, after the C compiler had built SQLite. Then cross-compiling to Windows failed, because the Linux `gcc` can't target Windows (`unrecognized command-line option '-m64'`).
+
+The README says all of this up front: "because this is a `CGO` enabled package, you are required to set the environment variable `CGO_ENABLED=1` and have a `gcc` compiler present within your path" ([README, v1.14.53](https://github.com/mattn/go-sqlite3/blob/v1.14.53/README.md)). For cross-compiling it says you "are required to the `CC` environment variable with the cross compiler", one per target. The bite is that Go doesn't stop you. If you use mattn, run at least one test in CI that opens a database from the binary you ship.
+
+</details>
+
+<details>
+<summary>":memory:" is a different database on every connection</summary>
+
+This one is for both drivers, and it's the most common SQLite surprise in Go tests. `*sql.DB` is a pool of connections, and an in-memory SQLite database belongs to the connection that created it. While a transaction holds one connection, a plain query on `db` takes a second one, and that one gets a brand new empty database:
+
+<Files guide="libraries-databases" dir="snippet-std-memory" files={['main.go']} run="std-memory" />
+
+The table was created a few lines earlier and the query says `no such table: books`. Tests that happen to use one connection at a time pass, and the bug turns up later when a concurrent request opens a second one. Use a file (in a temporary directory for tests), or call `db.SetMaxOpenConns(1)` so there's only one connection to share.
+
+</details>
+
+## What else is out there
+
+**[ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3)** is a third SQLite driver that doesn't need cgo. It runs a WebAssembly build of SQLite. Its newest release is v0.39.0 (9 December 2026), so it hasn't made a 1.0 promise yet. We haven't run it.
+
+**[database/sql](/libraries/database-sql/)** is the interface both drivers plug into, and it's built in. You always have it, and you always add a driver.
+
+**[pgx](/libraries/pgx/)** is PostgreSQL, properly: its own pool, `COPY` and `LISTEN`/`NOTIFY`. **[lib/pq](/libraries/lib-pq/)** is the older PostgreSQL driver, fine to keep if you already use it.
+
+**[sqlc](/libraries/sqlc/)** writes the Go for your queries from your SQL and checks it against your schema. **[sqlx](/libraries/sqlx/)** is `database/sql` with much less scanning rows into structs by hand. **[squirrel](/libraries/squirrel/)** builds the query for you when the filters depend on user input.
+
+**[goose](/libraries/goose/)** runs migrations in SQL or Go, from a CLI or from inside your app. **[golang-migrate](/libraries/golang-migrate/)** does migrations as up and down files, for a long list of databases.
+
+## If an AI writes your SQLite code
+
+An assistant will pick whichever driver it saw most often, which is usually mattn, and it will write `:memory:` into your tests. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- For SQLite, use modernc.org/sqlite (driver name "sqlite") unless the project already builds with cgo. mattn/go-sqlite3 (driver name "sqlite3") needs CGO_ENABLED=1 and a C compiler, and builds fine without them.
+- If a project uses mattn/go-sqlite3, check that CI builds with CGO_ENABLED=1 and runs a test that opens a database.
+- Never use ":memory:" with a *sql.DB pool. Use a file in t.TempDir(), or call db.SetMaxOpenConns(1).
+- Keep modernc.org/libc at the version in modernc.org/sqlite's own go.mod.
+```
+
+## The health check, in full
+
+This is the check from the comparison page, run on 28 November with every library on that page. The two SQLite rows are the first two. The figures at the top of this page are from 18 December, so the versions differ. A health table is one run and changes between runs.
+
+<Session guide="libraries-databases" run="health" />
+
+## Related on this site
+
+- [Go databases and SQL](/libraries/databases/), for both drivers side by side with the tools that sit on top
+- [pgx](/libraries/pgx/), for PostgreSQL
+- [sqlc](/libraries/sqlc/), for generated queries
+- [Context and cancellation](/learn/context/), for the `ctx` every query above takes
+
+<Aside type="note" title="How this page was checked">
+The runs are from 19 December 2026 with Go 1.27.5 on Linux (arm64), against modernc.org/sqlite v1.63.0 and mattn/go-sqlite3 v1.14.53. Every program shown is complete and every output is from a real run. Versions and dates in the text are from 18 December 2026. We didn't re-run the programs on the two newer releases. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

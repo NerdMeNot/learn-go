@@ -1,0 +1,170 @@
+---
+title: "Run work on a pool of goroutines in Go with pond"
+description: "What pond adds to a plain worker pool: results in order, errors and task groups. A quick example, four places it bites with real runs, and alternatives."
+sidebar:
+  label: "pond"
+lib:
+  name: "pond"
+  job: "run-work-on-a-pool-of-goroutines"
+  facts:
+    what: 'pond is "a minimalistic and high-performance Go library designed to elegantly manage concurrent tasks".'
+    source: "From its README. Its go.mod requires nothing at all."
+    repo: "https://github.com/alitto/pond"
+    version: "v2.7.3"
+    released: "17 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "24 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Six lookups to do, at most three running at once, and you want the answers back in the order you asked. In plain Go that's a channel, a `WaitGroup`, an index and some care. In pond it's a pool and a group. Then one of the lookups fails, and pond's README and pond's code disagree about what `Wait` does next.
+
+</div>
+
+[pond](https://github.com/alitto/pond) is a worker pool. You say how many goroutines may run at once, hand it tasks, and it gives each task back as something you can wait on. Tasks can return values and errors, and you can submit them in groups. That's the part the other pools on this page mostly leave to you.
+
+## Why it makes sense
+
+Go can already do the first half. A buffered channel makes a decent limit, and [`errgroup.SetLimit`](/concurrency/x-sync/#setlimit-a-bounded-worker-pool-in-one-line) is a worker pool in one line. The [ants page](/libraries/ants/) runs the plain-channel version next to a pool, and if all you need is "no more than N at a time", you may be done there.
+
+What you write yourself, every time, is the part after: collecting the answers in order, finding the first error, knowing which task failed, giving the caller something to wait on. pond's tasks are futures (`Submit` returns something with a `Wait`), its pools can be typed (`NewResultPool[string]`), and its groups do the collecting. It also has a bounded queue, subpools that take a share of a parent's workers, and counters like `FailedTasks()`.
+
+It's easy to leave, too. It has no dependencies, and a pool is a few method calls, not a way of structuring your program.
+
+## Is anyone still looking after it?
+
+Yes, though it's been quiet for a few weeks. We used v2.7.3, released on 17 October 2026. The last push to the repository was 24 October (from `gh api`, run on 18 December), so nothing has landed in about eight weeks. MIT, not archived, no known security advisories. There have been 27 v2 releases since [v2.0.0 in October 2024](https://proxy.golang.org/github.com/alitto/pond/v2/@v/v2.0.0.info). The [full check is at the bottom](#the-health-check-in-full).
+
+One thing to know before you `go get`: there are two import paths. `github.com/alitto/pond` is v1, whose last release was in September 2024. v2 is `github.com/alitto/pond/v2`, and the README has a [migration section](https://github.com/alitto/pond/blob/v2.7.3/README.md#migrating-from-pond-v1-to-v2) because the API changed (`pond.New(100, 1000)` became `pond.NewPool(100)`).
+
+## A quick example
+
+Six words, a pool of three workers. The first words sleep the longest. We keep track of the most tasks that ever ran at once. Have a guess at what `Wait` gives back, and in which order:
+
+<Files guide="libraries-pond" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-pond" run="run" />
+
+The answers are in the order we submitted, however the tasks finished. Never more than three at once. The one failing task didn't need any plumbing: `Wait` returned its error. And the counters count the group's six tasks plus the one we submitted by hand, seven in all.
+
+(`go.mod` asks for pond and nothing else, and `go mod tidy` wrote the `go.sum`.)
+
+## What's unusual about it
+
+**There's nothing to close, only something to wait for.** The README says workers are "only created when needed and immediately removed when idle". An idle pool holds no goroutines, so forgetting about a pool doesn't leak any. `StopAndWait()` is there so you can wait for the work to finish, not so you can clean up.
+
+**One pool, one result type.** The result type is part of the pool: `NewResultPool[string](3)` runs tasks that return strings. If you want strings and ints, that's two pools.
+
+**Panics don't crash the program.** By default a panic inside a task is [turned into an error](https://github.com/alitto/pond/blob/v2.7.3/task.go#L58-L66). The README says you can ask for the usual behaviour with `pond.WithoutPanicRecovery()`. I didn't run that one. What the default does is the second thing in the next section.
+
+**The default is no limit on the queue.** Unless you ask for `WithQueueSize`, tasks queue until you run out of memory, in the README's words "until the pool is stopped (or the process runs out of memory)".
+
+## Where it bites
+
+<details>
+<summary>After one task in a group fails, Wait still waits for the slow one, then throws its answer away</summary>
+
+Three tasks in a pool of three: `a` returns at once, `b` fails after 20 milliseconds, `c` takes 300 and succeeds. The README says that after the first error "the call to `group.Wait()` will not wait for these 'in-flight' tasks". So when do you expect `Wait` to come back, and what do you expect in `results`?
+
+<Session guide="libraries-pond" run="groupfail" />
+
+It waited for `c`, and `c` printed its message first. That's what [the code does](https://github.com/alitto/pond/blob/v2.7.3/group.go#L165-L170), and what the [doc comment](https://github.com/alitto/pond/blob/v2.7.3/group.go#L29) says ("the task will be allowed to complete before returning"). The README at [that line](https://github.com/alitto/pond/blob/v2.7.3/README.md#L233) says otherwise, so trust the code. If a task is stuck, `Wait` is stuck, even though another one failed ages ago.
+
+And `c` succeeded, so you'd think its `"c"` is in `results`. It isn't. Once the first error cancels the group, later answers [aren't saved](https://github.com/alitto/pond/blob/v2.7.3/internal/future/composite.go#L125-L137), and the slice has a zero value in their place. You can't tell "returned an empty string" from "finished too late". When `err` isn't nil, throw the whole slice away.
+
+<Files guide="libraries-pond" dir="ws" files={['groupfail/main.go']} />
+
+</details>
+
+<details>
+<summary>A panic in Go() leaves no trace, and one in Submit() comes back as a stack trace</summary>
+
+Two panics. The first is in a task submitted with `pool.Go`, which is fire-and-forget. The second is in one we wait for.
+
+<Session guide="libraries-pond" run="panic" />
+
+With `Go`, nothing was printed and nothing crashed. The panic is [recovered and counted](https://github.com/alitto/pond/blob/v2.7.3/task.go#L58-L66) in `FailedTasks()`, but `Go` only returns an error about *submitting*, so there's nobody to tell. If you never look at the counter, the task just didn't work.
+
+With `Submit`, you get an error that matches `pond.ErrPanic`. Its message is the panic value followed by a whole stack trace, more than ten lines of it. That's fine in a log. It's not what you want in a response to a user.
+
+The fix is to keep the `Task`, call `Wait` and look at the error, or to read `FailedTasks()` when you stop the pool.
+
+<Files guide="libraries-pond" dir="ws" files={['panic/main.go']} />
+
+</details>
+
+<details>
+<summary>A pool of size 0 has no limit</summary>
+
+You read the pool size from a setting, and somebody forgot to set it. Ten tasks that all wait on a channel, once with a pool of three and once with 0:
+
+<Session guide="libraries-pond" run="zero" />
+
+Seven tasks waiting, then ten running at once and a limit of `9223372036854775807`, which is `math.MaxInt` on this machine. It's [documented](https://pkg.go.dev/github.com/alitto/pond/v2#NewPool) ("0 means no limit"), and it's [what the code does](https://github.com/alitto/pond/blob/v2.7.3/pool.go#L575-L582), but a pool with a missing setting quietly becomes the thing you were trying to avoid. The default pool you get from `pond.Submit` is built this way on purpose.
+
+<Files guide="libraries-pond" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>A full non-blocking queue drops tasks that nobody is waiting for</summary>
+
+One worker, a queue of two, and [`WithNonBlocking(true)`](https://pkg.go.dev/github.com/alitto/pond/v2#WithNonBlocking), so a full queue doesn't make `Submit` wait. We submit six tasks and ignore what `Submit` returns. The first task is stuck until all six are submitted.
+
+<Session guide="libraries-pond" run="queuefull" />
+
+One running, two queued and three dropped. `Submit` doesn't return an error. It returns a `Task` that has already failed, so the `queue is full` error only reaches you if you `Wait` on that task, as we did for task 5 at the end. The counters do tell you: `DroppedTasks()` is 3. `TrySubmit` gives you a boolean instead, which is easier to remember to check.
+
+<Files guide="libraries-pond" dir="ws" files={['queuefull/main.go']} />
+
+</details>
+
+I also looked for a hang when a task panics, the way [the ants page](/libraries/ants/) has one, and didn't find it here: the pool finished normally in the panic run above.
+
+## What else is out there
+
+**[ants](/libraries/ants/)** is a goroutine pool that keeps its workers around and reuses them. Its README lists tuning the capacity while it runs, a nonblocking mode, and handling panics so the program survives. You submit a `func()` and collect the answers yourself. [This site has a page with real runs](/libraries/ants/). It fits when you want to reuse goroutines or resize a pool, and don't need answers handed back.
+
+**[conc](/libraries/conc/)** is a toolbelt for structured concurrency. It has pools for tasks that can fail (`ErrorPool`), return results (`ResultPool`) and be cancelled on failure (`ContextPool`), plus `iter.Map` to map over a slice and `panics.Catcher`. Its README has `WithCollectErrored` for keeping the results of tasks that errored. The newest *release* is v0.3.0 from 25 February 2023, though its repository was pushed to on 12 November 2026. It fits when you'd like to map over a slice concurrently or want a safer `WaitGroup`.
+
+**[workerpool](/libraries/workerpool/)** is the smallest. Its README says it "limits the concurrency of task execution, not the number of tasks queued" and "never blocks submitting tasks". It fits when you just want to cap how many things run, and would rather the queue grow than make the producer wait. Its README points to a separate library for a pool that blocks.
+
+And the two plain-Go answers from the start: a buffered channel, and `errgroup` with `SetLimit`.
+
+## If an AI writes your pond code
+
+An assistant will happily write `pond.New(100, 1000)` from older examples, and will trust the group's results. Neither of these stays right in v2.7.3, so tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/alitto/pond/v2, not github.com/alitto/pond. v1 is pond.New(100, 1000); v2 is pond.NewPool(100).
+- A pool size of 0 means no limit. Never pass a size that might be unset.
+- When group.Wait() returns an error, ignore the results slice. Tasks that finished after the first error have zero values in it.
+- group.Wait() waits for running tasks even after another one failed. Don't rely on it to return early; give slow tasks a context.
+- pool.Go swallows panics, and Submit on a full non-blocking queue returns an already-failed Task. Keep the Task and call Wait, or check FailedTasks() and DroppedTasks().
+```
+
+## The health check, in full
+
+pond, with the three libraries named above for comparison:
+
+<Session guide="libraries-pond" run="health" />
+
+The table is one run, and it printed "unknown" for the GitHub columns because GitHub's limit for unauthenticated requests was reached. The facts above come from `gh api`, run on 18 December 2026: pond, ants, conc and workerpool are all not archived, and were last pushed on 24 October, 19 September, 12 November and 20 October 2026.
+
+## Related on this site
+
+- [Worker pools and pipelines](/learn/worker-pools-pipelines/), for building a pool out of channels yourself
+- [x/sync](/concurrency/x-sync/), for `errgroup.SetLimit` and `semaphore`
+- [Defer, panic and recover](/learn/defer-panic-recover/), for what a panic does and what recovering from one means
+- [Context](/learn/context/), for cancelling the tasks that a failed group leaves running
+- [ants](/libraries/ants/), for the same job done with a pool that reuses goroutines
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and pond v2.7.3 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. The claims about ants, conc and workerpool come from their READMEs and the module proxy. I didn't run them. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,152 @@
+---
+title: "Write assertions and suites in Go tests with testify"
+description: "What testify adds to Go's testing package: assert, require and suite, with real failure messages, two ways it bites, and when plain testing is enough."
+sidebar:
+  label: "testify"
+lib:
+  name: "testify"
+  job: "testing"
+  facts:
+    what: 'testify is "a toolkit with common assertions and mocks that plays nicely with the standard library".'
+    source: "From the repository description. The README lists easy assertions, mocking and a testing suite."
+    repo: "https://github.com/stretchr/testify"
+    version: "v1.12.1"
+    released: "17 Aug 2026"
+    licence: "MIT (with BSD-3-Clause and ISC code copied into its internal folder)"
+    advisories: "0"
+    pushed: "20 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A test fails in CI. The message says `expected: 175, actual: 200`, so you spend an hour asking why your code returns 200. It doesn't. It returns 175, which is right, and the test has its two arguments the wrong way round. The message lied, and nothing in the code you wrote could have told you. That's the sharpest edge of testify, and it's worth knowing about before you fall for how nice the rest of it is.
+
+</div>
+
+[testify](https://github.com/stretchr/testify) is a set of helpers for `go test`. Instead of writing `if got != want { t.Errorf(...) }` you write `assert.Equal(t, want, got)`, and the library works out the failure message. It also has a `suite` package for grouping tests and a `mock` package for fakes. You still run everything with `go test`.
+
+## Why it makes sense
+
+You might not need it. The Go team's [FAQ](https://go.dev/doc/faq#testing_framework) says the standard library is enough, and plenty of good codebases never import testify. If your tests are tables and a few `if` statements, keep going.
+
+Here's what it buys you. `require.NoError(t, err)` is one line where plain Go takes three. `assert.ErrorIs` and `assert.ElementsMatch` say what they check. The failure messages print both values and a diff without you writing a word. And if you're arriving from JUnit or Jest, it reads like what you already know, which matters when a whole team has to read the tests.
+
+It's a test dependency, so it isn't compiled into your program. In this run the test binary has three modules in it (testify and a YAML module that `assert.YAMLEq` uses), and the package itself has none of them:
+
+<Session guide="libraries-testing" run="testify" only={[8, 9]} />
+
+But `go.mod` still lists them, so everyone who downloads your module fetches them. That's the price. For a side-by-side with plain `testing`, go-cmp and the rest, [the comparison page](/libraries/testing/) runs all of them on the same package.
+
+## Is anyone still looking after it?
+
+Yes. v1.12.1 came out on 17 August 2026, and someone pushed to the repository on 20 November. It's MIT licensed, not archived, and has no known security advisories. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+The README says it's "being maintained at v1, no breaking changes will be accepted in this repo", and links a [discussion about a v2](https://github.com/stretchr/testify/discussions/1560). So what you write today will keep compiling. It supports "the most recent major Go versions from 1.19 onward".
+
+## A quick example
+
+We'll test a tiny package that parses an order line like `A1 apple:2:50 pear:1:75 #gift`. First the package, then the tests:
+
+<Files guide="libraries-testing" dir="shared" files={['orders.go']} />
+
+<Files guide="libraries-testing" dir="testify" files={['orders_test.go']} />
+
+`TestParse` shows the two styles. `require.NoError` comes first, because if `Parse` failed there's nothing worth checking. Everything after it is `assert`, so one run reports every wrong field at once. Then comes a `suite`: `placeSuite` is a struct, its methods are the tests, and `SetupTest` runs before each one. Here's the run:
+
+<Session guide="libraries-testing" run="testify" only={[0]} />
+
+Every test passes. Now the failure messages, since that's what you'll read in CI. Two tests with deliberate mistakes, one expecting 2 pears where the order has 1, the other expecting an empty `Tags` slice where `Parse` leaves it `nil`:
+
+<Files guide="libraries-testing" dir="testify" files={['wrong_test.go']} />
+
+<Session guide="libraries-testing" run="testify" only={[1]} />
+
+Both values, their types and a diff. The second one is a nice catch: `[]string{}` against `[]string(nil)`. Plain `assert.Equal` is [`ObjectsAreEqual`](https://github.com/stretchr/testify/blob/v1.12.1/assert/assertions.go#L63), which is `reflect.DeepEqual` with a special case for `[]byte`, so a nil slice and an empty one really are different.
+
+## What's unusual about it
+
+**`assert` and `require` are the same functions with different manners.** Both report the failure. `assert` returns `false` and carries on, `require` stops the test on the spot. Pick per line, depending on whether the next line needs this one to have worked. That choice is where most of the trouble below comes from.
+
+**A suite is one struct, so its tests share state.** In `placeSuite` you wrote `s.Equal(175, total)` with no `t` argument, because the suite holds it. That's tidy, and it also means `store` is shared by every method. The README says outright: "The suite package does not support parallel tests", with a link to [issue #934](https://github.com/stretchr/testify/issues/934). If you want `t.Parallel()`, use plain subtests.
+
+**There's a `mock` package too.** testify can build fakes with `mock.Mock`, and [mockery](/libraries/mockery/) writes them for you from your interfaces. If a mock is what you came for, that page is the better start. Writing a small fake by hand, like `fakeStore` above, is often shorter.
+
+## Where it bites
+
+Two things that will get you. Both compile, and `go vet` is happy with both.
+
+<details>
+<summary>assert does not stop the test</summary>
+
+You parse a bad line, check there's no error, and then read the first line item. With `assert` the check fails and the next line runs anyway, on an empty `Order`:
+
+<Files guide="libraries-testing" dir="testify" files={['gotcha_test.go']} />
+
+<Session guide="libraries-testing" run="testify" only={[2]} />
+
+The error is reported, and then the test panics with `index out of range [0] with length 0`. A panic in a test takes the whole test binary with it, so every test after this one in the package never runs. One failed check turned into a screen of noise and a pile of missing results. Use `require` for any check the next lines depend on (an error, a length before you index), and `assert` for the rest.
+
+</details>
+
+<details>
+<summary>The argument order isn't checked, and neither are the types</summary>
+
+The signature is [`assert.Equal(t, expected, actual)`](https://github.com/stretchr/testify/blob/v1.12.1/assert/assertions.go#L496), and both values are `interface{}`. That's why nothing notices when you swap them, or when they're different types holding the same number. The same file has both mistakes:
+
+<Session guide="libraries-testing" run="testify" only={[3]} />
+
+`TestSwapped` passed the computed total first, so the message calls the right answer, 175, "expected" and the wrong wanted value, 200, "actual". That's the lede. In `TestTypes` an `int64` (say, from a database) met an `int`, and the output says `int64(175)` against `int(175)`: not equal. A typed `if got != want` wouldn't have compiled, and would have told you at once. `assert.EqualValues` passes when the values are "convertible to the larger type and equal", which fixes this one, but it also hides the mismatch you might have wanted to hear about.
+
+The README's own advice is [testifylint](https://github.com/Antonboom/testifylint), run through golangci-lint, "to avoid common mistakes". It's the tool the README points to for exactly this kind of slip.
+
+</details>
+
+## What else is out there
+
+**testing** is built in: tests, benchmarks and fuzzing, with nothing to download. [Start there](/libraries/go-testing/).
+
+**[go-cmp](/libraries/go-cmp/)** compares two values and shows you a diff of what's different. You use it inside an `if`, so the typed comparison and the message stay yours.
+
+**[is](/libraries/is/)** gives you assertions in a handful of functions, for when testify feels big.
+
+**[gotest.tools](/libraries/gotest-tools/)** has assertions plus helpers for temp files, golden files and polling.
+
+**[goleak](/libraries/goleak/)** fails a test if it leaves a goroutine running.
+
+**[gomock](/libraries/gomock/)** makes generated mocks, where you declare the calls you expect.
+
+**[mockery](/libraries/mockery/)** generates mocks from your interfaces, testify style.
+
+**[testcontainers-go](/libraries/testcontainers-go/)** starts a real Postgres, Redis or Kafka in Docker for your tests.
+
+## If an AI writes your testify code
+
+An assistant writes testify very readily, and it will make both mistakes above in tests that look fine in review. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- With testify, use require (not assert) for any check that later lines depend on: an error, or a length before indexing.
+- The order is assert.Equal(t, expected, actual): the wanted value first, the computed one second.
+- assert.Equal fails when an int and an int64 hold the same number. Convert to one type first.
+- Do not call t.Parallel() in testify suite methods. The README says suite does not support parallel tests.
+```
+
+## The health check, in full
+
+The shared health check for every module on the comparison page, testify among them. It ran on 28 November 2026. I re-read testify's version, licence, advisories, archived flag and last push on 18 December, and they match the table:
+
+<Session guide="libraries-testing" run="health" />
+
+## Related on this site
+
+- [Testing](/learn/testing/), for tables, subtests and `t.Run` before any library
+- [Test doubles](/learn/test-doubles/), for hand-written fakes, which often beat a mock
+- [Organising tests](/learn/test-organisation/), for where test files and helpers go
+- [Testing libraries compared](/libraries/testing/), for the same package tested with each of the libraries above
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and testify v1.12.1 on Linux (arm64). The programs and runs are the ones recorded for the comparison page, so every output is from a real run. The health table is one run on 28 November, and the facts at the top were re-read on 18 December. Quotations are from the README and source at the v1.12.1 tag. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

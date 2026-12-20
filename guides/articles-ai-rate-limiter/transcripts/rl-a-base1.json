@@ -1,0 +1,84 @@
+{
+  "tool": "Claude Code",
+  "tool_version": "2.1.352",
+  "model": "claude-sonnet-5-5",
+  "recorded": "2026-12-17T22:08:42Z",
+  "cwd_snapshot": "start",
+  "settings": {
+    "allowed_tools": [
+      "Edit",
+      "Read",
+      "Write",
+      "mcp__golab__go_build",
+      "mcp__golab__go_run",
+      "mcp__golab__go_test",
+      "mcp__golab__go_vet"
+    ],
+    "permission_mode": "acceptEdits",
+    "model_alias": "sonnet",
+    "max_turns": 25,
+    "isolation": "restricted, no settings sources, one MCP server (golab: go commands in a network-less container), no Bash"
+  },
+  "runs": [
+    {
+      "stage": 1,
+      "claude_code_version": "2.1.352",
+      "model": "claude-sonnet-5-5",
+      "session_id": "c3c9fbdb-5378-43ec-b2c6-4d2113a52e03",
+      "cost_usd": 0.06301169999999999,
+      "duration_s": 56.092,
+      "num_turns": 12
+    }
+  ],
+  "turns": [
+    {
+      "role": "user",
+      "text": "my API is getting hammered, can you add a rate limit?"
+    },
+    {
+      "role": "assistant",
+      "text": "Let me look at the project first.\n\nI added a per-IP rate limit. The new test passes under `-race`, and `go vet` is clean.\n\n**What it does**\n- It uses a token bucket for each client IP. The defaults are 10 requests/sec sustained with a burst of 20.\n- A client over the limit gets `429 Too Many Requests` with a `Retry-After` header.\n- You can tune it with the `RATE_LIMIT` and `RATE_BURST` environment variables, with no code change.\n- `/healthz` is exempt, so load balancer health checks don't get throttled.\n- Idle clients are evicted every minute, so the in-memory map doesn't grow without bound.\n\n**Files**\n- `ratelimit.go` is new and holds the limiter and middleware.\n- `main.go` now wraps the server with the middleware and reads the env vars.\n- `ratelimit_test.go` is new. It covers the limit, `Retry-After`, per-IP isolation, the health check exemption and refill.\n\n**Caveats**\n- The limiter keys on the connection's `RemoteAddr`, not `X-Forwarded-For`, because clients can spoof that header. If the API sits behind a load balancer or reverse proxy, every request will look like it comes from the proxy's IP, so all clients will share one bucket. In that case the key needs to come from the proxy's header, and only if you trust that proxy. Tell me your setup and I'll change it.\n- The state is in memory and per process. With several instances, each one enforces its own limit. A shared limit would need something like Redis.\n- I picked the 10/sec and burst-20 defaults without seeing your traffic. Check them against what legitimate clients do.\n- Rate limiting reduces load from a single heavy client. It won't stop a distributed flood. For that you'd need limits at the proxy, CDN or WAF.",
+      "edits": [
+        {
+          "file": "ratelimit.go",
+          "diff": "--- /dev/null\n+++ b/ratelimit.go\n@@ -0,0 +1,105 @@\n+package main\n+\n+import (\n+\t\"math\"\n+\t\"net\"\n+\t\"net/http\"\n+\t\"strconv\"\n+\t\"sync\"\n+\t\"time\"\n+)\n+\n+// bucket is a token bucket for a single client.\n+type bucket struct {\n+\ttokens float64\n+\tlast   time.Time\n+}\n+\n+// rateLimiter is a per-client-IP token bucket limiter.\n+type rateLimiter struct {\n+\tmu      sync.Mutex\n+\trate    float64 // tokens added per second\n+\tburst   float64 // bucket capacity\n+\tclients map[string]*bucket\n+\tnow     func() time.Time\n+}\n+\n+func newRateLimiter(rate float64, burst int) *rateLimiter {\n+\trl := &rateLimiter{\n+\t\trate:    rate,\n+\t\tburst:   float64(burst),\n+\t\tclients: make(map[string]*bucket),\n+\t\tnow:     time.Now,\n+\t}\n+\tgo rl.cleanupLoop()\n+\treturn rl\n+}\n+\n+// allow reports whether the client may proceed. If not, it returns how long\n+// the client should wait before retrying.\n+func (rl *rateLimiter) allow(key string) (bool, time.Duration) {\n+\trl.mu.Lock()\n+\tdefer rl.mu.Unlock()\n+\n+\tnow := rl.now()\n+\tb, ok := rl.clients[key]\n+\tif !ok {\n+\t\tb = &bucket{tokens: rl.burst, last: now}\n+\t\trl.clients[key] = b\n+\t}\n+\tb.tokens = math.Min(rl.burst, b.tokens+now.Sub(b.last).Seconds()*rl.rate)\n+\tb.last = now\n+\n+\tif b.tokens >= 1 {\n+\t\tb.tokens--\n+\t\treturn true, 0\n+\t}\n+\twait := time.Duration((1 - b.tokens) / rl.rate * float64(time.Second))\n+\treturn false, wait\n+}\n+\n+// cleanupLoop evicts clients that have been idle long enough to be fully\n+// refilled, so the map doesn't grow without bound.\n+func (rl *rateLimiter) cleanupLoop() {\n+\tt := time.NewTicker(time.Minute)\n+\tdefer t.Stop()\n+\tfor range t.C {\n+\t\trl.mu.Lock()\n+\t\tcutoff := rl.now().Add(-time.Duration(rl.burst/rl.rate*float64(time.Second)) - time.Minute)\n+\t\tfor k, b := range rl.clients {\n+\t\t\tif b.last.Before(cutoff) {\n+\t\t\t\tdelete(rl.clients, k)\n+\t\t\t}\n+\t\t}\n+\t\trl.mu.Unlock()\n+\t}\n+}\n+\n+// middleware rejects over-limit requests with 429. /healthz is exempt so\n+// load balancer checks never get throttled.\n+func (rl *rateLimiter) middleware(next http.Handler) http.Handler {\n+\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n+\t\tif r.URL.Path == \"/healthz\" {\n+\t\t\tnext.ServeHTTP(w, r)\n+\t\t\treturn\n+\t\t}\n+\t\t// RemoteAddr is used deliberately: X-Forwarded-For is client-controlled\n+\t\t// and would let callers dodge the limit. If you run behind a trusted\n+\t\t// proxy, derive the key from the proxy's header instead.\n+\t\thost, _, err := net.SplitHostPort(r.RemoteAddr)\n+\t\tif err != nil {\n+\t\t\thost = r.RemoteAddr\n+\t\t}\n+\t\tok, wait := rl.allow(host)\n+\t\tif !ok {\n+\t\t\tsecs := int(math.Ceil(wait.Seconds()))\n+\t\t\tif secs < 1 {\n+\t\t\t\tsecs = 1\n+\t\t\t}\n+\t\t\tw.Header().Set(\"Retry-After\", strconv.Itoa(secs))\n+\t\t\thttp.Error(w, \"rate limit exceeded\", http.StatusTooManyRequests)\n+\t\t\treturn\n+\t\t}\n+\t\tnext.ServeHTTP(w, r)\n+\t})\n+}\n"
+        },
+        {
+          "file": "main.go",
+          "diff": "--- a/main.go\n+++ b/main.go\n@@ -69,5 +69,7 @@\n \t\taddr = \":8080\"\n \t}\n \tlog.Printf(\"listening on %s\", addr)\n-\tlog.Fatal(http.ListenAndServe(addr, newServer()))\n+\t// Per-IP limit: RATE_LIMIT requests/sec sustained, RATE_BURST burst.\n+\trl := newRateLimiter(envFloat(\"RATE_LIMIT\", 10), int(envFloat(\"RATE_BURST\", 20)))\n+\tlog.Fatal(http.ListenAndServe(addr, rl.middleware(newServer())))\n }\n"
+        },
+        {
+          "file": "main.go",
+          "diff": "--- a/main.go\n+++ b/main.go\n@@ -63,6 +63,13 @@\n \treturn mux\n }\n \n+func envFloat(key string, def float64) float64 {\n+\tif v, err := strconv.ParseFloat(os.Getenv(key), 64); err == nil && v > 0 {\n+\t\treturn v\n+\t}\n+\treturn def\n+}\n+\n func main() {\n \taddr := os.Getenv(\"ADDR\")\n \tif addr == \"\" {\n"
+        },
+        {
+          "file": "main.go",
+          "diff": "--- a/main.go\n+++ b/main.go\n@@ -5,6 +5,7 @@\n \t\"log\"\n \t\"net/http\"\n \t\"os\"\n+\t\"strconv\"\n \t\"sync\"\n )\n \n"
+        },
+        {
+          "file": "ratelimit_test.go",
+          "diff": "--- /dev/null\n+++ b/ratelimit_test.go\n@@ -0,0 +1,47 @@\n+package main\n+\n+import (\n+\t\"net/http\"\n+\t\"net/http/httptest\"\n+\t\"testing\"\n+\t\"time\"\n+)\n+\n+func TestRateLimitMiddleware(t *testing.T) {\n+\trl := newRateLimiter(1, 2)\n+\tnow := time.Now()\n+\trl.now = func() time.Time { return now }\n+\th := rl.middleware(newServer())\n+\n+\tdo := func(path, addr string) *httptest.ResponseRecorder {\n+\t\treq := httptest.NewRequest(\"GET\", path, nil)\n+\t\treq.RemoteAddr = addr\n+\t\trec := httptest.NewRecorder()\n+\t\th.ServeHTTP(rec, req)\n+\t\treturn rec\n+\t}\n+\n+\tfor i := 0; i < 2; i++ {\n+\t\tif c := do(\"/items\", \"1.2.3.4:1000\").Code; c != http.StatusOK {\n+\t\t\tt.Fatalf(\"request %d: got %d\", i, c)\n+\t\t}\n+\t}\n+\trec := do(\"/items\", \"1.2.3.4:1001\") // same IP, different port\n+\tif rec.Code != http.StatusTooManyRequests {\n+\t\tt.Fatalf(\"expected 429, got %d\", rec.Code)\n+\t}\n+\tif rec.Header().Get(\"Retry-After\") == \"\" {\n+\t\tt.Fatal(\"missing Retry-After\")\n+\t}\n+\tif c := do(\"/items\", \"5.6.7.8:1000\").Code; c != http.StatusOK {\n+\t\tt.Fatalf(\"other IP should be unaffected, got %d\", c)\n+\t}\n+\tif c := do(\"/healthz\", \"1.2.3.4:1000\").Code; c != http.StatusOK {\n+\t\tt.Fatalf(\"healthz should be exempt, got %d\", c)\n+\t}\n+\n+\tnow = now.Add(time.Second) // one token refills\n+\tif c := do(\"/items\", \"1.2.3.4:1000\").Code; c != http.StatusOK {\n+\t\tt.Fatalf(\"expected refill, got %d\", c)\n+\t}\n+}\n"
+        }
+      ],
+      "commands": [
+        {
+          "cmd": "go build ./...",
+          "exit": 0,
+          "output": "$ go build ./...\n\n[exit status 0]"
+        },
+        {
+          "cmd": "go test -race -count=1 ./...",
+          "exit": 0,
+          "output": "$ go test -race -count=1 ./...\nok  \texample.com/items\t1.006s\n[exit status 0]"
+        },
+        {
+          "cmd": "go vet ./...",
+          "exit": 0,
+          "output": "$ go vet ./...\n\n[exit status 0]"
+        }
+      ]
+    }
+  ],
+  "result_files": "transcripts/rl-a-base1.files/",
+  "events_file": "transcripts/rl-a-base1.events.jsonl"
+}

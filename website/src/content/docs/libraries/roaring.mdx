@@ -1,0 +1,172 @@
+---
+title: "Store big sets of integer ids in Go with roaring"
+description: "What roaring bitmaps do for Go sets of integer ids, with real sizes against a map and a slice, five places it bites with real runs, and alternatives."
+sidebar:
+  label: "roaring"
+lib:
+  name: "roaring"
+  job: "reach-for-another-data-structure"
+  facts:
+    what: 'roaring is "Roaring bitmaps in Go (golang), used by InfluxDB, Bleve, DataDog".'
+    source: "From its repository description. The \"used by\" names are the project's own claim. Three small modules came along with it in our go.mod: bitset, smat and x/sys."
+    repo: "https://github.com/RoaringBitmap/roaring"
+    version: "v2.33.3"
+    released: "8 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "12 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Take the numbers 0 to 999,999 and keep them in a Go map, so you can ask "have I seen this one?". On our machine that map held about 18.6 MiB. A roaring bitmap held the same million numbers in 136 bytes. Then we gave it a thousand random numbers instead, and it needed exactly as much room as a plain slice. The same library did both, and which one you get depends on your ids.
+
+</div>
+
+[roaring](https://github.com/RoaringBitmap/roaring) is a set of whole numbers that squeezes itself when the numbers sit close together. You add ids, you ask whether an id is in, and you combine sets with and, or and not, which is the part databases and search engines care about: "premium customers, who are active, and who haven't had the email."
+
+## Why it makes sense
+
+Go has no set type, so most of us write `map[uint32]struct{}` and carry on. That's a perfectly good answer for a few thousand ids, and for anything where you only ever ask "is this in?". The [`maps`](/learn/maps/) lesson has all you need.
+
+roaring starts to pay off when the ids are numbers, there are a lot of them, and you keep combining sets. The README is honest about when it won't help. It says that with a small range of numbers (it mentions 64 or 128) a plain bitset is faster and you don't need compression, and that for [1000 random-looking integers "a simple array might be the best representation"](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/README.md#when-should-you-use-a-bitmap). Our run agrees, as you'll see in a second.
+
+## Is anyone still looking after it?
+
+Yes. We used v2.33.3, released 8 December 2026. The GitHub API, which we asked on 18 December, says it isn't archived and the last push was 12 December. The repository is Apache-2.0 (deps.dev lists BSD-3-Clause for part of the module as well), and deps.dev knows of no security advisories. [Full check at the bottom](#the-health-check-in-full).
+
+One thing to know before you type anything: the module's import path ends in `/v2`. The old path without it stops at v1.9.4, from June 2024. More on that [below](#where-it-bites).
+
+## A quick example
+
+Two things in one program. First, set maths on customer ids. Then three sets of ids, held three ways, with what each one costs. Which of the three do you think roaring likes best?
+
+<Files guide="libraries-roaring" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-roaring" run="run" />
+
+Every id from 0 to 999,999 is the best case: 136 bytes, against 3.8 MiB for a `[]uint32` and a map that was bigger again. A bitmap that is every seventh id comes out at a fifth of the slice. And the thousand random ids, spread over four billion possible values, come out the same as the slice. The map was the worst of the three every time, and that includes the thousand random ids. (The map column is heap we measured around building it, so it moves by a bit between runs.)
+
+The set maths at the top is `roaring.And`, `Or` and `AndNot`: each returns a new bitmap and leaves the inputs alone. Hold that thought, because the methods with the same names are not so polite.
+
+## What's unusual about it
+
+**Three kinds of container.** [The README](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/README.md#how-does-roaring-compares-with-the-alternatives) says Roaring cuts the numbers into chunks of 2^16 and stores each chunk as a plain list, a bitmap or a list of runs. The last column above is `Stats()` counting them. A million consecutive ids are 16 run containers. Every seventh id is mostly bitmap containers. A thousand random ids are 994 little lists, because they hardly ever share a chunk, and that's why there's nothing to save.
+
+**You have to ask for the runs.** Look at the "unoptimized" column. The same million ids, before `RunOptimize()`, were 8.1 KiB, not 136 bytes. The [docs](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/roaring.go#L401-L411) tell you to call it before you serialize, and again after `AddRange` and `RemoveRange`, which don't always switch a container back.
+
+**It's 32-bit.** `Add` takes a `uint32`. There's a `roaring64` package next to it for bigger ids, but the README says only the 32-bit format is standard and shared with the Java, C and C++ versions. The 64-bit one has no such guarantee. We have not run anything across languages here, so that's the README's word.
+
+## Where it bites
+
+Five, and I'd like you to guess the first one.
+
+<details>
+<summary>The install line in the README gets you the old version</summary>
+
+The README's "Installation" section says `go get -t github.com/RoaringBitmap/roaring`. Its code examples import `.../roaring/v2`. What does the first line get you?
+
+<Session guide="libraries-roaring" run="install" only={[1, 2]} />
+
+v1.9.4, the last one before the `/v2` path began. Nothing warns you: it builds and it's a real release. It just isn't the one in the README's examples. Ask for `github.com/RoaringBitmap/roaring/v2` by name, which is what the [import line in the README's example](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/README.md#example) says anyway.
+
+</details>
+
+<details>
+<summary>And, Or, Xor and AndNot change the bitmap you call them on</summary>
+
+You send a newsletter to premium customers who are active. Tomorrow the billing run wants every premium customer.
+
+<Session guide="libraries-roaring" run="mutate" />
+
+[`Bitmap.And`](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/roaring.go#L1398-L1399) "stores the result in the current bitmap", and `Or`, `Xor` and `AndNot` say the same in their docs. So `premium` is now the newsletter list, and customer 21, who is very much premium, has quietly stopped being. The package-level `roaring.And(a, b)` returns a new bitmap. Or `Clone()` first, as the program does for the newsletter.
+
+<Files guide="libraries-roaring" dir="ws" files={['mutate/main.go']} />
+
+</details>
+
+<details>
+<summary>An id that doesn't fit in 32 bits becomes some other id</summary>
+
+You have ids from a database as `int64`. Somebody's id is 705,032,705. A different somebody has 5,000,000,001, which is the first plus 2^32.
+
+<Session guide="libraries-roaring" run="wrap" />
+
+[`AddInt`](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/roaring.go#L1236-L1239) is documented as casting to `uint32`, so ids above four billion wrap round and collide with smaller ones, and a negative one lands at the top of the range. Nothing complains. If your ids can pass 4,294,967,295, use `roaring64`, as the last line does.
+
+<Files guide="libraries-roaring" dir="ws" files={['wrap/main.go']} />
+
+</details>
+
+<details>
+<summary>ReadFrom doesn't check what it read</summary>
+
+Loading a bitmap from a file or a network is two calls: `ReadFrom`, then `Validate`. The README says if the bytes are untrusted [you should validate the result](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/README.md#example). We wanted to see why, so we serialized one bitmap, flipped one random bit, and fed it back, 2,000 times.
+
+<Session guide="libraries-roaring" run="untrusted" />
+
+`ReadFrom` returned an error for 8 of them. For 1,734 it said everything was fine, and `Validate` disagreed. Nothing panicked, in this one experiment on this one bitmap. And 258 flips gave bitmaps that were perfectly valid and held different numbers: `Validate` tells you the structure is consistent, not that it's what somebody wrote. If you need that, put a checksum around the bytes. (There's also [`MustReadFrom`](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/roaring.go#L349-L353), which panics when validation fails. Pick it on purpose.)
+
+<Files guide="libraries-roaring" dir="ws" files={['untrusted/main.go']} />
+
+</details>
+
+<details>
+<summary>"Read-only" Clone calls from several goroutines are a data race</summary>
+
+The README's [goroutine section](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/README.md#goroutine-safety) says not to share a bitmap between goroutines without your own locking. The part that surprised us is that it says this includes calls that look read-only when copy-on-write is on. So: four goroutines, each calling `Clone()` a thousand times on one copy-on-write bitmap. Then the same four calling `Contains`, with copy-on-write off.
+
+<Session guide="libraries-roaring" run="race" />
+
+The detector caught the clones writing to the same flags. The [`SetCopyOnWrite` docs](https://github.com/RoaringBitmap/roaring/blob/v2.33.3/roaring.go#L2205-L2217) explain that `Clone` marks containers as shared. The `Contains` run printed no report, but the race detector only tells you about races that happened, and the README still asks for a lock or a single owner. A `sync.Mutex` around the bitmap is the plain fix.
+
+<Files guide="libraries-roaring" dir="ws" files={['race/main.go']} />
+
+</details>
+
+## What else is out there
+
+These are all "reach for another data structure" libraries, and they're not all rivals. Some are the answer to a different question.
+
+**[golang-set](/libraries/golang-set/)** is a generic set of anything comparable, in a thread-safe or an unsynchronized flavour. Choose it when you want `Set[string]` with `Union` and `Intersect` and your sets aren't millions of integers. The Go proxy's newest v2 release is v2.9.0, from April 2026, and its README announces a 3.0.0 from 15 September 2026 that removes the BSON support.
+
+**[gods](/libraries/gods/)** has lists, stacks, queues, trees, heaps and ordered maps in one module, with the sets inside. Reach for it when you need something Go doesn't ship, like a red-black tree or a priority heap. The latest release, v1.18.1, is from April 2022, and the last push to the repository was 12 March 2025. Not archived, just quiet.
+
+**[xsync](/libraries/xsync/)** is a different problem: concurrent maps, counters and queues for when many goroutines hit the same structure and a mutex becomes the bottleneck. It isn't about integers or compression. v4.5.2 is from 13 December 2026.
+
+**[bloom](/libraries/bloom/)** answers "have I probably seen this?" in very little memory, by allowing a false yes. You say how many items and what false-positive rate you'll accept, up front. Choose it when a wrong "maybe" is cheap and the real set is too big to keep. It's by the same group that makes the `bitset` module roaring depends on. v3.7.2 is from November 2026.
+
+## If an AI writes your roaring code
+
+An assistant that knows `map` will use `map`, and one that knows roaring from a year ago will mix up the versions. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import and go get github.com/RoaringBitmap/roaring/v2. Without /v2, go get installs v1.9.4.
+- Bitmap.And, Or, Xor and AndNot change the receiver. Use the package functions roaring.And(a, b) etc., or Clone() first, when the original is still needed.
+- A Bitmap holds uint32. Never AddInt or cast an int64 id; use roaring64 when ids can pass 4,294,967,295.
+- After ReadFrom on bytes that came from outside the process, call Validate(). It checks structure, not that the data is what was written.
+- Do not share a Bitmap between goroutines without a sync.Mutex, even for calls that look read-only, such as Clone on a copy-on-write bitmap.
+```
+
+## The health check, in full
+
+roaring, with the four libraries named above:
+
+<Session guide="libraries-roaring" run="health" />
+
+The GitHub columns say "unknown" because the unauthenticated GitHub rate limit was used up when this ran. The sibling facts above come from `gh api` calls made on 18 December: none of the four is archived, and the last pushes were golang-set on 2 October 2026, gods on 12 March 2025, xsync on 13 December 2026 and bloom on 19 November 2026.
+
+## Related on this site
+
+- [Maps](/learn/maps/), for the plain `map[uint32]struct{}` that is often enough
+- [The slices and maps packages](/learn/slices-maps/), for sorted slices and binary search as a cheap set
+- [The race detector](/learn/race-detector/), for reading the report in the Clone bite
+- [sync](/learn/sync/), for the `Mutex` that fixes it
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and roaring v2.33.3 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The sizes are for the three sets in the example and say nothing about your own ids. The health table is one run and changes between runs. Nothing was run across languages or on 64-bit ids beyond the lines shown. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

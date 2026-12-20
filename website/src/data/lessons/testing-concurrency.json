@@ -1,0 +1,520 @@
+{
+ "id": "testing-concurrency",
+ "title": "Testing concurrent code: synctest, -race and leaks",
+ "seo_title": "Testing concurrent Go code: testing/synctest, fake time, -race, goroutine leaks, flaky tests",
+ "part": "concurrency-depth",
+ "layout": "steps",
+ "description": "Testing concurrent Go: testing/synctest's fake clock and Wait, -race in CI, goroutine leak checks, flaky sleep-based tests fixed, -count, -cpu and -shuffle.",
+ "test_flags": {
+  "main": [
+   "-v"
+  ],
+  "sleep-wait.fail_test.go": [
+   "-count=10"
+  ],
+  "registry.fail_test.go": [
+   "-count=2"
+  ],
+  "order.fail_test.go": [
+   "-v",
+   "-shuffle=2"
+  ],
+  "cpu.v_test.go": [
+   "-cpu=1,2,4"
+  ],
+  "deadline.fail_test.go": [
+   "-v",
+   "-timeout=3s"
+  ]
+ },
+ "output_varies": [
+  "sleep-wait.fail_test.go"
+ ],
+ "intro": "How do you test that a reminder fires after ten minutes, without waiting ten minutes? You cheat with time. Here we'll test code that waits and works in the background, and get the same answer on every run, in no time at all.",
+ "coming_from": {
+  "python": "You're used to patching `time.monotonic` (as here) or reaching for a fake-clock library. In Go you wrap the test in `synctest.Test`, and the code under test keeps calling the real `time.Now`, `time.Sleep` and `time.After`. You don't inject or patch anything.",
+  "typescript": "Think `mock.timers`, for goroutines, and you never have to call `tick`. Fake time moves by itself when every goroutine in the bubble is waiting. `synctest` covers `time.Now`, sleeps, timers, tickers and context deadlines alike.",
+  "ruby": "Ruby's standard library has no fake clock, which is why the Ruby version has to pass the cache a clock to read. In Go the cache just reads `time.Now`. The test's bubble makes that a fake clock that starts at midnight, 1 January 2000.",
+  "php": "See how the PHP version passes the cache a clock, the convention PSR-20 names? In Go you get the same control without the parameter. Inside `synctest.Test`, the `time` package runs on a fake clock that moves only when every goroutine is blocked.",
+  "java": "You know the drill: your code takes a `java.time.Clock` so that tests can pass in a fake one. In Go you don't need it. Your code calls `time.Now()` and `time.Sleep`, and `synctest.Test` fakes them for every goroutine the test starts, including the sleeps, timers and timeouts inside the code under test.",
+  "kotlin": "You've got two tools for this already: `TestTimeSource` (here) fakes a clock you pass in, and `runTest` from `kotlinx-coroutines-test` fakes `delay` for coroutines. `synctest.Test` is closest to `runTest`. The code under test keeps its ordinary sleeps and timers, and time skips ahead.",
+  "csharp": "In C# you'd give the code a `TimeProvider` (.NET 8), and probably pull in `FakeTimeProvider` from a NuGet package for the tests. In Go there's no parameter to add: `synctest.Test` fakes the `time` package itself for the goroutines in the test.",
+  "c": "You'd fake time by passing in a clock function, as here. Go's `synctest.Test` fakes the `time` package for the test's goroutines, and it waits for them too. So you can check what a background goroutine did without a sleep or a condition variable.",
+  "cpp": "With `<chrono>` you'd template the code on a clock to make it testable. In Go the code under test just calls `time.Now` and `time.Sleep`, and `synctest.Test` swaps in a fake clock for every goroutine the test starts."
+ },
+ "notes": [
+  "That cache calls the real `time.Now`. But the test is running inside `synctest.Test`, where the `time` package uses a fake clock, so `time.Sleep(10 * time.Minute)` returns at once.",
+  "Fake time moves only when every goroutine in the bubble is blocked, and when it moves, it jumps to the next moment something wakes up. The bubble's clock starts at midnight UTC, 1 January 2000.",
+  "So the test can check the boundary exactly, to the nanosecond. Ten minutes and a bit went by, and it took `0.00s` of real time."
+ ],
+ "gotcha": {
+  "title": "A leak check that counts before the goroutine has gone",
+  "kind": "wrong",
+  "expected": "leaked goroutines: 0",
+  "looks_fine": "You want to be sure your watcher doesn't leak, so you do the standard thing: count the goroutines before and after. The watcher returns as soon as its context is cancelled. You've called `cancel()`. The count afterwards is obviously going to match.",
+  "go_does": "It says you have a leak, and you don't. `cancel()` only closes the context's channel and marks the watcher ready to run. It doesn't wait for it, so the next line counts before the watcher has had a chance to leave. And if you \"fix\" it with a `time.Sleep`, you get a check that passes on a quiet machine and fails on a busy one.",
+  "why": "Nothing in the program orders the count after the goroutine's exit. So give callers a way to wait (the fix returns a `done` channel, and polls the count until it settles), or test inside `synctest.Test`, which waits for the bubble's goroutines and fails the test if any are left blocked.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"runtime\"\n)\n\n// watch starts a goroutine that handles events until ctx is cancelled.\nfunc watch(ctx context.Context, events <-chan string) {\n\tgo func() {\n\t\tfor {\n\t\t\tselect {\n\t\t\tcase <-events:\n\t\t\tcase <-ctx.Done():\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}()\n}\n\nfunc main() {\n\t// A leak check, as a test would write it: count, run, stop, count again.\n\tbefore := runtime.NumGoroutine()\n\tctx, cancel := context.WithCancel(context.Background())\n\twatch(ctx, make(chan string))\n\tcancel() // the watcher returns on ctx.Done(): nothing leaks\n\tfmt.Println(\"leaked goroutines:\", runtime.NumGoroutine()-before)\n}\n",
+   "cmd": "$ go run .",
+   "out": "leaked goroutines: 1\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// watch starts a goroutine that handles events until ctx is cancelled, and returns a\n// channel that is closed when the goroutine has finished.\nfunc watch(ctx context.Context, events <-chan string) <-chan struct{} {\n\tdone := make(chan struct{})\n\tgo func() {\n\t\tdefer close(done)\n\t\tfor {\n\t\t\tselect {\n\t\t\tcase <-events:\n\t\t\tcase <-ctx.Done():\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}()\n\treturn done\n}\n\n// settled waits up to a second for the goroutine count to fall to want: a goroutine\n// that has closed its done channel may need a moment more to exit.\nfunc settled(want int) int {\n\tn := runtime.NumGoroutine()\n\tfor i := 0; i < 100 && n > want; i++ {\n\t\ttime.Sleep(10 * time.Millisecond)\n\t\tn = runtime.NumGoroutine()\n\t}\n\treturn n\n}\n\nfunc main() {\n\tbefore := runtime.NumGoroutine()\n\tctx, cancel := context.WithCancel(context.Background())\n\tdone := watch(ctx, make(chan string))\n\tcancel()\n\t<-done // the goroutine has finished its work\n\tfmt.Println(\"leaked goroutines:\", settled(before)-before)\n}\n",
+   "cmd": "$ go run .",
+   "out": "leaked goroutines: 0\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "wrong",
+    "says": "Same mistake with `asyncio`. `task.cancel()` only requests the cancellation, which happens the next time the event loop runs the task, so the count includes it.",
+    "code": "import asyncio\n\n\nasync def watch(events: asyncio.Queue):\n    while True:\n        await events.get()\n\n\nasync def main():\n    # A leak check: count the tasks, start one, cancel it, count again.\n    before = len(asyncio.all_tasks())\n    task = asyncio.create_task(watch(asyncio.Queue()))\n    task.cancel()  # the watcher stops: nothing leaks\n    print(\"leaked tasks:\", len(asyncio.all_tasks()) - before)\n\n\nasyncio.run(main())\n",
+    "cmd": "$ python3 main.py",
+    "out": "leaked tasks: 1\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "`abort()` resolves the watcher's promise, but its `finally` runs in a later microtask. Your synchronous count gets there first, and finds one watcher still \"running\".",
+    "code": "// A leak check: count the running watchers, start one, abort it, count again.\nlet running = 0;\n\nasync function watch(signal: AbortSignal): Promise<void> {\n  running++;\n  try {\n    while (!signal.aborted) {\n      await new Promise<void>((resolve) => signal.addEventListener(\"abort\", () => resolve(), { once: true }));\n    }\n  } finally {\n    running--;\n  }\n}\n\nconst before = running;\nconst ctl = new AbortController();\nwatch(ctl.signal);\nctl.abort(); // the watcher returns: nothing leaks\nconsole.log(\"leaked watchers:\", running - before);\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "leaked watchers: 1\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "wrong",
+    "says": "Pushing `:stop` wakes the thread up, but it hasn't run yet when `Thread.list` counts it.",
+    "code": "# A leak check: count the threads, start a watcher, stop it, count again.\nbefore = Thread.list.size\nevents = Queue.new\nwatcher = Thread.new { while (e = events.pop) != :stop; end }\nevents << :stop # the watcher returns: nothing leaks\nputs \"leaked threads: #{Thread.list.size - before}\"\nwatcher.join\n",
+    "cmd": "$ ruby main.rb",
+    "out": "leaked threads: 1\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "PHP has no background threads to leak. A Fiber that's never resumed just stays suspended until the script ends."
+   },
+   "java": {
+    "status": "wrong",
+    "says": "`interrupt()` sets the flag and returns, so the virtual thread is still alive when you ask `isAlive()`. You fix it by calling `join()` before you check.",
+    "code": "import java.util.concurrent.LinkedBlockingQueue;\n\npublic class Main {\n    public static void main(String[] args) {\n        // A leak check: start a watcher, interrupt it, see whether it is still alive.\n        var events = new LinkedBlockingQueue<String>();\n        Thread watcher = Thread.ofVirtual().start(() -> {\n            try {\n                while (true) events.take();\n            } catch (InterruptedException e) {\n                // stop\n            }\n        });\n        watcher.interrupt(); // the watcher returns: nothing leaks\n        System.out.println(\"leaked threads: \" + (watcher.isAlive() ? 1 : 0));\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "leaked threads: 1\n",
+    "exit": 0,
+    "varies": true
+   },
+   "kotlin": {
+    "status": "wrong",
+    "says": "`cancel()` requests cancellation and returns, and the job isn't completed yet. You want `cancelAndJoin()`, which is the same idea as waiting on `done`.",
+    "code": "import kotlinx.coroutines.awaitCancellation\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\n\nfun main() = runBlocking {\n    // A leak check: start a watcher, cancel it, see whether it has finished.\n    val watcher = launch { awaitCancellation() }\n    watcher.cancel() // the watcher stops: nothing leaks\n    println(\"leaked coroutines: ${if (watcher.isCompleted) 0 else 1}\")\n}\n",
+    "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+    "out": "leaked coroutines: 1\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "`Cancel()` schedules the task's continuation, so `IsCompleted` is still false on the next line. Await the task first and it's fine.",
+    "code": "// A leak check: start a watcher, cancel it, see whether its task has finished.\nvar cts = new CancellationTokenSource();\nvar events = System.Threading.Channels.Channel.CreateUnbounded<string>();\nvar watcher = Task.Run(async () =>\n{\n    try { while (true) await events.Reader.ReadAsync(cts.Token); }\n    catch (OperationCanceledException) { }\n});\nawait Task.Delay(10); // let the watcher start waiting\ncts.Cancel(); // the watcher returns: nothing leaks\nConsole.WriteLine($\"leaked tasks: {(watcher.IsCompleted ? 0 : 1)}\");\nawait watcher;\n",
+    "cmd": "$ dotnet run",
+    "out": "leaked tasks: 1\n",
+    "exit": 0,
+    "varies": true
+   },
+   "c": {
+    "status": "none",
+    "says": "There's no standard way to count threads or ask whether one has finished, short of `pthread_join`. Which is the fix anyway: wait for the thread before checking."
+   },
+   "cpp": {
+    "status": "none",
+    "says": "`request_stop()` on a `std::jthread` returns before the thread has seen it, and it's the destructor's `join` that waits. A check between the two races with the thread."
+   }
+  }
+ },
+ "order": 37,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestCacheExpiry(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tc := NewCache(10 * time.Minute)\n\t\tc.Set(\"session\", \"ana\")\n\n\t\ttime.Sleep(10 * time.Minute) // fake time: no real waiting\n\t\tif _, ok := c.Get(\"session\"); !ok {\n\t\t\tt.Fatal(\"expired at exactly its ttl; want it kept until after\")\n\t\t}\n\t\ttime.Sleep(time.Nanosecond)\n\t\tif _, ok := c.Get(\"session\"); ok {\n\t\t\tt.Fatal(\"still there after its ttl\")\n\t\t}\n\t\tt.Log(\"the clock in the bubble says\", time.Now().UTC())\n\t})\n}\n",
+   "cmd": "$ go test -v",
+   "out": "=== RUN   TestCacheExpiry\n    main_test.go:22: the clock in the bubble says 2000-01-01 00:10:00.000000001 +0000 UTC\n--- PASS: TestCacheExpiry (0.00s)\nPASS\nok  \texample\t0.001s\n",
+   "exit": 0,
+   "files": [
+    {
+     "name": "main.go",
+     "code": "package main\n\nimport (\n\t\"sync\"\n\t\"time\"\n)\n\n// Cache keeps each value for ttl after it was set. It reads the real clock: time.Now.\ntype Cache struct {\n\tmu   sync.Mutex\n\tttl  time.Duration\n\tdata map[string]entry\n}\n\ntype entry struct {\n\tvalue   string\n\texpires time.Time\n}\n\nfunc NewCache(ttl time.Duration) *Cache {\n\treturn &Cache{ttl: ttl, data: map[string]entry{}}\n}\n\nfunc (c *Cache) Set(key, value string) {\n\tc.mu.Lock()\n\tdefer c.mu.Unlock()\n\tc.data[key] = entry{value, time.Now().Add(c.ttl)}\n}\n\nfunc (c *Cache) Get(key string) (string, bool) {\n\tc.mu.Lock()\n\tdefer c.mu.Unlock()\n\te, ok := c.data[key]\n\tif !ok || time.Now().After(e.expires) {\n\t\treturn \"\", false\n\t}\n\treturn e.value, true\n}\n"
+    },
+    {
+     "name": "main_test.go",
+     "code": "package main\n\nimport (\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestCacheExpiry(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tc := NewCache(10 * time.Minute)\n\t\tc.Set(\"session\", \"ana\")\n\n\t\ttime.Sleep(10 * time.Minute) // fake time: no real waiting\n\t\tif _, ok := c.Get(\"session\"); !ok {\n\t\t\tt.Fatal(\"expired at exactly its ttl; want it kept until after\")\n\t\t}\n\t\ttime.Sleep(time.Nanosecond)\n\t\tif _, ok := c.Get(\"session\"); ok {\n\t\t\tt.Fatal(\"still there after its ttl\")\n\t\t}\n\t\tt.Log(\"the clock in the bubble says\", time.Now().UTC())\n\t})\n}\n"
+    }
+   ]
+  },
+  "python": {
+   "code": "import time\nimport unittest\nfrom unittest import mock\n\n\nclass Cache:\n    \"\"\"Keeps each value for ttl seconds after it was set. Reads time.monotonic().\"\"\"\n\n    def __init__(self, ttl):\n        self.ttl, self.data = ttl, {}\n\n    def set(self, key, value):\n        self.data[key] = (value, time.monotonic() + self.ttl)\n\n    def get(self, key):\n        value, expires = self.data.get(key, (None, 0))\n        return value if time.monotonic() <= expires else None\n\n\nclass CacheTest(unittest.TestCase):\n    def test_expiry(self):\n        now = [1000.0]  # a fake clock the test moves by hand\n        with mock.patch(\"time.monotonic\", lambda: now[0]):\n            c = Cache(ttl=600)\n            c.set(\"session\", \"ana\")\n            now[0] += 600\n            self.assertEqual(c.get(\"session\"), \"ana\")\n            now[0] += 1e-9\n            self.assertIsNone(c.get(\"session\"))\n\n\nif __name__ == \"__main__\":\n    unittest.main(verbosity=2)\n",
+   "cmd": "$ python3 main.py",
+   "out": "test_expiry (__main__.CacheTest.test_expiry) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.001s\n\nOK\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "import { test, mock } from \"node:test\";\nimport assert from \"node:assert/strict\";\n\n// Keeps each value for ttl milliseconds after it was set. Reads Date.now().\nclass Cache {\n  private data = new Map<string, { value: string; expires: number }>();\n  constructor(private ttl: number) {}\n  set(key: string, value: string): void {\n    this.data.set(key, { value, expires: Date.now() + this.ttl });\n  }\n  get(key: string): string | undefined {\n    const e = this.data.get(key);\n    return e && Date.now() <= e.expires ? e.value : undefined;\n  }\n}\n\ntest(\"cache expiry\", () => {\n  mock.timers.enable({ apis: [\"Date\"], now: 0 }); // node:test's fake clock\n  const c = new Cache(10 * 60 * 1000);\n  c.set(\"session\", \"ana\");\n  mock.timers.tick(10 * 60 * 1000);\n  assert.equal(c.get(\"session\"), \"ana\");\n  mock.timers.tick(1);\n  assert.equal(c.get(\"session\"), undefined);\n  mock.timers.reset();\n});\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "✔ cache expiry (6.420723ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 28.920088\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "# Ruby's standard library has no fake clock; the cache takes a clock to read, and the\n# test passes one it moves by hand. (minitest's stub can replace a method instead.)\nclass Cache\n  def initialize(ttl, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })\n    @ttl, @clock, @data = ttl, clock, {}\n  end\n\n  def set(key, value) = @data[key] = [value, @clock.call + @ttl]\n\n  def get(key)\n    value, expires = @data[key]\n    value if expires && @clock.call <= expires\n  end\nend\n\nnow = 1000.0\nc = Cache.new(600, clock: -> { now })\nc.set(\"session\", \"ana\")\nnow += 600\nraise \"expired too early\" unless c.get(\"session\") == \"ana\"\nnow += 0.001\nraise \"still there after its ttl\" unless c.get(\"session\").nil?\nputs \"ok: cache expiry\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "ok: cache expiry\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP has no fake clock built in (PSR-20's ClockInterface is a convention for passing\n// one); the cache takes a clock, and the test passes one it moves by hand.\nfinal class Cache {\n    private array $data = [];\n    public function __construct(private float $ttl, private \\Closure $clock) {}\n    public function set(string $key, string $value): void {\n        $this->data[$key] = [$value, ($this->clock)() + $this->ttl];\n    }\n    public function get(string $key): ?string {\n        [$value, $expires] = $this->data[$key] ?? [null, 0];\n        return ($this->clock)() <= $expires ? $value : null;\n    }\n}\n\n$now = 1000.0;\n$c = new Cache(600, function () use (&$now) { return $now; });\n$c->set(\"session\", \"ana\");\n$now += 600;\nif ($c->get(\"session\") !== \"ana\") exit(\"expired too early\\n\");\n$now += 0.001;\nif ($c->get(\"session\") !== null) exit(\"still there after its ttl\\n\");\necho \"ok: cache expiry\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "ok: cache expiry\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.time.Clock;\nimport java.time.Duration;\nimport java.time.Instant;\nimport java.time.ZoneOffset;\nimport java.util.HashMap;\nimport java.util.Map;\n\n// The usual Java way: the code takes a java.time.Clock, and the test passes one it controls.\n// (JUnit is not in the JDK; plain checks stand in for it here.)\npublic class Main {\n    static class Cache {\n        private final Duration ttl;\n        private final Clock clock;\n        private final Map<String, Map.Entry<String, Instant>> data = new HashMap<>();\n        Cache(Duration ttl, Clock clock) { this.ttl = ttl; this.clock = clock; }\n        void set(String k, String v) { data.put(k, Map.entry(v, clock.instant().plus(ttl))); }\n        String get(String k) {\n            var e = data.get(k);\n            return e != null && !clock.instant().isAfter(e.getValue()) ? e.getKey() : null;\n        }\n    }\n\n    // A clock the test moves by hand.\n    static class FakeClock extends Clock {\n        Instant now = Instant.EPOCH;\n        public Instant instant() { return now; }\n        public java.time.ZoneId getZone() { return ZoneOffset.UTC; }\n        public Clock withZone(java.time.ZoneId z) { return this; }\n    }\n\n    public static void main(String[] args) {\n        var clock = new FakeClock();\n        var c = new Cache(Duration.ofMinutes(10), clock);\n        c.set(\"session\", \"ana\");\n        clock.now = clock.now.plus(Duration.ofMinutes(10));\n        if (!\"ana\".equals(c.get(\"session\"))) throw new AssertionError(\"expired too early\");\n        clock.now = clock.now.plusNanos(1);\n        if (c.get(\"session\") != null) throw new AssertionError(\"still there after its ttl\");\n        System.out.println(\"ok: cache expiry\");\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "ok: cache expiry\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import kotlin.time.Duration\nimport kotlin.time.Duration.Companion.minutes\nimport kotlin.time.Duration.Companion.nanoseconds\nimport kotlin.time.TestTimeSource\nimport kotlin.time.TimeMark\nimport kotlin.time.TimeSource\n\n// kotlin.time's TestTimeSource is a clock the test moves by hand. (For coroutines,\n// kotlinx-coroutines-test's runTest gives delay() a virtual clock, closer to synctest.)\nclass Cache(private val ttl: Duration, private val clock: TimeSource = TimeSource.Monotonic) {\n    private val data = mutableMapOf<String, Pair<String, TimeMark>>()\n\n    fun set(key: String, value: String) {\n        data[key] = value to clock.markNow() + ttl\n    }\n\n    fun get(key: String): String? {\n        val (value, expires) = data[key] ?: return null\n        return if (expires.elapsedNow() <= Duration.ZERO) value else null\n    }\n}\n\nfun main() {\n    val clock = TestTimeSource()\n    val c = Cache(10.minutes, clock)\n    c.set(\"session\", \"ana\")\n    clock += 10.minutes\n    check(c.get(\"session\") == \"ana\") { \"expired too early\" }\n    clock += 1.nanoseconds\n    check(c.get(\"session\") == null) { \"still there after its ttl\" }\n    println(\"ok: cache expiry\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "ok: cache expiry\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "// .NET 8's TimeProvider is the clock to pass in; the FakeTimeProvider that tests usually\n// use is a NuGet package (Microsoft.Extensions.TimeProvider.Testing), so a small one here.\nvar clock = new ManualClock();\nvar c = new Cache(TimeSpan.FromMinutes(10), clock);\nc.Set(\"session\", \"ana\");\nclock.Advance(TimeSpan.FromMinutes(10));\nif (c.Get(\"session\") != \"ana\") throw new Exception(\"expired too early\");\nclock.Advance(TimeSpan.FromTicks(1));\nif (c.Get(\"session\") != null) throw new Exception(\"still there after its ttl\");\nConsole.WriteLine(\"ok: cache expiry\");\n\nclass Cache(TimeSpan ttl, TimeProvider clock)\n{\n    private readonly Dictionary<string, (string Value, DateTimeOffset Expires)> data = new();\n    public void Set(string key, string value) => data[key] = (value, clock.GetUtcNow() + ttl);\n    public string? Get(string key) =>\n        data.TryGetValue(key, out var e) && clock.GetUtcNow() <= e.Expires ? e.Value : null;\n}\n\nclass ManualClock : TimeProvider\n{\n    private DateTimeOffset now = DateTimeOffset.UnixEpoch;\n    public override DateTimeOffset GetUtcNow() => now;\n    public void Advance(TimeSpan by) => now += by;\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "ok: cache expiry\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <assert.h>\n#include <stdio.h>\n#include <string.h>\n#include <time.h>\n\n// C has no test framework or fake clock in its library: the cache calls a clock\n// function through a pointer, and the test points it at one it moves by hand.\ntypedef double (*clock_fn)(void);\n\nstruct cache {\n    double ttl;\n    clock_fn now;\n    char value[32];\n    double expires;\n};\n\nstatic void cache_set(struct cache *c, const char *v) {\n    snprintf(c->value, sizeof c->value, \"%s\", v);\n    c->expires = c->now() + c->ttl;\n}\n\nstatic const char *cache_get(struct cache *c) {\n    return c->now() <= c->expires ? c->value : NULL;\n}\n\nstatic double fake_now = 1000.0;\nstatic double fake_clock(void) { return fake_now; }\n\nint main(void) {\n    struct cache c = {.ttl = 600, .now = fake_clock};\n    cache_set(&c, \"ana\");\n    fake_now += 600;\n    assert(cache_get(&c) && strcmp(cache_get(&c), \"ana\") == 0);\n    fake_now += 0.001;\n    assert(cache_get(&c) == NULL);\n    printf(\"ok: cache expiry\\n\");\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "ok: cache expiry\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <cassert>\n#include <chrono>\n#include <iostream>\n#include <map>\n#include <optional>\n#include <string>\n\n// The cache is a template on its clock, the way <chrono> code usually allows a test\n// clock; the test's clock is moved by hand.\ntemplate <class Clock>\nclass Cache {\n    typename Clock::duration ttl;\n    std::map<std::string, std::pair<std::string, typename Clock::time_point>> data;\n\npublic:\n    explicit Cache(typename Clock::duration ttl) : ttl(ttl) {}\n    void set(const std::string& k, const std::string& v) { data[k] = {v, Clock::now() + ttl}; }\n    std::optional<std::string> get(const std::string& k) {\n        auto it = data.find(k);\n        if (it == data.end() || Clock::now() > it->second.second) return std::nullopt;\n        return it->second.first;\n    }\n};\n\nstruct FakeClock {\n    using duration = std::chrono::nanoseconds;\n    using time_point = std::chrono::time_point<FakeClock>;\n    static inline time_point current{};\n    static time_point now() { return current; }\n};\n\nint main() {\n    using namespace std::chrono_literals;\n    Cache<FakeClock> c(10min);\n    c.set(\"session\", \"ana\");\n    FakeClock::current += 10min;\n    assert(c.get(\"session\") == \"ana\");\n    FakeClock::current += 1ns;\n    assert(!c.get(\"session\"));\n    std::cout << \"ok: cache expiry\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "ok: cache expiry\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "count-done.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\nfunc main() {\n\tctx, cancel := context.WithCancel(context.Background())\n\tdone := make(chan struct{})\n\tgo func() {\n\t\tdefer close(done) // \"I've finished\"\n\t\t<-ctx.Done()\n\t}()\n\tcancel()\n\n\t<-done // wait to hear it\n\tfmt.Println(\"the goroutine has finished\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "the goroutine has finished\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "count.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"runtime\"\n)\n\nfunc main() {\n\tbefore := runtime.NumGoroutine()\n\n\tctx, cancel := context.WithCancel(context.Background())\n\tgo func() {\n\t\t<-ctx.Done() // waits to be told to stop\n\t}()\n\tcancel() // told\n\n\tfmt.Println(\"left behind:\", runtime.NumGoroutine()-before)\n}\n",
+   "cmd": "$ go run .",
+   "out": "left behind: 1\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "old-api.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc main() {\n\t// synctest.Run was the Go 1.24 experiment's API (GOEXPERIMENT=synctest).\n\tsynctest.Run(func() {\n\t\ttime.Sleep(time.Hour)\n\t\tfmt.Println(\"an hour of fake time passed\")\n\t})\n}\n",
+   "error": "# example\n./main.go:11:11: undefined: synctest.Run",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "bubble.v_test.go": {
+   "code": "package remind\n\nimport (\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestRemind(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tstart := time.Now()\n\t\tvar rang atomic.Bool\n\t\tRemind(10*time.Minute, func() { rang.Store(true) })\n\n\t\tsynctest.Sleep(10*time.Minute - time.Nanosecond)\n\t\tif rang.Load() {\n\t\t\tt.Fatal(\"it ran too early\")\n\t\t}\n\t\tsynctest.Sleep(time.Nanosecond)\n\t\tif !rang.Load() {\n\t\t\tt.Fatal(\"the reminder has not run\")\n\t\t}\n\t\tt.Log(\"time passed in the bubble:\", time.Since(start))\n\t})\n}\n",
+   "cmd": "$ go test -v",
+   "out": "=== RUN   TestRemind\n    bubble_test.go:24: time passed in the bubble: 10m0s\n--- PASS: TestRemind (0.00s)\nPASS\nok  \texample\t0.001s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "bubble.go",
+     "code": "package remind\n\nimport \"time\"\n\n// Remind runs f after d. You don't wait: f runs later, on its own goroutine.\nfunc Remind(d time.Duration, f func()) {\n\ttime.AfterFunc(d, f)\n}\n"
+    },
+    {
+     "name": "bubble_test.go",
+     "code": "package remind\n\nimport (\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestRemind(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tstart := time.Now()\n\t\tvar rang atomic.Bool\n\t\tRemind(10*time.Minute, func() { rang.Store(true) })\n\n\t\tsynctest.Sleep(10*time.Minute - time.Nanosecond)\n\t\tif rang.Load() {\n\t\t\tt.Fatal(\"it ran too early\")\n\t\t}\n\t\tsynctest.Sleep(time.Nanosecond)\n\t\tif !rang.Load() {\n\t\t\tt.Fatal(\"the reminder has not run\")\n\t\t}\n\t\tt.Log(\"time passed in the bubble:\", time.Since(start))\n\t})\n}\n"
+    }
+   ]
+  },
+  "cancel.v_test.go": {
+   "code": "package poll\n\nimport (\n\t\"context\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestEveryStopsOnCancel(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tctx, cancel := context.WithCancel(t.Context())\n\t\tcalls := 0\n\t\tdone := Every(ctx, func() { calls++ })\n\n\t\tsynctest.Sleep(3500 * time.Millisecond) // 3.5s of fake time: three ticks\n\t\tcancel()\n\t\tsynctest.Wait() // until the poller has reacted to the cancel\n\n\t\tselect {\n\t\tcase <-done:\n\t\tdefault:\n\t\t\tt.Fatal(\"Every was cancelled, but its goroutine has not finished\")\n\t\t}\n\t\tif calls != 3 {\n\t\t\tt.Fatalf(\"f ran %d times in 3.5s, want 3\", calls)\n\t\t}\n\t\tt.Logf(\"f ran %d times; stopped at %v\", calls, time.Now().Format(time.TimeOnly))\n\t})\n}\n",
+   "cmd": "$ go test -v",
+   "out": "=== RUN   TestEveryStopsOnCancel\n    cancel_test.go:28: f ran 3 times; stopped at 00:00:03\n--- PASS: TestEveryStopsOnCancel (0.00s)\nPASS\nok  \texample\t0.003s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "cancel.go",
+     "code": "package poll\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Every calls f once a second until ctx is cancelled, then closes done.\nfunc Every(ctx context.Context, f func()) (done <-chan struct{}) {\n\tfinished := make(chan struct{})\n\tgo func() {\n\t\tdefer close(finished)\n\t\ttick := time.NewTicker(time.Second)\n\t\tdefer tick.Stop()\n\t\tfor {\n\t\t\tselect {\n\t\t\tcase <-tick.C:\n\t\t\t\tf()\n\t\t\tcase <-ctx.Done():\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}()\n\treturn finished\n}\n"
+    },
+    {
+     "name": "cancel_test.go",
+     "code": "package poll\n\nimport (\n\t\"context\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestEveryStopsOnCancel(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tctx, cancel := context.WithCancel(t.Context())\n\t\tcalls := 0\n\t\tdone := Every(ctx, func() { calls++ })\n\n\t\tsynctest.Sleep(3500 * time.Millisecond) // 3.5s of fake time: three ticks\n\t\tcancel()\n\t\tsynctest.Wait() // until the poller has reacted to the cancel\n\n\t\tselect {\n\t\tcase <-done:\n\t\tdefault:\n\t\t\tt.Fatal(\"Every was cancelled, but its goroutine has not finished\")\n\t\t}\n\t\tif calls != 3 {\n\t\t\tt.Fatalf(\"f ran %d times in 3.5s, want 3\", calls)\n\t\t}\n\t\tt.Logf(\"f ran %d times; stopped at %v\", calls, time.Now().Format(time.TimeOnly))\n\t})\n}\n"
+    }
+   ]
+  },
+  "cpu.v_test.go": {
+   "code": "package work\n\nimport (\n\t\"slices\"\n\t\"testing\"\n)\n\nfunc TestSquares(t *testing.T) {\n\tt.Log(\"GOMAXPROCS:\", Procs())\n\tif got := Squares([]int{1, 2, 3}); !slices.Equal(got, []int{1, 4, 9}) {\n\t\tt.Fatalf(\"got %v\", got)\n\t}\n}\n",
+   "cmd": "$ go test -v -cpu=1,2,4",
+   "out": "=== RUN   TestSquares\n    cpu_test.go:9: GOMAXPROCS: 1\n--- PASS: TestSquares (0.00s)\n=== RUN   TestSquares\n    cpu_test.go:9: GOMAXPROCS: 2\n--- PASS: TestSquares (0.00s)\n=== RUN   TestSquares\n    cpu_test.go:9: GOMAXPROCS: 4\n--- PASS: TestSquares (0.00s)\nPASS\nok  \texample\t0.021s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "cpu.go",
+     "code": "package work\n\nimport (\n\t\"runtime\"\n\t\"sync\"\n)\n\n// Squares squares every number, one goroutine per number.\nfunc Squares(nums []int) []int {\n\tout := make([]int, len(nums))\n\tvar wg sync.WaitGroup\n\tfor i, n := range nums {\n\t\twg.Go(func() { out[i] = n * n })\n\t}\n\twg.Wait()\n\treturn out\n}\n\n// Procs reports GOMAXPROCS, so a test can show what it ran with.\nfunc Procs() int { return runtime.GOMAXPROCS(0) }\n"
+    },
+    {
+     "name": "cpu_test.go",
+     "code": "package work\n\nimport (\n\t\"slices\"\n\t\"testing\"\n)\n\nfunc TestSquares(t *testing.T) {\n\tt.Log(\"GOMAXPROCS:\", Procs())\n\tif got := Squares([]int{1, 2, 3}); !slices.Equal(got, []int{1, 4, 9}) {\n\t\tt.Fatalf(\"got %v\", got)\n\t}\n}\n"
+    }
+   ]
+  },
+  "deadline.fail_test.go": {
+   "code": "package jobs\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\n// TestBounded waits for the result, but not past a deadline of its own, set from\n// t.Deadline (the end of go test's -timeout) minus a margin for cleanup.\nfunc TestBounded(t *testing.T) {\n\tresults := make(chan int) // nothing will ever be sent: the bug under test\n\tlimit := 5 * time.Second\n\tif d, ok := t.Deadline(); ok {\n\t\tlimit = time.Until(d) - 500*time.Millisecond\n\t}\n\tdone := make(chan int, 1)\n\tgo func() { done <- Wait(results) }()\n\tselect {\n\tcase v := <-done:\n\t\tt.Log(\"got\", v)\n\tcase <-time.After(limit):\n\t\tt.Fatalf(\"no result after %v\", limit.Round(100*time.Millisecond))\n\t}\n}\n\n// TestUnbounded waits with no deadline of its own: only -timeout ends it.\nfunc TestUnbounded(t *testing.T) {\n\tWait(make(chan int))\n}\n",
+   "cmd": "$ go test -v -timeout=3s",
+   "out": "=== RUN   TestBounded\n    deadline_test.go:22: no result after 2.5s\n--- FAIL: TestBounded (2.50s)\n=== RUN   TestUnbounded\npanic: test timed out after 3s\n\trunning tests:\n\t\tTestUnbounded (1s)\n\ngoroutine 49 [running]:\ntesting.(*M).startAlarm.func1()\n\t/usr/local/go/src/testing/testing.go:2961 +0x2c4\ncreated by time.goFunc\n\t/usr/local/go/src/time/sleep.go:182 +0x38\n\ngoroutine 1 [chan receive]:\ntesting.(*T).Run(0x············, {0x············?, 0x············?}, 0x············)\n\t/usr/local/go/src/testing/testing.go:2268 +0x3cc\ntesting.runTests.func1(0x············)\n\t/usr/local/go/src/testing/testing.go:2744 +0x38\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ntesting.runTests({0x············, 0x7}, {0x············, 0x7}, 0x············, {0x············, 0x2, 0x2}, {0x············?, 0x············?, ...})\n\t/usr/local/go/src/testing/testing.go:2742 +0x400\ntesting.(*M).Run(0x············)\n\t/usr/local/go/src/testing/testing.go:2602 +0x578\nmain.main()\n\t_testmain.go:48 +0x80\n\ngoroutine 33 [chan receive]:\nexample.Wait(...)\n\t/home/you/example/deadline.go:4\nexample.TestUnbounded(0x············?)\n\t/home/you/example/deadline_test.go:28 +0x34\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\n\ngoroutine 20 [chan receive]:\nexample.Wait(...)\n\t/home/you/example/deadline.go:4\nexample.TestBounded.func1()\n\t/home/you/example/deadline_test.go:17 +0x2c\ncreated by example.TestBounded in goroutine 19\n\t/home/you/example/deadline_test.go:17 +0xe4\nexit status 2\nFAIL\texample\t3.009s\n",
+   "exit": 1,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "deadline.go",
+     "code": "package jobs\n\n// Wait returns the next result. If no result ever comes, it waits for ever.\nfunc Wait(results <-chan int) int { return <-results }\n"
+    },
+    {
+     "name": "deadline_test.go",
+     "code": "package jobs\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\n// TestBounded waits for the result, but not past a deadline of its own, set from\n// t.Deadline (the end of go test's -timeout) minus a margin for cleanup.\nfunc TestBounded(t *testing.T) {\n\tresults := make(chan int) // nothing will ever be sent: the bug under test\n\tlimit := 5 * time.Second\n\tif d, ok := t.Deadline(); ok {\n\t\tlimit = time.Until(d) - 500*time.Millisecond\n\t}\n\tdone := make(chan int, 1)\n\tgo func() { done <- Wait(results) }()\n\tselect {\n\tcase v := <-done:\n\t\tt.Log(\"got\", v)\n\tcase <-time.After(limit):\n\t\tt.Fatalf(\"no result after %v\", limit.Round(100*time.Millisecond))\n\t}\n}\n\n// TestUnbounded waits with no deadline of its own: only -timeout ends it.\nfunc TestUnbounded(t *testing.T) {\n\tWait(make(chan int))\n}\n"
+    }
+   ]
+  },
+  "hits-concurrent.race_test.go": {
+   "code": "package stats\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestHitsConcurrent(t *testing.T) {\n\tvar h Hits\n\tvar wg sync.WaitGroup\n\tfor range 4 { // as the server will: several handlers at once\n\t\twg.Go(func() {\n\t\t\tfor range 25 {\n\t\t\t\th.Add()\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tif got := h.Get(); got != 100 {\n\t\tt.Fatalf(\"Get = %d, want 100\", got)\n\t}\n}\n",
+   "cmd": "$ go test -race",
+   "out": "==================\nWARNING: DATA RACE\nRead at 0x············ by goroutine 10:\n  example.(*Hits).Add()\n      /home/you/example/hits-concurrent.go:12 +0x48\n  example.TestHitsConcurrent.func1()\n      /home/you/example/hits-concurrent_test.go:14 +0x44\n\nPrevious write at 0x············ by goroutine 9:\n  example.(*Hits).Add()\n      /home/you/example/hits-concurrent.go:12 +0x5c\n  example.TestHitsConcurrent.func1()\n      /home/you/example/hits-concurrent_test.go:14 +0x44\n\nGoroutine 10 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n  testing.tRunner()\n      /usr/local/go/src/testing/testing.go:2195 +0x164\n  testing.(*T).Run.gowrap1()\n      /usr/local/go/src/testing/testing.go:2260 +0x34\n\nGoroutine 9 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n  testing.tRunner()\n      /usr/local/go/src/testing/testing.go:2195 +0x164\n  testing.(*T).Run.gowrap1()\n      /usr/local/go/src/testing/testing.go:2260 +0x34\n==================\n--- FAIL: TestHitsConcurrent (0.00s)\n    testing.go:1867: race detected during execution of test\nFAIL\nexit status 1\nFAIL\texample\t0.008s\n",
+   "exit": 1,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "hits-concurrent.go",
+     "code": "package stats\n\nimport \"sync\"\n\n// Hits counts page views. It will be called from many request handlers at once,\n// but Add forgets to take the lock.\ntype Hits struct {\n\tmu sync.Mutex\n\tn  int\n}\n\nfunc (h *Hits) Add() { h.n++ }\n\nfunc (h *Hits) Get() int {\n\th.mu.Lock()\n\tdefer h.mu.Unlock()\n\treturn h.n\n}\n"
+    },
+    {
+     "name": "hits-concurrent_test.go",
+     "code": "package stats\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestHitsConcurrent(t *testing.T) {\n\tvar h Hits\n\tvar wg sync.WaitGroup\n\tfor range 4 { // as the server will: several handlers at once\n\t\twg.Go(func() {\n\t\t\tfor range 25 {\n\t\t\t\th.Add()\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tif got := h.Get(); got != 100 {\n\t\tt.Fatalf(\"Get = %d, want 100\", got)\n\t}\n}\n"
+    }
+   ]
+  },
+  "hits-sequential.racefree_test.go": {
+   "code": "package stats\n\nimport \"testing\"\n\nfunc TestHits(t *testing.T) {\n\tvar h Hits\n\tfor range 100 {\n\t\th.Add()\n\t}\n\tif got := h.Get(); got != 100 {\n\t\tt.Fatalf(\"Get = %d, want 100\", got)\n\t}\n}\n",
+   "cmd": "$ go test -race",
+   "out": "PASS\nok  \texample\t1.009s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "hits-sequential.go",
+     "code": "package stats\n\nimport \"sync\"\n\n// Hits counts page views. It will be called from many request handlers at once,\n// but Add forgets to take the lock.\ntype Hits struct {\n\tmu sync.Mutex\n\tn  int\n}\n\nfunc (h *Hits) Add() { h.n++ }\n\nfunc (h *Hits) Get() int {\n\th.mu.Lock()\n\tdefer h.mu.Unlock()\n\treturn h.n\n}\n"
+    },
+    {
+     "name": "hits-sequential_test.go",
+     "code": "package stats\n\nimport \"testing\"\n\nfunc TestHits(t *testing.T) {\n\tvar h Hits\n\tfor range 100 {\n\t\th.Add()\n\t}\n\tif got := h.Get(); got != 100 {\n\t\tt.Fatalf(\"Get = %d, want 100\", got)\n\t}\n}\n"
+    }
+   ]
+  },
+  "leak.fail_test.go": {
+   "code": "package watch\n\nimport (\n\t\"testing\"\n\t\"testing/synctest\"\n)\n\nfunc TestWatch(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tevents := make(chan string)\n\t\tvar got []string\n\t\tWatch(events, func(e string) { got = append(got, e) })\n\t\tevents <- \"a\"\n\t\tevents <- \"b\"\n\t\tsynctest.Wait() // until the watcher is blocked again, waiting for more\n\t\tif len(got) != 2 {\n\t\t\tt.Fatalf(\"got %v, want 2 events\", got)\n\t\t}\n\t\t// The test forgets to close(events): the watcher waits for ever.\n\t})\n}\n",
+   "cmd": "$ go test",
+   "out": "--- FAIL: TestWatch (0.00s)\npanic: deadlock: main bubble goroutine has exited but blocked goroutines remain [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\ninternal/synctest.Run(0x············)\n\t/usr/local/go/src/runtime/synctest.go:247 +0x2b4\ntesting/synctest.Test(0x············, 0x············)\n\t/usr/local/go/src/testing/synctest/synctest.go:291 +0x90\nexample.TestWatch(0x············?)\n\t/home/you/example/leak_test.go:9 +0x24\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\n\ngoroutine 22 [chan receive (durable), synctest bubble 1]:\nexample.Watch.func1()\n\t/home/you/example/leak.go:6 +0x4c\ncreated by example.Watch in goroutine 21\n\t/home/you/example/leak.go:5 +0x70\nexit status 2\nFAIL\texample\t0.004s\n",
+   "exit": 1,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "leak.go",
+     "code": "package watch\n\n// Watch sends each event to handle, in a goroutine of its own.\nfunc Watch(events <-chan string, handle func(string)) {\n\tgo func() {\n\t\tfor e := range events { // ends only when events is closed\n\t\t\thandle(e)\n\t\t}\n\t}()\n}\n"
+    },
+    {
+     "name": "leak_test.go",
+     "code": "package watch\n\nimport (\n\t\"testing\"\n\t\"testing/synctest\"\n)\n\nfunc TestWatch(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tevents := make(chan string)\n\t\tvar got []string\n\t\tWatch(events, func(e string) { got = append(got, e) })\n\t\tevents <- \"a\"\n\t\tevents <- \"b\"\n\t\tsynctest.Wait() // until the watcher is blocked again, waiting for more\n\t\tif len(got) != 2 {\n\t\t\tt.Fatalf(\"got %v, want 2 events\", got)\n\t\t}\n\t\t// The test forgets to close(events): the watcher waits for ever.\n\t})\n}\n"
+    }
+   ]
+  },
+  "leakcheck.fail_test.go": {
+   "code": "package search\n\nimport (\n\t\"bytes\"\n\t\"runtime/pprof\"\n\t\"testing\"\n\t\"time\"\n)\n\n// noLeaks fails t if, when the test ends, any goroutine can never wake up. The\n// goroutineleak profile (Go 1.27) asks the garbage collector to find them.\nfunc noLeaks(t *testing.T) {\n\tt.Helper()\n\tt.Cleanup(func() {\n\t\ttime.Sleep(100 * time.Millisecond) // let goroutines that can finish, finish\n\t\tvar report bytes.Buffer\n\t\tleaks := pprof.Lookup(\"goroutineleak\")\n\t\tleaks.WriteTo(&report, 1) // runs the detection, then reports\n\t\tif leaks.Count() > 0 {\n\t\t\tt.Errorf(\"%d goroutines can never finish:\\n%s\", leaks.Count(), report.Bytes())\n\t\t}\n\t})\n}\n\nfunc TestFirst(t *testing.T) {\n\tnoLeaks(t)\n\tif got := First(fast, slow, slow); got != \"fast\" {\n\t\tt.Fatalf(\"First = %q, want %q\", got, \"fast\")\n\t}\n}\n",
+   "cmd": "$ go test",
+   "out": "--- FAIL: TestFirst (0.10s)\n    leakcheck_test.go:20: 2 goroutines can never finish:\n        goroutineleak profile: total 2\n        2 @ 0x90658 0x21ec4 0x21ad8 0x············ 0x96c34\n        #\t0x············\texample.First.func1+0x37\t/home/you/example/leakcheck.go:9\n        \nFAIL\nexit status 1\nFAIL\texample\t0.105s\n",
+   "exit": 1,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "leakcheck.go",
+     "code": "package search\n\nimport \"time\"\n\n// First asks every backend and returns the first answer.\nfunc First(backends ...func() string) string {\n\tanswers := make(chan string) // unbuffered: the slower backends wait for ever\n\tfor _, b := range backends {\n\t\tgo func() { answers <- b() }()\n\t}\n\treturn <-answers\n}\n\nfunc fast() string { return \"fast\" }\n\nfunc slow() string {\n\ttime.Sleep(10 * time.Millisecond)\n\treturn \"slow\"\n}\n"
+    },
+    {
+     "name": "leakcheck_test.go",
+     "code": "package search\n\nimport (\n\t\"bytes\"\n\t\"runtime/pprof\"\n\t\"testing\"\n\t\"time\"\n)\n\n// noLeaks fails t if, when the test ends, any goroutine can never wake up. The\n// goroutineleak profile (Go 1.27) asks the garbage collector to find them.\nfunc noLeaks(t *testing.T) {\n\tt.Helper()\n\tt.Cleanup(func() {\n\t\ttime.Sleep(100 * time.Millisecond) // let goroutines that can finish, finish\n\t\tvar report bytes.Buffer\n\t\tleaks := pprof.Lookup(\"goroutineleak\")\n\t\tleaks.WriteTo(&report, 1) // runs the detection, then reports\n\t\tif leaks.Count() > 0 {\n\t\t\tt.Errorf(\"%d goroutines can never finish:\\n%s\", leaks.Count(), report.Bytes())\n\t\t}\n\t})\n}\n\nfunc TestFirst(t *testing.T) {\n\tnoLeaks(t)\n\tif got := First(fast, slow, slow); got != \"fast\" {\n\t\tt.Fatalf(\"First = %q, want %q\", got, \"fast\")\n\t}\n}\n"
+    }
+   ]
+  },
+  "order.fail_test.go": {
+   "code": "package config\n\nimport \"testing\"\n\nfunc TestLoad(t *testing.T) {\n\tLoad()\n\tif Mode() != \"fast\" {\n\t\tt.Fatal(\"Load did not set the mode\")\n\t}\n}\n\n// TestMode relies on TestLoad having run first: it never calls Load itself.\nfunc TestMode(t *testing.T) {\n\tif got := Mode(); got != \"fast\" {\n\t\tt.Fatalf(\"Mode() = %q, want %q\", got, \"fast\")\n\t}\n}\n",
+   "cmd": "$ go test -v -shuffle=2",
+   "out": "-test.shuffle 2\n=== RUN   TestMode\n    order_test.go:15: Mode() = \"\", want \"fast\"\n--- FAIL: TestMode (0.00s)\n=== RUN   TestLoad\n--- PASS: TestLoad (0.00s)\nFAIL\nexit status 1\nFAIL\texample\t0.004s\n",
+   "exit": 1,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "order.go",
+     "code": "package config\n\nvar settings = map[string]string{}\n\nfunc Load() { settings[\"mode\"] = \"fast\" }\n\nfunc Mode() string { return settings[\"mode\"] }\n"
+    },
+    {
+     "name": "order_test.go",
+     "code": "package config\n\nimport \"testing\"\n\nfunc TestLoad(t *testing.T) {\n\tLoad()\n\tif Mode() != \"fast\" {\n\t\tt.Fatal(\"Load did not set the mode\")\n\t}\n}\n\n// TestMode relies on TestLoad having run first: it never calls Load itself.\nfunc TestMode(t *testing.T) {\n\tif got := Mode(); got != \"fast\" {\n\t\tt.Fatalf(\"Mode() = %q, want %q\", got, \"fast\")\n\t}\n}\n"
+    }
+   ]
+  },
+  "order.v_test.go": {
+   "code": "package config\n\nimport \"testing\"\n\nfunc TestLoad(t *testing.T) {\n\tLoad()\n\tif Mode() != \"fast\" {\n\t\tt.Fatal(\"Load did not set the mode\")\n\t}\n}\n\n// TestMode relies on TestLoad having run first: it never calls Load itself.\nfunc TestMode(t *testing.T) {\n\tif got := Mode(); got != \"fast\" {\n\t\tt.Fatalf(\"Mode() = %q, want %q\", got, \"fast\")\n\t}\n}\n",
+   "cmd": "$ go test -v",
+   "out": "=== RUN   TestLoad\n--- PASS: TestLoad (0.00s)\n=== RUN   TestMode\n--- PASS: TestMode (0.00s)\nPASS\nok  \texample\t0.006s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "order.go",
+     "code": "package config\n\nvar settings = map[string]string{}\n\nfunc Load() { settings[\"mode\"] = \"fast\" }\n\nfunc Mode() string { return settings[\"mode\"] }\n"
+    },
+    {
+     "name": "order_test.go",
+     "code": "package config\n\nimport \"testing\"\n\nfunc TestLoad(t *testing.T) {\n\tLoad()\n\tif Mode() != \"fast\" {\n\t\tt.Fatal(\"Load did not set the mode\")\n\t}\n}\n\n// TestMode relies on TestLoad having run first: it never calls Load itself.\nfunc TestMode(t *testing.T) {\n\tif got := Mode(); got != \"fast\" {\n\t\tt.Fatalf(\"Mode() = %q, want %q\", got, \"fast\")\n\t}\n}\n"
+    }
+   ]
+  },
+  "registry.fail_test.go": {
+   "code": "package plugins\n\nimport \"testing\"\n\nfunc TestRegister(t *testing.T) {\n\tif err := Register(\"hello\", func() string { return \"hi\" }); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n",
+   "cmd": "$ go test -count=2",
+   "out": "--- FAIL: TestRegister (0.00s)\n    registry_test.go:7: plugin \"hello\" already registered\nFAIL\nexit status 1\nFAIL\texample\t0.004s\n",
+   "exit": 1,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "registry.go",
+     "code": "package plugins\n\nimport \"fmt\"\n\nvar registry = map[string]func() string{} // package-level: shared by every test run\n\n// Register adds a plugin; a name can be registered once.\nfunc Register(name string, f func() string) error {\n\tif _, dup := registry[name]; dup {\n\t\treturn fmt.Errorf(\"plugin %q already registered\", name)\n\t}\n\tregistry[name] = f\n\treturn nil\n}\n"
+    },
+    {
+     "name": "registry_test.go",
+     "code": "package plugins\n\nimport \"testing\"\n\nfunc TestRegister(t *testing.T) {\n\tif err := Register(\"hello\", func() string { return \"hi\" }); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n"
+    }
+   ]
+  },
+  "registry_test.go": {
+   "code": "package plugins\n\nimport \"testing\"\n\nfunc TestRegister(t *testing.T) {\n\tif err := Register(\"hello\", func() string { return \"hi\" }); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n",
+   "cmd": "$ go test",
+   "out": "PASS\nok  \texample\t0.003s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "registry.go",
+     "code": "package plugins\n\nimport \"fmt\"\n\nvar registry = map[string]func() string{} // package-level: shared by every test run\n\n// Register adds a plugin; a name can be registered once.\nfunc Register(name string, f func() string) error {\n\tif _, dup := registry[name]; dup {\n\t\treturn fmt.Errorf(\"plugin %q already registered\", name)\n\t}\n\tregistry[name] = f\n\treturn nil\n}\n"
+    },
+    {
+     "name": "registry_test.go",
+     "code": "package plugins\n\nimport \"testing\"\n\nfunc TestRegister(t *testing.T) {\n\tif err := Register(\"hello\", func() string { return \"hi\" }); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n"
+    }
+   ]
+  },
+  "sleep-wait.fail_test.go": {
+   "code": "package remind\n\nimport (\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestRemind(t *testing.T) {\n\tvar rang atomic.Bool\n\tRemind(5*time.Millisecond, func() { rang.Store(true) })\n\n\ttime.Sleep(5 * time.Millisecond) // it must have run by now\n\tif !rang.Load() {\n\t\tt.Error(\"the reminder has not run\")\n\t}\n}\n",
+   "cmd": "$ go test -count=10",
+   "out": "--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\n--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\n--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\n--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\n--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\n--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\n--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\n--- FAIL: TestRemind (0.01s)\n    sleep-wait_test.go:15: the reminder has not run\nFAIL\nexit status 1\nFAIL\texample\t0.057s\n",
+   "exit": 1,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "sleep-wait.go",
+     "code": "package remind\n\nimport \"time\"\n\n// Remind runs f after d. You don't wait: f runs later, on its own goroutine.\nfunc Remind(d time.Duration, f func()) {\n\ttime.AfterFunc(d, f)\n}\n"
+    },
+    {
+     "name": "sleep-wait_test.go",
+     "code": "package remind\n\nimport (\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestRemind(t *testing.T) {\n\tvar rang atomic.Bool\n\tRemind(5*time.Millisecond, func() { rang.Store(true) })\n\n\ttime.Sleep(5 * time.Millisecond) // it must have run by now\n\tif !rang.Load() {\n\t\tt.Error(\"the reminder has not run\")\n\t}\n}\n"
+    }
+   ]
+  },
+  "timeout.v_test.go": {
+   "code": "package fetch\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestGetGivesUp(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\t// Go 1.27: a test server on an in-memory network, which the bubble can see into.\n\t\tsrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tselect {\n\t\t\tcase <-time.After(10 * time.Second): // far slower than Get's two seconds\n\t\t\tcase <-r.Context().Done(): // the client gave up\n\t\t\t}\n\t\t}))\n\t\tstart := time.Now()\n\t\t_, err := Get(t.Context(), srv.Client(), \"http://example.com/\")\n\t\tif !errors.Is(err, context.DeadlineExceeded) {\n\t\t\tt.Fatalf(\"err = %v, want context.DeadlineExceeded\", err)\n\t\t}\n\t\tt.Logf(\"gave up after %v of fake time\", time.Since(start))\n\t})\n}\n",
+   "cmd": "$ go test -v",
+   "out": "=== RUN   TestGetGivesUp\n    timeout_test.go:27: gave up after 2s of fake time\n--- PASS: TestGetGivesUp (0.00s)\nPASS\nok  \texample\t0.003s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "timeout.go",
+     "code": "package fetch\n\nimport (\n\t\"context\"\n\t\"io\"\n\t\"net/http\"\n\t\"time\"\n)\n\n// Get fetches url with client, giving up after two seconds.\nfunc Get(ctx context.Context, client *http.Client, url string) (string, error) {\n\tctx, cancel := context.WithTimeout(ctx, 2*time.Second)\n\tdefer cancel()\n\treq, err := http.NewRequestWithContext(ctx, \"GET\", url, nil)\n\tif err != nil {\n\t\treturn \"\", err\n\t}\n\tresp, err := client.Do(req)\n\tif err != nil {\n\t\treturn \"\", err\n\t}\n\tdefer resp.Body.Close()\n\tbody, err := io.ReadAll(resp.Body)\n\treturn string(body), err\n}\n"
+    },
+    {
+     "name": "timeout_test.go",
+     "code": "package fetch\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nfunc TestGetGivesUp(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\t// Go 1.27: a test server on an in-memory network, which the bubble can see into.\n\t\tsrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tselect {\n\t\t\tcase <-time.After(10 * time.Second): // far slower than Get's two seconds\n\t\t\tcase <-r.Context().Done(): // the client gave up\n\t\t\t}\n\t\t}))\n\t\tstart := time.Now()\n\t\t_, err := Get(t.Context(), srv.Client(), \"http://example.com/\")\n\t\tif !errors.Is(err, context.DeadlineExceeded) {\n\t\t\tt.Fatalf(\"err = %v, want context.DeadlineExceeded\", err)\n\t\t}\n\t\tt.Logf(\"gave up after %v of fake time\", time.Since(start))\n\t})\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "debounce": {
+   "starter": "package debounce\n\nimport \"time\"\n\n// Debouncer calls f once, delay after the last of a burst of calls to Call. Calls that\n// come while f is waiting push it back; Stop cancels a pending call.\ntype Debouncer struct {\n\t// TODO: the delay, f, a mutex, and the pending *time.Timer\n}\n\nfunc New(delay time.Duration, f func()) *Debouncer {\n\tpanic(\"TODO: keep delay and f\")\n}\n\nfunc (d *Debouncer) Call() {\n\tpanic(\"TODO: stop any pending timer, then start time.AfterFunc(d.delay, d.f)\")\n}\n\nfunc (d *Debouncer) Stop() {\n\tpanic(\"TODO: stop the pending timer, if there is one\")\n}\n",
+   "test": "package debounce\n\nimport (\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\n// Every test runs in a synctest bubble: the delays are fake, so the tests are instant\n// and give the same answer on every run.\n\nfunc TestOneCall(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tvar n atomic.Int32\n\t\td := New(time.Second, func() { n.Add(1) })\n\t\td.Call()\n\t\tsynctest.Sleep(time.Second - time.Nanosecond)\n\t\tif n.Load() != 0 {\n\t\t\tt.Fatal(\"f ran before the delay was up\")\n\t\t}\n\t\tsynctest.Sleep(time.Nanosecond)\n\t\tif n.Load() != 1 {\n\t\t\tt.Fatalf(\"f ran %d times after the delay, want 1\", n.Load())\n\t\t}\n\t})\n}\n\nfunc TestBurst(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tvar n atomic.Int32\n\t\td := New(time.Second, func() { n.Add(1) })\n\t\tfor range 10 {\n\t\t\td.Call()\n\t\t\tsynctest.Sleep(900 * time.Millisecond) // each call comes before the delay is up\n\t\t}\n\t\tif n.Load() != 0 {\n\t\t\tt.Fatalf(\"f ran %d times during the burst, want 0\", n.Load())\n\t\t}\n\t\tsynctest.Sleep(100 * time.Millisecond)\n\t\tif n.Load() != 1 {\n\t\t\tt.Fatalf(\"f ran %d times after the burst, want exactly 1\", n.Load())\n\t\t}\n\t})\n}\n\nfunc TestStop(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tvar n atomic.Int32\n\t\td := New(time.Second, func() { n.Add(1) })\n\t\td.Stop() // nothing pending: must not panic\n\t\td.Call()\n\t\td.Stop()\n\t\tsynctest.Sleep(time.Hour)\n\t\tif n.Load() != 0 {\n\t\t\tt.Fatalf(\"f ran %d times after Stop, want 0\", n.Load())\n\t\t}\n\t})\n}\n",
+   "starter_run": {
+    "code": "package debounce\n\nimport \"time\"\n\n// Debouncer calls f once, delay after the last of a burst of calls to Call. Calls that\n// come while f is waiting push it back; Stop cancels a pending call.\ntype Debouncer struct {\n\t// TODO: the delay, f, a mutex, and the pending *time.Timer\n}\n\nfunc New(delay time.Duration, f func()) *Debouncer {\n\tpanic(\"TODO: keep delay and f\")\n}\n\nfunc (d *Debouncer) Call() {\n\tpanic(\"TODO: stop any pending timer, then start time.AfterFunc(d.delay, d.f)\")\n}\n\nfunc (d *Debouncer) Stop() {\n\tpanic(\"TODO: stop the pending timer, if there is one\")\n}\n",
+    "cmd": "$ go test",
+    "out": "panic: TODO: keep delay and f [recovered, repanicked]\n\ngoroutine 21 [running, synctest bubble 1]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.New(...)\n\t/home/you/example/debounce.go:12\nexample.TestOneCall.func1(0x············?)\n\t/home/you/example/debounce_test.go:16 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing/synctest.testingSynctestTest in goroutine 20\n\t/usr/local/go/src/testing/testing.go:2309 +0x204\nexit status 2\nFAIL\texample\t0.004s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package debounce\n\nimport (\n\t\"sync\"\n\t\"time\"\n)\n\n// Debouncer calls f once, delay after the last of a burst of calls to Call. Calls that\n// come while f is waiting push it back; Stop cancels a pending call.\ntype Debouncer struct {\n\tmu    sync.Mutex\n\tdelay time.Duration\n\tf     func()\n\ttimer *time.Timer\n}\n\nfunc New(delay time.Duration, f func()) *Debouncer {\n\treturn &Debouncer{delay: delay, f: f}\n}\n\nfunc (d *Debouncer) Call() {\n\td.mu.Lock()\n\tdefer d.mu.Unlock()\n\tif d.timer != nil {\n\t\td.timer.Stop()\n\t}\n\td.timer = time.AfterFunc(d.delay, d.f)\n}\n\nfunc (d *Debouncer) Stop() {\n\td.mu.Lock()\n\tdefer d.mu.Unlock()\n\tif d.timer != nil {\n\t\td.timer.Stop()\n\t}\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.007s\n",
+    "exit": 0
+   }
+  },
+  "retry": {
+   "starter": "package retry\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Do calls f until it returns nil, at most attempts times. Before each retry it waits:\n// base, then twice that, then twice again. It stops at once, with ctx.Err(), when ctx is\n// cancelled, and otherwise returns f's last error.\nfunc Do(ctx context.Context, attempts int, base time.Duration, f func() error) error {\n\tpanic(\"TODO: loop; after a failure select on time.After(wait) and ctx.Done(); double wait\")\n}\n",
+   "test": "package retry\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"testing\"\n\t\"testing/synctest\"\n\t\"time\"\n)\n\nvar errDown = errors.New(\"down\")\n\nfunc TestWaitsDouble(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tstart := time.Now()\n\t\tvar at []time.Duration\n\t\terr := Do(t.Context(), 4, time.Second, func() error {\n\t\t\tat = append(at, time.Since(start))\n\t\t\treturn errDown\n\t\t})\n\t\tif !errors.Is(err, errDown) {\n\t\t\tt.Fatalf(\"err = %v, want f's last error\", err)\n\t\t}\n\t\twant := []time.Duration{0, time.Second, 3 * time.Second, 7 * time.Second}\n\t\tif len(at) != len(want) {\n\t\t\tt.Fatalf(\"f was called at %v, want %v\", at, want)\n\t\t}\n\t\tfor i := range want {\n\t\t\tif at[i] != want[i] {\n\t\t\t\tt.Fatalf(\"f was called at %v, want %v (waits of 1s, 2s, 4s)\", at, want)\n\t\t\t}\n\t\t}\n\t})\n}\n\nfunc TestStopsOnSuccess(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tcalls := 0\n\t\terr := Do(t.Context(), 5, time.Second, func() error {\n\t\t\tcalls++\n\t\t\tif calls == 2 {\n\t\t\t\treturn nil\n\t\t\t}\n\t\t\treturn errDown\n\t\t})\n\t\tif err != nil || calls != 2 {\n\t\t\tt.Fatalf(\"err = %v after %d calls, want nil after 2\", err, calls)\n\t\t}\n\t})\n}\n\nfunc TestCancelDuringWait(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\tctx, cancel := context.WithCancel(t.Context())\n\t\tstart := time.Now()\n\t\ttime.AfterFunc(1500*time.Millisecond, cancel) // cancel in the middle of the second wait\n\t\terr := Do(ctx, 10, time.Second, func() error { return errDown })\n\t\tif !errors.Is(err, context.Canceled) {\n\t\t\tt.Fatalf(\"err = %v, want context.Canceled\", err)\n\t\t}\n\t\tif took := time.Since(start); took != 1500*time.Millisecond {\n\t\t\tt.Fatalf(\"Do returned %v after the start, want 1.5s: it must stop waiting when ctx is cancelled\", took)\n\t\t}\n\t})\n}\n\nfunc TestZeroAttempts(t *testing.T) {\n\tcalls := 0\n\tif err := Do(context.Background(), 0, time.Second, func() error { calls++; return errDown }); err != nil || calls != 0 {\n\t\tt.Fatalf(\"Do with 0 attempts: err = %v, calls = %d; want nil and 0\", err, calls)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package retry\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Do calls f until it returns nil, at most attempts times. Before each retry it waits:\n// base, then twice that, then twice again. It stops at once, with ctx.Err(), when ctx is\n// cancelled, and otherwise returns f's last error.\nfunc Do(ctx context.Context, attempts int, base time.Duration, f func() error) error {\n\tpanic(\"TODO: loop; after a failure select on time.After(wait) and ctx.Done(); double wait\")\n}\n",
+    "cmd": "$ go test",
+    "out": "panic: TODO: loop; after a failure select on time.After(wait) and ctx.Done(); double wait [recovered, repanicked]\n\ngoroutine 9 [running, synctest bubble 1]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Do(...)\n\t/home/you/example/retry.go:12\nexample.TestWaitsDouble.func1(0x············)\n\t/home/you/example/retry_test.go:17 +0x94\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing/synctest.testingSynctestTest in goroutine 8\n\t/usr/local/go/src/testing/testing.go:2309 +0x204\nexit status 2\nFAIL\texample\t0.006s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package retry\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n// Do calls f until it returns nil, at most attempts times. Before each retry it waits:\n// base, then twice that, then twice again. It stops at once, with ctx.Err(), when ctx is\n// cancelled, and otherwise returns f's last error.\nfunc Do(ctx context.Context, attempts int, base time.Duration, f func() error) error {\n\tvar err error\n\twait := base\n\tfor i := range attempts {\n\t\tif err = f(); err == nil {\n\t\t\treturn nil\n\t\t}\n\t\tif i == attempts-1 {\n\t\t\tbreak\n\t\t}\n\t\ttimer := time.NewTimer(wait)\n\t\tselect {\n\t\tcase <-timer.C:\n\t\tcase <-ctx.Done():\n\t\t\ttimer.Stop()\n\t\t\treturn ctx.Err()\n\t\t}\n\t\twait *= 2\n\t}\n\treturn err\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.012s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

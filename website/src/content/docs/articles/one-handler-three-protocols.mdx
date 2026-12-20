@@ -1,0 +1,484 @@
+---
+title: "One handler, three protocols: gRPC with ConnectRPC"
+description: "One Go function answers curl, gRPC and gRPC-Web on the same port with ConnectRPC. We read the bytes each client sends to find out how that's possible."
+sidebar:
+  label: "One handler, three protocols"
+read:
+  order: 5
+  shelf: "Build the real thing"
+  dek: "One Go function, called from curl, from gRPC and from a browser, on the same port. Let's read what each of them actually sends, and by the end you'll be typing gRPC by hand."
+  cover: "status       200\ngrpc-status  (no such header)\ngrpc-message (no such header)\nbody         (nothing)"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Bytes from '../../../components/read/one-handler-three-protocols/Bytes.astro'
+import ThreeShapes from '../../../components/read/one-handler-three-protocols/ThreeShapes.astro'
+import Verdict from '../../../components/read/one-handler-three-protocols/Verdict.astro'
+
+You wrote a function. You give it 42, it gives you back Ada.
+
+```go
+var names = map[int32]string{42: "Ada"}
+
+// GetUser(42) -> "Ada"
+```
+
+By lunchtime three people want it. The backend team says "lovely, can we call that over gRPC?" The frontend person says "lovely, can we call that from the settings page?" And you would quite like to `curl` it, to check it works at all.
+
+Traditionally this is where your afternoon dies. A gRPC server for the first one, a JSON API next to it for the third, and a proxy that translates between gRPC and something a browser can say for the second. Three things to deploy, for a map with one entry in it.
+
+So watch this instead. I start one program. I curl it. Then, without changing anything, on the same port, I point a real gRPC client at it:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[1, 2, 3]} />
+
+Ada, twice.
+
+That should bother you a bit. curl and gRPC don't speak the same language. One sends text you could read out loud and the other sends binary over HTTP/2. There's one server here and it wasn't told which of them was coming. How did it answer both?
+
+I think the nicest way to find out is to read their mail. We'll look at the actual bytes each client sends, and by the end you'll be calling a gRPC server with curl, by hand, and you'll know why a browser can't do the same.
+
+If you've written a Go function and you know that a web server takes a request and sends back a response, you know enough.
+
+## What did we actually write?
+
+The library doing this is called [ConnectRPC](https://connectrpc.com), or just Connect. RPC stands for remote procedure call, which is a grand way of saying "calling a function that lives in a different program".
+
+To call a function in another program, both programs have to agree on what it takes and what it gives back. So you write that down first, in a `.proto` file. This is all of ours:
+
+```proto
+service UserService {
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+}
+
+message GetUserRequest {
+  int32 id = 1;
+}
+
+message GetUserResponse {
+  string name = 1;
+}
+```
+
+You can nearly read it already. There's a function called `GetUser`. It takes a number called `id` and returns a string called `name`. (The `= 1` looks like it's setting `id` to one. It isn't, and we'll come back to it.)
+
+A tool called [buf](https://buf.build/docs/) reads that file and generates the Go for it: two structs and an interface with one method. Then you write the method, and it's the function you were going to write anyway:
+
+```go
+func (Service) GetUser(ctx context.Context, req *userv1.GetUserRequest) (*userv1.GetUserResponse, error) {
+	name, ok := names[req.GetId()]
+	if !ok {
+		msg := fmt.Sprintf("no user with id %d", req.GetId())
+		return nil, connect.NewError(connect.CodeNotFound, msg)
+	}
+	return &userv1.GetUserResponse{Name: name}, nil
+}
+```
+
+Look for anything in there about JSON, or HTTP, or gRPC. There isn't any. A request struct comes in, and a response struct or an error goes out.
+
+And then the server. Most of it is a `main` you've seen before:
+
+```go
+rpc := connect.NewServer()
+userv1connect.RegisterUserServiceHandler(rpc, users.Service{}) // here's who answers
+
+mux := http.NewServeMux()     // a completely ordinary mux
+connecthttp.Mount(mux, rpc)   // Connect adds its routes to it
+
+server := &http.Server{Addr: ":8080", Handler: mux, Protocols: new(http.Protocols)}
+server.Protocols.SetHTTP1(true)
+server.Protocols.SetUnencryptedHTTP2(true) // leave this line alone for now
+```
+
+That's `net/http`. The same `http.Server` and the same mux you'd use for a page that says hello. Connect has put a handler on it and gone to sit in the corner.
+
+(Please do leave that last line alone for now. It's going to be interesting later.)
+
+<details>
+<summary>Want to see the files in full?</summary>
+
+<Files guide="articles-one-handler-three-protocols" dir="app" files={['user.proto', 'users/users.go', 'main.go']} />
+
+</details>
+
+## Let's read curl's mail
+
+To see what a client sends, we need to stand between it and the server. So there's one more little program in this project, called `tap`.
+
+It listens on port 9000. Whatever arrives, it passes on to our server on 8080, and whatever the server says back, it passes back. Nobody notices. And when the call is over, it prints the whole conversation. (It leaves out a few dull headers like `User-Agent` and `Date`. That's the only editing it does.)
+
+So to spy on any command, we put `tap` in front of it and change 8080 to 9000. Here's curl:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[4]} />
+
+Well, that's almost disappointing.
+
+It's a `POST`. The path is the name of the service and then the name of the function. The body is our JSON. The answer is a 200 and some more JSON. If I'd shown you this on its own and asked what framework it was, you'd have said "I don't know, somebody's REST API?"
+
+This is the **Connect protocol**, the first of our three, and being boring is its whole idea. [The spec](https://connectrpc.com/docs/protocol/) says a simple call is an HTTP request whose body is the message and nothing else. Anything that can send a POST can call your function. curl can. A shell script can. Your frontend person can, with `fetch`, in about five lines.
+
+So that's one of the three explained already, and we haven't learned anything new.
+
+## Okay, but how does it know who's talking?
+
+Same port, same path. Something in the request has to tell the server whether to expect JSON or gRPC or whatever else. Look back up at what curl sent and see if you can spot the candidate. There aren't many places to hide.
+
+A good way to find out what a server is paying attention to is to lie to it. Let's send it some plain English, and call it `text/plain`:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[5]} />
+
+I love this response. It said no, and then it handed us the menu.
+
+It's `Content-Type`. That one header is the entire trick. And the list of things this server is willing to read sorts itself into three piles:
+
+- `application/json` and `application/proto` mean **Connect**
+- anything starting `application/grpc-web` means **gRPC-Web**
+- anything else starting `application/grpc` means **gRPC**
+
+A request arrives, Connect reads that header, picks the matching decoder, turns the body into a `GetUserRequest`, calls your function, and then encodes whatever you returned in the same language it was asked in. So you don't need a gRPC port and a JSON port. It's one receptionist, who answers in whichever language you said hello in.
+
+<Remember>The client picks the protocol, on every request, with its Content-Type. Your function never finds out which one it was.</Remember>
+
+That menu has a word on it we haven't explained though: `proto`. And we're going to need it before gRPC will make any sense.
+
+## Two bytes
+
+`{"id": 42}` is ten characters. A computer on the other end has to find the braces, read the quote marks, work out that `i` and `d` spell a field name, and turn the characters `4` and `2` into the number forty-two.
+
+Protobuf (short for Protocol Buffers, the thing `.proto` files are named after) skips all of that. The easiest way to think of it is as a paper form with numbered boxes. You and I both have a copy of the blank form. So I don't need to send you "Surname: Lovelace". I can send you "box 3: Lovelace", and you look up what box 3 is.
+
+That's what the `= 1` was in the `.proto` file. `int32 id = 1` means "`id` is box number 1".
+
+So before you open this, have a guess. We're going to send the same request as before, user 42, in protobuf. JSON needed ten bytes. **How many bytes does protobuf need?**
+
+<details>
+<summary>Got a number? Open this</summary>
+
+Two. The command below sends the bytes `08` and `2a`, with `Content-Type: application/proto`, and `od` prints whatever comes back as hex, because it won't be readable otherwise:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[6]} />
+
+</details>
+
+We sent two bytes and got five back, and those five bytes say Ada. You can take them apart by hand:
+
+<Bytes
+  kind="protobuf"
+  title="A protobuf message is box numbers and values"
+  caption="The bytes from the run above (2a is 42 in hex). The first byte of each field packs together the box number and what sort of thing is in it."
+/>
+
+`08` says "here comes box 1, and it's a number". `2a` is 42. On the way back, `0a` says "box 1, and it's some text", `03` says the text is three bytes long, and `41 64 61` are the letters A, d and a. ([The encoding guide](https://protobuf.dev/programming-guides/encoding/) has the rest of the rules, and it's a better read than it has any right to be.)
+
+The part to notice is what's missing. The word `id` isn't in there. Neither is the word `name`. Field names never go over the wire, only the box numbers. That's why you can rename a field in a `.proto` and programs speaking protobuf won't notice (anyone reading your JSON will), and why you must never, ever renumber one.
+
+So now we can read Connect with JSON and Connect with protobuf, which is the same POST with a smaller body. Time to open the other envelope.
+
+## Now let's read grpcurl's mail
+
+[grpcurl](https://github.com/fullstorydev/grpcurl) is a command-line gRPC client, built on Google's own Go implementation. It has never heard of Connect. It thinks it's talking to a gRPC server. Let's put `tap` in front of it:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[7]} />
+
+Okay, more going on. Let's take it from the top.
+
+The first thing is that the shape of the printout changed. curl spoke HTTP/1.1, which is text. gRPC runs on HTTP/2, which has the same ideas in it (a method, a path, headers, a body) but sends them as little binary packets called **frames**. There are two kinds we care about: a `HEADERS` frame carries headers and a `DATA` frame carries body. `tap` is decoding them for us.
+
+Now read what grpcurl sent. `POST`, to `/user.v1.UserService/GetUser`. That's the same path curl used! The content type is `application/grpc`, which is how it got the gRPC receptionist. And there's a `te: trailers`, which [the gRPC spec requires](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md) and which will make sense in a few minutes.
+
+Then the body: `00 00 00 00 02 08 2a`.
+
+Look at the last two bytes. You know those two! That's our protobuf, box 1, forty-two. It's the identical message we just sent with curl, with five extra bytes stuck on the front.
+
+Those five bytes are gRPC's envelope. The first one says whether the message is compressed, and the other four say how long it is. That's all.
+
+And now look at what the server sent back, because it's very funny. Where we expect `00`, there's a `01`. **It compressed the answer.** grpcurl mentioned on its way in that it accepts gzip (it's right there, `grpc-accept-encoding`), and Connect [compresses messages of any size unless you tell it otherwise](https://github.com/connectrpc/connect-go/blob/v2.2.0/connecthttp/option.go#L113-L119). So our server took five bytes, carefully zipped them up, and produced thirty.
+
+<Bytes
+  kind="envelope"
+  title="A gRPC message is one flag, a length, and then the protobuf"
+  caption="Both bodies from the run above. The second one is shortened in the middle; you can find 41 64 61 in the full output if you squint."
+/>
+
+Six times bigger. Outstanding work, everybody. (In a real service you'd set `connecthttp.WithCompressMinBytes` to something sensible and only zip the big ones.)
+
+There's one more strange thing in that printout, and it's easy to read past. Count how many times the server sent headers.
+
+Twice. Once before the data, as you'd expect. And then again *after* it, a second set with one line in it: `grpc-status 0`.
+
+Hold on to that one.
+
+## Let's be grpcurl
+
+I think we now know enough to do something stupid.
+
+We know the address, the path and the content type. We know about `te: trailers`. We know the message is `08 2a`. curl can speak HTTP/2 if you ask it to (`--http2-prior-knowledge`, which means "don't negotiate, just start talking HTTP/2"). There is nothing stopping us from calling this gRPC server with curl.
+
+First go. Same two bytes that worked with `application/proto`, new content type:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[8]} />
+
+So close. Read the message: `protocol error: incomplete envelope: unexpected EOF`.
+
+This server is perfectly happy to talk gRPC to curl. It just thinks our envelope is torn. It took our `08` to be the compression flag and our `2a` to be the start of the length, reached for three more bytes of length, and there was nothing there.
+
+This is also the reason the envelope exists. In the Connect protocol, one request is one message, so the message ends where the HTTP body ends. gRPC can send many messages down one call, one after another, and a protobuf message has nothing in it that says "I'm finished". Without a length on the front, the receiver would have no idea where the first message stops and the second begins.
+
+Fine. Let's write the envelope. `00` for not compressed, `00 00 00 02` for two bytes, then our two bytes:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[9]} />
+
+**We just spoke gRPC.** With curl and `printf`.
+
+Scroll up and compare what we sent with what grpcurl sent. Path, content type, `te`, all seven bytes of body. The only difference is that we didn't say we accept gzip, so we got our answer back unzipped, and there's Ada in plain sight: `0a 03 41 64 61`, the same five bytes as before.
+
+That's honestly most of gRPC. It's a POST over HTTP/2, with five bytes in front of each protobuf message, and that odd second set of headers at the end.
+
+## Why is the status at the end?
+
+That second set of headers has a name. They're called **trailers**, because they trail along behind the body. HTTP has had them for years and most of us have never needed one.
+
+gRPC needs them for a very reasonable reason. Think about a till receipt. The till prints each item as it's scanned, and it can't print "PAID, THANK YOU" at the top, because when it was printing the top you hadn't paid yet. Your card might still be declined. So the verdict goes at the bottom.
+
+A gRPC server is in the same position. It might be streaming you ten thousand rows, and fail on row nine thousand. The HTTP status went out before row one, and it said 200, and you can't take it back. So the real answer to "did this work?" is sent last, in the trailers, as `grpc-status`. Zero means it worked. The spec is blunt about it: ["Status must be sent in Trailers even if the status code is OK."](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md)
+
+(That's what `te: trailers` was for. It's the client saying "I can handle those", partly so that a proxy which can't is found out early.)
+
+So a gRPC client that doesn't read the trailers doesn't know whether its call succeeded.
+
+Which brings us to the frontend person.
+
+## So why can't a browser do this?
+
+On paper, it can. Chrome speaks HTTP/2. `fetch` can send a POST, set a `Content-Type` and send seven bytes of our choosing. We just did all of that with curl, and a browser is considerably more sophisticated than curl.
+
+So let's try it for real. `./browser` is the same service again, over TLS this time (browsers will only speak HTTP/2 over TLS), with one web page on it. The page does a `fetch` with exactly the bytes we typed, and then prints everything it got back.
+
+We'll ask for user 7. There is no user 7. First with curl, so we know what the truth is:
+
+<Session guide="articles-one-handler-three-protocols" run="browser" only={[1, 2]} />
+
+A 200, and then in the trailers: status 5, which is gRPC for "not found", with our error message. All as it should be.
+
+Now the same request, from headless Chromium. Same server, same bytes. What do you think the page prints?
+
+<details>
+<summary>Got a guess? Open this</summary>
+
+<Session guide="articles-one-handler-three-protocols" run="browser" only={[3]} />
+
+</details>
+
+It went over `h2`, so this really was HTTP/2. It got the 200. It got the content type. And then: no status, no message, no body, no error.
+
+Our server said "there is no such user" and the JavaScript heard "OK!" followed by silence.
+
+It isn't a bug in our page. MDN puts it in one sentence: ["Developers cannot access HTTP trailers via the Fetch API or XHR."](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Trailer) The trailers arrived at the browser, and the browser has no way of handing them to your code. (There is [a long-running discussion](https://github.com/whatwg/fetch/issues/981) about changing that.)
+
+And it's just as bad when things go right. Here's user 42:
+
+<Session guide="articles-one-handler-three-protocols" run="browser" only={[4]} />
+
+Ada made it. Her `grpc-status: 0` didn't. Here it is slowed down, because once you've seen where it gets stuck you won't forget it:
+
+<Verdict
+  scene="grpc"
+  title="The browser gets the answer and never gets the verdict"
+  caption="A drawing of the run above, slowed right down."
+/>
+
+So that's why "can we call it from the settings page?" has historically been answered with "sure, first let's deploy a proxy". Everything about gRPC works in a browser except the last line, and the last line is the one that says whether it worked.
+
+## Fold the receipt into the bag
+
+Once you see the problem, you could probably invent the solution. The browser will happily give JavaScript the body. It won't give it the trailers. So...
+
+put the trailers in the body.
+
+That's **gRPC-Web**, the third protocol. Same envelopes, same protobuf. But at the end, instead of sending real trailers, the server sends one more envelope, and sets the top bit of the flag byte so it starts with `80`. [The spec](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md) says `80` means "this one isn't a message, it's the trailers".
+
+We can see it with curl. This is our hand-typed call from before with `-web` added to the content type, and without the HTTP/2 flag, because it doesn't need HTTP/2 any more:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[10]} />
+
+Look at the last two lines. There's Ada. And there, after an `80` and a length, is the string `grpc-status: 0`, sitting in the body like any other bytes.
+
+So the same page, in the same Chromium, asking the same question in gRPC-Web:
+
+<Session guide="articles-one-handler-three-protocols" run="browser" only={[5]} />
+
+There's still no `grpc-status` *header*. It doesn't matter. It's in the second line of the body, where JavaScript can read it.
+
+<Verdict
+  scene="web"
+  title="The same answer, with the verdict where a browser can see it"
+  caption="A drawing of the run above."
+/>
+
+That's the whole difference between gRPC and gRPC-Web, for a call like ours. The proxy people used to run in front of their gRPC servers for browsers is, to a first approximation, a program that moves those bytes from after the body to inside it. Connect's handler just writes them there in the first place.
+
+So now we can answer the question from the top of the page. One handler can speak all three because **they're all a POST to the same path, carrying the same protobuf message**. They differ in what's wrapped around it:
+
+| | Content-Type | around the message | where "did it work?" goes |
+| --- | --- | --- | --- |
+| Connect | `application/json` or `application/proto` | nothing | the HTTP status |
+| gRPC | `application/grpc` | 5 bytes in front | trailers, after the body |
+| gRPC-Web | `application/grpc-web` | 5 bytes in front | usually one last piece of body |
+
+I said "usually" in that last box. Let's see why.
+
+## Now break it
+
+We've mostly been looking at calls that work, and the third column of that table is all about calls that don't. So let's ask for user 7 again, in all three, and read the mail each time.
+
+Our function will do the same thing all three times: return `connect.CodeNotFound` and a message. Before you look, a question. **How many of the three responses will have an HTTP status of 404?**
+
+Connect first:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[11]} />
+
+That's about as good as it could be. A 404, and a little JSON object with a code and a message. You already know how to handle this.
+
+gRPC:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[12]} />
+
+200. The call failed and the status is **200**. The server said 200, sent no data at all, and then put `grpc-status 5` in the trailers.
+
+And gRPC-Web:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[13]} />
+
+Also 200. And this time the status isn't in the body *or* in trailers, it's up in the ordinary headers. That's the "usually". When a call fails before there's anything to send, the server already knows the verdict at the moment it writes the headers, so it's allowed to [put it right there](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md) and skip the body. The spec calls that a "trailers-only" response, which is a wonderful name for some headers.
+
+So, one `return nil, err`, three completely different responses:
+
+<ThreeShapes
+  title="One error, in three places"
+  caption="From the three runs above, user 7 each time. Red is the part of the response that says it failed."
+/>
+
+If you said one, well done. If you said three, I have some bad news about your dashboard.
+
+## The graph that stayed green
+
+At some point in your life you have written this middleware, or inherited it. Wrap the mux, remember the status code, log it:
+
+```go
+next.ServeHTTP(rec, r)
+
+verdict := "ok"
+if rec.status >= 400 {
+	verdict = "ERROR"
+}
+fmt.Printf("%s  %d  %s\n", r.URL.Path, rec.status, verdict)
+```
+
+It has worked for every HTTP server you've ever run. Let's put it in front of our service and then fail three times in a row, once per protocol. `three-calls.sh` asks for user 7 with each:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[14, 15]} />
+
+All three clients were told there's no such user. Good. Now let's see what we wrote down:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[16]} />
+
+Three failures, one error logged.
+
+Nothing about this looks broken. There's no crash and no warning. Imagine that's feeding a graph of your error rate, and an alert. Your browser app and every gRPC caller could be failing on every single request, and the graph would be a calm green line while you eat a sandwich.
+
+The logger is in the wrong place. By the time you're looking at HTTP, the answer has already been translated into one of three dialects, and in two of them 200 means "I successfully delivered some bad news". You want to stand *before* the translation, where there's still just a Go error.
+
+Connect has a spot for that, called an interceptor. It's middleware, one layer further in: it wraps the call to your function instead of the HTTP request, so what comes back to it is the `error` you returned.
+
+```go
+func logging(next connect.ServerFunc) connect.ServerFunc {
+	return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+		err := next(ctx, spec, stream) // your function runs in here
+
+		if err != nil {
+			fmt.Printf("%s  %v  ERROR\n", spec.Procedure, connect.CodeOf(err))
+		} else {
+			fmt.Printf("%s  ok\n", spec.Procedure)
+		}
+		return err
+	}
+}
+```
+
+You hand it to `connect.NewServer(logging)` and delete the other one. Same three calls:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[17, 18, 19]} />
+
+Three failures, three errors, and each one says what actually went wrong.
+
+<Remember>A failed gRPC or gRPC-Web call is usually an HTTP 200. Log and count your errors in an interceptor, where they're still errors.</Remember>
+
+## About that line
+
+I asked you to leave a line alone.
+
+```go
+server.Protocols.SetUnencryptedHTTP2(true) // leave this line alone for now
+```
+
+You can probably explain it yourself by now. On your laptop there's no TLS, and out of the box a Go server without TLS [speaks only HTTP/1.1](https://pkg.go.dev/net/http#Protocols). HTTP/2 without TLS is something you switch on. That line is the switch.
+
+The reason I wanted to save it is what happens when you forget it, because it's such a good way to lose an hour. `./forgot` is our server, identical, minus that line. You write it, you start it, and like a responsible person you check it works:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[20, 21]} />
+
+It works! You message the backend team. "All yours." You go and make tea. They run this:
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[22]} />
+
+"context deadline exceeded". It doesn't mention HTTP/2, or your server, or that line. It reads like a firewall, or DNS, or a full moon. grpcurl opened the connection in HTTP/2, the server was waiting for HTTP/1.1, and grpcurl sat there until it ran out of patience.
+
+And your curl will keep saying everything is fine, forever, because curl was never using HTTP/2 in the first place. So if Connect ever works from curl and times out from gRPC, look for this line before you look at anything else.
+
+## When I wouldn't bother
+
+I like this a lot, and there are still plenty of times I wouldn't reach for it.
+
+**When it's one Go server and one frontend and you own both.** A handler, `encoding/json` and a struct will do the job, and you don't have to explain code generation to anybody. Connect starts paying for itself when a second language, or a second team, needs to agree with you about the shape of the data.
+
+**When strangers will read your URLs.** A public API usually wants to look like `GET /users/42`. Ours looks like `POST /user.v1.UserService/GetUser`, which is a function call wearing a URL as a hat. [grpc-gateway](https://github.com/grpc-ecosystem/grpc-gateway) or a hand-written REST layer will suit you better.
+
+**When you're already deep in gRPC and happy.** If your services use grpc-go's client-side load balancing, or a service mesh configured through xDS, you have machinery that Connect isn't trying to replace. A plain gRPC server that nobody calls from a browser doesn't have the problem this solves.
+
+**When it's mostly streaming.** Everything on this page was one question and one answer. Streams have more conditions. Connect's own FAQ says they [typically need HTTP/2 all the way through](https://connectrpc.com/docs/faq/), including whatever proxy is in front of you, and browsers [can't stream a request body with `fetch`](https://connectrpc.com/docs/go/deployment/). Read those two pages before you promise anyone a live dashboard.
+
+But for that lunchtime, where one function has to be three things by five o'clock, I don't know anything nicer.
+
+## Okay, what do I remember from all this?
+
+If it's next week and it's all gone, keep these three.
+
+**It's the same message in three wrappers.** Connect sends it bare, gRPC puts five bytes in front and the status behind, and gRPC-Web moves the status inside. The `Content-Type` says which.
+
+**Browsers don't give JavaScript trailers.** That single fact is why gRPC-Web exists, and why there used to be a proxy.
+
+**200 doesn't mean it worked.** Count your errors in an interceptor.
+
+There's a fair bit between this and production that we didn't touch. Real TLS. Auth. Timeouts. CORS, which you'll meet the first afternoon your frontend lives on a different domain (the [Connect page in Libraries](/libraries/connect/) runs into it on purpose, and fixes it). If the Go underneath was the new part, we have lessons on [net/http](/learn/net-http/), [encoding/json](/learn/encoding-json/) and [interfaces](/learn/interfaces/), and if you liked reading HTTP's mail, [the life of one HTTP request](/articles/life-of-an-http-request/) does it for a whole server.
+
+And scroll up to the top, if you like, to those first two commands. When we started, that was a magic trick. Now you can point at the header that picked the protocol, the five bytes grpcurl put in front of the number 42, and the line at the end that told it everything was okay.
+
+Somewhere in there, to say one three-letter name, a computer also made a zip file.
+
+## Run it yourself
+
+<details>
+<summary>The spy, the other servers, and the script</summary>
+
+You'll need curl, grpcurl and Go. The generated code in `gen/` comes from running `buf generate` with `protoc-gen-go` and `protoc-gen-connect-go` installed; you never edit it. Build the spy with `go build -o tap ./tap` and put it on your `PATH`, or type `./tap` where the runs say `tap`.
+
+<Files guide="articles-one-handler-three-protocols" dir="app" files={['go.mod', 'buf.gen.yaml', 'tap/main.go', 'three-calls.sh', 'logged/main.go', 'fixed/main.go', 'forgot/main.go', 'browser/main.go', 'browser/index.html']} />
+
+<Session guide="articles-one-handler-three-protocols" run="wire" only={[23]} />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code on 19 December 2026, with Go 1.27.5 on Linux (64-bit ARM), connectrpc.com/connect/v2 v2.2.0, grpcurl v1.9.4 and Debian 13's Chromium 156. The code in `gen/` was generated with buf v1.76.0, protoc-gen-go v1.36.12 and protoc-gen-connect-go v2.2.0. All calls ran against localhost, over plain HTTP except the browser ones, which used TLS with a certificate made up on the spot (Chromium was told to accept it). `tap` leaves out a few headers, including `User-Agent` and `Date`, and some commands are shown without the flags and filters that tidy their output for the page. We only ran unary calls (one request, one response), and only Chromium among browsers. The two animations are drawings of the runs beside them, slowed down. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

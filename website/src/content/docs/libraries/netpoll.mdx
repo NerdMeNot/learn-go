@@ -1,0 +1,139 @@
+---
+title: "Write a non-blocking TCP server in Go with Netpoll"
+description: "What CloudWeGo's Netpoll does that Go's net package doesn't: a quick example, three places it bites with real runs, and when gnet or plain net fits."
+sidebar:
+  label: "Netpoll"
+lib:
+  name: "Netpoll"
+  job: "messaging-rpc"
+  facts:
+    what: 'Netpoll is "a high-performance non-blocking I/O networking framework, which focused on RPC scenarios, developed by ByteDance".'
+    source: "From its README. It runs on Linux and macOS, and not on Windows."
+    repo: "https://github.com/cloudwego/netpoll"
+    version: "v0.7.5"
+    released: "4 Aug 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "6 Aug 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A client sends your server half a message and hangs up. There's nothing left to do. A fifth of a second later your handler has been called tens of millions of times, for a connection that's already gone. One innocent looking `return nil` did that, and it's worth understanding before you write your first Netpoll server.
+
+</div>
+
+[Netpoll](https://github.com/cloudwego/netpoll) is a networking library from CloudWeGo, ByteDance's open source family. You give it a function, and it calls that function when a connection has bytes waiting. It moves bytes over TCP and Unix sockets. Protocols, RPC calls and HTTP are yours to build, or somebody else's library on top.
+
+## Why it makes sense
+
+With Go's [`net`](https://pkg.go.dev/net) package, each connection usually gets a goroutine that sits in `Read`. The [README](https://github.com/cloudwego/netpoll/blob/v0.7.5/README.md#introduction) argues that with huge numbers of connections this wastes a lot on goroutine switching, and that `net.Conn` gives a connection pool no way to check whether a connection is still alive. Netpoll was written to fix both, for RPC in particular, and ByteDance built the [Kitex](/libraries/kitex/) RPC framework and [Hertz](/libraries/hertz/) on it.
+
+Most programs don't need it. A goroutine per connection is easy to read, easy to debug, has TLS a package away and runs on Windows. Netpoll is for people writing a framework or a proxy, who have measured their server and found the standard approach costs too much. We didn't time anything here. The README links to its authors' [benchmarks](https://github.com/cloudwego/netpoll-benchmark).
+
+## Is anyone still looking after it?
+
+It's quiet, so look before you lean on it. We used v0.7.5, released on 4 August 2026. That was also the last commit on the main branch, and the last push to the repository was two days later, four and a half months ago as of 19 December. It's Apache-2.0, not archived, with no known security advisories, and still version 0. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A server that greets you by name, plus a client in the same program. Then we open 1,000 more connections that say nothing and count goroutines.
+
+<Files guide="libraries-netpoll" dir="ws" files={['app/main.go', 'go.mod']} />
+
+`Until('\n')` waits for a whole line and hands you the bytes, usually without copying them. `Release` tells Netpoll you're finished with them. `Flush` sends what you wrote.
+
+<Session guide="libraries-netpoll" run="run" />
+
+Three goroutines, with over a thousand connections open. A `net` server with a goroutine each would have had more than a thousand.
+
+## What's unusual about it
+
+**Your handler is allowed to wait.** Netpoll runs `OnRequest` [in a separate goroutine](https://github.com/cloudwego/netpoll/blob/v0.7.5/eventloop.go#L94-L113), one at a time per connection, and only when there's something to read. So calling `Next(10)` when four bytes have arrived just parks that goroutine until the other six show up. A slow handler holds up its own connection.
+
+**Reading and writing skip the copies.** Instead of filling your buffer, the [`Reader`](https://github.com/cloudwego/netpoll/blob/v0.7.5/nocopy.go#L24-L40) lends you a piece of its own, with `Next`, `Peek` and `Release`. Writing goes the same way round: `Malloc` gives you space, you fill it, `Flush` sends it.
+
+**It dials too.** `DialConnection` gives you the same kind of connection on the client side, with `IsActive` to ask whether it's still good before you take it from a pool.
+
+## Where it bites
+
+The third one isn't dramatic, but it'll fill a server with dead weight.
+
+<details>
+<summary>Returning without reading spins a CPU</summary>
+
+"The message isn't complete, so I'll return and wait to be called again." It's a sensible thought, and it's how some event libraries work. Here `returnEarly` does that, and `justAsk` calls `Next(10)` and lets it block. A client sends four of ten bytes, then leaves:
+
+<Session guide="libraries-netpoll" run="partial" />
+
+Netpoll keeps calling your handler for as long as there's unread input. The [docs on `OnRequest`](https://github.com/cloudwego/netpoll/blob/v0.7.5/eventloop.go#L109-L111) say it must read all the input or close the connection, "otherwise the goroutine will fall into a dead loop". They mean it: hanging up didn't stop it. Ask for what you need, and close on error.
+
+<Files guide="libraries-netpoll" dir="ws" files={['partial/main.go']} />
+
+</details>
+
+<details>
+<summary>A slice you kept can turn into someone else's data</summary>
+
+A client sends `alice` twice. We take the first with `Next` and the second with `ReadString`, and keep both. After `Release` and some more traffic, a second client connects and says `bobby`:
+
+<Session guide="libraries-netpoll" run="keep" />
+
+Your variable now holds another customer's bytes, with no error anywhere. The slice from `Next` is [only valid until `Release`](https://github.com/cloudwego/netpoll/blob/v0.7.5/nocopy.go#L33-L38), after which Netpoll reuses the memory. `ReadString` and `ReadBinary` return copies you can keep. We ran this on one CPU so the reuse happens every time. With more, it depends on where the freed memory ends up, which makes the bug harder to catch.
+
+<Files guide="libraries-netpoll" dir="ws" files={['keep/main.go']} />
+
+</details>
+
+<details>
+<summary>The idle timeout doesn't close idle connections</summary>
+
+We set both `WithIdleTimeout` and `WithReadTimeout` to one second, connect, and say nothing:
+
+<Session guide="libraries-netpoll" run="idle" />
+
+`WithIdleTimeout` [sets TCP keepalive](https://github.com/cloudwego/netpoll/blob/v0.7.5/connection_impl.go#L78-L84), which checks that the other machine is still there. A healthy client that never talks passes that check. The read timeout only counts while your handler is waiting for bytes, and with no bytes there's no handler. If you want quiet clients gone, start a timer in `OnPrepare` and reset it in `OnRequest`, as the second server does.
+
+<Files guide="libraries-netpoll" dir="ws" files={['idle/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[net](https://pkg.go.dev/net)**, in the standard library, is a goroutine per connection, and the thing to beat before you add anything.
+
+**[gnet](/libraries/gnet/)** is another event-driven networking library. Its handlers run on the event loop itself, so they mustn't block.
+
+**[Kitex](/libraries/kitex/)** is CloudWeGo's RPC framework. If what you wanted was to call functions on another machine, start at this level.
+
+**[gRPC-Go](/libraries/grpc-go/)** is RPC defined in protobuf, with clients for many languages.
+
+## If an AI writes your Netpoll code
+
+An assistant that knows `net` or gnet can easily write all three of these.
+
+```text title="AGENTS.md or CLAUDE.md"
+- In a Netpoll OnRequest, never return with input unread. Call Next or Until (they block), or close the connection.
+- Slices from Next, Peek or Until are invalid after Release. Use ReadString or ReadBinary for anything you keep.
+- WithIdleTimeout is TCP keepalive. To drop quiet clients, keep your own timer per connection.
+```
+
+## The health check, in full
+
+Netpoll, with gnet for comparison:
+
+<Session guide="libraries-netpoll" run="health" />
+
+## Related on this site
+
+- [Hertz](/libraries/hertz/), an HTTP framework built on Netpoll
+- [gnet](/libraries/gnet/), the other take on event loops
+- [Goroutines](/learn/goroutines/), for what a goroutine per connection costs you
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Netpoll v0.7.5 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. macOS, Unix sockets, Kitex and the benchmarks were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

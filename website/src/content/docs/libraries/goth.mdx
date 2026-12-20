@@ -1,0 +1,175 @@
+---
+title: "Add social sign-in to a Go web app with Goth"
+description: "How Goth adds Sign in with GitHub or Google to a Go web app, a runnable example, four places it bites, and the libraries that decide who may do what."
+sidebar:
+  label: "Goth"
+lib:
+  name: "Goth"
+  job: "decide-who-s-allowed-to-do-what"
+  facts:
+    what: 'Goth "provides a simple, clean, and idiomatic way to write authentication packages for Go web applications".'
+    source: "From its README. It builds on golang.org/x/oauth2 and gorilla/sessions (go.mod)."
+    repo: "https://github.com/markbates/goth"
+    version: "v1.82.0"
+    released: "18 Aug 2025"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "11 Feb 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody clicks "Sign in with GitHub", approves it on GitHub's page, and lands back on your site as themselves. How many cookies from the sign-in is their browser holding now? None. Goth wiped its own tracks and left the "remember this person" part for you.
+
+</div>
+
+[Goth](https://github.com/markbates/goth) does the back-and-forth of social sign-in: it sends the browser to GitHub (or Google, or Discord...), checks it comes back from the same visit, trades the code for a token, and asks who this is. You get a `goth.User` with a name, an ID and sometimes an email. That answers "who is this?". What they may do is yours to decide.
+
+## Why it makes sense
+
+You could do all of this with [`golang.org/x/oauth2`](https://pkg.go.dev/golang.org/x/oauth2), which Goth itself uses (the [GitHub provider](https://github.com/markbates/goth/blob/v1.82.0/providers/github/session.go#L26-L39) hands the code straight to it). The [JWT and OAuth2 page](/libraries/auth-tokens/) shows that route. For one provider, that plus a handler of your own is enough.
+
+Goth earns its place at two or three providers. Each is a small package that knows its own URLs and profile format, and all give you the same `goth.User`. The [`providers/`](https://github.com/markbates/goth/tree/v1.82.0/providers) folder has 74 entries at v1.82.0 (one is a test fake), so "add Discord next month" is one new `New(...)` call.
+
+## Is anyone still looking after it?
+
+Sort of. v1.82.0 came out on 18 August 2025. The last push was 11 February 2026: a Go 1.26 check in CI, a CodeQL workflow and an `x/crypto` bump. MIT licence, not archived, no known security advisories, all as of 18 December 2026 ([full check below](#the-health-check-in-full)).
+
+Master is [eight commits past the newest release](https://github.com/markbates/goth/compare/v1.82.0...master). One is [a change to the Google provider](https://github.com/markbates/goth/pull/621), made four days after the release. At v1.82.0 that provider [puts the access token in the URL](https://github.com/markbates/goth/blob/v1.82.0/providers/google/google.go#L103) when it asks Google for the profile (`?access_token=...`). On master it sends an `Authorization` header to a different endpoint. That's from reading the source, not from a run. If Google is your provider, check which one you're getting.
+
+## A quick example
+
+Two people sign in with GitHub, and only one is on the list of people allowed in.
+
+The runner has no GitHub account and no browser, so every program here talks to `fakegh`, a small fake GitHub I wrote. Its behaviour is mine, not GitHub's. Goth's real `github` provider reaches it through `NewCustomisedURL`, which exists to [point it at GitHub Enterprise](https://github.com/markbates/goth/blob/v1.82.0/providers/github/github.go#L19-L33). The "browser" is an HTTP client with a cookie jar.
+
+<Files guide="libraries-goth" dir="ws" files={['app/main.go', 'fakegh/fakegh.go', 'go.mod']} />
+
+<Session guide="libraries-goth" run="run" />
+
+`BeginAuthHandler` sets a cookie, makes up a random `state` and redirects to the provider. The callback's `CompleteUserAuth` checks that `state` matches, swaps the code for a token and fetches the profile. Goth reads the `{provider}` part of the path from Go's own router, via [`getProviderName`](https://github.com/markbates/goth/blob/v1.82.0/gothic/provider.go#L48-L51).
+
+Mallory signed in fine and got a 403 anyway. Goth said who they were (Mallory, ID 4242); `allowed[user.UserID]` is my line, not Goth's.
+
+## What's unusual about it
+
+**Providers live in a global map.** `goth.UseProviders` puts them in a package-level registry keyed by name, and [the last one with a given name wins](https://github.com/markbates/goth/blob/v1.82.0/provider.go#L35-L46). The `email` program below uses that to swap the provider between tries.
+
+**Everyone comes back as the same struct.** `goth.User` has fields for name, email and avatar, plus a `RawData` map. Which fields get filled depends on the provider.
+
+**There's no user table, no login session and no roles.** Goth hands you the user and forgets them. That's the second bite below. (It also imports chi and gorilla/mux, so both land in your `go.mod`.)
+
+## Where it bites
+
+<details>
+<summary>No SESSION_SECRET: the warning says it fails, but it doesn't</summary>
+
+`gothic` keeps the in-between state of a sign-in in a cookie signed with a key from the `SESSION_SECRET` environment variable. Forget it and Goth prints a warning.
+
+This program clicks "Sign in" and prints the cookie. Then it writes a cookie signed with an empty key, saying "this sign-in already has a token for mallory", and sends it to the callback. It runs twice, without and with the secret.
+
+<Files guide="libraries-goth" dir="ws" files={['nosecret/main.go']} />
+
+<Session guide="libraries-goth" run="nosecret" />
+
+The warning says "any calls will fail". They didn't, and Goth accepted the cookie I made up. With the secret set, it was thrown out.
+
+My reading: [`init` builds the key from `[]byte(os.Getenv("SESSION_SECRET"))`](https://github.com/markbates/goth/blob/v1.82.0/gothic/gothic.go#L42-L50), which for an unset variable is an empty slice, not `nil`. The securecookie version Goth's `go.mod` selects (v1.1.1) [only refuses a `nil` key](https://github.com/gorilla/securecookie/blob/v1.1.1/securecookie.go#L144). The run is the proof; the reading is a guess.
+
+This isn't a break-in: the token in the forged cookie was Mallory's own. But the cookie should be something only your server could have written, and without the secret it isn't. The cookie's attributes match [the README's security notes](https://github.com/markbates/goth/blob/v1.82.0/README.md#security-notes): 30 days, `HttpOnly`, not `Secure`, no `SameSite`. The refusal says only "could not find a matching session", because [`GetFromSession` throws away the store's error](https://github.com/markbates/goth/blob/v1.82.0/gothic/gothic.go#L272-L280).
+
+</details>
+
+<details>
+<summary>Goth doesn't log them in: after the sign-in, nothing is left</summary>
+
+The same sign-in, then two more requests: a page that wants to know if you're signed in, and a reload of the callback page. After each, the program counts the browser's cookies.
+
+<Files guide="libraries-goth" dir="ws" files={['onceonly/main.go']} />
+
+<Session guide="libraries-goth" run="onceonly" />
+
+`CompleteUserAuth` has [`defer Logout(res, req)` near the top](https://github.com/markbates/goth/blob/v1.82.0/gothic/gothic.go#L178), and `Logout` [empties the session and expires the cookie](https://github.com/markbates/goth/blob/v1.82.0/gothic/gothic.go#L239-L252). When it returns, Goth's cookie is gone, so nothing remembers you.
+
+The fix is to make your own session in the callback the moment `CompleteUserAuth` succeeds, and keep your data out of `_gothic_session`, because `Logout` empties every value in it. [scs](/libraries/scs/) is one way.
+
+</details>
+
+<details>
+<summary>The email comes back empty, or the sign-in is refused</summary>
+
+You want an email address. Carol keeps theirs private. Dave's primary email isn't verified. Carol with one scope, Carol with another, then Dave:
+
+<Files guide="libraries-goth" dir="ws" files={['email/main.go']} />
+
+<Session guide="libraries-goth" run="email" />
+
+With `read:user`, Carol signed in and `Email` was empty. Goth's GitHub provider only asks the emails endpoint [when the scopes include `user` or `user:email`](https://github.com/markbates/goth/blob/v1.82.0/providers/github/github.go#L143-L153). With `user:email` it found the address. Dave was refused with [`ErrNoVerifiedGitHubPrimaryEmail`](https://github.com/markbates/goth/blob/v1.82.0/providers/github/github.go#L209-L214): asking for the email made signing in impossible.
+
+The fake's `/user` answers `null` for a private email, which is my guess at GitHub's behaviour (not run against real GitHub). Goth's code does treat an empty email as normal, and GitHub's docs have a [setting for making your primary email public or private](https://docs.github.com/en/rest/users/emails).
+
+So don't make the email your key for an account. `UserID` plus `Provider` stays put.
+
+</details>
+
+<details>
+<summary>"Cancel" shows the user the word invalid_grant</summary>
+
+GitHub's page has a Cancel button. Press it and the browser comes back to your callback with an `error` instead of a `code`. The first callback goes straight to `CompleteUserAuth`, as Goth's example does. The second looks at `error` first.
+
+<Files guide="libraries-goth" dir="ws" files={['cancel/main.go']} />
+
+<Session guide="libraries-goth" run="cancel" />
+
+The spec's name for this is [`access_denied`](https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1). The first callback ignored it, Goth tried to trade a code that didn't exist, and the user got `oauth2: "invalid_grant"`. The token endpoint saw two requests with an empty code, because x/oauth2 [retries with the credentials sent another way](https://github.com/golang/oauth2/blob/v0.27.0/internal/token.go#L213-L241).
+
+I searched `gothic` and the github, google and openidConnect providers for `error` and `access_denied` and found no use of either. `invalid_grant` is what my stand-in says to an empty code, so a real provider will word it differently. The second callback never calls the token endpoint: two lines, and yours to remember.
+
+</details>
+
+## What else is out there
+
+**[Casbin](/libraries/casbin/)** is an authorization library for access control models like ACL, RBAC and ABAC, with a model file and a policy file. Its module is `github.com/casbin/casbin/v3`, v3.12.0 from 21 November 2026.
+
+**[OPA](/libraries/opa/)** is a general-purpose policy engine, per its README a CNCF graduated project, with policies written in Rego. v1.23.3, 16 December 2026.
+
+**[OpenFGA](/libraries/openfga/)** is inspired by Google Zanzibar, so permissions follow relationships ("members of this team can view this folder"). It runs as a server, and can also be embedded. v1.23.1, 10 December 2026.
+
+**[SpiceDB](/libraries/spicedb/)** is another Zanzibar-inspired system, with a schema and relationships you write. v1.58.0, 14 December 2026.
+
+**[scs](/libraries/scs/)** is session management, the "remember them" step Goth skips, with 19 server-side stores (its README). v2.9.0, 17 April 2025.
+
+## If an AI writes your Goth code
+
+An assistant will happily write a "Sign in with GitHub" that works first time. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Set SESSION_SECRET (or assign gothic.Store a cookie store with your own key) before serving. With it unset Goth warns that calls will fail, but it accepts cookies signed with an empty key.
+- gothic.CompleteUserAuth clears Goth's own session when it returns, so call it once per sign-in and create your own session for the user straight away. Don't keep your data in the _gothic_session session.
+- Identify a user by goth.User.UserID plus Provider, never by Email. Email can be empty, and asking GitHub for user:email makes sign-in fail for someone without a verified primary email.
+- In the callback, check the "error" query parameter before calling CompleteUserAuth. Goth ignores it and the user sees a token-exchange error instead.
+- Goth only says who the user is. Write the check for what they may do yourself, or use a policy library.
+```
+
+## The health check, in full
+
+Goth, with the libraries named above for comparison:
+
+<Session guide="libraries-goth" run="health" />
+
+GitHub's rate limit was used up when this ran, so the archived and last-push columns say "unknown". From GitHub's API on 18 December 2026: none of the six is archived. Last pushes: Goth 11 February 2026, Casbin 15 December, OPA 18 December, OpenFGA 17 December, SpiceDB 17 December, scs 19 November.
+
+## Related on this site
+
+- [JWT and OAuth2](/libraries/auth-tokens/), for being an OAuth2 client with `x/oauth2` directly
+- [Security](/libraries/security/), for password hashing, TLS and checking your dependencies
+- [net/http](/learn/net-http/), for the handlers, cookies and the `{provider}` route patterns these programs use
+- [Test doubles](/learn/test-doubles/), for the idea behind `fakegh`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Goth v1.82.0 on Linux (arm64), with gorilla/sessions and securecookie v1.1.1 and golang.org/x/oauth2 v0.27.0, which Goth's `go.mod` selects. Every output is a real run. Not run here: real GitHub, Google or any other provider, a browser, HTTPS and `Secure` cookies. Every sign-in is against `fakegh`, so what a real provider sends (the email, the cancel redirect) comes from Goth's source and the linked docs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,165 @@
+---
+title: "Use Google Cloud in Go with the Google Cloud client libraries"
+description: "What Google's Go clients for Cloud Storage and Pub/Sub are like, a quick example you can run without an account, four real gotchas, and the alternatives."
+sidebar:
+  label: "Google Cloud"
+lib:
+  name: "Google Cloud"
+  job: "use-a-cloud-or-a-platform"
+  facts:
+    what: 'The Google Cloud Client Libraries for Go are "Go packages for Google Cloud Platform services".'
+    source: "From its README. Every service is its own module with its own version; we ran Cloud Storage and Pub/Sub."
+    repo: "https://github.com/googleapis/google-cloud-go"
+    version: "storage v1.72.0, pubsub/v2 v2.10.0"
+    released: "17 Dec 2026 (storage), 16 Dec 2026 (pubsub/v2)"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You look up how to publish to Google Cloud Pub/Sub from Go, copy the import line from the first tutorial, and everything compiles and works. That import is `cloud.google.com/go/pubsub`, and it's deprecated. Its own package comment says fixes stop on 31 December 2026, thirteen days after the day we checked. Nothing in your editor will say so.
+
+</div>
+
+[Google Cloud's Go client libraries](https://github.com/googleapis/google-cloud-go) are one repository with a separate module for each service: Cloud Storage, Pub/Sub, Firestore, BigQuery and many more. The README's install line is `go get cloud.google.com/go/firestore@latest`, with a comment telling you to replace `firestore` with the package you want. So you add the one for the service you're calling. We ran two, Cloud Storage and Pub/Sub, because between them they show the habits of the rest.
+
+## Why it makes sense
+
+If your code runs on Google Cloud and talks to it, this is the client Google writes and ships. It finds your credentials and handles chunked uploads. Our stand-in server watched the Storage client send a plain HTTP `POST` to `/upload/storage/v1/b/receipts/o`, so `net/http` could do the same job, but then the auth and the upload logic are yours.
+
+You might not need it. For an occasional call to a service with an HTTP API you're happy with, a few `net/http` calls keep your dependencies small, and this library is heavy. A program that only prints "hello" links 60 packages and comes out at about 2.3 MB. A program with the Pub/Sub and Storage clients in it links 523 packages and comes out at about 24.9 MB:
+
+<Session guide="libraries-google-cloud" run="weight" />
+
+(`go list -m all` counts every module in the build, 117 here, including ours. The build tag `disable_grpc_modules` [shrinks the Storage client](https://github.com/googleapis/google-cloud-go/blob/storage/v1.72.0/storage/doc.go#L398-L401) if you don't use gRPC. We didn't try it.)
+
+## Is anyone still looking after it?
+
+Very much so. Cloud Storage v1.72.0 came out on 17 December 2026 and Pub/Sub v2.10.0 on the 16th. The last push to the repository was also on 17 December. Apache-2.0, not archived, no known security advisories for the versions we ran. [The health check is at the bottom](#the-health-check-in-full).
+
+The module called `cloud.google.com/go`, named after the repository, was last released on 22 September 2025. It's a shared base that the service modules depend on, so don't read its age as neglect.
+
+Individual modules do get retired, though. Pub/Sub has two, and `go list -m -u` shows which one is going away:
+
+<Session guide="libraries-google-cloud" run="deprecated" />
+
+The old one is supported ["with bug fixes and security patches until the deprecation date of December 31st, 2026"](https://github.com/googleapis/google-cloud-go/blob/pubsub/v1.52.0/pubsub/doc.go#L19-L20). The README also warns that "Some of these packages are under development, and may occasionally make backwards-incompatible changes." Pin versions and read the changelog before you upgrade.
+
+## A quick example
+
+There's no Google Cloud account behind this run. Pub/Sub's Go module includes `pstest`, a small fake Pub/Sub server that runs inside your program. The program points a real `pubsub.Client` at it, creates a topic and a subscription, publishes three invoices and receives them. Against real Pub/Sub you'd drop the fake and the gRPC connection, and `NewClient` would find your credentials (not run here).
+
+<Files guide="libraries-google-cloud" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-google-cloud" run="run" />
+
+I sorted the invoices before printing. `Receive` ["calls f concurrently from multiple goroutines"](https://github.com/googleapis/google-cloud-go/blob/pubsub/v2.10.0/pubsub/v2/subscriber.go#L192-L195), so arrival order varies and anything your callback shares needs a lock. Ours shares `got`, hence the mutex.
+
+## What's unusual about it
+
+**Creating things takes protobuf.** In the v2 API you use a `Publisher` and a `Subscriber` day to day, but making a topic means filling in a `pubsubpb.Topic` with the full name `projects/demo/topics/invoices`.
+
+**It finds your credentials without being asked.** Each client uses [Application Default Credentials](https://developers.google.com/identity/protocols/application-default-credentials): a key file named by an environment variable, what `gcloud auth application-default login` saved, or the identity of the machine. With none of these, both clients fail at construction, with different wording:
+
+<Session guide="libraries-google-cloud" run="bite1" />
+
+**Testing is uneven.** Pub/Sub brings `pstest`, as you saw. Cloud Storage doesn't: its docs say ["there is no official emulator for Cloud Storage"](https://github.com/googleapis/google-cloud-go/blob/storage/v1.72.0/storage/doc.go#L70). It does have an environment variable, `STORAGE_EMULATOR_HOST`, which sends the client to any address you like and turns authentication off. The next three programs use it, with a few lines of `httptest` as the server.
+
+**It can send metrics to Google by itself.** The Storage docs say the gRPC client is ["instrumented with Open Telemetry metrics which export to Cloud Monitoring by default"](https://github.com/googleapis/google-cloud-go/blob/storage/v1.72.0/storage/doc.go#L403-L408), and `WithDisabledClientMetrics` turns it off. We used the HTTP client, so we saw none of it.
+
+## Where it bites
+
+All three are in the library's own docs. Here's what they look like when you didn't read them.
+
+<details>
+<summary>Publish returns before anything has been sent</summary>
+
+Publish one message, and ask the fake server how many it holds. Then call `Stop` and ask again.
+
+<Session guide="libraries-google-cloud" run="bite3" />
+
+`Publish` [queues the message and returns immediately](https://github.com/googleapis/google-cloud-go/blob/pubsub/v2.10.0/pubsub/v2/doc.go#L44-L46). The batch goes out when it's full or when a short delay passes (the default is 10 milliseconds, in [`DefaultPublishSettings`](https://github.com/googleapis/google-cloud-go/blob/pubsub/v2.10.0/pubsub/v2/publisher.go#L143)), so a program that returns from `main` can exit first. `Stop` ["sends all remaining published messages"](https://github.com/googleapis/google-cloud-go/blob/pubsub/v2.10.0/pubsub/v2/publisher.go#L316-L318), so `defer publisher.Stop()` goes next to the line that creates the publisher. Or call `Get` on the result, which blocks until the server has answered, and check its error.
+
+<Files guide="libraries-google-cloud" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>Write says everything is fine, then Close says 403</summary>
+
+A stand-in server refuses every upload, the way Cloud Storage would if your service account can't write to the bucket. We write 13 bytes and see which call complains.
+
+<Session guide="libraries-google-cloud" run="bite2" />
+
+`Write` returned `<nil>`. The error showed up at `Close`, as [documented](https://github.com/googleapis/google-cloud-go/blob/storage/v1.72.0/storage/writer.go#L311-L314): "Since writes happen asynchronously, Write may return a nil error even though the write failed (or will fail). Always use the error returned from Writer.Close to determine if the upload was successful." The usual `defer w.Close()` throws that error away, and your file never arrives. Call `Close` yourself and check it.
+
+<Files guide="libraries-google-cloud" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Uploading 14 bytes allocates 16 MiB</summary>
+
+This stand-in accepts every upload. The program uploads 14 bytes twice and measures the memory Go allocated: once with the writer as you get it, once with `ChunkSize` set to 256 KiB.
+
+<Session guide="libraries-google-cloud" run="bite4" />
+
+`NewWriter` sets [`ChunkSize` to 16 MiB](https://github.com/googleapis/google-cloud-go/blob/storage/v1.72.0/storage/writer.go#L86-L101), and "each Writer will internally allocate a buffer of size ChunkSize". For small objects the docs say to set it slightly above their size, because many small uploads from many goroutines add up. We measured allocation (`TotalAlloc`), not the memory a process holds on to.
+
+<Files guide="libraries-google-cloud" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+## What else is out there
+
+If your cloud isn't Google's, these are the same kind of library, and each fits a different place.
+
+**[AWS SDK for Go v2](/libraries/aws-sdk/)** is the official AWS client. Its README example loads configuration from the environment with the `config` package and then uses a client per service, like `service/dynamodb`. It needs Go 1.25 or newer.
+
+**[Azure SDK for Go](/libraries/azure-sdk/)** keeps its modules under `/sdk`, grouped by service, with separate "client" modules (for using a service) and "management" modules (for configuring it). Its README says the old root module is deprecated and no longer supported.
+
+**[client-go](/libraries/client-go/)** is "Go clients for talking to a Kubernetes cluster", the same way `kubectl` does. Its README includes a `tools/cache` package for writing controllers, and says issues and pull requests go to the main Kubernetes repository.
+
+**[The Docker client](/libraries/docker-client/)** lives in the `client` folder of the Moby repository, as the module `github.com/moby/moby/client`. The README says the older `github.com/docker/docker` module is deprecated as of Docker v29 and won't be updated.
+
+**[Stripe](/libraries/stripe/)** is "the official Stripe Go client library". It isn't a cloud, but the shape is the same: a client, an API key and typed requests. The major version is part of the import path (`/v87` when we looked).
+
+**[go-github](/libraries/go-github/)** is a Go client for the GitHub API v3, typed, with the major version in the path too (`/v93` when we looked). For GraphQL its README recommends [shurcooL/githubv4](https://github.com/shurcooL/githubv4).
+
+## If an AI writes your Google Cloud code
+
+An assistant will give you the first Pub/Sub tutorial it remembers, likely the old module, and the `defer w.Close()` that goes with it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import cloud.google.com/go/pubsub/v2. The module cloud.google.com/go/pubsub (v1) is deprecated and loses fixes on 31 December 2026.
+- Call Publisher.Stop() (defer it) before the program exits, and check the error from PublishResult.Get. Publish returns before the message is sent.
+- For Cloud Storage uploads, call Writer.Close() yourself and check its error. Write can return nil when the upload fails. Set Writer.ChunkSize just above the object size for small objects.
+- Test Pub/Sub code against cloud.google.com/go/pubsub/v2/pstest. For Storage, set STORAGE_EMULATOR_HOST to an httptest server. Never put a key file in the repository.
+- Receive calls the callback from many goroutines. Lock anything it shares.
+```
+
+## The health check, in full
+
+The three Google modules we used, and the libraries named above. The Docker row is `github.com/moby/moby/client`, and the Azure row is `azcore`, one of its many modules:
+
+<Session guide="libraries-google-cloud" run="health" />
+
+GitHub's unauthenticated limit ran out, so the GitHub columns say "unknown". From `gh api` on 18 December 2026: `googleapis/google-cloud-go` is not archived, licence Apache-2.0, last pushed 17 December 2026.
+
+## Related on this site
+
+- [Google Gen AI SDK](/libraries/google-gen-ai-sdk/), for Gemini, which lives in a different repository from these clients
+- [Messaging and RPC](/libraries/messaging-rpc/), for gRPC, NATS and Kafka
+- [Context](/learn/context/), for the `ctx` every call above takes
+- [Errors](/learn/errors/), for why an error from `Close` is easy to lose
+- [Testing libraries](/libraries/testing/), for `httptest` stand-ins
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, cloud.google.com/go/storage v1.72.0 and cloud.google.com/go/pubsub/v2 v2.10.0 on Linux (arm64). Every output is from a real run. There was no Google Cloud account, so no real Cloud Storage or Pub/Sub service was called: the Pub/Sub runs use the library's own `pstest` fake, and the Storage runs use a small `httptest` server that we wrote. Credentials on a real machine, the Cloud Monitoring export and the `disable_grpc_modules` tag were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

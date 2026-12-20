@@ -1,0 +1,230 @@
+---
+title: "Go validation libraries: validator, ozzo-validation and JSON Schema"
+description: "Validating input in Go by running it: constructors first, then go-playground/validator, ozzo-validation and JSON Schema, with their gotchas and dependencies."
+sidebar:
+  label: "Validation"
+library:
+  order: 3
+  group: "Build a service"
+  need: "Check what users send you"
+  libs:
+    - { name: "validator", at: "the-pick-go-playgroundvalidator", about: "Rules as struct tags. Good for big request structs." }
+    - { name: "ozzo-validation", at: "the-alternative-ozzo-validation", about: "Rules as ordinary Go code, no tags." }
+    - { name: "JSON Schema", at: "json-schema-one-set-of-rules-for-every-language", about: "One set of rules you can share with a frontend or another language." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Every service has to check its input: an email that is an email, a name that isn't empty, an age in range. Here you'll write one such check four ways and give each the same five request bodies. The first uses only the standard library: a constructor that refuses to build a value that breaks a rule. Then come struct tags with go-playground/validator, rules written as Go code with ozzo-validation, and a JSON Schema generated from the struct and checked before decoding.
+
+<Remember>Check the rules in the constructor of the type that needs them, and return every problem at once with `errors.Join`. For request structs with many fields, go-playground/validator is the pick: share one `*validator.Validate`, turn its errors into your own messages, and remember that `required` means "not zero".</Remember>
+
+## The request every version checks
+
+A signup has an `email`, a `name` of 1 to 50 characters, an `age` from 13 to 130, and up to five `tags` of 1 to 20 characters each. `demo.go` holds the five bodies and prints what each check said about them, one line per problem:
+
+<Files guide="libraries-validation" dir="shared" files={['demo.go']} />
+
+The first body is good. The second has a bad email and an empty name. The third leaves out `age`. The fourth has an age over the limit and an empty tag. The fifth has a string where the age should be a number, which no validator sees: `encoding/json` refuses it first.
+
+## The standard library first: check in the constructor
+
+Go has no validation package, and you don't need one for the common case. Give a type whose values must follow rules a constructor that checks them and returns an error. That's the pattern the [constructors and options lesson](/learn/constructors-options/) teaches. With the fields unexported, a `Signup` from outside the package can only come from `NewSignup`, so every `Signup` in the program has passed the checks:
+
+<Files guide="libraries-validation" dir="std" files={['main.go']} />
+<Session guide="libraries-validation" run="std" only={[0]} />
+
+- **Every problem came back at once.** The second body got two lines, because the constructor collects each broken rule and returns them with [`errors.Join`](https://pkg.go.dev/errors#Join) ("Join returns an error that wraps the given errors"). A client that fixes the email and resubmits does not then learn about the name.
+- **The email check is [`net/mail.ParseAddress`](https://pkg.go.dev/net/mail#ParseAddress)**, which parses an RFC 5322 address. It also accepts `Ada <ada@example.com>`, so the code compares the parsed address with the input to allow only a bare address.
+- **A missing age and an age of 0 are the same thing** here: `age` decodes to 0 either way, and the message says `got 0`. If "missing" and "zero" must differ, decode into a `*int`.
+- **`FieldError` names the JSON field** (`tags[1]`), so the messages can go to the client as they are.
+
+The rules live next to the type, are plain `if` statements, and can be as specific as the domain needs (a name that is not just spaces, an end date after a start date). The program has no dependencies ([the numbers](#dependencies)).
+
+### When hand-written checks are enough
+
+For domain types with a handful of rules, a constructor is enough. It's the only approach on this page that makes an invalid value impossible to build, not just detectable. It gets repetitive when a service has many request structs with many fields each, and most rules are "required", "at most N characters" and "is an email". The libraries below remove that repetition. They check a struct that already exists, so they're a layer in front of a constructor, not a replacement for one.
+
+## The pick: go-playground/validator
+
+go-playground/validator "implements value validations for structs and individual fields based on tags" ([README, v10.30.6](https://github.com/go-playground/validator/blob/v10.30.6/README.md)). It is by far the most used: on 29 November 2026 pkg.go.dev listed 22,871 known modules importing `validator/v10`, against 1,331 for ozzo-validation v4 ([Imported by](https://pkg.go.dev/github.com/go-playground/validator/v10?tab=importedby)). That adoption is the main reason it's the pick: its tag language is the one most Go developers already read. It also has rules for almost any format (emails, URLs, UUIDs, ISO codes), and it reaches into slices and maps with `dive`. The rules go in a `validate` tag:
+
+<Files guide="libraries-validation" dir="validator" files={['main.go']} />
+<Session guide="libraries-validation" run="validator" only={[0]} />
+
+The checks are right: the same problems as the constructor's, found by four tags. The messages aren't for clients, though. `Key: 'Signup.Email' Error:Field validation for 'Email' failed on the 'email' tag` names the Go struct and field, not the JSON field the client sent. And it names a tag instead of saying what's wrong. These messages are meant for logs.
+
+`validator.WithRequiredStructEnabled()` is there because the option's doc says "It is recommended you enabled this as it will be the default behaviour in v11+": `required` on a struct-typed field is ignored without it.
+
+### Turning the errors into messages
+
+`validate.Struct` returns `validator.ValidationErrors`, a slice of `FieldError`. Each one has the tag that failed (`Tag()`), its parameter (`Param()`, the `50` of `max=50`), the value and the field's path (`Namespace()`). `RegisterTagNameFunc` makes the field names the JSON ones. A small `switch` on the tag then gives one sentence per rule:
+
+<Files guide="libraries-validation" dir="snippet-v-messages" files={['main.go']} run="v-messages" />
+
+Now the messages read like the constructor's: `tags[1]: must not be empty`, `email: "ada-at-example.com" is not an email address`. The library has a translations package (`validator/v10/translations`, with `universal-translator`) for the same job in many languages. A `switch` over the tags a service actually uses is shorter and easier to read for one language.
+
+### Gotcha: share one Validate
+
+The package doc says: "Validator is designed to be thread-safe and used as a singleton instance. It caches information about your struct and validations, in essence only parsing your validation tags once per struct type. Using multiple instances neglects the benefit of caching." Creating one inside a handler compiles and passes every test. Here's what it costs ([`testing.AllocsPerRun`](https://pkg.go.dev/testing#AllocsPerRun) on the signup struct):
+
+<Files guide="libraries-validation" dir="snippet-v-allocs" files={['main.go']} run="v-allocs" />
+
+260 allocations against 9, on every request. Make it a package-level variable, as the main program does. Register custom validations and the tag-name function before the first use, because the doc marks those registration methods "not thread-safe".
+
+### Gotcha: required means "not the zero value", and four more surprises
+
+The doc for `required`: "For numbers ensures value is not zero. For strings ensures value is not "". For booleans ensures value is not false." That is why the third body, with no `age`, failed on `required`: a missing number and a 0 look the same. This program shows that and three more things the tags do not make obvious:
+
+<Files guide="libraries-validation" dir="snippet-v-gotchas" files={['main.go']} run="v-gotchas" />
+
+- **`required` on an `int` rejects 0.** A quantity of 0, a balance of 0 or a `false` flag cannot be required this way. A pointer (`*int`) can: `&zero` passed and `nil` failed.
+- **Without `dive`, the elements of a slice are not checked.** `Cart` has `min=1` on its lines, and a line with no SKU passed. `CartDive` adds `dive` and the same line fails with `CartDive.Lines[0].SKU`. The doc's `dive` section says the same of arrays and maps: it "tells the validator to dive into a slice, array or map".
+- **Tags run left to right, so `omitempty` must come first.** `email,omitempty` rejected an empty email; `omitempty,email` accepted it. The doc's description of `omitempty` says other validation "won't run" when the value is empty, which holds only for the rules after it.
+- **Unexported fields are skipped.** `email string` with `validate:"required,email"` passed with `"not-an-email"`, and nothing warned about it.
+
+### Gotcha: a misspelt tag panics on the first request
+
+A tag is a string the compiler does not read, so `emial` for `email` builds. The validator reads a type's tags the first time it validates a value of that type, and panics there:
+
+<Files guide="libraries-validation" dir="snippet-v-badtag" files={['main.go']} run="v-badtag" />
+
+In a server, that's the first request with that body, not start-up, so a user finds it before you do. `go vet` doesn't catch it either: its [structtag](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/structtag) check is about the `key:"value"` form of a tag, not what a `validate` tag says. A test that calls `validate.Struct` once on a zero value of every request type turns this panic into a failing test.
+
+### What validator pulls in
+
+The program uses five rules, and these modules are compiled into it:
+
+<Session guide="libraries-validation" run="validator" only={[5]} />
+
+The package registers every built-in rule in one place, so their code comes with it: `mimetype` for the file-type rules, `go-urn` for URNs, `golang.org/x/crypto` (the `sha3` package) and `golang.org/x/text` (`language`, for locale rules). Eight modules from outside this program, for a check the constructor did with none.
+
+## The alternative: ozzo-validation
+
+ozzo-validation takes the opposite view of struct tags. Its README lists "use normal programming constructs rather than error-prone struct tags to specify how data should be validated" as its first feature ([README, v4.5.0](https://github.com/go-ozzo/ozzo-validation/blob/v4.5.0/README.md)). The rules are Go code in a `Validate` method, so the compiler checks the rule names, and a rule can be any value of a type with a `Validate` method:
+
+<Files guide="libraries-validation" dir="ozzo" files={['main.go']} />
+<Session guide="libraries-validation" run="ozzo" only={[0]} />
+
+The errors come back as `validation.Errors`, a map keyed by the field's JSON name. A client can read the messages without a translation step: `email: must be a valid email address`, `age: must be no greater than 130`. Two things to notice in the output:
+
+- The missing age is `cannot be blank`. ozzo's `Required` "checks if a value is not empty (neither nil nor zero)", the same rule as validator's.
+- The error for an element of `tags` is nested, `tags: 1: cannot be blank.`, with a full stop the other messages lack.
+
+The program sorts the lines, because a map's order changes from run to run.
+
+On health: the table [below](#health-as-of-the-run) shows v4.5.0 from October 2026. Before v4.4.0 in August 2026, the newest release, v4.3.0, was from October 2020, which is why some lists call the project abandoned. It is maintained again, and its README now says "CI tests the minimum (Go 1.21) and the two supported Go releases".
+
+### Gotcha: a copy of the field is an internal error, at run time
+
+`validation.Field` finds the field by its address. Pass the address of anything other than a field of the struct being validated and the call compiles, then fails each time it runs:
+
+<Files guide="libraries-validation" dir="snippet-ozzo-ptr" files={['main.go']} run="ozzo-ptr" />
+
+`field #0 cannot be found in the struct` is a `validation.InternalError`: a mistake in the code, not in the input. If your handler answers every error from `Validate` with 400, it blames the client for your bug and sends them that message. Check for it with `errors.As` and a `validation.InternalError` target, and answer 500. With a value receiver, as in the main program and the README's examples, `&s` and `&s.Email` are addresses in the same copy, so they match.
+
+### What ozzo pulls in
+
+The core package imports only the standard library. The `is` package (`is.Email`, `is.URL` and other format rules) builds on [asaskevich/govalidator](https://github.com/asaskevich/govalidator):
+
+<Session guide="libraries-validation" run="ozzo" only={[5]} />
+
+govalidator has no tagged releases. ozzo v4.5.0 requires a pseudo-version from March 2021, and the newest is from March 2023 (the [health table](#health-as-of-the-run) notes it). A program that writes its own email rule, or uses `net/mail` in a custom rule, compiles only ozzo itself.
+
+## JSON Schema: one set of rules for every language
+
+When the rules must be shared with a front end, another service or API documentation, a [JSON Schema](https://json-schema.org/) is the format other languages read. Two libraries do the two halves in Go.
+
+[invopop/jsonschema](https://github.com/invopop/jsonschema) "can be used to generate JSON Schemas from Go types through reflection" ([README, v0.14.0](https://github.com/invopop/jsonschema/blob/v0.14.0/README.md)), and [santhosh-tekuri/jsonschema](/libraries/json-schema/) validates a document against a schema. Its README says it passes the official JSON-Schema-Test-Suite, "excluding optional" tests, for drafts 4 to 2020-12 ([README, v6.0.3](https://github.com/santhosh-tekuri/jsonschema/blob/v6.0.3/README.md)). The program generates the schema from the struct, then checks each raw body before it is decoded:
+
+<Files guide="libraries-validation" dir="schema" files={['main.go']} />
+
+The schema invopop wrote:
+
+<Session guide="libraries-validation" run="schema" only={[0]} />
+
+And the five bodies against it:
+
+<Session guide="libraries-validation" run="schema" only={[1]} />
+
+This is the only version that told a missing age from a zero one: `(body): missing property 'age'`. That's because the schema is checked against the JSON itself, before Go's zero values exist. Fields without `omitempty` in their `json` tag became `required`. The fifth body is a schema error like any other (`/age: got string, want integer`) instead of a decoding error, and every location is a JSON Pointer (`/tags/1`) the client can map back to its input.
+
+Three things the run showed:
+
+- **Tags on a slice describe the array, not its elements.** `maxItems=5` went on `tags`, but there is no tag for the length of each tag. The `JSONSchemaExtend` method, which the README says "will be called _after_ the schema has been generated", adds `minLength` and `maxLength` to `items`.
+- **The order of the errors changed from run to run**, so the program sorts them, as it did ozzo's map.
+- **invopop/jsonschema is v0.** Its README says: "This project is still under v0 scheme, as per Go convention, breaking changes are likely. Please pin go modules to version tags or branches". It's on this page anyway because it's widely used (1,352 known importing modules on pkg.go.dev on 29 November 2026) and the schema it writes is plain JSON, so an upgrade that changes the output shows up in a diff.
+
+### Gotcha: "format" is not checked unless you ask, and extra fields are refused
+
+The main program calls `c.AssertFormat()`. Its doc says format assertions are, "for draft/2020-12: disabled unless metaschema says `format-assertion` vocabulary is required". So in the current draft, `"format": "email"` is an annotation by default, not a rule. The other default comes from invopop: every object it generates has `"additionalProperties": false`. Here are both, on a one-field schema:
+
+<Files guide="libraries-validation" dir="snippet-schema-strict" files={['main.go']} run="schema-strict" />
+
+Without `AssertFormat`, `ada-at-example.com` passed as an email. And a body with a field the struct does not have, `"plan":"pro"`, was refused, where `encoding/json` ignores unknown fields ([the JSON lesson](/learn/encoding-json/)). That's often what an API wants. But it means a client that sends a new field breaks against an old server. Set `Reflector.AllowAdditionalProperties` if it must not.
+
+The older [xeipuuv/gojsonschema](https://github.com/xeipuuv/gojsonschema) still appears in many tutorials and has 2,420 known importing modules. Its README says it "Supports draft-04, draft-06 and draft-07", and its newest release, v1.2.0, is from 2019 ([health check](#health-as-of-the-run)). For new code, santhosh-tekuri/jsonschema v6 covers the current draft.
+
+## Dependencies
+
+Each session ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts). The takeaway: validator compiles in the most modules, but ozzo builds the largest program, because of one module it pulls in. For the constructor:
+
+<Session guide="libraries-validation" run="std" only={[1, 2, 3, 4]} />
+
+For validator:
+
+<Session guide="libraries-validation" run="validator" only={[1, 2, 3, 4]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| Constructor (net/mail, errors.Join) | 4,198,216 | 2 | 1 | 1 |
+| go-playground/validator v10.30.6 | 7,770,642 | 38 | 19 | 9 |
+| ozzo-validation v4.5.0 (with `is`) | 8,195,086 | 8 | 5 | 3 |
+| invopop/jsonschema v0.14.0 + santhosh-tekuri/jsonschema v6.0.3 | 5,738,934 | 32 | 16 | 8 |
+
+<Session guide="libraries-validation" run="ozzo" only={[1, 2, 3, 4]} title="ozzo-validation" />
+<Session guide="libraries-validation" run="schema" only={[2, 3, 4, 5]} title="JSON Schema" />
+
+ozzo has the smallest graph and compiles the fewest modules, yet builds the largest program. govalidator is one module with a great deal in it: 3,126 lines of Go (tests aside) in the version ozzo pins, and 44 package-level regular expressions in its `patterns.go`, compiled when the program starts. The JSON Schema program compiles the two libraries and what they build on (an ordered map for the schema's properties, `jsonparser`, `golang.org/x/text`, and a release candidate of `go.yaml.in/yaml/v4`):
+
+<Session guide="libraries-validation" run="schema" only={[6]} title="JSON Schema" />
+<Files guide="libraries-validation" dir="schema" files={['go.mod']} />
+
+The schema program reflects the schema each time it starts. A service can instead write the schema to a file with `go generate` and compile only the validator in, which drops invopop and its dependencies from the binary.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for every module this page uses, govalidator included because ozzo's `is` compiles it in. `-strict` fails the run if one is deprecated, archived or has an advisory on the version used here:
+
+<Session guide="libraries-validation" run="health" />
+
+No advisories and nothing archived. Two rows need a word. invopop/jsonschema is v0, and hasn't released or been pushed to since April 2026. govalidator's repository is still pushed to but has never tagged a release, and ozzo pins a commit from 2021.
+
+The older JSON Schema validator, named above only to compare, checked without `-strict`:
+
+<Session guide="libraries-validation" run="health-old" />
+
+Not archived, but it hasn't released since 2019.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| A domain type that cannot hold an invalid value | A constructor that checks and returns `errors.Join` of every problem |
+| Request structs with many fields and common rules | go-playground/validator, one shared instance, your own messages from `FieldError` |
+| Rules as Go code the compiler checks, readable errors without a translation step | ozzo-validation (core only, or `is` for formats) |
+| Rules shared with other languages, or "missing" told apart from zero | A JSON Schema, checked with santhosh-tekuri/jsonschema v6 and `AssertFormat()` |
+| The schema written from your Go structs | invopop/jsonschema (v0: pin it, and diff the output on upgrade) |
+
+The community is split between struct tags and code. Tags put the rules next to the fields and are what most Go code and most frameworks use. ozzo's point, that a tag is a string no compiler checks, is fair, and the misspelt-tag panic above proves it. This page picks validator for request structs because its rules and behaviour are the ones most Go developers already know. Its gotchas are known and fixable: share the instance, put `omitempty` first, use `dive`, use pointers for optional numbers, and write a test that validates every type once. Either way, keep the rules a domain type depends on in its constructor.
+
+## Read more
+
+- [Constructors and options](/learn/constructors-options/): why a constructor is where rules belong, and what it cannot enforce. [JSON](/learn/encoding-json/): decoding, unknown fields and the stricter `encoding/json/v2`.
+- [errors.Join](https://pkg.go.dev/errors#Join), [net/mail](https://pkg.go.dev/net/mail), [validator](https://pkg.go.dev/github.com/go-playground/validator/v10), [ozzo-validation](https://pkg.go.dev/github.com/go-ozzo/ozzo-validation/v4), [invopop/jsonschema](https://pkg.go.dev/github.com/invopop/jsonschema), [santhosh-tekuri/jsonschema v6](https://pkg.go.dev/github.com/santhosh-tekuri/jsonschema/v6), [JSON Schema 2020-12](https://json-schema.org/draft/2020-12).
+- [How this section picks libraries](/libraries/how-we-pick/) and the [command line and configuration page](/libraries/cli-config/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 in the site's runner image with Go 1.27.5, against the newest releases on proxy.golang.org on 29 November 2026: go-playground/validator v10.30.6, ozzo-validation v4.5.0, invopop/jsonschema v0.14.0 and santhosh-tekuri/jsonschema v6.0.3. The versions are pinned in each folder's `go.mod` and `go.sum`, and every output is from those runs. The health tables change between runs and are one run each; they print the day they ran (in UTC) and are re-run weekly. Quotations are from each project's README and source at the pinned tag, and from the package docs at those versions. The "Imported by" counts are from pkg.go.dev on the same day. A newer release may change a detail here; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,175 @@
+---
+title: "Use Azure services from Go with the Azure SDK"
+description: "How the Azure SDK for Go is laid out, a runnable Blob Storage example, four places it bites with real runs (retries, tokens, sign-in), and the alternatives."
+sidebar:
+  label: "Azure SDK"
+lib:
+  name: "Azure SDK"
+  job: "use-a-cloud-or-a-platform"
+  facts:
+    what: 'The Azure SDK for Go repository "is for active development of the Azure SDK for Go", with one module per service.'
+    source: "From its README. Version and date are for the Blob Storage module, azblob, with azcore v1.24.1 and azidentity v1.15.0 underneath it."
+    repo: "https://github.com/Azure/azure-sdk-for-go"
+    version: "v1.8.4"
+    released: "1 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You want to put a file in Azure. You find the repository, copy its name, and ask Go for the latest version. Go answers `v68.0.0+incompatible`, which is the wrong module: the project's own README says it's deprecated. The one you want has a different name, and it's the first of several things about this SDK you'd like to hear before your first deploy.
+
+</div>
+
+The [Azure SDK for Go](https://github.com/Azure/azure-sdk-for-go) is Microsoft's own set of clients for Azure: blob storage, Key Vault, Service Bus, Cosmos DB, and the management APIs that create and configure all of those. It isn't one library: it's a repository of small modules, one per service, that share a core.
+
+## Why it makes sense
+
+You can talk to Azure with `net/http` alone, because it's all REST underneath. Then you have to get a token from Microsoft Entra ID and refresh it before it expires, and decide what to do when the service says 429. The SDK makes those decisions already: its README says the client modules "share a number of core functionalities including retries, logging, transport protocols, authentication protocols", and they live in one module, `azcore`.
+
+You'd skip it if you only download a file from a URL. If your cloud isn't Azure, there are siblings [at the bottom](#what-else-is-out-there).
+
+## Is anyone still looking after it?
+
+Very much. The repository isn't archived, it's MIT licensed, and the last push was on 18 December 2026, the day I checked (from `gh api`). The versions used are the newest: `azblob` v1.8.4 from 1 December, `azcore` v1.24.1 from 7 December and `azidentity` v1.15.0 from 14 October. None has a known security advisory.
+
+But each module has its own pace, so check the one you'll use. `armresources`, for example, last released v1.2.0 in November 2023. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Blob Storage: upload a file, list the container, download it, then ask for one that isn't there. Guess what the missing one looks like.
+
+There's no Azure account in the runner, so this talks to a stand-in we wrote: a small in-memory server that knows four kinds of request. It isn't Azure and it isn't [Azurite](https://github.com/Azure/Azurite), Microsoft's own emulator (not run here). The SDK side is real; the "server" only says what we told it to.
+
+<Files guide="libraries-azure-sdk" dir="ws" files={['app/main.go', 'fakeblob/fakeblob.go', 'go.mod']} />
+
+(A real program would call `azblob.NewClient` with a credential. The stand-in has no login, hence `NewClientWithNoCredential`.)
+
+<Session guide="libraries-azure-sdk" run="run" />
+
+The missing blob comes back as an error you can ask questions of: `bloberror.HasCode(err, bloberror.BlobNotFound)` says yes, and `errors.As` finds an `*azcore.ResponseError` with the status and code in it. `Error()` prints the whole response, which is handy in a log. In the list of what went over the wire, `MaxResults: to.Ptr(int32(10))` became `maxresults=10`. The last line is the `User-Agent` header, which we'll come back to.
+
+## What's unusual about it
+
+**The name you `go get` matters.** The repository's own name gets you the deprecated module; a module inside `/sdk` gets you a current one:
+
+<Session guide="libraries-azure-sdk" run="root" />
+
+The README calls the root module ("track 1") ["deprecated and no longer receiving support"](https://github.com/Azure/azure-sdk-for-go#readme), and old tutorials still use it. A service can also have a client module, like `azblob`, and a management module under `sdk/resourcemanager` that creates and configures it.
+
+**Everything optional is a pointer.** `MaxResults` is an `*int32`, and so are most fields in what comes back, hence `*item.Name` in the example. [`azcore/to`](https://pkg.go.dev/github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.1/to#Ptr) has `to.Ptr` for making them.
+
+**It phones home, a little.** Every request carried `azsdk-go-azblob/v1.8.4 (go1.27.5; linux)` in its `User-Agent`. The README's ["Data Collection"](https://github.com/Azure/azure-sdk-for-go#data-collection) section says telemetry is on by default, and you turn it off with `ClientOptions.Telemetry.Disabled` on every client and credential you create. The [policy that adds the header](https://github.com/Azure/azure-sdk-for-go/blob/sdk/azcore/v1.24.1/sdk/azcore/runtime/policy_telemetry.go#L23-L25) sends the module name, its version, your Go version and your OS.
+
+## Where it bites
+
+<details>
+<summary>A service that's down takes about nine seconds to say so</summary>
+
+Three servers that always answer the same thing: one says 404, two say 503, once with the SDK's default settings and once with `MaxRetries: 1`. How many requests does each server see, and how long do you wait?
+
+<Session guide="libraries-azure-sdk" run="retry" />
+
+Your 503 became four requests and a wait of 7 to 12 seconds before you got an error. The 404 was one request, because [404 isn't on the retry list](https://github.com/Azure/azure-sdk-for-go/blob/sdk/azcore/v1.24.1/sdk/azcore/runtime/policy_retry.go#L24-L56), which is 408, 429, 500, 502, 503 and 504. The defaults are three retries, starting at 800 milliseconds and [growing each time](https://github.com/Azure/azure-sdk-for-go/blob/sdk/azcore/v1.24.1/sdk/azcore/runtime/policy_retry.go#L58-L90) with jitter: roughly 0.8, 2.4 and 5.6 seconds. That's fine for a background job and bad behind a web request.
+
+[`RetryOptions`](https://pkg.go.dev/github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.1/policy#RetryOptions) in `ClientOptions` change it, and so does a `context` deadline.
+
+<Files guide="libraries-azure-sdk" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+<details>
+<summary>A token credential refuses to talk to http://</summary>
+
+You point the client at something local over plain `http`, with a credential that hands out tokens (a fake returning a made-up string). It fails before anything is sent. Then we turn on the setting with the scary name, and then try https.
+
+<Session guide="libraries-azure-sdk" run="https" />
+
+The [check lives in the bearer token policy](https://github.com/Azure/azure-sdk-for-go/blob/sdk/azcore/v1.24.1/sdk/azcore/runtime/policy_bearer_token.go#L183-L187), and the error is fair: a token sent over plain http can be read on the way. `InsecureAllowCredentialWithHTTP` "will allow sending the credential in clear text. Use with caution", says its doc comment. For a test server, use `httptest.NewTLSServer` and `server.Client()` as the transport, as the third case does.
+
+<Files guide="libraries-azure-sdk" dir="ws" files={['https/main.go']} />
+
+</details>
+
+<details>
+<summary>DefaultAzureCredential doesn't fail until you ask it for a token</summary>
+
+`DefaultAzureCredential` is the one every quickstart uses: it tries a list of ways to sign in and uses the first that works. On a machine with no Azure sign-in, when does it complain?
+
+<Session guide="libraries-azure-sdk" run="chain" />
+
+Not when you create it. `NewDefaultAzureCredential` returned no error, and the first `GetToken` is where you learn that none of the six credentials worked. A typo in your setup shows up at the first request, not at startup. Its doc comment also says [in production, a specific credential type is better](https://github.com/Azure/azure-sdk-for-go/blob/sdk/azidentity/v1.15.0/sdk/azidentity/default_azure_credential.go#L57-L60), "so authentication is more predictable and easier to debug".
+
+(The managed identity line depends on where you run it. Here nothing was listening, so it refused at once.)
+
+<Files guide="libraries-azure-sdk" dir="ws" files={['chain/main.go']} />
+
+</details>
+
+<details>
+<summary>A blob client brings Apache Arrow into your binary</summary>
+
+You asked for a blob client. What did Go build?
+
+<Session guide="libraries-azure-sdk" run="deps" />
+
+Of the example's 301 packages, 21 are from `apache/arrow-go`. The `container` package imports an [`internal/arrow` package](https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.4/sdk/storage/azblob/internal/arrow/arrow.go) that reads list results sent as "Apache Arrow IPC stream responses". It's a newer way to ask for a list, off by default: the [doc comments](https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.4/sdk/storage/azblob/container/models.go#L228-L242) say the default "resolves to XML; a future release will resolve to Arrow". You still pay for it at build time, and your `go.mod` gets `arrow-go` and `flatbuffers` lines. I found no option or build tag to leave it out.
+
+How much is that in a binary? A program that creates an `azblob` client, next to one that only imports `net/http`:
+
+<Session guide="libraries-azure-sdk" run="size" />
+
+That's one run on Linux arm64, and the difference is everything `azblob` depends on, not Arrow alone. It won't matter for a server. It might for a tiny command-line tool.
+
+</details>
+
+## What else is out there
+
+Which one fits depends on what you're talking to. Their health is in the table at the bottom, and I haven't run any of them.
+
+**[AWS SDK for Go v2](/libraries/aws-sdk/)** is for AWS, split by service too: S3 is its own module, `github.com/aws/aws-sdk-go-v2/service/s3`.
+
+**[Google Cloud](/libraries/google-cloud/)** is for Google Cloud, with per-product modules such as `cloud.google.com/go/storage`.
+
+**[client-go](/libraries/client-go/)** is for Kubernetes, the way `kubectl` talks to it. Its versions look like `v0.38.0`.
+
+**[Docker client](/libraries/docker-client/)** is for Docker. Two module paths are in play: `github.com/docker/docker`, whose newest version is v28.5.2+incompatible from November 2025, and `github.com/moby/moby/client`, which is at v0.6.4 from 10 December 2026.
+
+**[Stripe](/libraries/stripe/)** is for payments, with the major version in the import path (`v87` today).
+
+**[go-github](/libraries/go-github/)** is for the GitHub API, typed, with the major version in the path too (`v93`).
+
+## If an AI writes your Azure SDK code
+
+An assistant that learned Go a few years ago has seen the old module a lot. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import Azure clients from modules under github.com/Azure/azure-sdk-for-go/sdk/ (for example sdk/storage/azblob). Never use the repository root module: it resolves to v68.0.0+incompatible, which the README calls deprecated.
+- Set ClientOptions.Retry on purpose, and pass a context with a deadline. With the defaults, a 503 is retried three times and the call takes about 7 to 12 seconds to fail.
+- Check errors with errors.As to *azcore.ResponseError, or helpers such as bloberror.HasCode. Don't match on the text of err.Error().
+- Never set InsecureAllowCredentialWithHTTP outside a test. Use https.
+- NewDefaultAzureCredential doesn't fail when it can't sign in. The failure arrives at the first call, so make a cheap first call at startup if you want to know early. For production, prefer a specific credential type.
+```
+
+## The health check, in full
+
+The Azure modules this page used, with the other official clients for comparison. The GitHub columns say "unknown" because the rate limit is shared. From `gh api` on 18 December 2026: none of the repositories is archived, and each was pushed to on 17 or 18 December.
+
+<Session guide="libraries-azure-sdk" run="health" />
+
+## Related on this site
+
+- [context](/learn/context/), for the deadlines that stop a retry loop
+- [Errors](/learn/errors/), for `errors.As` and why the SDK's error type is a pointer
+- [net/http](/learn/net-http/), for the client every SDK call goes through underneath
+- [HTTP clients](/libraries/http-clients/), for retries and timeouts on calls to services that don't have an SDK
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, azblob v1.8.4, azcore v1.24.1 and azidentity v1.15.0 on Linux (arm64). Every output is from a real run. There was no Azure account in the runner, so the Blob Storage example talks to a stand-in server we wrote, and nothing was run against Azure itself, Azurite, or a real sign-in. Real throttling, paging and Arrow responses were not run. The retry timing, the binary sizes and the health table are one run each and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

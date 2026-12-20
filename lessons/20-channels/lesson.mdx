@@ -1,0 +1,334 @@
+## Why goroutines need to talk
+
+In the last lesson you learned to put `go` in front of a call, and off it goes on its own while your code carries on.
+
+Think of a café. You order, the barista starts making your coffee, and you're free to check your phone. Both of you are busy at once, like two goroutines. But the coffee has to get from the barista to you somehow.
+
+In ordinary code a function hands you its answer with `return`. So let's try that:
+
+<Snippet file="no-answer.fail.go" guess />
+
+It won't even build. After `:=` Go expects a value, and `go brew()` isn't one: a `go` statement gives nothing back. It couldn't: your code has already moved on to the next line, and the coffee isn't made yet.
+
+So you need two things. Somewhere for the barista to put the coffee, and a way for you to know it has arrived. A **channel** does both.
+
+## A channel passes a value from one goroutine to another
+
+You make one with `make`, and you say what goes through it. `make(chan string)` is a channel for strings.
+
+Then there's one arrow, `<-`, used two ways:
+
+- `cups <- "latte"` **sends**: it puts a value into the channel.
+- `cup := <-cups` **receives**: it takes a value out.
+
+The arrow points the way the coffee travels, into the channel or out of it.
+
+<Snippet file="first-cup.go" />
+
+Look at what `main` does. It reaches `<-cups` straight away, a whole second before there's any coffee. It stops on that line and waits. When `brew` sends, `main` wakes up holding the value and carries on.
+
+That waiting has a name: the goroutine is **blocked**. It's paused, using no processor time, until the other side turns up. You didn't write a loop that keeps checking, and `main` didn't sleep and hope. The receive itself is the wait.
+
+<Coming only="typescript">
+`<-cups` reads a lot like `await`. The difference is that nothing needs to be marked `async`: any function can stop and wait, and the other goroutines keep running.
+</Coming>
+
+<Coming only="python">
+You've done this with `queue.Queue`: `get()` blocks until something is there. `<-cups` is that `get()`.
+</Coming>
+
+## Unbuffered: the sender and receiver meet
+
+You've seen the taker wait. Does the giver have to wait too?
+
+That depends on whether the channel has anywhere to put a value down. That holding space is called a **buffer**. When you write `make(chan string)`, with no number, there isn't one. It's an **unbuffered** channel.
+
+Picture a café with no counter. The barista has nowhere to set your cup down, so they stand there holding it out until you take it.
+
+<Snippet file="hand-over.go" guess />
+
+The barista had the coffee ready at once, and then stood stuck on `cups <- "latte"` for a whole second while you crossed the room. "you took it" only printed after you got there.
+
+<Flow
+  title="With no counter, whoever arrives first waits"
+  lanes={['barista', 'you']}
+  chans={[{ name: 'cups' }]}
+  tokens={[{ id: 'v', label: 'latte' }]}
+  beats={[
+    { part: 'The barista is first', say: 'The coffee is ready and you are not there yet. The barista gets to the send and stops, holding the cup.',
+      lanes: [['wait', 'cups <- "latte"', 'blocked: send'], ['run', 'walking over']], tokens: { v: 'lane:0' } },
+    { say: 'You reach the receive. Now both of you are at the channel at the same moment.',
+      lanes: [['wait', 'cups <- "latte"', 'blocked: send'], ['run', 'cup := <-cups', 'at the receive']], tokens: { v: 'chan:0' } },
+    { say: 'The cup goes straight from their hand to yours, and you both carry on.',
+      lanes: [['run', 'next line'], ['run', 'drinking']], tokens: { v: 'lane:1' } },
+    { part: 'You are first', say: 'The other way round: you get there early and stand with your hand out, with nothing to take.',
+      lanes: [['run', 'still brewing'], ['wait', 'cup := <-cups', 'blocked: receive']] },
+    { say: 'The barista reaches the send with the coffee. Both of you are at the channel again.',
+      lanes: [['run', 'cups <- "latte"', 'at the send'], ['wait', 'cup := <-cups', 'blocked: receive']], tokens: { v: 'chan:0' } },
+    { say: 'Same hand-over as before. The send finishes, the receive finishes, and you both carry on.',
+      lanes: [['run', 'next line'], ['run', 'drinking']], tokens: { v: 'lane:1' } },
+  ]}
+  caption="Drawn from a script, not measured. The top half is what happens in `hand-over.go`, the bottom half in `first-cup.go`."
+/>
+
+So on an unbuffered channel, **whoever gets there first waits for the other**. It also means that once a send has finished, the sender knows somebody has the value.
+
+## When nobody is coming
+
+What if the other side never turns up? Here there's no barista and no second goroutine, only `main`:
+
+<Snippet file="send-alone.deadlock.go" />
+
+The receive is right there on the next line! But `main` is still standing on the send, waiting for a taker, so it never reaches the line that would take it.
+
+This is a **deadlock**: every goroutine is waiting, so nothing can ever happen again. Go notices and stops the program. `goroutine 1 [chan send]` tells you where it was stuck, and the error [has its own page](/errors/all-goroutines-are-asleep-deadlock/), because you'll meet it again.
+
+Keep this picture with you: a blocked goroutine is standing in a line at a channel, either the senders' line or the receivers' line. Only somebody arriving at the other side lets it out.
+
+<Coming only="java csharp">
+An unbuffered channel is Java's `SynchronousQueue`, or `Channel.CreateBounded(0)` in .NET. In Go it's what you get when you don't give a size.
+</Coming>
+
+## Buffered: room for n values
+
+Now put a counter between the two of you, with room for three cups. In code, that's a number after the type: `make(chan string, 3)`. This is a **buffered** channel.
+
+The barista can set a cup down and walk off. This program has no second goroutine at all, just like the one that got stuck. Will it get stuck too?
+
+<Snippet file="buffered.go" guess />
+
+Each send put a cup on the counter and moved straight on. Cups came off in the order they went on. `len` tells you how many are waiting, and `cap` how many fit.
+
+A counter isn't endless, though. When it's full, the next send has to wait, the same as before:
+
+<Snippet file="buffer-full.deadlock.go" />
+
+So the rule for a buffered channel is short: **a send waits only when the buffer is full, and a receive waits only when it's empty**.
+
+<Flow
+  title="A counter lets the barista get ahead, up to a point"
+  lanes={['barista', 'you']}
+  chans={[{ name: 'cups', cap: 3 }]}
+  tokens={[{ id: 'a', label: 'latte' }, { id: 'b', label: 'mocha' }, { id: 'c', label: 'chai' }, { id: 'd', label: 'cocoa' }]}
+  beats={[
+    { say: 'Three sends, and none of them waits. Each cup goes on the counter and the barista moves on.',
+      lanes: [['run', 'cups <- "chai"'], ['run', 'busy elsewhere']], tokens: { a: 'chan:0:0', b: 'chan:0:1', c: 'chan:0:2' } },
+    { say: 'The counter is full. The fourth send has to wait, holding the cup.',
+      lanes: [['wait', 'cups <- "cocoa"', 'blocked: send'], ['run', 'busy elsewhere']], tokens: { a: 'chan:0:0', b: 'chan:0:1', c: 'chan:0:2', d: 'lane:0' } },
+    { say: 'You take a cup, the oldest one. That frees a space, the waiting cup goes into it, and the barista can carry on.',
+      lanes: [['wait', 'cups <- "cocoa"', 'waking up'], ['run', 'cup := <-cups']], tokens: { a: 'lane:1', b: 'chan:0:0', c: 'chan:0:1', d: 'chan:0:2' } },
+  ]}
+  caption="Drawn from a script, not measured. The real runs are `buffered.go` and `buffer-full.deadlock.go`."
+/>
+
+<Coming only="python ruby">
+Your queues have no limit unless you ask for one, so a `put` or `push` never waits. A Go channel is the other way round: give it no size and it has no room at all.
+</Coming>
+
+## Which one should you use?
+
+Start with unbuffered. It's the simpler promise: when the send finishes, the value has been received.
+
+Add a buffer when you can say why it should be that size. For example, three goroutines will each send one result, so a buffer of 3 lets all of them finish without waiting around.
+
+Be suspicious of adding a buffer to make a deadlock go away. It only moves the problem to the day there's one more value than you allowed for.
+
+## Saying "that's all": close
+
+The barista has three orders to make. You're taking cups one after another. How do you know when to stop waiting?
+
+The sender tells you, with `close(cups)`. It means no more values are coming. A `for cup := range cups` loop keeps receiving until the channel is closed and empty, and then ends.
+
+<Snippet file="close-range.go" />
+
+Now take out that one `close`. All three coffees still get made. What happens after the third?
+
+<Snippet file="forgot-close.deadlock.go" guess />
+
+The barista finished and left, but never said so. Your loop is still standing at the counter, waiting for a fourth cup. If a `range` over a channel never ends, look for the missing `close`.
+
+You don't have to close every channel, the way you would a file. Close one when the receiver needs to know the values have stopped.
+
+## Is that a real value?
+
+Receiving from a closed, empty channel doesn't wait. You get the type's zero value at once: `""` for a string, `0` for an int.
+
+That raises a question. If you receive a `0`, did somebody send a zero, or is the channel closed? Ask for a second result, usually called `ok`. It's `false` only when the channel is closed and empty:
+
+<Snippet file="closed-receive.go" />
+
+The second line is a real zero that somebody sent, so `ok` is `true`. The last two are the closed channel talking.
+
+## Who closes a channel
+
+**The sender closes.** The sender is the one who knows there's nothing left to send. Break that rule and your program panics, in one of two ways.
+
+Sending on a closed channel panics, even if there's room in the buffer:
+
+<Snippet file="send-closed.panic.go" />
+
+Closing a channel twice panics too:
+
+<Snippet file="close-twice.panic.go" />
+
+(Each has its own page: [send on closed channel](/errors/send-on-closed-channel/) and [close of closed channel](/errors/close-of-closed-channel/).)
+
+With one sender, the answer is easy: it closes, usually with `defer close(out)`. With several, none of them can, because the others might still be sending. So one extra goroutine waits for all of them, using the `WaitGroup` from the last lesson, and then closes once:
+
+<Snippet file="many-senders.go" />
+
+## Saying which way a function uses it
+
+A function that only sends can say so in its signature with `chan<- T`. One that only receives says `<-chan T`. You pass either one an ordinary channel.
+
+<Snippet file="directional.go" />
+
+The compiler then holds the function to its word:
+
+<Snippet file="directional.fail.go" />
+
+That's everything you need to start using channels. The rest of the page is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Pipelines: a goroutine per stage
+
+Once you have channels you can plug goroutines into each other. A **pipeline** is a chain of stages, and each stage is a goroutine that receives from the one before and sends to the one after. A stage function makes its output channel, starts its goroutine, and returns the channel as `<-chan T`, so the caller can only receive. When a stage's input runs out it closes its own output, so the closes ripple down the chain like dominoes:
+
+<Snippet file="pipeline.go" />
+
+The stages run at the same time: while `squares` works on 2, `numbers` can already be waiting to hand over 3. Every channel here is unbuffered, so no stage gets more than one value ahead of the next. There are names for the two other shapes you'll build out of this. Several goroutines reading one channel, say three workers all doing `for job := range jobs`, is **fan-out**. Several channels merged into one is **fan-in**, which is the second exercise below. The Go blog's [Pipelines and cancellation](https://go.dev/blog/pipelines) works through both, and through stopping a pipeline early.
+
+## Nil channels block forever
+
+Declare a channel, forget to `make` it, and what you have is `nil`. It compiles. A send or a receive on it blocks forever, and if nothing else can run, you get a deadlock with a clue in it. Look for the words `nil chan`:
+
+<Snippet file="nil-channel.deadlock.go" />
+
+It's an easy one to write, because the channel is a struct field and no constructor ever made it. There's a sender *and* a receiver, both ready to go, both stuck on the same nil channel. Closing a nil channel doesn't block, by the way. It panics, with [close of nil channel](/errors/close-of-nil-channel/):
+
+<Snippet file="close-nil.panic.go" />
+
+This sounds like pure trap, but it turns out to be useful. In a `select` statement, a nil channel's case can never be chosen, so setting a channel variable to `nil` switches that case off. The [select](/learn/select/) lesson uses this to stop reading from a channel once it's closed.
+
+## Closing is a broadcast
+
+A send wakes one receiver. A close wakes *all* of them, because every receive on a closed channel returns at once. So a closed channel works as a starting pistol for any number of goroutines: "start", "stop", "done". You use a `chan struct{}` for this, which carries no data (an empty struct has [size zero](https://go.dev/ref/spec#Size_and_alignment_guarantees)):
+
+<Snippet file="broadcast.go" />
+
+(The `sync.Mutex` only guards the shared `ready` slice. Mutexes are in the [sync](/learn/sync/) lesson.)
+
+<Flow
+  title="A send wakes one waiter, a close wakes them all"
+  lanes={['main', 'g0', 'g1', 'g2']}
+  chans={[{ name: 'start' }]}
+  tokens={[{ id: 'v', label: '{}' }]}
+  beats={[
+    { say: 'Three goroutines reach `<-start` and stand in its line of receivers. Nothing has been sent.',
+      lanes: [['run', 'close(start)', 'about to close'], ['wait', '<-start', 'blocked: receive'], ['wait', '<-start', 'blocked: receive'], ['wait', '<-start', 'blocked: receive']] },
+    { part: 'What a send would do (the program does not)', say: 'Suppose `main` sent one value instead. Exactly one receiver would take it, and the other two would stay in line.',
+      lanes: [['run', 'start <- struct{}{}', 'if it sent'], ['wait', '<-start', 'blocked: receive'], ['run', 'ready = append(ready, 1)'], ['wait', '<-start', 'blocked: receive']], tokens: { v: 'lane:2' } },
+    { part: 'What the program does: close', say: 'What the program really does is `close(start)`. Every receive on a closed channel returns at once, so the whole line leaves together, then they take turns at the mutex to append.',
+      lanes: [['run', 'wg.Wait()'], ['run', 'ready = append(ready, 0)', 'has the lock'], ['wait', 'mu.Lock()', 'blocked: Lock'], ['wait', 'mu.Lock()', 'blocked: Lock']] },
+    { say: 'All three were released by one close, so all three ids are in the slice. They finish in any order; the program sorts them before printing `released: [0 1 2]`.',
+      lanes: [['run', 'fmt.Println("released:", ready)'], ['done'], ['done'], ['done']] },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order: some goroutines may reach `<-start` only after the close, and get through at once. Beat two is what a send would do; the real run, `broadcast.go`, only closes."
+/>
+
+You've seen this already: the [Goroutines](/learn/goroutines/#closures-capture-variables-not-values) lesson used it to hold goroutines back until a loop had finished. And `context.Context` is built on it. [`ctx.Done()`](https://pkg.go.dev/context#Context) returns a channel that's closed when the context is cancelled.
+
+## A buffer of one fixes a common leak
+
+Remember the leak from [Goroutines](/learn/goroutines/#cheap-but-not-free)? `handle` starts a goroutine to fetch a result, then returns early. The goroutine comes back with the result, tries to send it on an unbuffered channel, and nobody is ever going to receive. One stuck goroutine per call.
+
+The fix is almost insultingly small. Give the channel room for the one result. Now the goroutine can put it down and leave, whether anyone picks it up or not:
+
+<Snippet file="leak-fixed.go" />
+
+<Flow
+  title="A goroutine with nowhere to put its result never leaves"
+  lanes={['handle', 'fetcher']}
+  chans={[{ name: 'user' }, { name: 'user', cap: 1 }]}
+  boxes={[{ name: 'goroutines left behind' }]}
+  tokens={[{ id: 'u', label: 'user' }]}
+  beats={[
+    { part: 'The leaky version', say: 'The leaky version. `handle` starts the fetcher, then finds the name is empty and returns.',
+      lanes: [['done', 'return errors.New("empty name")'], ['run', 'fetchUser(name)']], boxes: ['0'] },
+    { say: 'The fetcher comes back with the result and tries to send it on the unbuffered `user`. Nobody is in the receivers\' line, and nobody ever will be.',
+      lanes: [['done'], ['stuck', 'user <- fetchUser(name)', 'blocked forever']], tokens: { u: 'lane:1' }, boxes: [{ v: '1', tone: 'bad' }] },
+    { say: 'Every bad request leaves one more of these behind. After 100 calls, `leak.go` counted 101 goroutines.',
+      lanes: [['done'], ['stuck', 'user <- fetchUser(name)', 'blocked forever']], tokens: { u: 'lane:1' }, boxes: [{ v: '100', tone: 'bad' }] },
+    { part: 'The fixed version', say: 'The fixed version: `user` has room for one. The fetcher puts the result down in the slot, without waiting for anyone.',
+      lanes: [['done'], ['run', 'user <- fetchUser(name)']], tokens: { u: 'chan:1:0' }, boxes: ['0'] },
+    { say: 'Then it returns. Nobody reads the result, and once nothing refers to the channel the garbage collector takes it, value and all.',
+      lanes: [['done'], ['done']], boxes: [{ v: '0', tone: 'ok' }] },
+  ]}
+  caption="Drawn from a script, not measured. The real runs are `leak.go` in Goroutines (101 goroutines after) and `leak-fixed.go` just above (1 after)."
+/>
+
+(`settled` gives finishing goroutines a moment to exit before counting, so the count doesn't depend on timing.) The rule to take with you: if a goroutine might outlive its receiver, it should send on a channel with room for everything it'll send, or watch a `done` channel so it can give up.
+
+## A channel as a limit
+
+Make a buffered channel with `n` slots. Before a job, put something in. After it, take something out. When all the slots are full the next goroutine has to wait, so at most `n` jobs run at once, however many goroutines you start. That's a **semaphore**, and you got it for free:
+
+<Snippet file="limit.go" />
+
+We started six goroutines and counted how many were inside the job at the same moment. Never more than two. (Don't let the `running` and `most` counting distract you, it's only there to prove the limit. The semaphore is the two lines that mention `slots`.) (Go's extended library has [`golang.org/x/sync/semaphore`](https://pkg.go.dev/golang.org/x/sync/semaphore) for weighted limits. The channel needs no import.)
+
+## Sending a value hands it over
+
+Go's motto for channels is ["Do not communicate by sharing memory; instead, share memory by communicating"](https://go.dev/doc/effective_go#sharing). The idea is that once you've sent a value, it belongs to the receiver and you stop touching it.
+
+But that's a gentleman's agreement. The channel won't enforce it. A send copies the value, and if the value is a pointer, what got copied is the pointer. So say you send an order, and then tidily reset it ready for the next one:
+
+<Snippet file="ownership.race.go" />
+
+You just zeroed the order out from under the receiver. It read `Total` while `main` was resetting it. This run printed `total 0`, another could print 250, and the race detector reports it whenever both accesses happen close together in a run, which here is every time, whichever value comes out. Send the struct itself and the receiver gets its own copy:
+
+<Snippet file="ownership.racefree.go" />
+
+Slices and maps will catch you the same way, because they're small headers that point at shared data. Send a slice and you're sharing its elements. If you want to hand one over and keep working, send a copy (`slices.Clone(s)`), or stop using it after the send.
+
+## What a channel guarantees
+
+The [Go memory model](https://go.dev/ref/mem#chan) spells out what you're promised, using the phrase "happens before". Read "A happens before B" as "whatever A did is finished, and visible, by the time B runs". A send happens before the matching receive completes, and a close happens before a receive that returns because the channel is closed. In plain words: whatever the sender wrote before `ch <- v`, the receiver sees after `<-ch`, with no mutex. That's why `close-range.go` and `many-senders.go` are race-free.
+
+Two more rules explain claims this page has already made. On an unbuffered channel, the receive happens before the send completes, which is why a `ch <- v` that has returned means the value was received. And on a channel with capacity `n`, the first receive happens before send number `n + 1` completes (and the second before `n + 2`, and so on), which is the semaphore: the third `slots <- struct{}{}` can't finish until one of the first two has been taken back out.
+
+Underneath, a channel is a small structure with a lock, a ring buffer (of size 0 for an unbuffered channel), and queues of goroutines waiting to send and to receive ([runtime/chan.go](https://go.dev/src/runtime/chan.go)). And you don't have to use one for everything. If it's a counter or a cache that several goroutines update, a `sync.Mutex` is usually simpler. The Go wiki's [Use a sync.Mutex or a channel?](https://go.dev/wiki/MutexOrChannel) puts it as channels for passing ownership and coordinating, mutexes for guarding state. Mutexes are in the [sync](/learn/sync/) lesson.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Channels click once you've deadlocked a few yourself. Put each exercise's file and its test file in a folder, run `go mod init example` once, and run `go test`. The tests use `select` with a timeout, so a channel you leave open fails the test instead of hanging it (the [select](/learn/select/) lesson explains how).
+
+<Exercise name="generate" title="A generator">
+Write `Generate(words)`, which gives back a receive-only channel that delivers each word in order and is then closed. Do the sending in a goroutine that `Generate` starts, so `Generate` itself returns at once. The tests check the words, that an empty list gives a channel that's closed straight away, and that `Generate` doesn't block when nobody receives.
+</Exercise>
+
+<Exercise name="merge" title="Merge several channels into one">
+You have several channels and you want one. Write `Merge(inputs...)`, which forwards every value from every input to one output channel, and closes the output once every input is closed and drained. This is **fan-in**: several senders, one channel, and one goroutine responsible for the close. The tests include zeros and repeated values, no inputs at all, and inputs that are closed and empty.
+</Exercise>
+
+<Exercise name="first-error" title="First error, no leaks">
+Write `Check(checks)`, which runs every check in its own goroutine and returns the first error that comes back, or `nil` if none fails. You're allowed to return as soon as you have an error. You're not allowed to leave any goroutine you started blocked forever. And the tests will know: the last one runs it 50 times and compares `runtime.NumGoroutine()` before and after.
+</Exercise>
+
+## What you can do now
+
+- Get a value out of a goroutine with a channel.
+- Say what "blocked" means, and who is waiting for whom.
+- Tell an unbuffered channel from a buffered one, and pick between them.
+- End a `range` loop by closing the channel, from the sending side.
+
+## Read more
+
+- [The Go specification](https://go.dev/ref/spec): [channel types](https://go.dev/ref/spec#Channel_types), [send statements](https://go.dev/ref/spec#Send_statements), [the receive operator](https://go.dev/ref/spec#Receive_operator) and [close](https://go.dev/ref/spec#Close).
+- [Effective Go: Channels](https://go.dev/doc/effective_go#channels) and [Share by communicating](https://go.dev/doc/effective_go#sharing).
+- [The Go memory model: channel communication](https://go.dev/ref/mem#chan).
+- [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines), on chaining stages with channels and closing them correctly.
+- [Use a sync.Mutex or a channel?](https://go.dev/wiki/MutexOrChannel) on the Go wiki.

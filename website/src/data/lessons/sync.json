@@ -1,0 +1,371 @@
+{
+ "id": "sync",
+ "title": "Mutexes, Once and the sync package",
+ "seo_title": "Go sync: Mutex, RWMutex, Once, sync.Map and atomic counters",
+ "part": "concurrency",
+ "description": "Go's sync package for programmers from other languages: Mutex, RWMutex, Once, sync.Map and atomics, with real deadlocks, race reports and vet.",
+ "layout": "steps",
+ "intro": "A museum with four doors wants one count of its visitors. Sharing that number between goroutines goes wrong in a surprising way, and this lesson shows you how to guard it.",
+ "coming_from": {
+  "python": "You know `threading.Lock`. `sync.Mutex` is that without the `with` block, so you write `mu.Lock()` and `defer mu.Unlock()`. The bit that'll catch you is that Go has no GIL, so goroutines really do run at the same time. A shared `count++` that always seemed to work in Python will lose updates.",
+  "typescript": "You've probably never needed a lock in your life, because JavaScript runs your code on one thread. Go runs goroutines on every CPU at once. So the new rule: if two goroutines touch a variable and one of them writes, it needs a `sync.Mutex`, an atomic, or a channel.",
+  "ruby": "It's your `Mutex`, without the block: `mu.Lock()`, then `defer mu.Unlock()`. What's missing is the global VM lock. Goroutines run truly in parallel, so shared data you forgot to guard goes wrong far more often than it did under MRI.",
+  "php": "Your locks have always lived in the database or the cache, because PHP runs each request alone and shares nothing in memory. A Go server runs many requests in one process, at once. The moment they share something in memory, that something needs a `sync.Mutex` or an atomic.",
+  "java": "There's no `synchronized`. A struct holds its mutex as a field and its methods lock it, and `sync.Mutex` behaves like a `ReentrantLock` with the reentrant part taken out. You'll recognise the rest: `sync.Once` replaces double-checked locking, and `sync/atomic`'s `atomic.Int64` is your `AtomicLong`.",
+  "kotlin": "You already have most of these. `sync.Mutex` is the coroutine `Mutex` from `kotlinx.coroutines.sync`, not reentrant either, and `withLock { }` is `Lock` with a `defer` `Unlock`. `sync.OnceValue` does what `by lazy` does with its default synchronized mode. And `atomic.Int64` is the `AtomicLong` you already use from `java.util.concurrent.atomic`.",
+  "csharp": "Your `lock` block becomes `mu.Lock()` with `defer mu.Unlock()`, with one catch: Go's mutex isn't reentrant. Lock it twice in one goroutine and it deadlocks. The other two translate nicely: `sync.OnceValue` is `Lazy<T>`, and `atomic.Int64`'s `Add` is `Interlocked.Increment`.",
+  "c": "It's `pthread_mutex_t`, except the zero value works (no initialiser) and `defer` handles the unlock. Copying a mutex is still a bug, as in C, but here `go vet` will tell you. And there's a race detector built in: `go run -race`, much like building with `-fsanitize=thread`.",
+  "cpp": "`sync.Mutex` is `std::mutex`, and `defer mu.Unlock()` does the job of `std::lock_guard`. So far so familiar. Now watch out for copies. C++ refuses to copy a `std::mutex`. Go will copy a struct with a mutex in it without a word, and only `go vet` objects."
+ },
+ "notes": [
+  "There's nothing to set up: a `sync.Mutex` is ready to use as declared. Keep it next to the data it guards, `mu.Lock()`, and then write `defer mu.Unlock()` on the very next line, before you can forget.",
+  "Never copy a type that holds a mutex, because the copy gets its own lock. So give it pointer receivers (`func (v *Visits)`) and pass it by pointer. `go vet` reports copies.",
+  "Go's mutex is not reentrant. If a method that holds the lock calls another method that locks it again, it'll sit there waiting for itself forever.",
+  "If it's just one counter or flag, you don't need a mutex: `sync/atomic` (`atomic.Int64`, `atomic.Bool`) is simpler. And for set-up code that should run exactly once, there's `sync.Once`, `OnceFunc` and `OnceValue`."
+ ],
+ "gotcha": {
+  "title": "A mutex that guards nothing: the value receiver",
+  "kind": "wrong",
+  "expected": "count: 1000",
+  "looks_fine": "You did everything right. The counter has a mutex, `Inc` locks it and unlocks it with `defer`, and four goroutines call it 250 times each. It's the textbook guarded counter, and in a language where a method always works on the object itself, it would be correct.",
+  "go_does": "It prints `count: 0`. Not 997. Zero! Look closely at `func (c Counter) Inc()`: that's a value receiver, so every call gets a copy of the whole `Counter`, mutex and count included. Each call very responsibly locks its own copy's mutex, adds one to its own copy's count, and throws the copy away. The real counter is never touched. The compiler accepts it. `go vet` doesn't: `Inc passes lock by value`.",
+  "why": "Go passes everything by value, receivers included. A `sync.Mutex` is a plain struct with no identity of its own, so when you copy it you get a second, separate lock. A type that holds a mutex needs pointer receivers, `func (c *Counter) Inc()`, like the fix has, and must not be copied after first use, which the `sync` documentation says in so many words. `go vet` catches the copies. Run it in CI, because `go test` runs only a few of vet's checks, and this is not one of them.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Counter struct {\n\tmu sync.Mutex\n\tn  int\n}\n\nfunc (c Counter) Inc() {\n\tc.mu.Lock()\n\tdefer c.mu.Unlock()\n\tc.n++\n}\n\nfunc main() {\n\tvar c Counter\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Add(1)\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tfor range 250 {\n\t\t\t\tc.Inc()\n\t\t\t}\n\t\t}()\n\t}\n\twg.Wait()\n\tfmt.Println(\"count:\", c.n)\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:13:9: Inc passes lock by value: example.Counter contains sync.Mutex",
+   "out": "count: 0\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Counter struct {\n\tmu sync.Mutex\n\tn  int\n}\n\nfunc (c *Counter) Inc() { // a pointer receiver: the method works on the caller's Counter\n\tc.mu.Lock()\n\tdefer c.mu.Unlock()\n\tc.n++\n}\n\nfunc main() {\n\tvar c Counter\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Add(1)\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tfor range 250 {\n\t\t\t\tc.Inc()\n\t\t\t}\n\t\t}()\n\t}\n\twg.Wait()\n\tfmt.Println(\"count:\", c.n)\n}\n",
+   "cmd": "$ go run .",
+   "out": "count: 1000\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "runs",
+    "says": "You get `count: 1000`. `self` is the object itself, never a copy, so the lock and the count are shared.",
+    "code": "import threading\n\n\nclass Counter:\n    def __init__(self):\n        self.lock = threading.Lock()\n        self.n = 0\n\n    def inc(self):  # self is the object itself, never a copy\n        with self.lock:\n            self.n += 1\n\n\nc = Counter()\n\n\ndef worker():\n    for _ in range(250):\n        c.inc()\n\n\nthreads = [threading.Thread(target=worker) for _ in range(4)]\nfor t in threads:\n    t.start()\nfor t in threads:\n    t.join()\nprint(\"count:\", c.n)\n",
+    "cmd": "$ python3 main.py",
+    "out": "count: 1000\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "runs",
+    "says": "`count: 1000`. `this` is the object itself, and the async workers take turns on one thread, so there is not even anything to lock.",
+    "code": "class Counter {\n  n = 0;\n\n  inc(): void { // `this` is the object itself, never a copy\n    this.n++;\n  }\n}\n\nconst c = new Counter();\n\nasync function worker() {\n  for (let i = 0; i < 250; i++) {\n    c.inc();\n    await null;\n  }\n}\n\nPromise.all([worker(), worker(), worker(), worker()]).then(() => console.log(\"count:\", c.n));\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "count: 1000\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "`count: 1000`, because objects are always passed by reference. Every thread locks the same `Mutex` and adds to the same `@n`.",
+    "code": "class Counter\n  attr_reader :n\n\n  def initialize\n    @lock = Mutex.new\n    @n = 0\n  end\n\n  def inc # self is the object itself, never a copy\n    @lock.synchronize { @n += 1 }\n  end\nend\n\nc = Counter.new\n4.times.map { Thread.new { 250.times { c.inc } } }.each(&:join)\nputs \"count: #{c.n}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "count: 1000\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "PHP objects are passed by handle, and standard PHP has no threads to share them between, so there is nothing to compare."
+   },
+   "java": {
+    "status": "runs",
+    "says": "You can't make this mistake here. `synchronized` locks the object itself, a method always works on the object it is called on, and Java has no value types that could be copied by accident. `count: 1000`.",
+    "code": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class Main {\n    static class Counter {\n        int n;\n\n        synchronized void inc() { // `this` is the object itself, never a copy\n            n++;\n        }\n    }\n\n    public static void main(String[] args) throws InterruptedException {\n        var c = new Counter();\n        List<Thread> threads = new ArrayList<>();\n        for (int t = 0; t < 4; t++) {\n            threads.add(Thread.ofPlatform().start(() -> {\n                for (int i = 0; i < 250; i++) c.inc();\n            }));\n        }\n        for (Thread t : threads) t.join();\n        System.out.println(\"count: \" + c.n);\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "count: 1000\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "runs",
+    "says": "`count: 1000`. A class instance is shared by reference, so all four coroutines, on `Dispatchers.Default`'s threads, get the same coroutine `Mutex` and the same count.",
+    "code": "import kotlinx.coroutines.Dispatchers\nimport kotlinx.coroutines.joinAll\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.sync.Mutex\nimport kotlinx.coroutines.sync.withLock\n\nclass Counter {\n    private val mutex = Mutex()\n    var n = 0\n        private set\n\n    suspend fun inc() = mutex.withLock { n++ } // `this` is the object itself, never a copy\n}\n\nfun main() = runBlocking {\n    val c = Counter()\n    List(4) { launch(Dispatchers.Default) { repeat(250) { c.inc() } } }.joinAll()\n    println(\"count: ${c.n}\")\n}\n",
+    "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+    "out": "count: 1000\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "runs",
+    "says": "You might expect a C# `struct`, the closest thing to a Go struct, to fall into this. It gives `count: 1000`, because a struct's instance methods get `this` by reference, so `Inc` changes the variable it is called on. C# copies structs when they are passed or assigned, not when their methods are called.",
+    "code": "// A struct, the nearest C# has to a Go struct value. Its instance methods still\n// get `this` by reference, so Inc changes the variable it is called on.\nvar c = new Counter();\nvar workers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>\n{\n    for (int i = 0; i < 250; i++) c.Inc();\n})).ToArray();\nawait Task.WhenAll(workers);\nConsole.WriteLine($\"count: {c.N}\");\n\nstruct Counter\n{\n    private readonly object gate = new();\n    public int N;\n\n    public Counter() { }\n\n    public void Inc()\n    {\n        lock (gate) { N++; }\n    }\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "count: 1000\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "wrong",
+    "says": "You can make exactly the same mistake in C. `inc(struct counter k)` compiles with `-Wall -Wextra` and no warning, and prints `count: 0`, as Go does. POSIX also says that using a copy of a mutex is undefined. Go at least has `go vet` to point it out.",
+    "code": "#include <pthread.h>\n#include <stdio.h>\n\nstruct counter {\n    pthread_mutex_t mu;\n    int n;\n};\n\nstatic struct counter c = {PTHREAD_MUTEX_INITIALIZER, 0};\n\n// Takes the struct by value: a copy of the count, and of the mutex.\nstatic void inc(struct counter k) {\n    pthread_mutex_lock(&k.mu);\n    k.n++;\n    pthread_mutex_unlock(&k.mu);\n}\n\nstatic void *worker(void *arg) {\n    (void)arg;\n    for (int i = 0; i < 250; i++) inc(c);\n    return NULL;\n}\n\nint main(void) {\n    pthread_t t[4];\n    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, worker, NULL);\n    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);\n    printf(\"count: %d\\n\", c.n);\n    return 0;\n}\n",
+    "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+    "out": "count: 0\n",
+    "exit": 0
+   },
+   "cpp": {
+    "status": "refuses",
+    "says": "C++ won't even build it. `std::mutex` has no copy constructor, so a `Counter` holding one cannot be passed by value. Go has no way to forbid a copy, so it leaves this to `go vet`.",
+    "code": "#include <iostream>\n#include <mutex>\n#include <thread>\n#include <vector>\n\nstruct Counter {\n    std::mutex mu;\n    int n = 0;\n};\n\n// Takes the Counter by value, as Go's value receiver does.\nvoid inc(Counter c) {\n    std::lock_guard lock(c.mu);\n    c.n++;\n}\n\nint main() {\n    Counter c;\n    {\n        std::vector<std::jthread> workers;\n        for (int t = 0; t < 4; t++)\n            workers.emplace_back([&c] { for (int i = 0; i < 250; i++) inc(c); });\n    }\n    std::cout << \"count: \" << c.n << \"\\n\";\n}\n",
+    "error": "main.cpp: In lambda function:\nmain.cpp:22:74: error: use of deleted function ‘Counter::Counter(const Counter&)’\n   22 |             workers.emplace_back([&c] { for (int i = 0; i < 250; i++) inc(c); });\n      |                                                                       ~~~^~~\nmain.cpp:6:8: note: ‘Counter::Counter(const Counter&)’ is implicitly deleted because the default definition would be ill-formed:\n    6 | struct Counter {\n      |        ^~~~~~~\nmain.cpp: At global scope:\nmain.cpp:6:8: error: use of deleted function ‘std::mutex::mutex(const std::mutex&)’\nIn file included from /usr/include/c++/14/mutex:47,\n                 from main.cpp:2:\n/usr/include/c++/14/bits/std_mutex.h:107:5: note: declared here\n  107 |     mutex(const mutex&) = delete;\n      |     ^~~~~\nmain.cpp:6:8: note: use ‘-fdiagnostics-all-candidates’ to display considered candidates\n    6 | struct Counter {\n      |        ^~~~~~~\nmain.cpp: In lambda function:\nmain.cpp:22:74: note: use ‘-fdiagnostics-all-candidates’ to display considered candidates\n   22 |             workers.emplace_back([&c] { for (int i = 0; i < 250; i++) inc(c); });\n      |                                                                       ~~~^~~\nmain.cpp:12:18: note:   initializing argument 1 of ‘void inc(Counter)’\n   12 | void inc(Counter c) {\n      |          ~~~~~~~~^",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main"
+   }
+  }
+ },
+ "faq": [
+  {
+   "q": "Mutex or channel?",
+   "a": "Ask whether the data is going somewhere. If you're handing it, or the job of looking after it, from one goroutine to another (a pipeline, a queue of work, a result), use a channel. If it's staying put and several goroutines read and change it in place (a cache, a counter, a map of sessions), use a mutex. The Go wiki's advice is to use whichever is most expressive or simplest, and for shared state that's usually a struct with a mutex inside and methods that lock it."
+  }
+ ],
+ "order": 29,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\n// Visits counts page views. Its mutex guards byPage: lock before touching it.\ntype Visits struct {\n\tmu     sync.Mutex\n\tbyPage map[string]int\n}\n\nfunc NewVisits() *Visits {\n\treturn &Visits{byPage: map[string]int{}}\n}\n\nfunc (v *Visits) Record(page string) {\n\tv.mu.Lock()\n\tdefer v.mu.Unlock()\n\tv.byPage[page]++\n}\n\nfunc (v *Visits) Count(page string) int {\n\tv.mu.Lock()\n\tdefer v.mu.Unlock()\n\treturn v.byPage[page]\n}\n\nfunc main() {\n\tvisits := NewVisits()\n\tvar wg sync.WaitGroup\n\tfor range 4 { // four goroutines record at the same time\n\t\twg.Add(1)\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tfor i := range 1000 {\n\t\t\t\tvisits.Record(\"/home\")\n\t\t\t\tif i%2 == 0 {\n\t\t\t\t\tvisits.Record(\"/about\")\n\t\t\t\t}\n\t\t\t}\n\t\t}()\n\t}\n\twg.Wait()\n\tfmt.Println(\"/home:\", visits.Count(\"/home\"))\n\tfmt.Println(\"/about:\", visits.Count(\"/about\"))\n}\n",
+   "cmd": "$ go run .",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import threading\n\n\nclass Visits:\n    def __init__(self):\n        self._lock = threading.Lock()  # guards by_page\n        self.by_page = {}\n\n    def record(self, page):\n        with self._lock:\n            self.by_page[page] = self.by_page.get(page, 0) + 1\n\n    def count(self, page):\n        with self._lock:\n            return self.by_page.get(page, 0)\n\n\nvisits = Visits()\n\n\ndef worker():\n    for i in range(1000):\n        visits.record(\"/home\")\n        if i % 2 == 0:\n            visits.record(\"/about\")\n\n\nthreads = [threading.Thread(target=worker) for _ in range(4)]\nfor t in threads:\n    t.start()\nfor t in threads:\n    t.join()\nprint(\"/home:\", visits.count(\"/home\"))\nprint(\"/about:\", visits.count(\"/about\"))\n",
+   "cmd": "$ python3 main.py",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// JavaScript runs your code on one thread: async functions take turns at each\n// await, so a plain Map needs no lock. (Worker threads share no objects, only\n// messages and SharedArrayBuffer memory.)\nclass Visits {\n  private byPage = new Map<string, number>();\n\n  record(page: string): void {\n    this.byPage.set(page, (this.byPage.get(page) ?? 0) + 1);\n  }\n\n  count(page: string): number {\n    return this.byPage.get(page) ?? 0;\n  }\n}\n\nconst visits = new Visits();\n\nasync function worker() {\n  for (let i = 0; i < 1000; i++) {\n    visits.record(\"/home\");\n    if (i % 2 === 0) visits.record(\"/about\");\n    await null; // let the other workers take a turn\n  }\n}\n\nPromise.all([worker(), worker(), worker(), worker()]).then(() => {\n  console.log(\"/home:\", visits.count(\"/home\"));\n  console.log(\"/about:\", visits.count(\"/about\"));\n});\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "class Visits\n  def initialize\n    @lock = Mutex.new # guards @by_page\n    @by_page = Hash.new(0)\n  end\n\n  def record(page)\n    @lock.synchronize { @by_page[page] += 1 }\n  end\n\n  def count(page)\n    @lock.synchronize { @by_page[page] }\n  end\nend\n\nvisits = Visits.new\nthreads = 4.times.map do\n  Thread.new do\n    1000.times do |i|\n      visits.record(\"/home\")\n      visits.record(\"/about\") if i.even?\n    end\n  end\nend\nthreads.each(&:join)\nputs \"/home: #{visits.count(\"/home\")}\"\nputs \"/about: #{visits.count(\"/about\")}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// Standard PHP has no threads: each request runs alone, so a counter in memory\n// needs no lock. Counters shared between requests live in a database, APCu or\n// Redis, which do their own locking. The same counting, one worker after another:\nclass Visits {\n    private array $byPage = [];\n\n    public function record(string $page): void {\n        $this->byPage[$page] = ($this->byPage[$page] ?? 0) + 1;\n    }\n\n    public function count(string $page): int {\n        return $this->byPage[$page] ?? 0;\n    }\n}\n\n$visits = new Visits();\nfor ($w = 0; $w < 4; $w++) {\n    for ($i = 0; $i < 1000; $i++) {\n        $visits->record('/home');\n        if ($i % 2 === 0) $visits->record('/about');\n    }\n}\necho \"/home: \", $visits->count('/home'), \"\\n\";\necho \"/about: \", $visits->count('/about'), \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.ArrayList;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\n\npublic class Main {\n    static class Visits {\n        private final Map<String, Integer> byPage = new HashMap<>();\n\n        synchronized void record(String page) { // the object's own lock\n            byPage.merge(page, 1, Integer::sum);\n        }\n\n        synchronized int count(String page) {\n            return byPage.getOrDefault(page, 0);\n        }\n    }\n\n    public static void main(String[] args) throws InterruptedException {\n        var visits = new Visits();\n        List<Thread> threads = new ArrayList<>();\n        for (int t = 0; t < 4; t++) {\n            threads.add(Thread.ofPlatform().start(() -> {\n                for (int i = 0; i < 1000; i++) {\n                    visits.record(\"/home\");\n                    if (i % 2 == 0) visits.record(\"/about\");\n                }\n            }));\n        }\n        for (Thread t : threads) t.join();\n        System.out.println(\"/home: \" + visits.count(\"/home\"));\n        System.out.println(\"/about: \" + visits.count(\"/about\"));\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import kotlinx.coroutines.Dispatchers\nimport kotlinx.coroutines.joinAll\nimport kotlinx.coroutines.launch\nimport kotlinx.coroutines.runBlocking\nimport kotlinx.coroutines.sync.Mutex\nimport kotlinx.coroutines.sync.withLock\n\nclass Visits {\n    private val mutex = Mutex() // guards byPage\n    private val byPage = mutableMapOf<String, Int>()\n\n    suspend fun record(page: String) = mutex.withLock {\n        byPage[page] = (byPage[page] ?: 0) + 1\n    }\n\n    suspend fun count(page: String): Int = mutex.withLock { byPage[page] ?: 0 }\n}\n\nfun main() = runBlocking {\n    val visits = Visits()\n    val workers = List(4) { // four coroutines on Dispatchers.Default's threads, one per core\n        launch(Dispatchers.Default) {\n            repeat(1000) { i ->\n                visits.record(\"/home\")\n                if (i % 2 == 0) visits.record(\"/about\")\n            }\n        }\n    }\n    workers.joinAll()\n    println(\"/home: ${visits.count(\"/home\")}\")\n    println(\"/about: ${visits.count(\"/about\")}\")\n}\n",
+   "cmd": "$ kotlinc -cp kotlinx-coroutines-core-jvm.jar Main.kt -include-runtime -d main.jar && java -cp main.jar:kotlinx-coroutines-core-jvm.jar MainKt",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "var visits = new Visits();\nvar workers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>\n{\n    for (int i = 0; i < 1000; i++)\n    {\n        visits.Record(\"/home\");\n        if (i % 2 == 0) visits.Record(\"/about\");\n    }\n})).ToArray();\nawait Task.WhenAll(workers);\nConsole.WriteLine($\"/home: {visits.Count(\"/home\")}\");\nConsole.WriteLine($\"/about: {visits.Count(\"/about\")}\");\n\nclass Visits\n{\n    private readonly Lock gate = new(); // guards byPage (System.Threading.Lock, C# 13)\n    private readonly Dictionary<string, int> byPage = new();\n\n    public void Record(string page)\n    {\n        lock (gate) { byPage[page] = byPage.GetValueOrDefault(page) + 1; }\n    }\n\n    public int Count(string page)\n    {\n        lock (gate) { return byPage.GetValueOrDefault(page); }\n    }\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <pthread.h>\n#include <stdio.h>\n\n// Two fixed pages instead of a map: C has no map type (see the Maps lesson).\nstruct visits {\n    pthread_mutex_t mu; // guards home and about\n    int home, about;\n};\n\nstatic struct visits visits = {PTHREAD_MUTEX_INITIALIZER, 0, 0};\n\nstatic void record(int *page) {\n    pthread_mutex_lock(&visits.mu);\n    (*page)++;\n    pthread_mutex_unlock(&visits.mu); // every return path must unlock: no defer in C\n}\n\nstatic void *worker(void *arg) {\n    (void)arg;\n    for (int i = 0; i < 1000; i++) {\n        record(&visits.home);\n        if (i % 2 == 0) record(&visits.about);\n    }\n    return NULL;\n}\n\nint main(void) {\n    pthread_t t[4];\n    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, worker, NULL);\n    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);\n    printf(\"/home: %d\\n/about: %d\\n\", visits.home, visits.about);\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <iostream>\n#include <mutex>\n#include <string>\n#include <thread>\n#include <unordered_map>\n#include <vector>\n\nclass Visits {\n    mutable std::mutex mu; // guards by_page\n    std::unordered_map<std::string, int> by_page;\n\npublic:\n    void record(const std::string &page) {\n        std::lock_guard lock(mu); // unlocks when it goes out of scope, like Go's defer\n        by_page[page]++;\n    }\n    int count(const std::string &page) const {\n        std::lock_guard lock(mu);\n        auto it = by_page.find(page);\n        return it == by_page.end() ? 0 : it->second;\n    }\n};\n\nint main() {\n    Visits visits;\n    std::vector<std::jthread> workers;\n    for (int t = 0; t < 4; t++) {\n        workers.emplace_back([&visits] {\n            for (int i = 0; i < 1000; i++) {\n                visits.record(\"/home\");\n                if (i % 2 == 0) visits.record(\"/about\");\n            }\n        });\n    }\n    workers.clear(); // a jthread joins when it is destroyed\n    std::cout << \"/home: \" << visits.count(\"/home\") << \"\\n\";\n    std::cout << \"/about: \" << visits.count(\"/about\") << \"\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "/home: 4000\n/about: 2000\n",
+   "exit": 0
+  }
+ },
+ "snippets": {
+  "counter-atomic.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n)\n\nfunc main() {\n\tvar visitors atomic.Int64\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 100_000 {\n\t\t\t\tvisitors.Add(1) // read, add and write in one step\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"visitors:\", visitors.Load())\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "visitors: 400000\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "counter-mutex.racefree.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvar mu sync.Mutex\n\tvisitors := 0\n\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 100_000 {\n\t\t\t\tmu.Lock()\n\t\t\t\tvisitors++ // only one goroutine at a time gets here\n\t\t\t\tmu.Unlock()\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"visitors:\", visitors)\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "visitors: 400000\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "race"
+  },
+  "counter-race.race.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvisitors := 0\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 1000 {\n\t\t\t\tvisitors++\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"visitors:\", visitors)\n}\n",
+   "cmd": "$ go run -race .",
+   "out": "==================\nWARNING: DATA RACE\nRead at 0x············ by goroutine 9:\n  main.main.func1()\n      /home/you/example/main.go:14 +0x38\n\nPrevious write at 0x············ by goroutine 11:\n  main.main.func1()\n      /home/you/example/main.go:14 +0x48\n\nGoroutine 9 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n\nGoroutine 11 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\n==================\nWARNING: DATA RACE\nWrite at 0x············ by goroutine 10:\n  main.main.func1()\n      /home/you/example/main.go:14 +0x48\n\nPrevious write at 0x············ by goroutine 9:\n  main.main.func1()\n      /home/you/example/main.go:14 +0x48\n\nGoroutine 10 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n\nGoroutine 9 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\nvisitors: 3963\nFound 2 data race(s)\nexit status 66\n",
+   "exit": 66,
+   "varies": true,
+   "lang": "go",
+   "mode": "race"
+  },
+  "counter.py": {
+   "code": "import threading\n\ncount = 0\n\n\ndef worker():\n    global count\n    for _ in range(100_000):\n        count += 1  # no lock\n\n\nthreads = [threading.Thread(target=worker) for _ in range(4)]\nfor t in threads:\n    t.start()\nfor t in threads:\n    t.join()\nprint(\"count:\", count, \"(4 threads x 100000)\")\n",
+   "cmd": "$ python3 main.py",
+   "out": "count: 400000 (4 threads x 100000)\n",
+   "exit": 0,
+   "lang": "python"
+  },
+  "defer-unlock.go": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Museum struct {\n\tmu     sync.Mutex\n\tinside int\n}\n\nfunc (m *Museum) Enter() error {\n\tm.mu.Lock()\n\tdefer m.mu.Unlock() // runs on every way out\n\tif m.inside >= 2 {\n\t\treturn errors.New(\"sorry, we're full\")\n\t}\n\tm.inside++\n\treturn nil\n}\n\nfunc main() {\n\tvar m Museum\n\tfor visitor := 1; visitor <= 4; visitor++ {\n\t\tfmt.Println(\"visitor\", visitor, m.Enter())\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "visitor 1 <nil>\nvisitor 2 <nil>\nvisitor 3 sorry, we're full\nvisitor 4 sorry, we're full\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "doors.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvisitors := 0\n\tvar wg sync.WaitGroup\n\tfor range 4 { // four doors\n\t\twg.Go(func() {\n\t\t\tfor range 100_000 {\n\t\t\t\tvisitors++\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"visitors:\", visitors)\n}\n",
+   "cmd": "$ go run .",
+   "out": "visitors: 329851\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "forgot-unlock-hang.go": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"time\"\n)\n\nvar (\n\tmu     sync.Mutex\n\tinside int\n)\n\nfunc enter() error {\n\tmu.Lock()\n\tif inside >= 2 {\n\t\treturn errors.New(\"sorry, we're full\") // the lock is never given back\n\t}\n\tinside++\n\tmu.Unlock()\n\treturn nil\n}\n\nfunc main() {\n\tenter()\n\tenter()\n\tfmt.Println(enter()) // full\n\n\tdone := make(chan error)\n\tfor range 3 { // three more visitors, each in a goroutine\n\t\tgo func() { done <- enter() }()\n\t}\n\tselect {\n\tcase err := <-done:\n\t\tfmt.Println(\"someone got an answer:\", err)\n\tcase <-time.After(500 * time.Millisecond):\n\t\tfmt.Println(\"no answer in 500ms\")\n\t}\n\tfmt.Println(\"goroutines stuck in Lock:\", runtime.NumGoroutine()-1)\n}\n",
+   "cmd": "$ go run .",
+   "out": "sorry, we're full\nno answer in 500ms\ngoroutines stuck in Lock: 3\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "forgot-unlock.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Museum struct {\n\tmu     sync.Mutex\n\tinside int\n}\n\nfunc (m *Museum) Enter() error {\n\tm.mu.Lock()\n\tif m.inside >= 2 { // a very small museum\n\t\treturn errors.New(\"sorry, we're full\") // leaves with the lock still held\n\t}\n\tm.inside++\n\tm.mu.Unlock()\n\treturn nil\n}\n\nfunc main() {\n\tvar m Museum\n\tfor visitor := 1; visitor <= 4; visitor++ {\n\t\tfmt.Println(\"visitor\", visitor, m.Enter())\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "visitor 1 <nil>\nvisitor 2 <nil>\nvisitor 3 sorry, we're full\nfatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [sync.Mutex.Lock]:\ninternal/sync.runtime_SemacquireMutex(0x············?, 0xf8?, 0x1c?)\n\t/usr/local/go/src/runtime/sema.go:95 +0x28\ninternal/sync.(*Mutex).lockSlow(0x············)\n\t/usr/local/go/src/internal/sync/mutex.go:149 +0x174\ninternal/sync.(*Mutex).Lock(...)\n\t/usr/local/go/src/internal/sync/mutex.go:70\nsync.(*Mutex).Lock(...)\n\t/usr/local/go/src/sync/mutex.go:46\nmain.(*Museum).Enter(0x············)\n\t/home/you/example/main.go:15 +0x6c\nmain.main()\n\t/home/you/example/main.go:27 +0x80\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "museum.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Museum struct {\n\tmu       sync.Mutex // guards visitors\n\tvisitors int\n}\n\nfunc (m *Museum) Enter() {\n\tm.mu.Lock()\n\tdefer m.mu.Unlock()\n\tm.visitors++\n}\n\nfunc main() {\n\tvar m Museum\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 1000 {\n\t\t\t\tm.Enter()\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"visitors:\", m.visitors)\n}\n",
+   "cmd": "$ go run .",
+   "out": "visitors: 4000\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "once-panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc try(name string, f func()) {\n\tdefer func() {\n\t\tif r := recover(); r != nil {\n\t\t\tfmt.Printf(\"%s: panicked with %q\\n\", name, r)\n\t\t} else {\n\t\t\tfmt.Printf(\"%s: returned normally\\n\", name)\n\t\t}\n\t}()\n\tf()\n}\n\nfunc main() {\n\tvar once sync.Once\n\tsetup := func() { panic(\"setup failed\") }\n\ttry(\"Once.Do, 1st call\", func() { once.Do(setup) })\n\ttry(\"Once.Do, 2nd call\", func() { once.Do(setup) }) // counts as done: setup never runs again\n\n\tf := sync.OnceFunc(setup)\n\ttry(\"OnceFunc, 1st call\", f)\n\ttry(\"OnceFunc, 2nd call\", f) // panics again, with the same value\n}\n",
+   "cmd": "$ go run .",
+   "out": "Once.Do, 1st call: panicked with \"setup failed\"\nOnce.Do, 2nd call: returned normally\nOnceFunc, 1st call: panicked with \"setup failed\"\nOnceFunc, 2nd call: panicked with \"setup failed\"\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "once-value.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"sync\"\n)\n\nvar price = sync.OnceValue(func() int {\n\tfmt.Println(\"(looking up the ticket price)\")\n\treturn 12\n})\n\nvar hours = sync.OnceValues(func() (string, error) {\n\tfmt.Println(\"(reading hours.txt)\")\n\tb, err := os.ReadFile(\"hours.txt\") // there is no such file\n\treturn string(b), err\n})\n\nfunc main() {\n\tfmt.Println(\"price:\", price())\n\tfmt.Println(\"price:\", price())\n\n\tfor range 2 {\n\t\t_, err := hours()\n\t\tfmt.Println(\"error:\", err)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "(looking up the ticket price)\nprice: 12\nprice: 12\n(reading hours.txt)\nerror: open hours.txt: no such file or directory\nerror: open hours.txt: no such file or directory\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "once.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvar lights sync.Once\n\tvar wg sync.WaitGroup\n\tfor range 4 { // four doors, all opening at once\n\t\twg.Go(func() {\n\t\t\tlights.Do(func() { fmt.Println(\"switching the lights on\") })\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"all four doors are open\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "switching the lights on\nall four doors are open\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "reentrant.deadlock.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Museum struct {\n\tmu       sync.Mutex\n\tvisitors int\n}\n\nfunc (m *Museum) Count() int {\n\tm.mu.Lock()\n\tdefer m.mu.Unlock()\n\treturn m.visitors\n}\n\nfunc (m *Museum) Report() {\n\tm.mu.Lock()\n\tdefer m.mu.Unlock()\n\tfmt.Println(\"writing the report...\")\n\tfmt.Println(\"visitors:\", m.Count()) // Count wants the lock we're holding\n}\n\nfunc main() {\n\tvar m Museum\n\tm.Report()\n}\n",
+   "cmd": "$ go run .",
+   "out": "writing the report...\nfatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [sync.Mutex.Lock]:\ninternal/sync.runtime_SemacquireMutex(0x············?, 0xf8?, 0x16?)\n\t/usr/local/go/src/runtime/sema.go:95 +0x28\ninternal/sync.(*Mutex).lockSlow(0x············)\n\t/usr/local/go/src/internal/sync/mutex.go:149 +0x174\ninternal/sync.(*Mutex).Lock(...)\n\t/usr/local/go/src/internal/sync/mutex.go:70\nsync.(*Mutex).Lock(...)\n\t/usr/local/go/src/sync/mutex.go:46\nmain.(*Museum).Count(0x············)\n\t/home/you/example/main.go:14 +0x78\nmain.(*Museum).Report(0x············)\n\t/home/you/example/main.go:23 +0xd4\nmain.main()\n\t/home/you/example/main.go:28 +0x30\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "rw-cache.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\n// Prices is read far more often than it is written.\ntype Prices struct {\n\tmu     sync.RWMutex\n\tbyName map[string]int\n}\n\nfunc (p *Prices) Get(name string) (int, bool) {\n\tp.mu.RLock() // many goroutines can hold the read lock at once\n\tdefer p.mu.RUnlock()\n\tv, ok := p.byName[name]\n\treturn v, ok\n}\n\nfunc (p *Prices) Set(name string, cents int) {\n\tp.mu.Lock() // a writer waits for every reader to leave, and keeps the others out\n\tdefer p.mu.Unlock()\n\tp.byName[name] = cents\n}\n\nfunc main() {\n\tp := &Prices{byName: map[string]int{\"tea\": 250}}\n\tvar wg sync.WaitGroup\n\tfor range 8 {\n\t\twg.Go(func() {\n\t\t\tfor range 1000 {\n\t\t\t\tp.Get(\"tea\")\n\t\t\t}\n\t\t})\n\t}\n\twg.Go(func() { p.Set(\"tea\", 275) })\n\twg.Wait()\n\tv, _ := p.Get(\"tea\")\n\tfmt.Println(\"tea:\", v)\n}\n",
+   "cmd": "$ go run .",
+   "out": "tea: 275\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "rwmutex.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvar rw sync.RWMutex\n\n\trw.RLock()\n\tfmt.Println(\"a second reader gets in:\", rw.TryRLock())\n\tfmt.Println(\"a writer gets in:\", rw.TryLock())\n\trw.RUnlock()\n\trw.RUnlock()\n\n\trw.Lock()\n\tfmt.Println(\"with a writer in, a reader gets in:\", rw.TryRLock())\n\trw.Unlock()\n\tfmt.Println(\"after the writer, a reader gets in:\", rw.TryRLock())\n\trw.RUnlock()\n}\n",
+   "cmd": "$ go run .",
+   "out": "a second reader gets in: true\na writer gets in: false\nwith a writer in, a reader gets in: false\nafter the writer, a reader gets in: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "sync-map.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\tvar sessions sync.Map // ready to use; any keys and values\n\n\tvar wg sync.WaitGroup\n\tfor i := range 5 {\n\t\twg.Go(func() {\n\t\t\t// LoadOrStore: keep the first value stored for a key, and say whether it was there.\n\t\t\tsessions.LoadOrStore(\"user-7\", fmt.Sprint(\"session from goroutine \", i))\n\t\t})\n\t}\n\twg.Wait()\n\n\tv, ok := sessions.Load(\"user-7\")\n\tfmt.Println(\"found:\", ok, \"a string:\", v.(string) != \"\")\n\tn := 0\n\tsessions.Range(func(k, v any) bool { n++; return true })\n\tfmt.Println(\"entries:\", n)\n\n\tsessions.Store(\"user-8\", 42) // keys and values are of type any: nothing checks them\n\tv, _ = sessions.Load(\"user-8\")\n\t_, isString := v.(string)\n\tfmt.Println(\"user-8 holds a string:\", isString)\n}\n",
+   "cmd": "$ go run .",
+   "out": "found: true a string: true\nentries: 1\nuser-8 holds a string: false\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "unlock-unlocked.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nvar (\n\tmu    sync.Mutex\n\tqueue = []string{\"a\", \"b\"}\n)\n\nfunc pop() string {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\titem := queue[0]\n\tqueue = queue[1:]\n\tmu.Unlock() // \"release early\": now the deferred Unlock is one too many\n\treturn item\n}\n\nfunc main() {\n\tdefer func() {\n\t\tfmt.Println(\"recovered:\", recover()) // never runs: this is not a panic\n\t}()\n\tfmt.Println(pop())\n}\n",
+   "cmd": "$ go run .",
+   "out": "fatal error: sync: unlock of unlocked mutex\n\ngoroutine 1 [running]:\ninternal/sync.fatal({0xb4cad?, 0x0?})\n\t/usr/local/go/src/runtime/panic.go:1207 +0x20\ninternal/sync.(*Mutex).unlockSlow(0x············, 0x············)\n\t/usr/local/go/src/internal/sync/mutex.go:204 +0x38\ninternal/sync.(*Mutex).Unlock(...)\n\t/usr/local/go/src/internal/sync/mutex.go:198\nsync.(*Mutex).Unlock(...)\n\t/usr/local/go/src/sync/mutex.go:65\nmain.pop()\n\t/home/you/example/main.go:19 +0x188\nmain.main()\n\t/home/you/example/main.go:26 +0x38\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "value-receiver.vet.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\ntype Museum struct {\n\tmu       sync.Mutex // guards visitors\n\tvisitors int\n}\n\nfunc (m Museum) Enter() { // the * is gone\n\tm.mu.Lock()\n\tdefer m.mu.Unlock()\n\tm.visitors++\n}\n\nfunc main() {\n\tvar m Museum\n\tvar wg sync.WaitGroup\n\tfor range 4 {\n\t\twg.Go(func() {\n\t\t\tfor range 1000 {\n\t\t\t\tm.Enter()\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"visitors:\", m.visitors)\n}\n",
+   "cmd": "$ go run .",
+   "vet": "main.go:13:9: Enter passes lock by value: example.Museum contains sync.Mutex",
+   "out": "visitors: 0\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "vet"
+  }
+ },
+ "exercises": {
+  "bank": {
+   "starter": "package bank\n\nimport \"sync\"\n\n// Account is a bank account. Every account has a different ID.\ntype Account struct {\n\tID      int\n\tmu      sync.Mutex\n\tbalance int\n}\n\nfunc (a *Account) Balance() int {\n\ta.mu.Lock()\n\tdefer a.mu.Unlock()\n\treturn a.balance\n}\n\n// Transfer moves n from one account to another, holding both locks so that no\n// one sees the money in neither or both accounts. Transfers in opposite\n// directions run at the same time, so the locks must always be taken in the\n// same order: by ID, lower first.\nfunc Transfer(from, to *Account, n int) {\n\tpanic(\"TODO: pick first and second by ID, lock both (deferring the unlocks), then move n\")\n}\n",
+   "test": "package bank\n\nimport (\n\t\"sync\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestOneTransfer(t *testing.T) {\n\ta, b := &Account{ID: 1, balance: 100}, &Account{ID: 2, balance: 100}\n\tTransfer(a, b, 30)\n\tif a.Balance() != 70 || b.Balance() != 130 {\n\t\tt.Errorf(\"got a=%d b=%d, want 70 and 130\", a.Balance(), b.Balance())\n\t}\n}\n\nfunc TestBothWaysAtOnce(t *testing.T) {\n\ta, b := &Account{ID: 1, balance: 1000}, &Account{ID: 2, balance: 1000}\n\tdone := make(chan struct{})\n\tgo func() {\n\t\tvar wg sync.WaitGroup\n\t\tfor range 2000 {\n\t\t\twg.Go(func() { Transfer(a, b, 1) })\n\t\t\twg.Go(func() { Transfer(b, a, 1) })\n\t\t}\n\t\twg.Wait()\n\t\tclose(done)\n\t}()\n\tselect {\n\tcase <-done:\n\tcase <-time.After(5 * time.Second):\n\t\tt.Fatal(\"transfers did not finish in 5s: the locks were taken in different orders and deadlocked\")\n\t}\n\tif a.Balance() != 1000 || b.Balance() != 1000 {\n\t\tt.Errorf(\"got a=%d b=%d, want 1000 each\", a.Balance(), b.Balance())\n\t}\n}\n",
+   "starter_run": {
+    "code": "package bank\n\nimport \"sync\"\n\n// Account is a bank account. Every account has a different ID.\ntype Account struct {\n\tID      int\n\tmu      sync.Mutex\n\tbalance int\n}\n\nfunc (a *Account) Balance() int {\n\ta.mu.Lock()\n\tdefer a.mu.Unlock()\n\treturn a.balance\n}\n\n// Transfer moves n from one account to another, holding both locks so that no\n// one sees the money in neither or both accounts. Transfers in opposite\n// directions run at the same time, so the locks must always be taken in the\n// same order: by ID, lower first.\nfunc Transfer(from, to *Account, n int) {\n\tpanic(\"TODO: pick first and second by ID, lock both (deferring the unlocks), then move n\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestOneTransfer (0.00s)\npanic: TODO: pick first and second by ID, lock both (deferring the unlocks), then move n [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Transfer(...)\n\t/home/you/example/bank.go:23\nexample.TestOneTransfer(0x············?)\n\t/home/you/example/bank_test.go:11 +0x78\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.003s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package bank\n\nimport \"sync\"\n\n// Account is a bank account. Every account has a different ID.\ntype Account struct {\n\tID      int\n\tmu      sync.Mutex\n\tbalance int\n}\n\nfunc (a *Account) Balance() int {\n\ta.mu.Lock()\n\tdefer a.mu.Unlock()\n\treturn a.balance\n}\n\n// Transfer moves n from one account to another, holding both locks so that no\n// one sees the money in neither or both accounts. Transfers in opposite\n// directions run at the same time, so the locks must always be taken in the\n// same order: by ID, lower first.\nfunc Transfer(from, to *Account, n int) {\n\tfirst, second := from, to\n\tif to.ID < from.ID {\n\t\tfirst, second = to, from\n\t}\n\tfirst.mu.Lock()\n\tdefer first.mu.Unlock()\n\tsecond.mu.Lock()\n\tdefer second.mu.Unlock()\n\tfrom.balance -= n\n\tto.balance += n\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.002s\n",
+    "exit": 0
+   }
+  },
+  "lazy": {
+   "starter": "package lazy\n\nimport \"sync\"\n\n// Cached wraps load so that it runs at most once, however many goroutines call\n// the returned function at the same time. Every call returns load's value and\n// error from that one run.\nfunc Cached(load func() (string, error)) func() (string, error) {\n\t_ = sync.OnceValues[string, error] // a hint\n\tpanic(\"TODO: one line with sync.OnceValues\")\n}\n",
+   "test": "package lazy\n\nimport (\n\t\"errors\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestLoadsOnce(t *testing.T) {\n\tvar calls atomic.Int32\n\tget := Cached(func() (string, error) {\n\t\tcalls.Add(1)\n\t\ttime.Sleep(10 * time.Millisecond) // slow, so the callers overlap\n\t\treturn \"config\", nil\n\t})\n\tvar wg sync.WaitGroup\n\tfor range 50 {\n\t\twg.Go(func() {\n\t\t\tif v, err := get(); v != \"config\" || err != nil {\n\t\t\t\tt.Errorf(\"got %q, %v; want \\\"config\\\", nil\", v, err)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tif n := calls.Load(); n != 1 {\n\t\tt.Errorf(\"load ran %d times, want 1\", n)\n\t}\n}\n\nfunc TestKeepsTheError(t *testing.T) {\n\tvar calls atomic.Int32\n\tboom := errors.New(\"no such file\")\n\tget := Cached(func() (string, error) {\n\t\tcalls.Add(1)\n\t\treturn \"\", boom\n\t})\n\tfor range 3 {\n\t\tif _, err := get(); err != boom {\n\t\t\tt.Errorf(\"got error %v, want %v\", err, boom)\n\t\t}\n\t}\n\tif n := calls.Load(); n != 1 {\n\t\tt.Errorf(\"load ran %d times, want 1: an error is cached too\", n)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package lazy\n\nimport \"sync\"\n\n// Cached wraps load so that it runs at most once, however many goroutines call\n// the returned function at the same time. Every call returns load's value and\n// error from that one run.\nfunc Cached(load func() (string, error)) func() (string, error) {\n\t_ = sync.OnceValues[string, error] // a hint\n\tpanic(\"TODO: one line with sync.OnceValues\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestLoadsOnce (0.00s)\npanic: TODO: one line with sync.OnceValues [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Cached(...)\n\t/home/you/example/lazy.go:10\nexample.TestLoadsOnce(0x············?)\n\t/home/you/example/lazy_test.go:13 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.003s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package lazy\n\nimport \"sync\"\n\n// Cached wraps load so that it runs at most once, however many goroutines call\n// the returned function at the same time. Every call returns load's value and\n// error from that one run.\nfunc Cached(load func() (string, error)) func() (string, error) {\n\treturn sync.OnceValues(load)\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.012s\n",
+    "exit": 0
+   }
+  },
+  "tally": {
+   "starter": "package tally\n\nimport \"sync\"\n\n// Tally counts votes per name. Its methods are called from many goroutines at\n// once. The zero value is ready to use.\ntype Tally struct {\n\tmu    sync.Mutex\n\tvotes map[string]int\n}\n\n// Vote adds one vote for name.\nfunc (t *Tally) Vote(name string) {\n\tpanic(\"TODO: lock t.mu (defer the unlock), make t.votes if it is nil, and add one\")\n}\n\n// Votes returns the number of votes for name.\nfunc (t *Tally) Votes(name string) int {\n\tpanic(\"TODO: lock t.mu, defer the unlock, and read t.votes[name] (a nil map reads as 0)\")\n}\n",
+   "test": "package tally\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestZeroValue(t *testing.T) {\n\tvar tl Tally\n\tif got := tl.Votes(\"ana\"); got != 0 {\n\t\tt.Errorf(\"Votes on an empty Tally = %d, want 0\", got)\n\t}\n\ttl.Vote(\"ana\")\n\tif got := tl.Votes(\"ana\"); got != 1 {\n\t\tt.Errorf(\"after one vote, Votes = %d, want 1\", got)\n\t}\n}\n\nfunc TestManyGoroutines(t *testing.T) {\n\tvar tl Tally\n\tvar wg sync.WaitGroup\n\tfor range 8 {\n\t\twg.Go(func() {\n\t\t\tfor range 500 {\n\t\t\t\ttl.Vote(\"ana\")\n\t\t\t\ttl.Vote(\"bo\")\n\t\t\t\t_ = tl.Votes(\"ana\") // readers at the same time as writers\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tif a, b := tl.Votes(\"ana\"), tl.Votes(\"bo\"); a != 4000 || b != 4000 {\n\t\tt.Errorf(\"got ana=%d bo=%d, want 4000 each\", a, b)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package tally\n\nimport \"sync\"\n\n// Tally counts votes per name. Its methods are called from many goroutines at\n// once. The zero value is ready to use.\ntype Tally struct {\n\tmu    sync.Mutex\n\tvotes map[string]int\n}\n\n// Vote adds one vote for name.\nfunc (t *Tally) Vote(name string) {\n\tpanic(\"TODO: lock t.mu (defer the unlock), make t.votes if it is nil, and add one\")\n}\n\n// Votes returns the number of votes for name.\nfunc (t *Tally) Votes(name string) int {\n\tpanic(\"TODO: lock t.mu, defer the unlock, and read t.votes[name] (a nil map reads as 0)\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestZeroValue (0.00s)\npanic: TODO: lock t.mu, defer the unlock, and read t.votes[name] (a nil map reads as 0) [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*Tally).Votes(...)\n\t/home/you/example/tally.go:19\nexample.TestZeroValue(0x············?)\n\t/home/you/example/tally_test.go:10 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.004s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package tally\n\nimport \"sync\"\n\n// Tally counts votes per name. Its methods are called from many goroutines at\n// once. The zero value is ready to use.\ntype Tally struct {\n\tmu    sync.Mutex\n\tvotes map[string]int\n}\n\n// Vote adds one vote for name.\nfunc (t *Tally) Vote(name string) {\n\tt.mu.Lock()\n\tdefer t.mu.Unlock()\n\tif t.votes == nil {\n\t\tt.votes = map[string]int{}\n\t}\n\tt.votes[name]++\n}\n\n// Votes returns the number of votes for name.\nfunc (t *Tally) Votes(name string) int {\n\tt.mu.Lock()\n\tdefer t.mu.Unlock()\n\treturn t.votes[name]\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.001s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

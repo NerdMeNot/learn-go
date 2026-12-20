@@ -1,0 +1,586 @@
+---
+title: "Raft, by killing things"
+description: "Learn the Raft consensus algorithm in Go by building it: leader election, terms and log replication, each rule added after a real run goes badly wrong."
+sidebar:
+  label: "Raft, by killing things"
+read:
+  order: 14
+  shelf: "When it's in production"
+  dek: "You turned a feature flag off, the server said ok, and the flag is on. Let's find out how, by switching five servers off until we've invented Raft."
+  cover: "you, to n1: turn new_checkout off\nn1: ok, new_checkout is off\nis new_checkout on?\nn1 says on"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+import Cluster from '../../../components/read/raft-by-killing-things/Cluster.astro'
+import Overlap from '../../../components/read/raft-by-killing-things/Overlap.astro'
+import TwoDiaries from '../../../components/read/raft-by-killing-things/TwoDiaries.astro'
+
+The new checkout page is charging some people twice.
+
+This is why you put it behind a feature flag. You don't need to find the bug, or roll anything back, or be brave. You turn `new_checkout` off, and you find the bug on Monday. So you turn it off:
+
+```text
+   3000ms  you, to n1: turn new_checkout off
+   3000ms    n1: ok, new_checkout is off
+```
+
+It said ok. You post "flag's off, we're good" in the incident channel, somebody reacts with a little green tick, and you go and make tea.
+
+You come back and, mostly out of superstition, you check:
+
+```text
+   6500ms  is new_checkout on?
+           n1 says on
+           n2 says on
+           n3 says on
+           n4 says on   (and thinks it's the leader, term 3)
+           n5 says on
+```
+
+It's on. On all five servers, including n1, the one that told you ok. Nobody turned it back on. Nothing crashed. There isn't an error in any log, because as far as every one of those servers is concerned, they did their job perfectly.
+
+By the end of this post you'll be able to explain that, line by line. You'll also have invented most of the interesting half of Raft, the algorithm that stops it happening in things like etcd, which is where [Kubernetes keeps its state](https://kubernetes.io/docs/concepts/architecture/). We're going to get there by writing the obvious thing and then switching servers off until it does something terrible.
+
+You don't need to have heard the word "consensus". If you can read a struct, a method and a `switch` in Go, you know enough.
+
+## Five computers that don't exist
+
+We want to store one value: is `new_checkout` on or off?
+
+If it lives on one server and that server dies, we have no flag, and it will die during the incident where we need the flag. So we'll keep it on five servers, called n1 to n5. Now any one of them can catch fire and the other four still know the answer. All we have to do is keep five copies the same.
+
+That last sentence is the entire article.
+
+To break things properly we need to be able to switch a server off at an exact moment, or cut the network between two of them, and then do it *again*, identically, after we've changed the code. Real goroutines on a real network won't give us that. You'd get a different bug every run and spend the week wondering whether you fixed it or got lucky.
+
+So we'll fake the network and the clock. It's about 130 lines, and a server is anything with these three methods:
+
+```go
+type Server interface {
+	Tick()                     // one millisecond has passed
+	Receive(from int, msg any) // a message has arrived
+	Restart()                  // someone has switched you back on
+}
+```
+
+The simulator counts milliseconds in a loop. Every millisecond it delivers whatever messages are due and calls `Tick` on every server that's switched on. A message takes somewhere between 5 and 15 milliseconds to arrive, picked by a random number generator that always starts from the same seed. Which means it isn't really random at all: run the same program twice and you get the same messages, in the same order, at the same millisecond.
+
+It can also do the three mean things we care about:
+
+```go
+net.Kill(1)    // n1 is now switched off
+net.Start(1)   // ...and now it's back, with whatever it had saved
+net.Cut(1, 2)  // n1 and n2 can talk to each other, but not to n3, n4 or n5
+```
+
+And since the clock is a variable, an hour takes about as long as you'd like it to. That'll be fun later.
+
+(Go has a package for faking time around real goroutines, [testing/synctest](https://pkg.go.dev/testing/synctest), and it's very good. We don't want goroutines at all here, because we want to choose the order messages arrive in.)
+
+## Attempt 1: just tell everybody
+
+How do you keep five copies the same? Well. When one of them changes, it tells the other four.
+
+```go
+// Set is what happens when somebody changes the flag on this server.
+func (s *server) Set(who, value string) {
+	s.checkout = value                  // change my copy
+	s.net.Broadcast(s.id, update{value}) // and tell the other four
+}
+
+// Receive is what happens when another server tells this one about a change.
+func (s *server) Receive(from int, msg any) {
+	s.checkout = msg.(update).value // if you say so
+}
+```
+
+I can't find anything wrong with that. Let's try it, with two changes at nearly the same time. You turn the flag off by talking to n1. Two milliseconds later, a deploy script that doesn't know there's an incident turns it on by talking to n5.
+
+Have a guess before you open this. Once every message has arrived and everything has gone quiet, what does n1 think the flag is? What does n5 think?
+
+<details>
+<summary>Got a guess? Open this to run it</summary>
+
+<Session guide="articles-raft-by-killing-things" run="everyone" />
+
+</details>
+
+They swapped!
+
+You told n1 "off", and n1 says on. The script told n5 "on", and n5 says off. Each of them made its own change first and then received the other one's, so each of them finished by believing the other one.
+
+And the three in the middle got both messages, in whichever order the network felt like delivering them. n4 heard "on" and then "off". n2 heard "off" and then "on".
+
+<Cluster
+  scene="crossing"
+  title="Same two messages, different order, different truth"
+  caption="This is the run above, slowed down about 800 times. Every message arrives in the order and at the moment it really arrived."
+/>
+
+If you've ever texted a friend "let's do mine" at the exact moment they texted you "let's do yours", and then you've each set off for the other one's flat, you have personally experienced this bug.
+
+The nasty part is that nothing failed. No message was lost and no server died, so there's nothing to retry and nothing to alert on. You can wait a year and n1 and n5 will still disagree.
+
+So hearing every change isn't enough. Everyone has to agree on *which change came first*. Getting a group of computers to agree on something like that, while some of them are broken, is called **consensus**. That's the word. You now know the word.
+
+## Attempt 2: put somebody in charge
+
+The quickest way to get five computers to agree on an order is to let one of them pick it. n1 is the leader. Every change goes through n1, n1 decides what order they happened in, and the others do as they're told.
+
+```go
+// Set reports whether this server was willing to take the change.
+func (s *server) Set(value string) bool {
+	if s.id != leader {
+		return false // not my job
+	}
+	s.checkout = value
+	s.net.Broadcast(s.id, update{value})
+	return true
+}
+```
+
+Same two changes as before. Then, once that's settled, we switch off n1 and try to turn the flag off.
+
+<Session guide="articles-raft-by-killing-things" run="boss" />
+
+The top half is great. You said off, the script said on a moment later, and all five servers agree it's on. You might not *like* that answer, but it's one answer.
+
+Then read the bottom half. n2: not my job. n3: not my job. n4, n5: ask n1. n1 is a smoking crater. So we waited an hour (it's a fake clock, I didn't really wait) and asked again, in capitals, and got the same four replies.
+
+We bought five servers so that one could die. We have four perfectly healthy computers standing around a dead one, politely referring us to the corpse.
+
+## Attempt 3: if the leader's dead, take over
+
+So the others need to notice, and somebody needs to step up.
+
+How do you notice that a computer has died? It isn't going to tell you. Trains have a nice solution to this, called a dead man's switch: the driver has to keep pressing something every so often, and if the pressing stops, the train assumes the worst and brakes. It never has to work out what happened to the driver. It only has to notice that "I'm fine" stopped arriving.
+
+We can do that. The leader says "still here" every 50 milliseconds. This message is called a **heartbeat**. And any server that hasn't heard a heartbeat for 200 milliseconds assumes the leader is dead and takes the job:
+
+```go
+func (s *server) Tick() {
+	now := s.net.Now
+	switch {
+	case s.leader && now%50 == 0:
+		s.net.Broadcast(s.id, stillHere{})
+	case !s.leader && now-s.lastHeard > 200:
+		s.net.Say("n%d: it's been too quiet. I'M THE LEADER NOW", s.id)
+		s.leader = true
+		s.net.Broadcast(s.id, stillHere{})
+	}
+}
+```
+
+You might already see it. We switch off n1. How many leaders do we have a second later?
+
+<Session guide="articles-raft-by-killing-things" run="crown" />
+
+Four. All of them, within seven milliseconds of each other.
+
+Of course they did. They were all listening to the same heartbeat, so they all noticed it stop at about the same time. And nothing in that code asks anybody else. Each one promoted itself, on its own authority. We went from "nobody will take a change" to "everybody will take a change", which puts us straight back in attempt 1 with extra steps.
+
+## Attempt 4: fine, we'll vote
+
+Taking the job can't be something you decide on your own. You have to ask.
+
+So when a server runs out of patience, it becomes a **candidate**. It votes for itself and asks the other four, "vote for me". Each server gets one vote and gives it to the first candidate who asks. If you collect three votes, you're the leader.
+
+Why three? Because there are only five votes. If you have three, there are two left for everybody else put together, so *it is impossible for anyone else to have three*. That's the whole trick, and it's why you keep hearing the word **majority** around this stuff. Two servers can't both win the same election, however the messages get delayed, and nobody has to coordinate anything to make that true.
+
+But I just smuggled in the words "the same election". There's going to be more than one. The leader we elect today will die next week, and everybody will need their vote back.
+
+So we number them. Election 1, election 2, election 3. Every message carries the number. It works like a version number on a document: if someone sends you v3 and you've already got v7, you don't need to read it to know it's out of date. And if someone sends you v8, you know straight away that the world moved on without you.
+
+Raft calls this number the **term**, and there's one rule that goes with it. If you ever see a term higher than yours, adopt it, stop being whatever you were, and take your vote back:
+
+```go
+func (s *server) see(term int) {
+	if term > s.term { // there's been an election I didn't know about
+		s.term, s.role, s.votedFor = term, follower, 0
+	}
+}
+```
+
+That includes leaders. A leader who hears about a newer term quietly goes back to being a follower. Hang on to that, it matters later.
+
+With terms, voting is a few lines:
+
+```go
+case voteForMe:
+	s.see(m.term)
+	// same election, and I haven't given my vote to somebody else?
+	if m.term == s.term && (s.votedFor == 0 || s.votedFor == from) {
+		s.votedFor, s.quietFor = from, 0
+		s.net.Send(s.id, from, youHaveMyVote{s.term})
+	}
+```
+
+This feels really solid. Five servers, everybody waits 200ms, somebody calls an election. Let's turn them on.
+
+<Session guide="articles-raft-by-killing-things" run="vote" />
+
+Read the first five lines. At 200 milliseconds, all five ran out of patience. In the same millisecond. All five called election 1, all five voted for themselves, and by the time anybody's "vote for me" arrived, nobody had a vote left to give.
+
+One vote each. Nobody wins. So they wait 200 milliseconds and, being identical, do it again. In the same millisecond.
+
+Then read the last line. We left them alone for an hour and they held **eighteen thousand elections** without electing anybody. No server was broken at any point. I find this deeply relatable.
+
+## Attempt 5: make some of them more impatient
+
+You know when you walk towards someone in a corridor and you both step left to let the other past, and then you both step right, and then you both step left again? You don't get out of that with a better rule, because you're both running the same rule. You get out of it when one of you hesitates.
+
+So we'll make them hesitate. Every time a server starts its clock again, it rolls for how much silence it'll put up with: anything from 150 to 300 milliseconds.
+
+```go
+// wait starts the clock again, with a new roll of the dice for how long.
+func (s *server) wait() {
+	s.quietFor = 0
+	s.timeout = s.net.Between(150, 300)
+}
+```
+
+That's the only real change. One of them will usually run out first, ask, and have its three votes before the others have finished being patient.
+
+It sounds too dumb to be in a famous algorithm, but here's section 5.2 of [the Raft paper](https://raft.github.io/raft.pdf): "election timeouts are chosen randomly from a fixed interval (e.g., 150–300ms)". That's where I got our numbers.
+
+Now we get to have some fun with it. Let's elect a leader and kill it. Then kill whoever replaces it. Then kill whoever replaces *that*.
+
+<Session guide="articles-raft-by-killing-things" run="dice" />
+
+Take it one death at a time:
+
+- At 165ms n2 gets impatient first, asks, and is leader by 184ms.
+- We kill n2. 133 milliseconds later n4 notices, calls election 2 and wins it.
+- We kill n4. n5 takes election 3.
+- We kill n5. n3 calls election 4, n1 votes for it, and... that's two votes. They try again, and again, and an hour later they still don't have a leader.
+
+That last one isn't a bug. It's one of the best things it does. Three of our five servers are off. The two that are left cannot tell the difference between "the other three are dead" and "the other three are fine and *we're* the ones who've been cut off". If two servers were allowed to elect a leader, then two on the other side of a network problem could elect one too. So they refuse.
+
+That's the deal you get with five: any two can die and you won't notice. Lose three and it stops, on purpose, until one comes back.
+
+## Attempt 6: oh right, the feature flag
+
+We've been having such a nice time with elections that we forgot what the servers were for. Let's put the flag back in.
+
+It's barely any code. The leader takes changes, says ok, and puts the current value in its heartbeat. Followers copy whatever the heartbeat says.
+
+```go
+func (s *server) Set(value string) {
+	if s.role != leader {
+		s.net.Say("  n%d: I'm not the leader", s.id)
+		return
+	}
+	s.checkout = value
+	s.net.Say("  n%d: ok, new_checkout is %s", s.id, value)
+}
+```
+
+```go
+case stillHere:
+	s.see(m.term)
+	if m.term == s.term {
+		s.role, s.checkout = follower, m.checkout // you're the boss
+		s.wait()
+	}
+```
+
+One leader, so there's one order of events. Elections, so a dead leader gets replaced. I would merge this.
+
+This time we won't kill anything. We'll do something ruder, which is break the network down the middle: n1 and n2 on one side, n3, n4 and n5 on the other. n1 is the leader when it happens. Everybody stays switched on.
+
+Then, two seconds later, you turn the flag off by talking to n1.
+
+See if you can call it before you run it. You know all the rules. You wrote them.
+
+<details>
+<summary>Think you know? Open this</summary>
+
+<Session guide="articles-raft-by-killing-things" run="trust" />
+
+</details>
+
+**This is it.** That's the run from the top of the post. Look at the check at 3500ms, because the whole thing is in those five lines: there are two leaders. n1 thinks it's the leader of term 1. n4 thinks it's the leader of term 3. (It took them two goes to elect n4. Dice.)
+
+And neither of them is doing anything wrong.
+
+The three on the right stopped hearing heartbeats, so they held an election, and three is a majority, so they got a leader. Correct. n1 never lost an election or heard of a higher term, because anybody who could have told it is on the other side of the break. It has no reason to think anything has happened. Also correct.
+
+So when you asked n1, it said ok, and it really did turn the flag off, on itself and on n2. Then the network came back, n1 heard a heartbeat from term 3, and it did the thing we told it to do when it sees a higher term. It stepped down, and copied the new leader's value. The new leader had never heard of your change. Its value was `on`.
+
+<Cluster
+  scene="trust"
+  title="Every server followed the rules, and your change is gone"
+  caption="A redrawing of the run above, slowed down. Only the messages that matter are drawn."
+/>
+
+You can't fix this by preventing two leaders. A server that's been cut off *cannot know* it's been cut off. There will be moments with two machines that both sincerely believe they're in charge, and the design has to be fine with that.
+
+The bug is smaller than that, and it's one word. n1 said **ok**.
+
+## Attempt 7: don't say ok until it's true
+
+At the moment n1 said ok, how many servers knew about your change? One. It was promising something on behalf of five computers, having consulted none of them.
+
+So here's the new rule. When the leader gets a change, it writes it down, passes it on, and **says nothing**. It waits until three servers have written it down too. Then it says ok.
+
+And if three is beginning to feel like a suspiciously useful number, it is, for the same reason as before. The next leader will need three votes. Your change is on three servers. Try to pick three out of five *without* including one of them.
+
+<Overlap
+  title="You can't elect a leader without asking somebody who was there"
+  caption="Any two groups of three, out of five, have at least one server in common."
+/>
+
+You can't. Whoever gets elected next, at least one of the servers involved has your change. That's why a majority is enough and you don't have to wait for all five (which would mean one dead server stops everything, and we'd be back at attempt 2).
+
+To make this work, a server can't just hold the current value any more, because now there's a difference between "somebody suggested off" and "off is official". So each server keeps a list of every change, in order, with the term it was made in. Raft calls this the **log**. I'm going to call it the diary, because "log" already means four other things in your job.
+
+```go
+type Entry struct {
+	Term  int    // who was in charge when it was written
+	Value string // "on" or "off"
+}
+```
+
+A diary that says `0:on  2:off` reads as "it started on, and then during term 2 somebody turned it off".
+
+I think of new lines as being written in pencil. A line goes into ink once three servers have it, and the flag is whatever the last line *in ink* says. The leader sends its diary with every heartbeat, followers copy it and reply "got it, my diary has this many lines", and the leader counts the replies:
+
+```go
+case gotIt:
+	if s.role == leader && m.term == s.term {
+		s.has[from] = m.lines
+		for line := len(s.diary); line > s.agreed && s.diary[line-1].Term == s.term; line-- {
+			if s.howMany(line) >= 3 { // three of us have this line
+				s.agreed = line       // ink. now we can say ok
+				break
+			}
+		}
+	}
+```
+
+`agreed` is how many lines are in ink. Raft's word for that is **committed**.
+
+If a change sits in pencil for a whole second, the leader gives up and says so.
+
+Let's do the same thing to it. Same break, same place, same request to n1. When n1 lets us down, we'll go and ask the leader on the other side.
+
+<Session guide="articles-raft-by-killing-things" run="cut" />
+
+This is the best output in the article, so let's enjoy it.
+
+At 4000ms: *sorry, I can't promise that. it's been a second and only 2 of us have written it down.* That's n1, cut off, still convinced it's the leader, and completely harmless. At 4523ms, n5 gets three and says ok.
+
+Then look at the diaries while the network's still broken. n1 and n2 have `1:off`, a line from term 1, in pencil, and they still report the flag as on. The other three have `2:off`, in ink. And after the network is fixed, all five diaries read `0:on  2:off`. n1's pencil line got rubbed out when it copied the new leader's diary, and that's fine, because nobody was ever told it had happened.
+
+<Cluster
+  scene="diary"
+  title="The same break, with diaries"
+  caption="A redrawing of the run above, slowed down. A dashed line is in pencil and a filled one is in ink."
+/>
+
+The old leader can believe whatever it likes. It can't get three servers to write anything down without reaching at least one that's moved on, so it can't say ok to anybody.
+
+<Remember>"ok" is a promise that the change will still be there later. Don't say it until a majority has the change, because anything less can be lost by servers doing exactly what they should.</Remember>
+
+## So, we're done
+
+I really thought about ending the article here. We explained the thing from the top, we fixed it, the output is beautiful.
+
+Here's a completely boring morning. No network problems at all. n4 and n5 go down for a kernel update. While they're rebooting, you turn the flag off. n1, n2 and n3 write it down, that's three, you get a real, honest ok. A bit later n1 dies, at about the moment n4 and n5 finish rebooting.
+
+So four servers are running. n2 and n3 have your change in ink. n4 and n5 have never heard of it. They need a new leader.
+
+What's the flag, two seconds later?
+
+<details>
+<summary>I mean, it's off. Surely. Open this</summary>
+
+<Session guide="articles-raft-by-killing-things" run="reboot" />
+
+</details>
+
+It's on!
+
+We said ok. We said ok *properly*, with three diaries to prove it. Only one of those three servers died. And the change is gone, including from the two servers that had it and never went down.
+
+Look at 3663ms. n4 got impatient first. It's been awake for 163 milliseconds, its diary has one line in it, and it asked to be leader. n5 said yes. Then n2 said yes, and n3 said yes, the two servers that knew about your change, because our rule for voting is "first one to ask". We never told them to look at who was asking.
+
+So n4 won. And then it sent out its diary, and followers copy the leader's diary. n2 and n3 rubbed out their own ink.
+
+<Cluster
+  scene="reboot"
+  title="The servers that knew, voted for the one that didn't"
+  caption="A redrawing of the run above, slowed down."
+/>
+
+I love this one, because the overlap picture from earlier was *true*. There really were servers in that election who knew about the change. We just never gave them a way to object.
+
+## Attempt 8: look at who you're voting for
+
+So let's give them one. When a candidate asks for your vote, it has to tell you about its diary, and if its diary is missing things that yours has, you say no.
+
+Now we have to decide what "missing things" means, and there's an obvious answer: count the lines. Vote for anybody whose diary is at least as long as yours.
+
+Before you accept that, here are two diaries. Who do you want as leader?
+
+<TwoDiaries
+  title="The longest diary can be the most wrong"
+  caption="Two diaries these servers could end up with. Dashed lines are in pencil."
+/>
+
+A server that's been cut off can scribble for as long as it likes. Length tells you how much it wrote, and nothing about whether anybody was listening.
+
+What you can trust is the term on the last line. A line from term 2 means "I was in touch with the leader of term 2", and that leader was elected by a majority, after term 1 was over. So compare that first, and only count lines to break a tie:
+
+```go
+func NewestWins(myLastTerm, myLines, theirLastTerm, theirLines int) bool {
+	if theirLastTerm != myLastTerm {
+		return theirLastTerm > myLastTerm // whoever heard from a newer leader
+	}
+	return theirLines >= myLines // same leader: whoever heard more from it
+}
+```
+
+That's the whole fix, plus an `if` in the voting code that calls it. It's also, nearly word for word, section 5.4.1 of the paper:
+
+> If the logs have last entries with different terms, then the log with the later term is more up-to-date. If the logs end with the same term, then whichever log is longer is more up-to-date.
+
+Now let's have that exact morning again. Because the network and the clock are fake, I do mean exact: same kernel update, same death, and n4 will get impatient at the same millisecond.
+
+<Session guide="articles-raft-by-killing-things" run="reboot-fixed" />
+
+Compare 3670ms with last time. *no, n4. you're missing things I know.*
+
+n5 still says yes, because n5's diary is as empty as n4's and it has no grounds to object. That's two votes, and two is nothing. Thirty milliseconds later n3 calls election 3, nobody alive can say *its* diary is missing anything, and it wins. It sends out its diary, n4 and n5 copy it, and they learn about a change that happened while they were rebooting.
+
+<Cluster
+  scene="refused"
+  title="The same morning, with one more rule"
+  caption="A redrawing of the run above, slowed down."
+/>
+
+<details>
+<summary>Want to read the whole thing? It's one file</summary>
+
+<Files guide="articles-raft-by-killing-things" dir="flags" files={['raft/raft.go']} />
+
+</details>
+
+## How would we even know?
+
+At this point we've fixed every bug that I thought to stage. That is a much weaker statement than it sounds. I chose the kills. I chose the moments. The reboot bug needed two servers to be down, then one to die, then the wrong one to wake up impatient, and if I hadn't gone looking for it we'd have shipped attempt 7 and felt great.
+
+But we have a simulator where an hour is free. So let's stop choosing.
+
+Here's a bad day. Forty times in a row: let a bit of time pass, then roll a die and either kill a random server, switch one back on, break the network in a random place, fix it, or find somebody who claims to be the leader (possibly an old one) and ask it to change the flag.
+
+```go
+for range 40 {
+	net.Run(net.Now + 100 + dice.IntN(500))
+	id := 1 + dice.IntN(sim.N)
+	switch dice.IntN(8) {
+	case 0:
+		net.Kill(id)
+	case 1, 2:
+		net.Start(id)
+	case 3:
+		net.Cut(id, 1+dice.IntN(sim.N))
+	case 4:
+		net.Heal()
+	default:
+		// ...find a server that thinks it's the leader, and change the flag
+	}
+}
+```
+
+We write down every single change that any server said ok to. At the end of the day we switch everything on, fix the network, let them settle, and ask one question: **is everything we said ok to still in the diary?**
+
+Then we do three thousand bad days. And then we do the same three thousand days again for each voting rule: no rule at all, the longest diary, and Raft's.
+
+<Session guide="articles-raft-by-killing-things" run="chaos" />
+
+I want to frame this.
+
+With no rule, we broke a promise on 1,891 days out of 3,000. That's attempt 7, the one with the beautiful output that I nearly ended the article on.
+
+With Raft's rule: about thirty-four thousand oks, not one of them taken back.
+
+But look at the middle row. "Vote for the longest diary" broke a promise on 63 days. That's about two percent. Think about what that bug is like to own. It would pass your tests. It would pass your demo, and code review, and probably your first six months in production. And then one night an acknowledged write would be gone, and you would never, ever reproduce it.
+
+Here, you can. Those are 63 seed numbers, and any one of them will do it again on demand. This is a big part of why people who build databases get so excited about deterministic simulation.
+
+<Aside type="note" title="One rule I slipped past you">
+Go back to the `gotIt` code and you'll find this in the loop: `s.diary[line-1].Term == s.term`. A leader only counts copies of lines from *its own* term. Older lines go into ink along with the first new one above them.
+
+It looks fussy and it's load-bearing. Without it there's a sequence of crashes where a line from an old term reaches three servers, gets called committed, and is still overwritten later. It takes about five steps to set up, and Figure 8 of [the paper](https://raft.github.io/raft.pdf) walks through them. As section 5.4.2 puts it, "Raft never commits log entries from previous terms by counting replicas."
+</Aside>
+
+## One more, and we're not going to fix it
+
+Finished code. Three thousand bad days, zero broken promises. Let's go back to where we started.
+
+The checkout is charging people twice. The network breaks, n1 and n2 on the wrong side. You turn the flag off, you happen to reach the new leader, and you get a real ok, in ink, on three servers.
+
+A second and a half later, a customer loads the checkout page. The checkout service wants to know whether to show them the new one, so it asks a flag server. It asks n1.
+
+<Session guide="articles-raft-by-killing-things" run="read" />
+
+`n1: new_checkout is on`
+
+So that customer gets the new checkout, and gets charged twice, after we did everything right.
+
+Nothing has been lost. The change is safe and it'll be there forever. But we put all our care into *writes*, and this is a read. n1 believes it's the leader, it looked in its own diary, and it answered. It has been wrong for a second and a half and it has no idea.
+
+This is a real problem that real systems have to decide about, and the paper is blunt about it in section 8: "a leader must check whether it has been deposed before processing a read-only request". The usual fix is that before answering, the leader does a round of heartbeats and waits to hear back from a majority. n1 would have asked, heard from one server, and kept its mouth shut.
+
+That makes every read cost a round trip, so it becomes a choice. etcd gives you both: reads are [linearizable by default](https://etcd.io/docs/v3.6/learning/api_guarantees/), and you can opt into faster ones that might be stale. For a list of blog posts, take the fast one. For the flag that stops you charging people twice, maybe don't.
+
+## If you keep three things
+
+**Majorities overlap.** Any three out of five share a server with any other three. Almost everything else is a way of exploiting that: it's why there can't be two winners of one election, and why a change on three servers can survive losing two.
+
+**ok comes after the majority has it.** A leader can be wrong about being the leader, and it can't detect that by thinking harder. So its opinion is never enough to promise anybody anything.
+
+**A vote is a claim about the past.** When you vote for a leader you're agreeing that its history becomes your history. Check that it has one, and check that it's newer than yours, not just longer.
+
+What we built is real, and it's also a toy. Things it doesn't do, roughly in the order they'd hurt:
+
+- "Saved to disk" is a comment in a struct. A real server has to write its term, its vote and its diary to disk, durably, *before* it replies to anyone, or a reboot can make it vote twice.
+- The leader sends its entire diary every 50 milliseconds. Raft sends only the new lines, with a consistency check so the follower can tell if it's missing some. Ours also gets away with it because our messages arrive in order. On a network that reorders them, an old heartbeat could shorten a follower's diary.
+- Reads, as you just saw. Also the empty entry a new leader is supposed to commit at the start of its term (section 8 again).
+- The diary grows forever (section 7, snapshots), and you can't add a sixth server (section 6, membership changes).
+- A client that gets no answer doesn't know whether its change happened. Retrying safely needs request IDs.
+
+So please don't put this in production. If you want Raft in a Go program, [etcd-io/raft](https://github.com/etcd-io/raft) and [hashicorp/raft](https://github.com/hashicorp/raft) exist, and they've had far more bad days than ours has. But you can read them now. Open one up and search for `term`. You'll know what it's all doing there.
+
+If some of the Go went by quickly, we have lessons on [interfaces](/learn/interfaces/) (that three-method `Server`), [type switches](/learn/type-switches/) (every `Receive` is one) and [testing concurrent code](/learn/testing-concurrency/) (for when you can't fake the whole world).
+
+And the next time a computer tells you "ok", you'll know the correct response.
+
+*Oh yeah? You and whose majority?*
+
+## Run it yourself
+
+<details>
+<summary>The simulator, and every attempt</summary>
+
+It's one module with no dependencies. `go run ./everyone`, `go run ./boss`, and so on. Change the seed in `sim.New(...)` and you'll get a different morning.
+
+<Files guide="articles-raft-by-killing-things" dir="flags" files={['sim/sim.go', 'everyone/main.go', 'boss/main.go', 'crown/main.go', 'vote/main.go', 'dice/main.go', 'trust/main.go']} />
+
+Attempt 7, and the two things we did to it:
+
+<Files guide="articles-raft-by-killing-things" dir="flags" files={['diary/diary.go', 'diary/cut/main.go', 'diary/reboot/main.go']} />
+
+Attempt 8, the bad days, and the read:
+
+<Files guide="articles-raft-by-killing-things" dir="flags" files={['raft/raft.go', 'raft/reboot/main.go', 'raft/chaos/main.go', 'raft/read/main.go']} />
+
+<Session guide="articles-raft-by-killing-things" run="versions" />
+
+</details>
+
+<Aside type="note" title="How this article was checked">
+Every terminal output above is from a real run of the code, with Go 1.27.5, on 19 December 2026. The network and the clock are simulated and seeded, so these runs print the same thing every time. The seeds for the staged scenes were picked because they show the problem clearly; with other seeds a different server wins, and sometimes the bug doesn't happen at all. The 3,000 bad days use seeds 1 to 3,000 and weren't picked. They are evidence about this code under these particular failures, and they aren't a proof. A few code snippets are shortened or have extra comments. Claims about Raft were checked against [the extended paper](https://raft.github.io/raft.pdf) by Diego Ongaro and John Ousterhout.
+</Aside>

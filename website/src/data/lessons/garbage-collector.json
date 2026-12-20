@@ -1,0 +1,305 @@
+{
+ "id": "garbage-collector",
+ "title": "The garbage collector",
+ "seo_title": "Go garbage collector: GOGC, GOMEMLIMIT, gctrace, MemStats and memory in containers",
+ "part": "performance",
+ "description": "How Go's concurrent mark-sweep GC works, tuning it with GOGC and GOMEMLIMIT, reading gctrace and MemStats, and why memory stays high after a spike.",
+ "layout": "steps",
+ "intro": "In Go you make things and never free them, and yet your program doesn't fill up the machine. Something is cleaning up behind you. Let's watch it work, learn the two settings that control it, and find out why the memory number on your dashboard doesn't always come back down.",
+ "coming_from": {
+  "python": "You're used to CPython freeing most objects the moment their reference count reaches zero, with a generational collector that only mops up cycles. Go has no reference counts at all. A tracing collector finds everything unreachable, cycles included, in the background, every time the heap grows by `GOGC` percent.",
+  "typescript": "V8 keeps a young space it collects often and an old space it collects rarely. Go has one heap and no generations, because the compiler keeps most short-lived values on the stack. And where V8 has space sizes, Go has `GOGC` to set the pace.",
+  "ruby": "You're used to minor and major collections. Go has one kind of cycle: it marks the whole heap, concurrently with your goroutines, and how often it does that is set by `GOGC`.",
+  "php": "PHP gets to cheat a bit: reference counting, a cycle collector, and then it throws everything away at the end of the request. A Go server lives for months, so its tracing collector runs in the background, and `GOGC` and `GOMEMLIMIT` set how much memory it may use.",
+  "java": "This'll be refreshingly short. No generations, no compaction, no G1 or ZGC to choose between. One collector, two settings: `GOGC` is roughly the heap headroom, and `GOMEMLIMIT` is a soft limit, like an `-Xmx` that slows the program down instead of throwing `OutOfMemoryError`.",
+  "kotlin": "On the JVM, picking a collector and tuning its generations is a small hobby. Go has one concurrent, non-generational collector and two settings: `GOGC` for the memory-for-CPU trade and `GOMEMLIMIT` for a soft ceiling.",
+  "csharp": "Take .NET's GC, then remove the three generations and the workstation and server modes. What's left is Go's: one concurrent mark-sweep collector, paced by `GOGC`, with `GOMEMLIMIT` playing the part of a heap hard limit, except that it's soft.",
+  "c": "You won't write `free`. A collector finds what nothing points to and frees it while your program keeps running. In exchange the heap is bigger than the live data (twice by default) and the collector costs some CPU. You set both with `GOGC`.",
+  "cpp": "The habit to unlearn is destructors. Nothing runs when a value goes out of scope, and a concurrent collector frees the memory later, so close files and release locks with `defer`. You trade memory headroom against GC CPU with `GOGC`, and `GOMEMLIMIT` caps the total."
+ },
+ "notes": [
+  "After a cycle, the collector lines up the next one for when the heap has grown by `GOGC` percent of the live heap. You can read it straight off the output: 1.5 times at `GOGC=50`, 2 times at the default 100, 5 times at 400.",
+  "So a larger `GOGC` buys you fewer cycles (less CPU) and charges you a bigger heap (more memory). The exact count of cycles changes a little from run to run, so the program prints only the comparison.",
+  "`debug.SetGCPercent` changes `GOGC` while the program runs, and `runtime/metrics` reads the live heap and the goal without stopping the program."
+ ],
+ "gotcha": {
+  "title": "Freed memory that doesn't leave the process",
+  "kind": "wrong",
+  "expected": "live heap after the spike: under 50 MB\nresident memory (RSS):     under 50 MB",
+  "looks_fine": "You loaded a 200 MB cache, you dropped it, and you even called `runtime.GC()` to collect it. So the process should be back to its starting size, right? That's the number your container dashboard or `top` shows, and it's where an out-of-memory kill is decided.",
+  "go_does": "The live heap is back under 50 MB, and resident memory is still 150 MB or more. The collector did free your objects. But the runtime hung on to the memory they were in, to reuse for the next spike, and it gives that back to the operating system only gradually, in the background.",
+  "why": "Freeing objects and returning memory to the OS are two separate steps in Go, as in almost every runtime. So this isn't a leak. In a batch job you can call `debug.FreeOSMemory()` after a spike, as the fix does. In a service, set `GOMEMLIMIT`, which makes the runtime return memory sooner as it nears the limit. And to tell a leak from kept memory, watch the heap in `runtime/metrics`, not RSS.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"runtime\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// rssMB is the process's resident memory, as the kernel (and your container\n// dashboard) sees it.\nfunc rssMB() int {\n\tb, _ := os.ReadFile(\"/proc/self/statm\")\n\tpages, _ := strconv.Atoi(strings.Fields(string(b))[1])\n\treturn pages * os.Getpagesize() >> 20\n}\n\nfunc size(mb int) string {\n\tif mb < 50 {\n\t\treturn \"under 50 MB\"\n\t}\n\treturn \"150 MB or more\"\n}\n\nvar cache [][]byte\n\nfunc main() {\n\tfor range 200_000 { // a 200 MB spike: a big batch, a report, a burst of requests\n\t\tb := make([]byte, 1024)\n\t\tfor i := range b {\n\t\t\tb[i] = byte(i)\n\t\t}\n\t\tcache = append(cache, b)\n\t}\n\tcache = nil  // drop it all\n\truntime.GC() // and collect it now\n\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(\"live heap after the spike:\", size(int(m.HeapAlloc>>20)))\n\tfmt.Println(\"resident memory (RSS):    \", size(rssMB()))\n}\n",
+   "cmd": "$ go run .",
+   "out": "live heap after the spike: under 50 MB\nresident memory (RSS):     150 MB or more\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"runtime\"\n\t\"runtime/debug\"\n\t\"strconv\"\n\t\"strings\"\n)\n\n// rssMB is the process's resident memory, as the kernel (and your container\n// dashboard) sees it.\nfunc rssMB() int {\n\tb, _ := os.ReadFile(\"/proc/self/statm\")\n\tpages, _ := strconv.Atoi(strings.Fields(string(b))[1])\n\treturn pages * os.Getpagesize() >> 20\n}\n\nfunc size(mb int) string {\n\tif mb < 50 {\n\t\treturn \"under 50 MB\"\n\t}\n\treturn \"150 MB or more\"\n}\n\nvar cache [][]byte\n\nfunc main() {\n\tfor range 200_000 { // a 200 MB spike: a big batch, a report, a burst of requests\n\t\tb := make([]byte, 1024)\n\t\tfor i := range b {\n\t\t\tb[i] = byte(i)\n\t\t}\n\t\tcache = append(cache, b)\n\t}\n\tcache = nil          // drop it all\n\tdebug.FreeOSMemory() // collect it, and give the free pages back to the OS now\n\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(\"live heap after the spike:\", size(int(m.HeapAlloc>>20)))\n\tfmt.Println(\"resident memory (RSS):    \", size(rssMB()))\n}\n",
+   "cmd": "$ go run .",
+   "out": "live heap after the spike: under 50 MB\nresident memory (RSS):     under 50 MB\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "wrong",
+    "says": "Same surprise. Reference counting freed the 200,000 bytes objects at once, and resident memory stayed at 150 MB or more, because CPython's allocator and the C library kept the pages.",
+    "code": "import gc\nimport os\n\n\ndef rss_mb():\n    with open(\"/proc/self/statm\") as f:\n        return int(f.read().split()[1]) * os.sysconf(\"SC_PAGE_SIZE\") >> 20\n\n\ndef size(mb):\n    return \"under 50 MB\" if mb < 50 else \"150 MB or more\"\n\n\ncache = [bytes(range(256)) * 4 for _ in range(200_000)]  # a 200 MB spike\nprint(\"during the spike, RSS:\", size(rss_mb()))\ncache = None  # the reference count drops to zero: freed at once\ngc.collect()\nprint(\"after dropping it, RSS:\", size(rss_mb()))\n",
+    "cmd": "$ python3 main.py",
+    "out": "during the spike, RSS: 150 MB or more\nafter dropping it, RSS: 150 MB or more\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "Dropping the array makes it garbage, but V8 hadn't collected it yet when we read RSS: still 150 MB or more. There's no standard way to ask for a collection without the `--expose-gc` flag.",
+    "code": "import { readFileSync } from \"node:fs\";\n\nconst rssMB = () => Number(readFileSync(\"/proc/self/statm\", \"utf8\").split(\" \")[1]) * 4096 >> 20;\nconst size = (mb: number) => (mb < 50 ? \"under 50 MB\" : \"150 MB or more\");\n\nlet cache: Uint8Array[] | null = [];\nfor (let i = 0; i < 200_000; i++) cache.push(new Uint8Array(1024).fill(i % 256)); // a 200 MB spike\nconsole.log(\"during the spike, RSS:\", size(rssMB()));\ncache = null; // garbage now; V8 frees it at its next collection\nconsole.log(\"after dropping it, RSS:\", size(rssMB()));\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "during the spike, RSS: 150 MB or more\nafter dropping it, RSS: 150 MB or more\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "wrong",
+    "says": "A full `GC.start` freed the strings and RSS still stayed at 150 MB or more. Ruby keeps its heap pages, and the C allocator keeps the strings' memory.",
+    "code": "def rss_mb = File.read(\"/proc/self/statm\").split[1].to_i * 4096 >> 20\n\ndef size(mb) = mb < 50 ? \"under 50 MB\" : \"150 MB or more\"\n\nchunk = (0...256).map(&:chr).join * 4\ncache = Array.new(200_000) { chunk.dup << \"\" } # a 200 MB spike of 1 KB strings\nputs \"during the spike, RSS: #{size(rss_mb)}\"\ncache = nil\nGC.start(full_mark: true, immediate_sweep: true)\nputs \"after dropping it, RSS: #{size(rss_mb)}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "during the spike, RSS: 150 MB or more\nafter dropping it, RSS: 150 MB or more\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "wrong",
+    "says": "Setting the array to `null` freed every string by reference count, right there. RSS stayed at 150 MB or more anyway.",
+    "code": "<?php\nfunction rss_mb(): int\n{\n    $f = explode(' ', file_get_contents('/proc/self/statm'));\n    return intdiv((int) $f[1] * 4096, 1 << 20);\n}\n\nfunction size(int $mb): string { return $mb < 50 ? 'under 50 MB' : '150 MB or more'; }\n\nini_set('memory_limit', '1G');\n$cache = [];\nfor ($i = 0; $i < 200_000; $i++) {\n    $cache[] = str_repeat(chr($i % 256), 1024); // a 200 MB spike of 1 KB strings\n}\necho \"during the spike, RSS: \", size(rss_mb()), \"\\n\";\n$cache = null; // reference count zero: freed at once\ngc_collect_cycles();\necho \"after dropping it, RSS: \", size(rss_mb()), \"\\n\";\n",
+    "cmd": "$ php main.php",
+    "out": "during the spike, RSS: 150 MB or more\nafter dropping it, RSS: 150 MB or more\n",
+    "exit": 0
+   },
+   "java": {
+    "status": "wrong",
+    "says": "You get the same two different numbers. After `System.gc()`, G1's committed heap shrank under 50 MB, yet the process's RSS was still 150 MB or more in this run.",
+    "code": "import java.nio.file.Files;\nimport java.nio.file.Path;\n\npublic class Main {\n    static long rssMB() throws Exception {\n        return Long.parseLong(Files.readString(Path.of(\"/proc/self/statm\")).split(\" \")[1]) * 4096 >> 20;\n    }\n\n    static String size(long mb) { return mb < 50 ? \"under 50 MB\" : \"150 MB or more\"; }\n\n    static byte[][] cache;\n\n    public static void main(String[] args) throws Exception {\n        cache = new byte[200_000][];\n        for (int i = 0; i < cache.length; i++) {\n            cache[i] = new byte[1024];\n            java.util.Arrays.fill(cache[i], (byte) i);  // a 200 MB spike\n        }\n        System.out.println(\"during the spike, RSS: \" + size(rssMB()));\n        cache = null;\n        System.gc(); // a full collection with G1, the default collector\n        System.out.println(\"after dropping it, RSS: \" + size(rssMB()));\n        System.out.println(\"heap the JVM has committed: \" + size(Runtime.getRuntime().totalMemory() >> 20));\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "during the spike, RSS: 150 MB or more\nafter dropping it, RSS: 150 MB or more\nheap the JVM has committed: under 50 MB\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "wrong",
+    "says": "It's the same JVM as Java. After `System.gc()` the resident size was still 150 MB or more, and in this run so was the committed heap.",
+    "code": "import java.io.File\n\nfun rssMB() = File(\"/proc/self/statm\").readText().split(\" \")[1].toLong() * 4096 shr 20\nfun size(mb: Long) = if (mb < 50) \"under 50 MB\" else \"150 MB or more\"\n\nvar cache: Array<ByteArray>? = null\n\nfun main() {\n    cache = Array(200_000) { i -> ByteArray(1024) { i.toByte() } } // a 200 MB spike\n    println(\"during the spike, RSS: ${size(rssMB())}\")\n    cache = null\n    System.gc() // a full collection with G1, the default collector\n    println(\"after dropping it, RSS: ${size(rssMB())}\")\n    println(\"heap the JVM has committed: ${size(Runtime.getRuntime().totalMemory() shr 20)}\")\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "during the spike, RSS: 150 MB or more\nafter dropping it, RSS: 150 MB or more\nheap the JVM has committed: 150 MB or more\n",
+    "exit": 0,
+    "varies": true
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": ".NET also keeps memory it thinks it might need again. A full blocking `GC.Collect()` freed the arrays, and RSS was still 150 MB or more.",
+    "code": "static long RssMB() => long.Parse(File.ReadAllText(\"/proc/self/statm\").Split(' ')[1]) * 4096 >> 20;\nstatic string Size(long mb) => mb < 50 ? \"under 50 MB\" : \"150 MB or more\";\n\nbyte[][]? cache = new byte[200_000][];\nfor (int i = 0; i < cache.Length; i++)\n{\n    cache[i] = new byte[1024];\n    Array.Fill(cache[i], (byte)i); // a 200 MB spike\n}\nConsole.WriteLine($\"during the spike, RSS: {Size(RssMB())}\");\ncache = null;\nGC.Collect(); // a full, blocking collection\nGC.WaitForPendingFinalizers();\nConsole.WriteLine($\"after dropping it, RSS: {Size(RssMB())}\");\n",
+    "cmd": "$ dotnet run",
+    "out": "during the spike, RSS: 150 MB or more\nafter dropping it, RSS: 150 MB or more\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "wrong",
+    "says": "Even C does this! After 200,000 `free` calls, RSS stayed at 150 MB or more, because glibc keeps freed memory for later `malloc`s. `malloc_trim(0)` gave it back. It's the C cousin of `debug.FreeOSMemory`.",
+    "code": "#include <malloc.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n\nstatic long rss_mb(void) {\n    long size, resident;\n    FILE *f = fopen(\"/proc/self/statm\", \"r\");\n    if (fscanf(f, \"%ld %ld\", &size, &resident) != 2) resident = 0;\n    fclose(f);\n    return resident * sysconf(_SC_PAGESIZE) >> 20;\n}\n\nstatic const char *size(long mb) { return mb < 50 ? \"under 50 MB\" : \"150 MB or more\"; }\n\nint main(void) {\n    enum { N = 200000 };\n    static char *cache[N];\n    for (int i = 0; i < N; i++) {\n        cache[i] = malloc(1024);\n        memset(cache[i], i, 1024); // a 200 MB spike\n    }\n    printf(\"during the spike, RSS: %s\\n\", size(rss_mb()));\n    for (int i = N - 1; i >= 0; i--) free(cache[i]);\n    printf(\"after free, RSS: %s\\n\", size(rss_mb()));\n    malloc_trim(0); // glibc: give free memory back to the kernel now\n    printf(\"after malloc_trim, RSS: %s\\n\", size(rss_mb()));\n    return 0;\n}\n",
+    "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+    "out": "during the spike, RSS: 150 MB or more\nafter free, RSS: 150 MB or more\nafter malloc_trim, RSS: under 50 MB\n",
+    "exit": 0
+   },
+   "cpp": {
+    "status": "wrong",
+    "says": "Every `unique_ptr` was destroyed at the end of its scope, and RSS stayed at 150 MB or more. `delete` returns memory to the allocator. That doesn't mean the kernel gets it.",
+    "code": "#include <cstdio>\n#include <fstream>\n#include <memory>\n#include <unistd.h>\n#include <vector>\n\nstatic long rss_mb() {\n    long size = 0, resident = 0;\n    std::ifstream(\"/proc/self/statm\") >> size >> resident;\n    return resident * sysconf(_SC_PAGESIZE) >> 20;\n}\n\nstatic const char *size(long mb) { return mb < 50 ? \"under 50 MB\" : \"150 MB or more\"; }\n\nint main() {\n    {\n        std::vector<std::unique_ptr<std::vector<char>>> cache;\n        for (int i = 0; i < 200000; i++) cache.push_back(std::make_unique<std::vector<char>>(1024, char(i))); // 200 MB\n        std::printf(\"during the spike, RSS: %s\\n\", size(rss_mb()));\n    } // every buffer is deleted here\n    std::printf(\"after the scope ends, RSS: %s\\n\", size(rss_mb()));\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "during the spike, RSS: 150 MB or more\nafter the scope ends, RSS: 150 MB or more\n",
+    "exit": 0
+   }
+  }
+ },
+ "output_varies": [
+  "gctrace.go"
+ ],
+ "order": 51,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/debug\"\n\t\"runtime/metrics\"\n)\n\nvar live [][]byte // 20 MB the program keeps\nvar sink []byte   // garbage: each new slice replaces the last\n\nfunc read(name string) float64 {\n\ts := []metrics.Sample{{Name: name}}\n\tmetrics.Read(s)\n\treturn float64(s[0].Value.Uint64())\n}\n\n// cycles counts the collections while the program allocates 400 MB of garbage.\nfunc cycles() uint32 {\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tbefore := m.NumGC\n\tfor range 400_000 {\n\t\tsink = make([]byte, 1024)\n\t}\n\truntime.ReadMemStats(&m)\n\treturn m.NumGC - before\n}\n\nfunc main() {\n\tfor range 20_000 {\n\t\tlive = append(live, make([]byte, 1024))\n\t}\n\tfmt.Println(\"live heap: about 20 MB; generations: none\")\n\tn := map[int]uint32{}\n\tfor _, gogc := range []int{50, 100, 400} {\n\t\tdebug.SetGCPercent(gogc) // what GOGC=50 and so on set at start-up\n\t\truntime.GC()\n\t\tgoal := read(\"/gc/heap/goal:bytes\") / read(\"/gc/heap/live:bytes\")\n\t\tfmt.Printf(\"GOGC=%d: heap goal = %.1f x the live heap\\n\", gogc, goal)\n\t\tn[gogc] = cycles()\n\t}\n\tfmt.Println(\"more cycles at GOGC=50 than at 100:\", n[50] > n[100])\n\tfmt.Println(\"fewer cycles at GOGC=400 than at 100:\", n[400] < n[100])\n}\n",
+   "cmd": "$ go run .",
+   "out": "live heap: about 20 MB; generations: none\nGOGC=50: heap goal = 1.5 x the live heap\nGOGC=100: heap goal = 2.0 x the live heap\nGOGC=400: heap goal = 5.0 x the live heap\nmore cycles at GOGC=50 than at 100: true\nfewer cycles at GOGC=400 than at 100: true\n",
+   "exit": 0,
+   "varies": true
+  },
+  "python": {
+   "code": "import gc\nimport sys\n\n\nclass Node:\n    pass\n\n\na = Node()\nprint(\"references to a:\", sys.getrefcount(a) - 1)  # minus the argument itself\ndel a  # the count reaches zero: freed now, no collector involved\n\n# The collector is only for cycles, which reference counting can't free.\nx, y = Node(), Node()\nx.other, y.other = y, x\ndel x, y\nprint(\"cycle collector thresholds:\", gc.get_threshold())\nprint(\"objects in the cycle just freed by gc.collect():\", gc.collect())\n",
+   "cmd": "$ python3 main.py",
+   "out": "references to a: 1\ncycle collector thresholds: (2000, 10, 10)\nobjects in the cycle just freed by gc.collect(): 2\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "import * as v8 from \"node:v8\";\n\n// V8's heap is split into spaces; new objects start in the young generation.\nconst spaces = v8.getHeapSpaceStatistics().map((s) => s.space_name);\nconsole.log(\"young generation:\", spaces.includes(\"new_space\"));\nconsole.log(\"old generation:\", spaces.includes(\"old_space\"));\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "young generation: true\nold generation: true\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "before = GC.stat.slice(:minor_gc_count, :major_gc_count)\nsink = nil\n400_000.times { sink = \"x\" * 1024 } # 400 MB of short-lived strings\nafter = GC.stat.slice(:minor_gc_count, :major_gc_count)\nminor = after[:minor_gc_count] - before[:minor_gc_count]\nmajor = after[:major_gc_count] - before[:major_gc_count]\nputs \"generational: minor collections ran: #{minor > 0}\"\nputs \"more minor (young) collections than major (full) ones: #{minor > major}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "generational: minor collections ran: true\nmore minor (young) collections than major (full) ones: true\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\nclass Node { public ?Node $other = null; }\n\n$a = new Node();\nunset($a); // reference count zero: freed now, no collector involved\n\n// The cycle collector is only for cycles, which reference counting can't free.\n$x = new Node();\n$y = new Node();\n$x->other = $y;\n$y->other = $x;\nunset($x, $y);\necho \"cycles collected by gc_collect_cycles(): \", gc_collect_cycles(), \"\\n\";\necho \"collector runs once this many possible roots pile up: \", gc_status()['threshold'], \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "cycles collected by gc_collect_cycles(): 2\ncollector runs once this many possible roots pile up: 10001\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.lang.management.ManagementFactory;\n\npublic class Main {\n    static byte[] sink;\n\n    public static void main(String[] args) {\n        for (int i = 0; i < 400_000; i++) sink = new byte[1024]; // 400 MB of short-lived garbage\n        for (var gc : ManagementFactory.getGarbageCollectorMXBeans()) {\n            System.out.println(gc.getName() + \", ran: \" + (gc.getCollectionCount() > 0));\n        }\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "G1 Young Generation, ran: true\nG1 Concurrent GC, ran: false\nG1 Old Generation, ran: false\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import java.lang.management.ManagementFactory\n\nvar sink: ByteArray? = null\n\nfun main() {\n    repeat(400_000) { sink = ByteArray(1024) } // 400 MB of short-lived garbage\n    for (gc in ManagementFactory.getGarbageCollectorMXBeans()) {\n        println(\"${gc.name}, ran: ${gc.collectionCount > 0}\")\n    }\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "G1 Young Generation, ran: true\nG1 Concurrent GC, ran: false\nG1 Old Generation, ran: false\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Runtime;\n\nbyte[]? sink = null;\nfor (int i = 0; i < 400_000; i++) sink = new byte[1024]; // 400 MB of short-lived garbage\nGC.KeepAlive(sink);\nConsole.WriteLine($\"server GC: {GCSettings.IsServerGC}, latency mode: {GCSettings.LatencyMode}\");\nConsole.WriteLine($\"generations: 0 to {GC.MaxGeneration}\");\nConsole.WriteLine($\"more gen 0 collections than gen 2: {GC.CollectionCount(0) > GC.CollectionCount(2)}\");\n",
+   "cmd": "$ dotnet run",
+   "out": "server GC: False, latency mode: Interactive\ngenerations: 0 to 2\nmore gen 0 collections than gen 2: True\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n#include <stdlib.h>\n\nstatic int frees;\n\nint main(void) {\n    for (int i = 0; i < 400000; i++) { // 400 MB, one kilobyte at a time\n        char *p = malloc(1024);\n        p[0] = 1;\n        free(p); // no collector: memory goes back when you say so\n        frees++;\n    }\n    printf(\"collector: none; frees you wrote: %d\\n\", frees);\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "collector: none; frees you wrote: 400000\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <cstdio>\n#include <memory>\n\nstatic int destroyed;\n\nstruct Buffer {\n    char bytes[1024];\n    ~Buffer() { destroyed++; } // runs at the end of each scope: RAII\n};\n\nint main() {\n    for (int i = 0; i < 400000; i++) {\n        auto b = std::make_unique<Buffer>();\n        b->bytes[0] = 1;\n    } // freed here, every time\n    std::printf(\"collector: none; destructors run: %d\\n\", destroyed);\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "collector: none; destructors run: 400000\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "container.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"math\"\n\t\"os\"\n\t\"runtime\"\n\t\"runtime/debug\"\n\t\"strings\"\n)\n\n// cgroup reads one of this container's limits (cgroup v2), or says it can't.\nfunc cgroup(file string) string {\n\tb, err := os.ReadFile(\"/sys/fs/cgroup/\" + file)\n\tif err != nil {\n\t\treturn \"not readable: \" + err.Error()\n\t}\n\treturn strings.TrimSpace(string(b))\n}\n\nfunc main() {\n\tfmt.Println(\"cpu.max:   \", cgroup(\"cpu.max\"), \"(quota and period; max means no limit)\")\n\tfmt.Println(\"CPUs:      \", runtime.NumCPU(), \" GOMAXPROCS:\", runtime.GOMAXPROCS(0))\n\tfmt.Println(\"memory.max:\", cgroup(\"memory.max\"))\n\tlimit := debug.SetMemoryLimit(-1) // a negative value only reads it\n\tfmt.Println(\"Go's memory limit is unset (math.MaxInt64):\", limit == math.MaxInt64)\n}\n",
+   "cmd": "$ go run .",
+   "out": "cpu.max:    max 100000 (quota and period; max means no limit)\nCPUs:       4  GOMAXPROCS: 4\nmemory.max: max\nGo's memory limit is unset (math.MaxInt64): true\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "cycles.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\nvar sink []byte\n\nfunc main() {\n\tfor range 1_000_000 {\n\t\tsink = make([]byte, 1024) // 1 KB, dropped on the next time round\n\t}\n\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(\"asked for over 900 MB in total:\", m.TotalAlloc > 900<<20)\n\tfmt.Println(\"heap holds under 100 MB now:   \", m.HeapAlloc < 100<<20)\n\tfmt.Println(\"the collector has run:         \", m.NumGC > 0)\n}\n",
+   "cmd": "$ go run .",
+   "out": "asked for over 900 MB in total: true\nheap holds under 100 MB now:    true\nthe collector has run:          true\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "gctrace.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"runtime\"\n)\n\nvar live [][]byte\n\n// work keeps 8 MB alive and makes 64 MB of garbage, then forces one collection.\nfunc work() {\n\tfor range 8 << 10 {\n\t\tlive = append(live, make([]byte, 1024))\n\t}\n\tvar sink []byte\n\tfor range 64 << 10 {\n\t\tsink = make([]byte, 1024)\n\t}\n\t_ = sink\n\truntime.GC()\n}\n\nfunc main() {\n\tif os.Getenv(\"CHILD\") == \"1\" {\n\t\twork()\n\t\treturn\n\t}\n\t// GODEBUG is read when a program starts, so run this same program again\n\t// with it set, exactly as `GODEBUG=gctrace=1 ./prog` would in a shell.\n\tcmd := exec.Command(os.Args[0])\n\tcmd.Env = append(os.Environ(), \"CHILD=1\", \"GODEBUG=gctrace=1\")\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stdout // the trace goes to standard error\n\tif err := cmd.Run(); err != nil {\n\t\tfmt.Println(\"error:\", err)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "gc 1 @0.000s 24%: 0.57+0.64+0.002 ms clock, 2.3+0.005/0.68/0.038+0.011 ms cpu, 3->4->3 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 4 P\ngc 2 @0.011s 3%: 0.14+1.1+0.003 ms clock, 0.57+0/0.001/0.29+0.014 ms cpu, 7->7->7 MB, 7 MB goal, 0 MB stacks, 0 MB globals, 4 P\ngc 3 @0.015s 4%: 0.17+0.70+0.003 ms clock, 0.68+0/0.75/0.017+0.012 ms cpu, 14->15->9 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 4 P\ngc 4 @0.023s 3%: 0.13+0.69+0.004 ms clock, 0.55+0.054/0.19/0+0.016 ms cpu, 17->23->13 MB, 18 MB goal, 0 MB stacks, 0 MB globals, 4 P\ngc 5 @0.026s 3%: 0.086+2.6+0.007 ms clock, 0.34+0/0.082/0.38+0.031 ms cpu, 23->43->27 MB, 28 MB goal, 0 MB stacks, 0 MB globals, 4 P\ngc 6 @0.047s 2%: 0.19+0.17+0.002 ms clock, 0.76+0/0.31/0.023+0.010 ms cpu, 41->41->8 MB, 55 MB goal, 0 MB stacks, 0 MB globals, 4 P (forced)\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "gogc-off.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/debug\"\n)\n\nvar sink []byte\n\n// churn makes 200 MB of garbage and reports the cycles and the largest heap seen.\nfunc churn() (cycles uint32, peakMB uint64) {\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tstart := m.NumGC\n\tfor i := range 200_000 {\n\t\tsink = make([]byte, 1024)\n\t\tif i%10_000 == 0 {\n\t\t\truntime.ReadMemStats(&m)\n\t\t\tpeakMB = max(peakMB, m.HeapAlloc>>20)\n\t\t}\n\t}\n\truntime.ReadMemStats(&m)\n\treturn m.NumGC - start, peakMB\n}\n\nfunc main() {\n\tdebug.SetGCPercent(-1) // GOGC=off\n\tcycles, peak := churn()\n\tfmt.Println(\"GOGC=off:            cycles:\", cycles, \" heap reached 150 MB:\", peak >= 150)\n\n\tdebug.SetMemoryLimit(64 << 20) // GOMEMLIMIT=64MiB, GOGC still off\n\truntime.GC()\n\tcycles, peak = churn()\n\tfmt.Println(\"GOGC=off, 64 MiB limit: cycles > 0:\", cycles > 0, \" heap stayed under 64 MB:\", peak < 64)\n}\n",
+   "cmd": "$ go run .",
+   "out": "GOGC=off:            cycles: 0  heap reached 150 MB: true\nGOGC=off, 64 MiB limit: cycles > 0: true  heap stayed under 64 MB: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "gogc.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/debug\"\n)\n\nfunc main() {\n\tkeep := make([]byte, 20<<20) // 20 MB that we hold on to\n\n\tvar m runtime.MemStats\n\tfor _, percent := range []int{50, 100, 400} {\n\t\tdebug.SetGCPercent(percent) // the same setting as GOGC\n\t\truntime.GC()\n\t\truntime.ReadMemStats(&m)\n\t\tgoal := (m.NextGC + 5<<20) / (10 << 20) * 10 // to the nearest 10 MB\n\t\tfmt.Printf(\"GOGC=%-3d  next collection when the heap is about %d MB\\n\", percent, goal)\n\t}\n\truntime.KeepAlive(keep)\n}\n",
+   "cmd": "$ go run .",
+   "out": "GOGC=50   next collection when the heap is about 30 MB\nGOGC=100  next collection when the heap is about 40 MB\nGOGC=400  next collection when the heap is about 100 MB\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "kept.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/debug\"\n)\n\nvar cache [][]byte\n\nfunc show(when string) {\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tmb := func(n uint64) uint64 { return (n + 50<<20) / (100 << 20) * 100 }\n\tfmt.Printf(\"%-18s in use %3d MB,  empty but kept %3d MB\\n\",\n\t\twhen, mb(m.HeapAlloc), mb(m.HeapIdle-m.HeapReleased))\n}\n\nfunc main() {\n\tfor range 200_000 {\n\t\tb := make([]byte, 1024)\n\t\tfor i := range b {\n\t\t\tb[i] = byte(i) // write to it, as real data would\n\t\t}\n\t\tcache = append(cache, b)\n\t}\n\tshow(\"cache full\")\n\n\tcache = nil\n\truntime.GC()\n\tshow(\"cache dropped\")\n\n\tdebug.FreeOSMemory()\n\tshow(\"after handing back\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "cache full         in use 200 MB,  empty but kept   0 MB\ncache dropped      in use   0 MB,  empty but kept 200 MB\nafter handing back in use   0 MB,  empty but kept   0 MB\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "memstats-value.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\nfunc main() {\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(m)\n\tfmt.Println(\"heap:\", m.HeapAlloc)\n}\n",
+   "error": "# example\n./main.go:10:23: cannot use m (variable of struct type runtime.MemStats) as *runtime.MemStats value in argument to runtime.ReadMemStats",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "memstats.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/debug\"\n)\n\nvar cache [][]byte\n\n// show prints the main MemStats fields, to the nearest 100 MB.\nfunc show(when string) {\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m) // stops the world briefly: fine now and then, not in a hot loop\n\tmb := func(n uint64) uint64 { return (n + 50<<20) / (100 << 20) * 100 }\n\tfmt.Printf(\"%-20s HeapAlloc %3d  HeapInuse %3d  HeapIdle %3d  HeapReleased %3d  Sys %3d\\n\",\n\t\twhen, mb(m.HeapAlloc), mb(m.HeapInuse), mb(m.HeapIdle), mb(m.HeapReleased), mb(m.Sys))\n}\n\nfunc main() {\n\tfmt.Println(\"MB, to the nearest 100:\")\n\tfor range 200_000 {\n\t\tb := make([]byte, 1024)\n\t\tfor i := range b {\n\t\t\tb[i] = byte(i) // touch every page, as real data would\n\t\t}\n\t\tcache = append(cache, b)\n\t}\n\tshow(\"200 MB cached\")\n\tcache = nil\n\truntime.GC()\n\tshow(\"after runtime.GC\")\n\tdebug.FreeOSMemory()\n\tshow(\"after FreeOSMemory\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "MB, to the nearest 100:\n200 MB cached        HeapAlloc 200  HeapInuse 200  HeapIdle   0  HeapReleased   0  Sys 200\nafter runtime.GC     HeapAlloc   0  HeapInuse   0  HeapIdle 200  HeapReleased   0  Sys 200\nafter FreeOSMemory   HeapAlloc   0  HeapInuse   0  HeapIdle 200  HeapReleased 200  Sys 200\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "metrics-kind.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime/metrics\"\n)\n\nfunc main() {\n\tsamples := []metrics.Sample{\n\t\t{Name: \"/gc/heap/goal:bytes\"},\n\t\t{Name: \"/sched/latencies:seconds\"}, // a histogram, not a number\n\t}\n\tmetrics.Read(samples)\n\tfor _, s := range samples {\n\t\tfmt.Println(s.Name, s.Value.Uint64())\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "/gc/heap/goal:bytes 4194304\npanic: called Uint64 on non-uint64 metric value\n\ngoroutine 1 [running]:\nruntime/metrics.Value.Uint64(...)\n\t/usr/local/go/src/runtime/metrics/value.go:46\nmain.main()\n\t/home/you/example/main.go:15 +0x128\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "metrics.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime/metrics\"\n)\n\nvar sink []byte\n\nfunc main() {\n\tsamples := []metrics.Sample{\n\t\t{Name: \"/gc/gogc:percent\"},\n\t\t{Name: \"/gc/gomemlimit:bytes\"},\n\t\t{Name: \"/gc/heap/allocs:objects\"},\n\t\t{Name: \"/gc/heap/goal:bytes\"},\n\t\t{Name: \"/sched/gomaxprocs:threads\"},\n\t}\n\tmetrics.Read(samples)\n\tbefore := samples[2].Value.Uint64()\n\n\tfor range 1000 {\n\t\tsink = make([]byte, 1024) // 1000 heap allocations\n\t}\n\n\tmetrics.Read(samples)\n\tfmt.Println(\"GOGC:\", samples[0].Value.Uint64())\n\tfmt.Println(\"memory limit:\", samples[1].Value.Uint64())\n\tfmt.Println(\"allocations counted:\", samples[2].Value.Uint64()-before)\n\tfmt.Println(\"heap goal, MB:\", samples[3].Value.Uint64()>>20)\n\tfmt.Println(\"GOMAXPROCS:\", samples[4].Value.Uint64())\n}\n",
+   "cmd": "$ go run .",
+   "out": "GOGC: 100\nmemory limit: 9223372036854775807\nallocations counted: 992\nheap goal, MB: 4\nGOMAXPROCS: 4\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go"
+  },
+  "thrash.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"runtime/debug\"\n)\n\nvar live [][]byte\nvar sink []byte\n\n// cycles counts collections while the program makes 1 GB of garbage.\nfunc cycles() uint32 {\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tstart := m.NumGC\n\tfor range 1 << 20 {\n\t\tsink = make([]byte, 1024)\n\t}\n\truntime.ReadMemStats(&m)\n\treturn m.NumGC - start\n}\n\nfunc main() {\n\tfor range 100_000 {\n\t\tlive = append(live, make([]byte, 1024)) // 100 MB the program really needs\n\t}\n\tnormal := cycles()\n\n\tdebug.SetMemoryLimit(50 << 20) // a limit set too low: below the live heap\n\ttight := cycles()\n\n\tvar m runtime.MemStats\n\truntime.ReadMemStats(&m)\n\tfmt.Println(\"more than twice the cycles with the limit:\", tight > 2*normal)\n\tfmt.Println(\"heap still above the 50 MB limit:\", m.HeapAlloc > 50<<20)\n\tfmt.Println(\"the program finished: true\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "more than twice the cycles with the limit: true\nheap still above the 50 MB limit: true\nthe program finished: true\n",
+   "exit": 0,
+   "lang": "go"
+  }
+ },
+ "exercises": {
+  "cgroup-limit": {
+   "starter": "package limit\n\n// MemoryLimit works out a Go memory limit from the contents of a cgroup v2\n// memory.max file: a number of bytes, or \"max\" for no limit, followed by a\n// newline. It returns the limit minus the headroom (0.1 keeps 10% back for\n// memory the Go runtime doesn't manage), and false when there is no limit\n// or the contents can't be read as one.\nfunc MemoryLimit(memoryMax string, headroom float64) (int64, bool) {\n\tpanic(\"TODO: trim the newline, handle \\\"max\\\", parse with strconv.ParseInt\")\n}\n",
+   "test": "package limit\n\nimport \"testing\"\n\nfunc TestMemoryLimit(t *testing.T) {\n\tcases := []struct {\n\t\tin     string\n\t\twant   int64\n\t\twantOK bool\n\t}{\n\t\t{\"536870912\\n\", 483183820, true}, // 512 MiB, keep 10% back\n\t\t{\"1073741824\", 966367641, true},  // no newline\n\t\t{\"max\\n\", 0, false},              // no limit set\n\t\t{\"\", 0, false},\n\t\t{\"lots\\n\", 0, false},\n\t\t{\"0\\n\", 0, false},\n\t}\n\tfor _, c := range cases {\n\t\tgot, ok := MemoryLimit(c.in, 0.1)\n\t\tif got != c.want || ok != c.wantOK {\n\t\t\tt.Errorf(\"MemoryLimit(%q, 0.1) = %d, %v; want %d, %v\", c.in, got, ok, c.want, c.wantOK)\n\t\t}\n\t}\n}\n",
+   "starter_run": {
+    "code": "package limit\n\n// MemoryLimit works out a Go memory limit from the contents of a cgroup v2\n// memory.max file: a number of bytes, or \"max\" for no limit, followed by a\n// newline. It returns the limit minus the headroom (0.1 keeps 10% back for\n// memory the Go runtime doesn't manage), and false when there is no limit\n// or the contents can't be read as one.\nfunc MemoryLimit(memoryMax string, headroom float64) (int64, bool) {\n\tpanic(\"TODO: trim the newline, handle \\\"max\\\", parse with strconv.ParseInt\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestMemoryLimit (0.00s)\npanic: TODO: trim the newline, handle \"max\", parse with strconv.ParseInt [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.MemoryLimit(...)\n\t/home/you/example/cgroup-limit.go:9\nexample.TestMemoryLimit(0x············?)\n\t/home/you/example/cgroup-limit_test.go:19 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.004s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package limit\n\nimport (\n\t\"strconv\"\n\t\"strings\"\n)\n\n// MemoryLimit works out a Go memory limit from the contents of a cgroup v2\n// memory.max file: a number of bytes, or \"max\" for no limit, followed by a\n// newline. It returns the limit minus the headroom (0.1 keeps 10% back for\n// memory the Go runtime doesn't manage), and false when there is no limit\n// or the contents can't be read as one.\nfunc MemoryLimit(memoryMax string, headroom float64) (int64, bool) {\n\ts := strings.TrimSpace(memoryMax)\n\tif s == \"max\" {\n\t\treturn 0, false\n\t}\n\tn, err := strconv.ParseInt(s, 10, 64)\n\tif err != nil || n <= 0 {\n\t\treturn 0, false\n\t}\n\treturn int64(float64(n) * (1 - headroom)), true\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.002s\n",
+    "exit": 0
+   }
+  },
+  "heap-goal": {
+   "starter": "package goal\n\n// HeapGoal returns the heap size at which the next GC cycle should finish,\n// the way the runtime works it out from GOGC:\n//\n//\tlive + (live + roots) * gogc / 100\n//\n// where roots is the scannable stacks and globals. The goal is never below\n// a minimum of 4 MiB * gogc / 100. A negative gogc means GOGC=off: no goal,\n// so return the largest uint64.\nfunc HeapGoal(live, roots uint64, gogc int) uint64 {\n\tpanic(\"TODO: handle gogc < 0, apply the formula, then the minimum\")\n}\n",
+   "test": "package goal\n\nimport (\n\t\"math\"\n\t\"testing\"\n)\n\nconst MiB = 1 << 20\n\nfunc TestHeapGoal(t *testing.T) {\n\tcases := []struct {\n\t\tname        string\n\t\tlive, roots uint64\n\t\tgogc        int\n\t\twant        uint64\n\t}{\n\t\t{\"GOGC=100 doubles the live heap\", 100 * MiB, 0, 100, 200 * MiB},\n\t\t{\"roots count toward the growth\", 100 * MiB, 10 * MiB, 100, 210 * MiB},\n\t\t{\"GOGC=50\", 100 * MiB, 0, 50, 150 * MiB},\n\t\t{\"GOGC=400\", 20 * MiB, 0, 400, 100 * MiB},\n\t\t{\"a tiny heap gets the 4 MiB minimum\", 1 * MiB, 0, 100, 4 * MiB},\n\t\t{\"the minimum scales with GOGC\", 1 * MiB, 0, 200, 8 * MiB},\n\t\t{\"GOGC=0 collects all the time\", 30 * MiB, 5 * MiB, 0, 30 * MiB},\n\t\t{\"GOGC=off\", 100 * MiB, 0, -1, math.MaxUint64},\n\t}\n\tfor _, c := range cases {\n\t\tif got := HeapGoal(c.live, c.roots, c.gogc); got != c.want {\n\t\t\tt.Errorf(\"%s: HeapGoal(%d MiB, %d MiB, %d) = %d MiB, want %d MiB\",\n\t\t\t\tc.name, c.live/MiB, c.roots/MiB, c.gogc, got/MiB, c.want/MiB)\n\t\t}\n\t}\n}\n",
+   "starter_run": {
+    "code": "package goal\n\n// HeapGoal returns the heap size at which the next GC cycle should finish,\n// the way the runtime works it out from GOGC:\n//\n//\tlive + (live + roots) * gogc / 100\n//\n// where roots is the scannable stacks and globals. The goal is never below\n// a minimum of 4 MiB * gogc / 100. A negative gogc means GOGC=off: no goal,\n// so return the largest uint64.\nfunc HeapGoal(live, roots uint64, gogc int) uint64 {\n\tpanic(\"TODO: handle gogc < 0, apply the formula, then the minimum\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestHeapGoal (0.00s)\npanic: TODO: handle gogc < 0, apply the formula, then the minimum [recovered, repanicked]\n\ngoroutine 7 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.HeapGoal(...)\n\t/home/you/example/heap-goal.go:12\nexample.TestHeapGoal(0x············?)\n\t/home/you/example/heap-goal_test.go:27 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.006s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package goal\n\nimport \"math\"\n\n// HeapGoal returns the heap size at which the next GC cycle should finish,\n// the way the runtime works it out from GOGC:\n//\n//\tlive + (live + roots) * gogc / 100\n//\n// where roots is the scannable stacks and globals. The goal is never below\n// a minimum of 4 MiB * gogc / 100. A negative gogc means GOGC=off: no goal,\n// so return the largest uint64.\nfunc HeapGoal(live, roots uint64, gogc int) uint64 {\n\tif gogc < 0 {\n\t\treturn math.MaxUint64\n\t}\n\tg := uint64(gogc)\n\tgoal := live + (live+roots)*g/100\n\tminimum := uint64(4<<20) * g / 100\n\treturn max(goal, minimum)\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.002s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

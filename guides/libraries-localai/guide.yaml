@@ -1,0 +1,84 @@
+# The LocalAI library page (/libraries/localai/). LocalAI is a server, not something you import: the
+# newest tag the Go module proxy can serve is v1.40.0 (see `modpath`). So the page runs the real
+# v5.2.0 release binary (checked against a sha256) with a tiny real model, SmolLM2-135M, on the
+# runner's CPU. Needs the network (GitHub, Hugging Face, quay.io for the llama.cpp backend image),
+# no GPU, no Docker, no account. ws/ is one module with no dependencies (standard library only), so
+# there is no go.sum and no `pin` session. Each program talks to the real server on localhost:
+#   app/      the quick example: one question twice, with the finish reason, the token counts and the time
+#   model/    a model name OpenAI code would use ("gpt-4o-mini")
+#   runaway/  a streamed request with no max_tokens (we hang up after 20s), then the same story with a limit
+#   open/     asking the server through the machine's own network address, with and without a key
+# One session, `live`, because each server start downloads the binary, the model and the backend.
+name: localai
+sessions:
+  # Why you cannot `go get` LocalAI v5.
+  modpath:
+    dir: empty
+    steps:
+      - cmd: go mod init example.com/try
+      # The runner has no git, so we ask the module proxy only (a reader with git sees the same refusal).
+      - cmd: GOPROXY=https://proxy.golang.org go get github.com/mudler/LocalAI@v5.2.0
+        expect: fail
+      - cmd: GOPROXY=https://proxy.golang.org go get github.com/mudler/LocalAI/v5@v5.2.0
+        expect: fail
+      - cmd: GOPROXY=https://proxy.golang.org go list -m -versions github.com/mudler/LocalAI
+      - cmd: GOPROXY=https://proxy.golang.org go list -m github.com/mudler/LocalAI@latest
+  live:
+    dir: ws
+    steps:
+      # 0: the pinned release binary. Shown with the checksum left out.
+      - cmd: &fetch |-
+          curl -fsSL --retry 5 --retry-all-errors -o local-ai https://github.com/mudler/LocalAI/releases/download/v5.2.0/local-ai-v5.2.0-linux-arm64 &&
+          echo '77055d82df1a71fabd884b4bd12bf8df3773cc14981eb10d9e0e621496692454  local-ai' | sha256sum -c - &&
+          chmod +x local-ai
+        show: |-
+          $ curl -fsSL -o local-ai https://github.com/mudler/LocalAI/releases/download/v5.2.0/local-ai-v5.2.0-linux-arm64
+          $ chmod +x local-ai
+        timeout: 900
+      - cmd: ./local-ai --version
+      # 2: start the server with a model (it downloads the model and the llama.cpp backend), keep only the lines that matter.
+      - cmd: |-
+          (./local-ai run huggingface://bartowski/SmolLM2-135M-Instruct-GGUF/SmolLM2-135M-Instruct-Q4_K_M.gguf > server.log 2>&1 & echo $! > server.pid)
+          for i in $(seq 1 300); do curl -fs localhost:8080/readyz >/dev/null && break; sleep 2; done
+          grep -E "installing OCI backend|imported model|started and running" server.log | cut -c 17-
+        show: |-
+          $ ./local-ai run huggingface://bartowski/SmolLM2-135M-Instruct-GGUF/SmolLM2-135M-Instruct-Q4_K_M.gguf
+        timeout: 900
+        varies: true
+      - cmd: ls models && cat models/*.yaml
+      - cmd: go run ./app
+        varies: true
+      - cmd: go run ./model
+      - cmd: go run ./runaway
+        varies: true
+        timeout: 600
+      - cmd: go run ./open
+      # 8: stop it and start it again with an API key.
+      - cmd: |-
+          kill $(cat server.pid); sleep 3
+          (LOCALAI_API_KEY=not-a-real-key ./local-ai run > server2.log 2>&1 &)
+          for i in $(seq 1 60); do curl -s -o /dev/null localhost:8080/readyz && break; sleep 2; done
+          grep -E "started and running" server2.log | cut -c 17-
+        show: |-
+          $ LOCALAI_API_KEY=not-a-real-key ./local-ai run
+        varies: true
+        timeout: 300
+      - cmd: LOCALAI_API_KEY=not-a-real-key go run ./open
+      - cmd: ./local-ai run --help | grep -E -A1 "^\s+--(address|api-keys)="
+  # Not shown on the page: every file it shows is gofmt-clean and vet-clean.
+  fmt:
+    dir: ws
+    steps:
+      - cmd: test -z "$(gofmt -l .)"
+      - cmd: go vet ./...
+  health:
+    dir: empty
+    overlay:
+      go.mod: ../libraries-health/health/go.mod
+      main.go: ../libraries-health/health/main.go
+    steps:
+      - cmd: go run . -strict github.com/mudler/LocalAI github.com/ollama/ollama github.com/hybridgroup/yzma
+        show: "$ go run ./health -strict github.com/mudler/LocalAI github.com/ollama/ollama github.com/hybridgroup/yzma"
+        varies: true
+        expect: any
+        timeout: 200

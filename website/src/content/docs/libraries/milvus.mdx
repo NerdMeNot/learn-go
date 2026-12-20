@@ -1,0 +1,183 @@
+---
+title: "Search by meaning in Go with the Milvus client"
+description: "What the Milvus Go client does, a quick example against a stand-in server, four places it bites with real runs, and when pgvector-go or chromem-go fits instead."
+sidebar:
+  label: "Milvus"
+lib:
+  name: "Milvus"
+  job: "search-by-meaning"
+  facts:
+    what: 'Milvus is "a high-performance vector database built for scale". The Go client is its own module, `client/v3`, inside the same repository.'
+    source: "From the repository README and the client's own README and source. Milvus itself is a server (Go and C++); this page is about the Go client."
+    repo: "https://github.com/milvus-io/milvus"
+    version: "v3.0.1"
+    released: "18 Nov 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You call `milvusclient.New` and your program just stops. No error, no log line. The Milvus server isn't up yet, so the client waits for it, for as long as your context lets it. With `context.Background()`, that's a while.
+
+</div>
+
+[Milvus](https://github.com/milvus-io/milvus) is a vector database: a server that keeps lots of embeddings (lists of numbers made by a model, where similar meanings get similar numbers) and finds the ones closest to a query. Its README says it's written in Go and C++. The Go client lives in the same repository, in `client/`, as a separate module.
+
+Up front: Milvus ships as a Docker image, and our runner has no Docker, so **no real Milvus server ran for this page.** Where a program needs one, it talks to a small stand-in we wrote ([the whole file is below](#the-stand-in-server-in-full)). It answers about a dozen calls and ranks rows with a loop. That shows what the Go client sends and how it reads an answer, and nothing about how Milvus stores or ranks. Those parts say "not run here". The hang run and the module list are real.
+
+## Why it makes sense
+
+Milvus is for the day your collection is too big, or too busy, for one machine. The README describes a "fully-distributed and K8s-native architecture" that "can scale horizontally" (we didn't test that), and there's a [standalone mode](https://milvus.io/docs/overview.md) with everything in a single Docker image.
+
+You might not need any of that. A few thousand vectors fit in a slice, and the standard library covers the rest: a loop that computes similarity, then a sort. [chromem-go](/libraries/chromem-go/) is that idea with a nice interface, and if your data is already in Postgres, [pgvector-go](/libraries/pgvector-go/) keeps the vectors next to it. And trying Milvus from Go means running a server: its lightest option, Milvus Lite, is [a Python library](https://milvus.io/docs/overview.md).
+
+## Is anyone still looking after it?
+
+Yes. The repository was pushed to on the morning we checked, 18 December, and its latest server release, v3.0.8, is from 16 December. The client is tagged separately: we used `client/v3.0.1` from 18 November 2026, after v3.0.0 on 11 September. Apache-2.0, not archived, no known advisories as of 18 December. The README says the project is under the LF AI & Data Foundation, with Zilliz its major contributor. [The full check is at the bottom](#the-health-check-in-full).
+
+Code in `client/` changed on the day we checked, so master is ahead of the v3.0.1 we ran. Get the module path right. There have been three:
+
+<Session guide="libraries-milvus" run="paths" />
+
+`milvus-sdk-go` is the old home: its README says "this repo is deprecated", and the repository is archived. The v2.6.x and v2.5.x pages of the Milvus docs import `client/v2`, and the v3.0.x pages import `client/v3`. Use the one your docs say. Which client suits which server we couldn't test.
+
+## A quick example
+
+Five articles, each with a made-up embedding of three numbers: how much it's about pets, cooking and computers. Real ones come from a model and are much longer. Our query is "my dog won't stop barking", also three made-up numbers, and we ask for the three closest. Guess first, then look:
+
+<Files guide="libraries-milvus" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-milvus" run="run" />
+
+The puppy and the cats come first, and pasta is a distant third. The scores come from our stand-in, not from Milvus.
+
+The list of calls at the end is what the client really sent. `CreateCollection` doesn't return until the index exists: because we passed an index option, the client sends `CreateIndex` and polls `DescribeIndex`. Before inserting, it fetches the schema and checks your columns against it.
+
+There's no `LoadCollection` in that list. Milvus's docs say a collection [created with an index is loaded automatically](https://milvus.io/docs/create-collection.md), and that [loading is a prerequisite for search](https://milvus.io/docs/load-and-release.md). Our stand-in doesn't model loading, so we can't show what searching an unloaded collection does. Not run here.
+
+## What's unusual about it
+
+**It phones home, to your own server.** The client sends a heartbeat to the server you connected to, [on by default](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/telemetry.go#L83-L90), at once and then every 10 seconds. It carries the SDK name and version, the host name, a client ID and operation timings. Here's what the stand-in saw, and what `Enabled: false` does:
+
+<Session guide="libraries-milvus" run="telemetry" />
+
+The first heartbeat had no metrics yet. It goes to the address you gave `New`, but it's still traffic you didn't write.
+
+**A search right after an insert may miss the row.** `NewSearchOption` [uses the collection's default consistency level](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/read_options.go#L555-L563), and Milvus's docs say [that default is bounded staleness](https://milvus.io/docs/consistency.md), which "can accept sporadic data invisibility". `WithConsistencyLevel(entity.ClStrong)` asks for more. Not run here.
+
+## Where it bites
+
+<details>
+<summary>New waits for the server, and context.Background() never gives up</summary>
+
+What do you think `milvusclient.New` does when nothing is listening? Here it tries twice: with a 4 second deadline, then with a plain `context.Background()` that we abandon after 8 seconds. This run is real, with no stand-in.
+
+<Session guide="libraries-milvus" run="hang" />
+
+The deadline error never mentions a refused connection. The client's default dial options [include `grpc.WithBlock()`](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/client_config.go#L30), so `New` retries until it connects or the context ends. With `context.Background()` nothing ends it, so a server that's slow to start looks like a hung program. Give `New` a context with a timeout, always.
+
+<Files guide="libraries-milvus" dir="ws" files={['hang/main.go']} />
+
+</details>
+
+<details>
+<summary>An index that failed, and a search that couldn't be read, both come back as nil</summary>
+
+Two errors, both from the stand-in misbehaving on purpose: first it reports that the index build failed, then it answers a search with no per-query counts. Does either come back as an `error`?
+
+<Session guide="libraries-milvus" run="errs" />
+
+`CreateCollection` returned nil. It waits for the index build, and when that wait fails the code [returns nil](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/collection.go#L57-L61). That also skips the load step that follows for the quick setup, so the collection sits there with no index and not loaded, and your program carries on. It reads like a slip for `return err`. We could only make an index build fail with the stand-in.
+
+`Search` has the same habit. It returns `([]ResultSet, error)`, and when a result can't be parsed it [stores the error in that result's `Err`](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/read.go#L128) and returns a nil error. [Carbon](/libraries/carbon/) has the same habit: the error rides inside the answer. We couldn't make a real server send a response like that. Checking `rs.Err` is one line, and the quick example does it.
+
+<Files guide="libraries-milvus" dir="ws" files={['errs/main.go']} />
+
+</details>
+
+<details>
+<summary>WithMetricType(entity.L2) on the quick setup changes nothing</summary>
+
+The quick setup, `SimpleCreateCollectionOptions(name, dim)`, makes a collection with an `id` and a `vector` and builds the index for you. It has a `WithMetricType` method, and the client's own examples pass `entity.L2` to it. What does the index get? We make one collection asking for cosine and one for L2, and look at what went over the wire:
+
+<Session guide="libraries-milvus" run="metric" />
+
+Both `CreateIndex` calls carry no parameters. In the source, the method [stores the value](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/collection_options.go#L110-L113) and nothing ever reads it. The quick setup's index [is built from an empty parameter map](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/collection_options.go#L177-L181). `Search` never names a metric either, as the last line shows, so the index decides.
+
+We couldn't run what the server does with an empty metric. The Python quickstart says the default is [COSINE](https://milvus.io/docs/quickstart.md), so your L2 probably becomes cosine. If you need L2, define the schema yourself and give the index its metric, as the quick example does with `index.NewAutoIndex(entity.COSINE)`.
+
+<Files guide="libraries-milvus" dir="ws" files={['metric/main.go']} />
+
+</details>
+
+<details>
+<summary>A misspelled field name becomes a new field</summary>
+
+The quick setup gives you an `id` and a `vector`. You add a title and spell it "titel". What does `Insert` return?
+
+<Session guide="libraries-milvus" run="typo" />
+
+The quick setup turns on [dynamic fields](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/collection_options.go#L199), and with them on, a column the schema doesn't know isn't an error. The client [packs it into a JSON field](https://github.com/milvus-io/milvus/blob/client/v3.0.1/client/milvusclient/write_options.go#L107-L119) and sends it, and Milvus's documentation says such fields ["will be saved as key-value pairs in the reserved dynamic field"](https://milvus.io/docs/enable-dynamic-field.md). The insert worked, and your data is in there under the wrong name. With `WithDynamicSchema(false)`, as the last line shows, the same typo is an error from the client before anything is sent. A schema of your own does the same.
+
+<Files guide="libraries-milvus" dir="ws" files={['typo/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[pgvector-go](/libraries/pgvector-go/)** puts vectors in the Postgres you already have. It suits you if your data already lives there and you'd like one less system to run.
+
+**[chromem-go](/libraries/chromem-go/)** is a vector database inside your program, with no server. Its README says its focus is "not scale (millions of documents)" and that it's in beta. It suits a prototype, a CLI tool or a small collection.
+
+**[Qdrant's Go client](/libraries/qdrant-client/)** is the Go client for the Qdrant vector search engine, a server you run, so it's a separate system to operate like Milvus. v1.20.5 is from 13 December 2026.
+
+**[Weaviate](/libraries/weaviate/)** is a vector database whose server is itself written in Go (GitHub lists Go as the repository's language). Its README says it can vectorize your data on import or take vectors you made yourself. v1.41.3 is from 10 December 2026.
+
+None of the four was run here; what we say about them comes from their READMEs and the package index.
+
+## If an AI writes your Milvus code
+
+An assistant has seen plenty of the Python client and may import an old module path. These come from the runs above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/milvus-io/milvus/client/v3/milvusclient for Milvus 3.0.x (client/v2 for 2.5 and 2.6). Never milvus-sdk-go, which is archived.
+- Always call milvusclient.New with a context that has a timeout. Without one it blocks until the server answers.
+- After Search, check each ResultSet's Err as well as the returned error. CreateCollection can also return nil when an index build failed, so check the index state before you trust a new collection.
+- WithMetricType on SimpleCreateCollectionOptions is ignored. To choose a metric, define the schema and create the index with index.NewAutoIndex(entity.L2) or similar.
+- Turn off dynamic fields (WithDynamicSchema(false)) or use an explicit schema, so a misspelled field name is an error and not a new field.
+```
+
+## The health check, in full
+
+The Milvus client module, with the four libraries named above:
+
+<Session guide="libraries-milvus" run="health" />
+
+GitHub's limit for requests without a token ran out during our run, so the repository columns say "unknown". Asked directly on 18 December, GitHub said the Milvus repository is not archived, is Apache-2.0 and was pushed to that morning, and that none of the other four is archived (their last pushes run from 5 to 18 December). The old `milvus-sdk-go` repository is archived, last pushed in March 2025.
+
+## The stand-in server, in full
+
+Every stand-in run above talks to this file.
+
+<details>
+<summary>fake/fake.go</summary>
+
+<Files guide="libraries-milvus" dir="ws" files={['fake/fake.go']} />
+
+</details>
+
+## Related on this site
+
+- [Build a RAG search tool](/ai/rag/), which makes real embeddings and uses the matches
+- [context](/learn/context/), for the deadlines `New` needs
+- [Errors](/learn/errors/), for why a value and an `error` usually travel together
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and the Milvus Go client v3.0.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. No Milvus server was available, so every run except the hang and the module list is against the stand-in, and what Milvus itself does comes from its documentation, marked "not run here". The embeddings are made up by hand. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

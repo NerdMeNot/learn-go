@@ -1,0 +1,227 @@
+Your program is slow. You have a theory about why, and the theory is probably about the part of the code you find ugly. Before you spend an afternoon on it, you can ask the program.
+
+Picture freezing your program over and over, and writing down what it was in the middle of each time: "`main` had called `handle`, which had called `checksum`". Count how often each name turns up and you know where the time goes. Each of those jottings is a **sample**. The chain of who called whom is a **stack**. A pile of samples, added up, is a **profile**.
+
+Go can take that picture for you, and `go tool pprof` adds it up. [Benchmarks and profiles](/learn/benchmarks-profiles/) got a first profile out of `go test`. This time you'll record them from a running program, learn to read the table, and find out which kind of profile answers which question.
+
+## Record where the time goes
+
+The first kind is the **CPU profile**: where is the processor spending its time? You switch recording on, do the work, and switch it off. Here the work is counting prime numbers.
+
+<Snippet file="first-profile.go" />
+
+`StartCPUProfile` makes the runtime interrupt the program 100 times a second and note the stack of whatever is running. `StopCPUProfile` writes the samples into the file, and returns only once they're written. The file is compressed and carries the function names, so pprof can read it without your program beside it.
+
+The program then runs `go tool pprof` on its own file, so you can see what you'd get in a terminal. The top lines say what kind of profile it is, how long it ran, and how much time the samples add up to. Then comes a table of functions, busiest first. Nearly everything is in `isPrime`, which is no surprise, and that's a good way to check you can trust the picture. Your figures will differ a bit from run to run, because this is sampling.
+
+`StartCPUProfile` wants somewhere to write the bytes (an `io.Writer`, such as an open file). What if you hand it a file name?
+
+<Snippet file="start-file.fail.go" guess />
+
+A string is text, and there's nothing to write into. Create the file first and pass that. `StartCPUProfile` also returns an error if a CPU profile is already being recorded ([docs](https://pkg.go.dev/runtime/pprof#StartCPUProfile)), so real code checks it.
+
+## flat: whose own code is busy
+
+Real programs have functions calling functions. Here, `checksum` does the heavy work, and two others call it: `handle`, which deals with one request, and `audit`, which goes over all of them again. The program prints the table twice, sorted two ways. Read the first one for now.
+
+<Snippet file="cpu-views.go" />
+
+The column to read is **flat**: time spent in that function's *own* code. `checksum` has nearly all of it. `flat%` is the same as a share of the total, and `sum%` is a running total of that share down the list.
+
+`(inline)` after a name means the compiler copied that function into its caller, and pprof still lists it under its own name ([Inlining, bounds checks and PGO](/learn/inlining-pgo/) is about that). Some runs also show `runtime.asyncPreempt`. That's Go interrupting a long loop so that other goroutines get a turn, so count it as part of the loop.
+
+## cum: which path led there
+
+Now the second table. It's sorted by **cum**, short for cumulative: a function's own time *plus* everything done by the functions it called. The [pprof documentation](https://github.com/google/pprof/blob/main/doc/README.md#details) puts it as "the value of the location plus all its descendants".
+
+Look at `handle` and `audit`. Flat is 0 and cum is about half each. They're like managers with busy teams: they do almost nothing themselves, and everything they ask for is expensive.
+
+So you read `flat` to find the hot code, and `cum` to find which of *your* functions sent the program there.
+
+## Who called it, and which line
+
+`checksum` is hot, and two functions call it. Which caller should you go and fix? And which line inside it is costing you? It's the same program with two different questions at the end:
+
+<Snippet file="cpu-lines.go" mark={[63, 64]} />
+
+`-peek` takes a name and shows its callers above it and the functions it calls below, with each one's share. Here `handle` and `audit` sent about half the time each.
+
+`-list` shows your source with the time charged to every line. You might expect the arithmetic to be the expensive part, but the `for` line holds nearly all of it. Fetching the next byte and going round the loop both count as that line, so read `-list` as "this loop" and don't read it as "this exact statement". It reads your source from disk, so run it where the source is.
+
+There's also `-traces`, which prints every distinct stack with its value, the raw material for the other views. If you'd rather click than squint, `go tool pprof -http=localhost:8080 cpu.pprof` shows all of this in a browser, with a flame graph.
+
+<Coming only="c cpp">
+This is `perf report` and `perf annotate`, in a tool that comes with Go. The profiler is part of every Go program's runtime, so a production binary can write its own profiles.
+</Coming>
+
+## Heap profiles: inuse versus alloc
+
+Now memory. When somebody says "this function uses a lot of memory", they could mean two very different things. A café gets through a thousand paper cups a day and has thirty in the building. Is that a lot of cups?
+
+A **heap profile** answers either way. The heap is where Go puts values that have to outlive the function that made them, and each request for a piece of it is an allocation. The profile keeps two sets of books:
+
+- **alloc**: everything ever allocated, the thousand cups.
+- **inuse**: what's still around, the thirty.
+
+This program has one function of each habit. `remember` keeps 1 KiB every time it's called, for good. `render` makes 64 KiB and throws it away. Which one is the memory problem? Guess before you read the output.
+
+<Snippet file="heap-views.go" />
+
+It depends what you asked! `-sample_index` picks the set of books. By `alloc_space`, `render` is the villain, with nearly all of the 19 MB or so. By `inuse_space`, `render` has vanished, because none of its memory is still alive, and `remember` holds what's left.
+
+So if memory keeps growing, look at `inuse`. If the garbage collector is busy, look at `alloc`, because allocating is what gives it work ([The garbage collector](/learn/garbage-collector/)). `alloc_objects` and `inuse_objects` count things where `_space` counts bytes, which helps when you have a great many small ones. You'll also see a profile called `allocs`: it's the same data, opened on the `alloc` numbers first.
+
+The big `flat` number is on `internal/bytealg.MakeNoZero`, a function you've never called in your life (`strings.Repeat` uses it). Allocations often happen down in a helper like that, and `cum` leads you back to your own code.
+
+About the setup: the program sets `runtime.MemProfileRate = 1` to record every allocation. Normally Go records about one per 512 KiB allocated ([`MemProfileRate`](https://pkg.go.dev/runtime#MemProfileRate)), which is what you want in real life. It also runs `runtime.GC()` before writing, because `inuse` is as of the last garbage collection. `-focus` hides everything except stacks that pass through our two functions.
+
+## What's piling up: compare two snapshots
+
+One heap profile can't tell you much about a leak, since plenty of things are *supposed* to be in memory. What you want is the change. So take a profile, wait, take another and subtract.
+
+The program above already did: `before.pprof` after 100 calls, `after.pprof` after 300. Scroll to its last table. `-base=before.pprof` subtracts the first from the second, and what's left is about 200 KiB under `remember`. There's your leak.
+
+There's a second flag, `-diff_base`, meant for two separate runs, such as before and after you change the code. It reports percentages against the first run, and things that shrank show as negative ([comparing profiles](https://github.com/google/pprof/blob/main/doc/README.md#comparing-profiles)). Both work on any kind of profile.
+
+## What is it doing right now?
+
+Sometimes a program isn't slow so much as *sitting there*. The **goroutine profile** is a snapshot of every goroutine's stack. Here are three goroutines waiting for a job that never comes, and two waiting for a lock that's never released:
+
+<Snippet file="goroutine-profile.go" />
+
+You can nearly read it as English. Goroutines with the same stack are grouped, with the count in front: `3 @` in `waitForJob`, `2 @` in `waitForLock`. The last one is `main`, busy writing this very report. When you see a thousand stuck on one line, you know where to look. `WriteTo(w, 2)` lists every goroutine separately, the way a crash report does, with what each is waiting for.
+
+You ask for this profile by name, with `pprof.Lookup`. What if you get the name slightly wrong?
+
+<Snippet file="lookup-typo.panic.go" guess />
+
+`Lookup` returns `nil` for a name it doesn't know, so an extra `s` compiles happily and crashes when used. The names are `goroutine`, `heap`, `allocs`, `threadcreate`, `block`, `mutex` and `goroutineleak`. (That last one is new in Go 1.27, and [Deadlocks and leaks](/learn/deadlocks-leaks/) covers it.)
+
+## Slow, but nothing's running
+
+Here's a horrible kind of bug: requests are slow, and the processor is nearly idle. A CPU profile can't help. It only sees code that's running, and a goroutine waiting for a lock or a channel isn't.
+
+Go has two profiles for waiting. The **block** profile records where goroutines waited. The **mutex** profile records which lock holders made others wait. So let's make a goroutine wait 50ms for a lock, on purpose, and ask both whether they noticed.
+
+<Snippet file="block-off.go" guess />
+
+Nothing! Both are switched off until you turn them on. Recording every wait costs time, so Go leaves that choice to you. There's no error, only an empty profile, which is easy to mistake for "nobody waited".
+
+## Switch the waiting profiles on
+
+Each has its own dial. Set them early in `main`, before the waiting you want to see:
+
+<Snippet file="block-mutex.go" />
+
+The **block** profile shows the ones who queued. Four goroutines wanted one lock (`sync.(*Mutex).Lock`), and `main` waited on a channel (`runtime.chanrecv1`) and then for the `WaitGroup` (`sync.(*WaitGroup).Wait`). The numbers are time spent waiting.
+
+The **mutex** profile shows who kept them waiting. Its time sits on `sync.(*Mutex).Unlock`, the moment the waiting ended, under the function that held the lock. Here that's `holdLock`, which took the lock and then went for a nap with it.
+
+The `1` in each call means record everything. The [`runtime` docs](https://pkg.go.dev/runtime#SetBlockProfileRate) say a block rate of *n* aims to sample one blocking event per *n* nanoseconds spent blocked, and a mutex fraction of *n* reports on average one event in *n*. Zero switches either one off. `SetMutexProfileFraction` also hands you back the previous setting, and a negative number only reads it. In a busy server you'd sample, with something like 10,000 and 100.
+
+<Coming only="java kotlin">
+You may be used to JFR recording long lock waits without being asked, as the programs folded at the bottom of the page show. Go asks you to opt in to both of these profiles.
+</Coming>
+
+## go test can switch them on for you
+
+`go test` has a flag for each of these: `-cpuprofile`, `-memprofile`, `-blockprofile` and `-mutexprofile` ([testing flags](https://pkg.go.dev/cmd/go#hdr-Testing_flags)). Give it the block or mutex flag and it sets the rate to 1 itself. Here eight goroutines push into one queue at once, and a few lines in `TestMain` run pprof on the files afterwards:
+
+<Snippet file="tests" />
+
+Same pair of views: `Queue.Push` waiting for the lock, and `Unlock` inside `Push` charged as the holder. You changed no code to get it. Just remember that the convenience stops at the test. In your own program, you set the rates yourself.
+
+For a heap profile from a test, `-memprofilerate=1` records every allocation.
+
+## From a server that's already running
+
+The program that's misbehaving is usually running somewhere else. The [`net/http/pprof`](https://pkg.go.dev/net/http/pprof) package serves profiles over HTTP. You import it only for what it sets up, with `import _ "net/http/pprof"`, and point pprof at the server: `go tool pprof http://localhost:6060/debug/pprof/heap`, or `/debug/pprof/profile?seconds=30` for thirty seconds of CPU.
+
+Please serve it on a private port. That import adds its handlers to the default router, and the [logging and observability page](/libraries/logging-observability/#gotcha-the-blank-import-serves-pprof-on-your-public-server) shows what's exposed if your public server uses the same one.
+
+<Coming only="python ruby php typescript">
+There's nothing to install here. The profilers are part of Go itself, and your program can write its own profiles in production.
+</Coming>
+
+That's the everyday kit. What follows is for harder cases, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Labels: which request was that?
+
+A sample tells you `checksum` was running. It doesn't tell you it was running for that one enormous customer. A **label** is a name tag you stick on a goroutine while it does a piece of work, with [`pprof.Do`](https://pkg.go.dev/runtime/pprof#Do). Goroutines it starts inherit it. CPU and goroutine profiles record the labels, so `-tagfocus=handler=checkout` keeps only those samples, and `-tags` lists them.
+
+Since Go 1.27 the labels also appear in crash reports, in the first line of each goroutine, when your `go.mod` says `go 1.27` or later ([release notes](https://go.dev/doc/go1.27)):
+
+<Snippet file="labels.deadlock.go" />
+
+Imagine that at 3am with a thousand goroutines stuck: `{handler: checkout, request: 17}` says which requests they were serving. If a label might hold something private, `GODEBUG=tracebacklabels=0` turns this off.
+
+## The execution tracer: when did it happen?
+
+A profile adds everything up, so it throws away *when*. A **trace** keeps the timeline: every goroutine starting, waiting and waking, with the time it happened. You record one between `trace.Start` and `trace.Stop` (or with `go test -trace=trace.out`), and `go tool trace trace.out` opens it in a browser. [The scheduler](/learn/scheduler/#runtimetrace-and-go-tool-trace) walks through a first one.
+
+A trace can also be turned into a profile. `go tool trace -pprof=sync` pulls out the waits on locks and channels. This program sets no profile rates at all:
+
+<Snippet file="trace-sync.go" />
+
+The waits are all there anyway. (`Main binary filename not available.` is only pprof saying the profile came without a program file.) There's also `-pprof=net` for network waits, `syscall` for calls into the operating system and `sched` for goroutines ready to run but not yet running. The catch is that a trace costs more than a profile and grows quickly, so you record seconds, not hours.
+
+## The flight recorder: save the last few seconds
+
+What if the slow request happens once every three hours? A dashcam films all the time, keeps only the last few minutes, and you press save after the near miss.
+
+[`trace.FlightRecorder`](https://pkg.go.dev/runtime/trace#FlightRecorder), new in Go 1.25, does that for traces. It keeps recording into memory, overwriting the oldest part, and writes out only the recent stretch when you ask. `MinAge` sets how far back it should reach at least, and `MaxBytes` caps its size and wins if the two disagree. Here a service handles ten requests, one of them finds a lock held, and a request over 50ms presses save:
+
+<Snippet file="flight.go" />
+
+It caught request 7, and the snapshot holds what happened *before* anyone knew it was slow, which is the part you want. The last lines are that snapshot's waits, under `main.serve`. In a real service your trigger might be a slow request, an error or a debug page. Only one flight recorder can be active at a time. The [Go blog post](https://go.dev/blog/flight-recorder) has a full example with an HTTP server.
+
+## What the CPU profiler misses
+
+The CPU profiler is a timer that goes off 100 times per second of processor time and notes what's running. That has consequences:
+
+- A request that waits 900ms for a database and computes for 10ms looks fast. For waiting, use the block and mutex profiles, or a trace.
+- A function that runs for 5ms in a ten-second profile may get one sample or none. Record long enough for the functions you care about to collect dozens.
+- It's cheap enough to run on a live server, which is why the Go compiler can learn from profiles taken in production ([profile-guided optimisation](/learn/inlining-pgo/#profile-guided-optimisation)).
+
+## Which one for which symptom
+
+| What you see | Start with |
+|---|---|
+| The processor is busy | CPU profile, `-top`, then `-peek` and `-list` on the top name |
+| Memory keeps growing | two heap profiles a while apart, `inuse_space` with `-base` |
+| The garbage collector is busy | heap profile, `alloc_space` or `alloc_objects` |
+| Slow, but the processor is idle | block and mutex profiles (set the rates), or a trace |
+| The goroutine count keeps growing | goroutine profile, and `goroutineleak` |
+| A rare slow request | the flight recorder |
+| "Did my change help?" | the same profile before and after, `-diff_base` |
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Put each exercise's file and its test file in a folder, run `go mod init example` once, and run `go test`.
+
+<Exercise name="cpu-profile" title="Profile one function">
+Write `CPUProfile(w, f)`, which runs `f` with the CPU profiler writing into `w`, and leaves the profile complete. If a CPU profile is already running, return that error and don't run `f`. One test checks that the output starts with the two bytes every gzip file starts with (a profile is compressed that way), and the other calls `CPUProfile` from inside itself and expects an error. You need `pprof.StartCPUProfile`, its error, and `pprof.StopCPUProfile`.
+</Exercise>
+
+<Exercise name="contention" title="Switch contention profiling on, and off again">
+**Contention** means goroutines getting in each other's way over a lock or a channel. Write `EnableContention()`, which turns on the block and mutex profiles to record every event, and returns a `restore` function that turns them off again. The test makes two goroutines fight over a lock, expects both profiles to have samples, and after `restore` checks that the mutex fraction is back to what it was.
+</Exercise>
+
+## What you can do now
+
+- Record a CPU profile and read `flat` and `cum`.
+- Ask a heap profile the right question: what's alive (`inuse`), or what was ever made (`alloc`).
+- See what stuck goroutines are doing, and switch on the two profiles that show waiting.
+
+Sometimes a profile ends at an allocation you didn't expect. [Inlining, bounds checks and PGO](/learn/inlining-pgo/) shows one reason why, next.
+
+## Read more
+
+- [Diagnostics](https://go.dev/doc/diagnostics), Go's overview of profiling, tracing and debugging.
+- [`runtime/pprof`](https://pkg.go.dev/runtime/pprof), [`runtime/trace`](https://pkg.go.dev/runtime/trace), [`net/http/pprof`](https://pkg.go.dev/net/http/pprof) and [`cmd/pprof`](https://pkg.go.dev/cmd/pprof).
+- [The pprof documentation](https://github.com/google/pprof/blob/main/doc/README.md): every report and option.
+- The Go blog: [Profiling Go programs](https://go.dev/blog/pprof), [More powerful Go execution traces](https://go.dev/blog/execution-traces-2024) and [Flight recorder in Go 1.25](https://go.dev/blog/flight-recorder).

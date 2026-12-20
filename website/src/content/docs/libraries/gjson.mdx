@@ -1,0 +1,144 @@
+---
+title: "Read values from JSON in Go with gjson"
+description: "Get one value out of JSON in Go with gjson paths and no structs: a quick example, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "gjson"
+lib:
+  name: "gjson"
+  job: "serialization"
+  facts:
+    what: 'gjson is "a Go package that provides a fast and simple way to get values from a json document".'
+    source: "From its README. Its go.mod asks for two small modules, tidwall/match and tidwall/pretty."
+    repo: "https://github.com/tidwall/gjson"
+    version: "v1.21.3"
+    released: "6 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A payment provider posts you a great big blob of JSON, nested five deep, and you want exactly one thing out of it: the customer's email. The usual Go answer is to write a struct, then a struct inside that struct, then one more, all so you can read a single string. gjson lets you write `order.customer.email` and get on with your life.
+
+</div>
+
+[gjson](https://github.com/tidwall/gjson) takes a JSON document and a *path*, and hands you back what's at the end of it. A path is mostly keys joined with dots. There's nothing to declare and nothing to generate. If your JSON is already a `[]byte`, as a request body usually is, call [`GetBytes`](https://pkg.go.dev/github.com/tidwall/gjson#GetBytes) instead of converting it to a string yourself.
+
+## Why it makes sense
+
+Start with when you don't need it. If you know the shape of the data and you want a good chunk of it, use a struct and [`encoding/json`](https://pkg.go.dev/encoding/json). You only have to declare the fields you care about, the rest are ignored, and a wrong type gets you an error instead of a quiet zero.
+
+gjson earns its place when the struct would be silly. You're peeking at one field to decide where a webhook goes. You're digging through logs whose shape changes from line to line. The path comes from a config file, so you can't know it when you compile. Or the API's response is enormous and you want three things from the middle of it.
+
+It only reads. To change a document, the same author has [sjson](https://github.com/tidwall/sjson), which uses similar paths.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.21.3, released on 6 December 2026, and someone pushed to the repository on 18 December. It's MIT licensed and not archived.
+
+v1.21.3 has no known advisories. Older versions do, four of them, all about hostile input crashing or stalling your program, and fixed by these releases: [1.6.4](https://osv.dev/vulnerability/GO-2021-0059), [1.6.5](https://osv.dev/vulnerability/GO-2022-0957), [1.6.6](https://osv.dev/vulnerability/GO-2021-0054) and [1.9.3](https://osv.dev/vulnerability/GO-2021-0265). gjson often arrives as somebody else's dependency, so check your `go.mod` for anything below 1.9.3. (All as of 19 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+An order webhook comes in, and we want a few things from it. This is the whole program:
+
+<Files guide="libraries-gjson" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-gjson" run="run" />
+
+Look at the last two paths. `items.#.sku` means "the `sku` of every item", and you get an array back. `items.#(price>1000).sku` means "the `sku` of the first item that costs more than 1000". That's a loop and an `if` you didn't write.
+
+And the coupon isn't there. gjson doesn't return an error for that. You get an empty result, and [`Exists`](https://pkg.go.dev/github.com/tidwall/gjson#Result.Exists) is how you tell "missing" apart from "there, but empty".
+
+## What's unusual about it
+
+**There are no errors.** `Get` returns one value, a `Result`. A typo in a path looks exactly like a missing field, and `.Int()` on either gives you `0`. If a field is required, say so yourself with `Exists`.
+
+**The path is a small query language.** Besides `#` and queries there are `*` and `?` wildcards, and *modifiers* such as `@reverse` or `@keys` that transform what you found. The [syntax page](https://github.com/tidwall/gjson/blob/v1.21.3/SYNTAX.md) is short enough to read over one coffee.
+
+**It reads JSON Lines too.** Start a path with `..` and a file with one object per line is [treated as an array](https://github.com/tidwall/gjson/blob/v1.21.3/README.md#json-lines), which is handy for logs.
+
+## Where it bites
+
+Three of them. They all compile and none of them panics, which is rather the trouble.
+
+<details>
+<summary>Half a document can hand you the wrong number</summary>
+
+`Get` [doesn't check that the JSON is valid](https://github.com/tidwall/gjson/blob/v1.21.3/gjson.go#L2148-L2151). It walks along until it finds what you asked for. So here's a body that got cut off on the way:
+
+<Session guide="libraries-gjson" run="bite1" />
+
+The order was for 1250. We read 12, with a straight face. `encoding/json` refuses the same bytes. So if the input comes from outside your program, call [`gjson.Valid`](https://pkg.go.dev/github.com/tidwall/gjson#Valid) first, the way the quick example does.
+
+<Files guide="libraries-gjson" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A key with a dot in it isn't found</summary>
+
+Dots separate the steps of a path, and plenty of real keys have dots in them. Kubernetes labels, for one:
+
+<Session guide="libraries-gjson" run="bite2" />
+
+The first lookup went hunting for `app`, then `kubernetes`, and found nothing, quietly. [`gjson.Escape`](https://pkg.go.dev/github.com/tidwall/gjson#Escape) puts a backslash in front of anything that would be read as syntax. Use it on any key you didn't type yourself. A user's input glued into a path is a user writing part of your query, wildcards and all.
+
+<Files guide="libraries-gjson" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>With a repeated key, gjson and encoding/json disagree</summary>
+
+Someone sends a body with `role` in it twice. Which one counts?
+
+<Session guide="libraries-gjson" run="bite3" />
+
+gjson stops at the first. `encoding/json` keeps going and lets the last one win. `encoding/json/v2` rejects the whole thing. None of this matters until one piece of code *checks* the request with one parser and another piece *acts* on it with a different one. Picture a gateway that reads `role` with gjson, approves `viewer`, and forwards the same bytes to a service that decodes `admin`. Read it once and pass the decoded value along, or reject duplicates up front.
+
+<Files guide="libraries-gjson" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[encoding/json and json/v2](/libraries/encoding-json/)** are built in, check the whole document and give you real types. Start there.
+
+**[jsonparser](/libraries/jsonparser/)** also reads fields with no structs. You pass the path one key at a time and get bytes and an error back.
+
+**[fastjson](/libraries/fastjson/)** parses and validates a document into values you can walk, without structs or code generation.
+
+**[sonic](/libraries/sonic/)** and **[go-json](/libraries/goccy-go-json/)** are for when you do want your structs, decoded by something other than the standard library.
+
+## If an AI writes your gjson code
+
+Assistants write gjson calls that work beautifully on the sample payload. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Before gjson.Get on input from outside the program, check gjson.Valid (or ValidBytes) and reject invalid JSON.
+- For required fields, check Result.Exists(). Do not treat "", 0 or false from a Result as proof the field was sent.
+- Never build a gjson path by concatenating a variable key without gjson.Escape.
+- Do not authorise a request with a gjson value and then decode the same bytes again with encoding/json.
+```
+
+## The health check, in full
+
+gjson, with jsonparser and fastjson for comparison:
+
+<Session guide="libraries-gjson" run="health" />
+
+## Related on this site
+
+- [JSON with encoding/json](/learn/encoding-json/), for the struct way, from the start
+- [Serialization libraries compared](/libraries/serialization/), for JSON next to the binary formats
+- [Maps](/learn/maps/), for why "missing" and "zero" look alike in Go too
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and gjson v1.21.3 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run, stamped in UTC, and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

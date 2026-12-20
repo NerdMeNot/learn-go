@@ -1,0 +1,127 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "unique, weak pointers and cleanups"
+seo_title: "Go unique.Make, weak.Pointer and runtime.AddCleanup vs SetFinalizer: interning, weak caches, cleanups"
+part: "performance"
+description: "Go's unique.Make for interning, weak.Pointer for caches that let values go, and runtime.AddCleanup instead of SetFinalizer, with the traps each one has."
+layout: steps
+intro: >-
+  Go usually throws away what you're done with, and you never think about it. Now and then you'd
+  like a say: to keep one copy of a word you've read a million times, to hold on to an image only
+  while someone's using it, or to hear when something has been thrown away.
+coming_from:
+  python: >-
+    You know these already under other names. `unique.Make` is `sys.intern` for any comparable type,
+    and its `Handle`s compare with `==` like `is`. `weak.Pointer` is `weakref.ref`, and
+    `runtime.AddCleanup` is `weakref.finalize`. What's different is that there's no reference counting,
+    so nothing runs the moment the last reference goes, only after a garbage collection.
+  typescript: >-
+    There's no interning call in JavaScript (the run keeps its own `Map`), but the other two will feel
+    familiar. `weak.Pointer` is `WeakRef`, and `runtime.AddCleanup` is `FinalizationRegistry`, down to
+    the same promise: a callback that runs some time after collection, possibly never.
+  ruby: >-
+    You know `-"str"`, one frozen copy per distinct string. `unique.Make` does that for any comparable
+    value. `weak.Pointer` is `WeakRef`, and `runtime.AddCleanup` is `ObjectSpace.define_finalizer`,
+    minus the risk of the proc capturing the object.
+  php: >-
+    The habit to drop is trusting `__destruct`. PHP frees objects by reference counting, so it runs the
+    moment the last reference goes, and Go's `runtime.AddCleanup` runs some time after a garbage
+    collection, if at all. `weak.Pointer` is `WeakReference`. PHP interns only string literals, and
+    `unique.Make` is the table the run builds by hand.
+  java: >-
+    You've met all three. `unique.Make` is `String.intern()` for any comparable type, and returns a
+    `Handle` that compares by pointer. `weak.Pointer` is `WeakReference`. `runtime.AddCleanup` is
+    `java.lang.ref.Cleaner`, with the same rule: the action must not reach the object.
+  kotlin: >-
+    Where you'd use `intern()`, `WeakReference` and `Cleaner` (as the run does), Go has `unique.Make`
+    (for any comparable type), `weak.Pointer` and `runtime.AddCleanup`. And if you see Go's old
+    `SetFinalizer`, that's the `finalize()` the JDK deprecated.
+  csharp: >-
+    Think `string.Intern` but for any comparable type, and that's `unique.Make`. `weak.Pointer` is
+    `WeakReference<T>`. `runtime.AddCleanup` plays the part of a finalizer (`~Handle()`), except it
+    never receives the object, so it can't bring it back to life.
+  c: >-
+    This'll be new, because C has none of it (the run's interning table is hand-written). Go's
+    collector frees your memory for you, and these packages let you hook into that: share equal values,
+    point at something without owning it, and close an OS resource after collection.
+  cpp: >-
+    Start from `std::weak_ptr` and take away the reference count: that's `weak.Pointer`, and the value
+    goes when a garbage collection finds it unreachable. `runtime.AddCleanup` is a deleter that runs
+    some time later, on another goroutine. It's never a destructor at the end of the scope.
+notes:
+  - >-
+    We've got a million events, each with a country read as a fresh string. Plain, that's a million
+    copies of three words. Interned with `unique.Make`, it's three, one per distinct country.
+  - >-
+    You save twice. A `unique.Handle[string]` is one pointer (8 bytes) where a string is 16, and then
+    the shared copies remove the rest. The live heap is less than half.
+  - >-
+    Two handles are equal exactly when their values are equal, so comparing them is just comparing two
+    pointers. (The heap figures are rounded to the MiB and come from `runtime.ReadMemStats` after a
+    forced collection.)
+gotcha:
+  title: "A cleanup that can reach its own object never runs"
+  kind: wrong
+  expected: |-
+    handles cleaned up: 3 of 3
+    still in the registry: 0
+  looks_fine: >-
+    Every handle gets a cleanup that counts it when it's collected. You've read the docs, so you were
+    careful: the cleanup's argument is the registry and not the handle, and `AddCleanup`'s check for
+    `arg == ptr` passes. The handles are dropped at once, and the program even asks for garbage
+    collections.
+  go_does: >-
+    Not one cleanup runs: 0 of 3, with no error and no warning. Follow it round. The cleanup is holding
+    the registry, the registry has a map, and the map holds every handle. So each handle is still
+    reachable from its own cleanup, which means it's never garbage, which means the cleanup never runs.
+  why: >-
+    The `AddCleanup` docs say it: "If ptr is reachable from cleanup or arg, ptr will never be
+    collected and the cleanup will never run." The runtime catches only the plain cases. So keep the
+    cleanup's argument small (a file descriptor, a key), and if you keep a registry of live objects,
+    hold them through `weak.Pointer`, as the fix does.
+  langs:
+    python:
+      status: wrong
+      says: >-
+        You can make exactly this mistake. The registry's dict keeps every handle alive, so
+        `weakref.finalize` never runs (until the interpreter exits, by default).
+    typescript:
+      status: wrong
+      says: >-
+        Same result. The cleanup itself captures nothing, but the `Map` is holding the handles, so
+        `FinalizationRegistry` never calls back.
+    ruby:
+      status: wrong
+      says: >-
+        The hash keeps the handles alive, so their finalizers don't run at `GC.start`. (Ruby runs any
+        remaining finalizers when the program exits.)
+    php:
+      status: wrong
+      says: >-
+        The array holds a reference to each handle, so the reference count never reaches zero and
+        `__destruct` waits for the end of the script.
+    java:
+      status: wrong
+      says: >-
+        `Cleaner` never runs, because the `HashMap` keeps each handle reachable. Its documentation warns
+        you that the action must not refer to the object, and a strong registry does that indirectly.
+    kotlin:
+      status: wrong
+      says: >-
+        Same on the JVM: the map keeps the handles reachable, so the `Cleaner` actions never run.
+    csharp:
+      status: wrong
+      says: >-
+        The dictionary keeps the handles alive, so `GC.Collect` and `WaitForPendingFinalizers` find no
+        finalizer to run.
+    c:
+      status: none
+      says: >-
+        There's no collector, so nothing runs by itself. Your registry would have to close and free each
+        handle explicitly.
+    cpp:
+      status: none
+      says: >-
+        You can build the same leak with `shared_ptr`: a registry holding `shared_ptr`s keeps the count
+        above zero. And the fix is the same as in Go, hold `weak_ptr`s.
+output_varies:
+  - main.ts

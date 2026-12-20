@@ -1,0 +1,190 @@
+---
+title: "Search documents by meaning in Go with chromem-go"
+description: "What chromem-go is: a vector database inside your Go program. A quick example, five places it bites with real runs, its upkeep, and the alternatives."
+sidebar:
+  label: "chromem-go"
+lib:
+  name: "chromem-go"
+  job: "search-by-meaning"
+  facts:
+    what: 'chromem-go is an "embeddable vector database for Go with Chroma-like interface and zero third-party dependencies. In-memory with optional persistence."'
+    source: "From its README. It has no dependencies outside the standard library."
+    repo: "https://github.com/philippgille/chromem-go"
+    version: "v0.7.0"
+    released: "1 Sep 2024"
+    licence: "MPL-2.0"
+    advisories: "0"
+    pushed: "5 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Someone types "reimbursement" into your help centre. The article that answers them says "refund", so a plain text search comes back empty. A vector database finds it anyway, and with chromem-go it's a package you import: no server, no container, nothing to log in to.
+
+</div>
+
+[chromem-go](https://github.com/philippgille/chromem-go) stores text with its *embedding*: a list of numbers, made by a model, where texts with similar meanings get similar numbers. To search, you embed the question the same way and ask for the stored texts with the closest numbers. It all sits in memory, and can be saved to disk.
+
+## Why it makes sense
+
+You may not need it. With forty help articles, put them all in the prompt, or loop over them with `strings.Contains`. chromem-go [compares your question with every stored document](https://github.com/philippgille/chromem-go/blob/v0.7.0/query.go#L165-L244) and keeps the best few. Its README calls that "exhaustive nearest neighbor search" and lists an index (HNSW) as future work. The README says 100,000 documents take 40 ms on its author's 2020 laptop. We didn't measure it.
+
+It saves plumbing: metadata filters, saving to disk, adding documents from several goroutines, and ready-made functions for embedding services. For a prototype, or a binary that searches its own data, one `go get` is the whole setup. With Postgres already running, [pgvector-go](#what-else-is-out-there) keeps vectors next to your rows.
+
+## Is anyone still looking after it?
+
+Sort of. The newest release, v0.7.0, is from 1 September 2024, over two years ago, but `main` is alive: the last push was 5 December 2026, with 39 commits since v0.7.0 that no release carries. MPL-2.0, not archived, no advisories for v0.7.0 in deps.dev, all as of 18 December 2026 ([full check at the bottom](#the-health-check-in-full)). The README says "the project is in beta, under heavy construction, and may introduce breaking changes in releases before `v1.0.0`".
+
+A plain `go get` gives you v0.7.0 without the fixes since, one of which is in the bites below. You can ask for a commit.
+
+## A quick example
+
+<Aside type="caution" title="A stand-in for the model">
+The runner has no embedding model or API key, so this page uses a toy `EmbeddingFunc` that knows four ideas (money back, getting into your account, delivery, stopping a subscription) and a few words for each, from a list I wrote by hand. Everything else is chromem-go running for real, except its default OpenAI embedder, which was not run.
+</Aside>
+
+Four questions, each worded to share nothing with its answer, and a count of the words each shares with the document found:
+
+<Files guide="libraries-chromem-go" dir="ws" files={['app/main.go', 'toy/toy.go', 'go.mod']} />
+
+<Session guide="libraries-chromem-go" run="run" />
+
+Every question found its article, and a plain word search would have found none, since the word counts are all zero. The similarity is cosine similarity, from -1 to 1, a score and not a percentage: the refund article got 0.71 because that sentence also mentions a parcel.
+
+## What's unusual about it
+
+**You pick the embedder, and the default needs an account.** Pass `nil` for the embedding function and you get [OpenAI's `text-embedding-3-small`](https://github.com/philippgille/chromem-go/blob/v0.7.0/embed_openai.go#L36-L39), with the key read from `OPENAI_API_KEY`. The README also lists Azure OpenAI, Cohere, Mistral, Jina, mixedbread.ai, Ollama and LocalAI, or you can write a [`chromem.EmbeddingFunc`](https://pkg.go.dev/github.com/philippgille/chromem-go@v0.7.0#EmbeddingFunc), as the toy does. We ran no real one.
+
+**Saving is one file per document.** With `NewPersistentDB`, every document you add is written to disk at once, as a [gob](https://go.dev/blog/gob) file named after a hash of its ID. Open the same folder after a restart and it's all back:
+
+<Files guide="libraries-chromem-go" dir="ws" files={['persist/main.go']} />
+
+<Session guide="libraries-chromem-go" run="persist" />
+
+Five files: one for the collection's name and metadata, four for the documents. The embedding function isn't saved, because [functions can't be](https://github.com/philippgille/chromem-go/blob/v0.7.0/db.go#L52-L58), so we hand it over again in `GetCollection`. Pass `nil` and [you get the OpenAI default](https://github.com/philippgille/chromem-go/blob/v0.7.0/db.go#L541-L560), so queries use a different model than your documents did (not run, it would call OpenAI).
+
+**Filters are simple.** Metadata must match exactly, and text filters are `$contains` and `$not_contains`. There's no "or".
+
+## Where it bites
+
+All five compile and pass `go vet`.
+
+<details>
+<summary>Asking for five results from a collection of four is an error</summary>
+
+Top 5 matches, from four documents:
+
+<Session guide="libraries-chromem-go" run="topn" />
+
+The check [counts every document in the collection](https://github.com/philippgille/chromem-go/blob/v0.7.0/collection.go#L487-L494), before any filter is applied. Asking for 3 with a filter that leaves 2 documents gives you 2, but asking for 5 fails even with the filter, because the collection holds only 4. So `Query(ctx, q, 5, nil, nil)` fails on a new app, then works later. Clamp the number to `c.Count()` first.
+
+<Files guide="libraries-chromem-go" dir="ws" files={['topn/main.go']} />
+
+</details>
+
+<details>
+<summary>A custom embedder has to normalize its own vectors</summary>
+
+For "a refund for my parcel", the refund article mentions both words and the delivery article mentions a parcel four times. First with the toy embedder as written, then with its raw word counts:
+
+<Session guide="libraries-chromem-go" run="unnormalized" />
+
+With raw counts `delivery` wins, and similarities go above 1, which cosine similarity can't do. chromem-go scales the *question* to length 1, and a document too if you pass in its embedding, but when your `EmbeddingFunc` makes it, [it's stored as it comes](https://github.com/philippgille/chromem-go/blob/v0.7.0/collection.go#L264-L276). The docs say the function [must return a normalized vector](https://github.com/philippgille/chromem-go/blob/v0.7.0/db.go#L17-L22), and that some models, like nomic-embed-text-v1.5, don't. Nothing checks, and documents with bigger vectors win. The built-in OpenAI-compatible function has a flag for this.
+
+<Files guide="libraries-chromem-go" dir="ws" files={['unnormalized/main.go']} />
+
+</details>
+
+<details>
+<summary>An empty filter map plus an ID deletes everything</summary>
+
+`Delete` takes a metadata filter, a text filter and IDs. You want to delete one article by ID, but sometimes the filter map is empty. Three calls, each on a fresh collection:
+
+<Session guide="libraries-chromem-go" run="delete" />
+
+With no filter, the ID is used. With an empty but non-nil map, [the filter branch runs instead](https://github.com/philippgille/chromem-go/blob/v0.7.0/collection.go#L343-L352), and an empty filter matches everything. Give both a filter and an ID and the ID is ignored: `password` survived, but both billing articles were deleted. Pass IDs or filters, never both.
+
+<Files guide="libraries-chromem-go" dir="ws" files={['delete/main.go']} />
+
+</details>
+
+<details>
+<summary>A cancelled context gives you no results and no error</summary>
+
+A request times out mid-search, so you'd expect `context canceled` or `deadline exceeded`. At v0.7.0 you get this (the embedder is a stub returning the same two numbers for everything):
+
+<Session guide="libraries-chromem-go" run="cancelled" />
+
+Zero results and a `nil` error, and adding documents does the same: each worker [quietly stops when the context is done](https://github.com/philippgille/chromem-go/blob/v0.7.0/query.go#L206-L212), so a timed-out search looks like one with no matches.
+
+This is fixed on `main` ([#138](https://github.com/philippgille/chromem-go/pull/138) and [#145](https://github.com/philippgille/chromem-go/pull/145), listed under "vNext" in the [changelog](https://github.com/philippgille/chromem-go/blob/main/CHANGELOG.md)) but not in any release. Same program, with the module pinned to the commit from 5 December 2026:
+
+<Files guide="libraries-chromem-go" dir="branch" files={['go.mod']} />
+
+<Session guide="libraries-chromem-go" run="cancelled-branch" />
+
+Until a release has the fix, check `ctx.Err()` after a search, or pin a commit.
+
+<Files guide="libraries-chromem-go" dir="ws" files={['cancelled/main.go']} />
+
+</details>
+
+<details>
+<summary>Two different IDs can share one file</summary>
+
+A persistent DB names each document's file after the first four bytes of the SHA-256 of its ID, as 8 hex characters. [The source comment](https://github.com/philippgille/chromem-go/blob/v0.7.0/persistence.go#L22-L28) says that's "enough to avoid collisions in reasonable amounts of documents per collection". With 32 bits, collisions exist. This program hunts for a pair with `ticket-0`, `ticket-1` and so on:
+
+<Session guide="libraries-chromem-go" run="collide" />
+
+Both documents are in memory, and after reopening the folder one is gone, with no error. Finding a pair took about 54,000 IDs, so a collection of thousands has a small chance that grows with size. Keep the source text so you can re-add it.
+
+<Files guide="libraries-chromem-go" dir="ws" files={['collide/main.go']} />
+
+</details>
+
+## What else is out there
+
+None of these was run on this page.
+
+**[pgvector-go](/libraries/pgvector-go/)** adds the pgvector extension's types to pgx, go-pg, Bun, Ent, GORM and sqlx, per its README, so vectors live in a Postgres column next to your other data. Latest release v0.4.1, 30 July 2026.
+
+**[Qdrant's Go client](/libraries/qdrant-client/)** is the official client for the Qdrant search engine, whose server you run yourself or use in their cloud. Latest release v1.20.5, 13 December 2026.
+
+**[Weaviate](/libraries/weaviate/)** is a vector database written in Go. It runs as a server (Docker, Kubernetes or their cloud) and, per its README, combines vector search with keyword filtering. From Go you'd use its separate [Go client](https://github.com/weaviate/weaviate-go-client). The repository is "variously licensed" under BSD-3-Clause or the Weaviate License. Latest server release v1.41.3, 10 December 2026.
+
+**[Milvus](/libraries/milvus/)** is a vector database written in Go and C++ that its README describes as built for scale. It runs standalone or as a cluster, and the Go client is a module in the same repository, [`client/v3`](https://pkg.go.dev/github.com/milvus-io/milvus/client/v3), at v3.0.1 from 18 November 2026.
+
+## If an AI writes your chromem-go code
+
+All five bites look fine in review:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Before calling Collection.Query, clamp nResults to Collection.Count(). Asking for more than the collection holds is an error, with or without a filter.
+- A custom EmbeddingFunc must return vectors of length 1. chromem-go does not normalize what it returns for documents.
+- For Collection.Delete, pass either ids or filters, never both, and never an empty non-nil where map. Both cases delete more than you asked for.
+- At v0.7.0, Query and AddDocuments return no error and do no work when the context is cancelled. Check ctx.Err() afterwards, or pin a newer commit.
+- After reopening a persistent DB, pass the same EmbeddingFunc to GetCollection. A nil one means OpenAI's default. Two document IDs can share a file on disk, so keep the source text somewhere you can re-add it.
+```
+
+## The health check, in full
+
+chromem-go and the four alternatives (for Milvus, the Go client module):
+
+<Session guide="libraries-chromem-go" run="health" />
+
+GitHub's rate limit ran out, so the last two columns say "unknown". From `gh api` on 18 December 2026: none of the five repositories is archived, and the last pushes were chromem-go 5 December, pgvector-go 16 December, Qdrant's client 17 December, Weaviate and Milvus 18 December.
+
+## Related on this site
+
+- [Retrieval-augmented generation](/ai/rag/), for what to do with the documents you find
+- [pgx](/libraries/pgx/), the driver pgvector-go builds on
+- [OpenAI SDK](/libraries/openai-sdk/), for the calls chromem-go makes by default
+- [context](/learn/context/), for cancelling and timing out
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and chromem-go v0.7.0 on Linux (arm64). Every output is from a real run, except where the page says it wasn't run. The embedder is a hand-made stand-in, and no model, API key or other vector database was used. The one `main` branch run is pinned to commit 624227c. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

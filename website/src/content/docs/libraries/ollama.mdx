@@ -1,0 +1,167 @@
+---
+title: "Talk to a local model in Go with Ollama"
+description: "Ollama's Go client against a real local model: a quick example, four places it bites with real runs, and how LocalAI and yzma compare."
+sidebar:
+  label: "Ollama"
+lib:
+  name: "Ollama"
+  job: "run-a-model-yourself"
+  facts:
+    what: 'Ollama says "Start building with open models. Access the latest releases locally or in the cloud with complete privacy." It runs them as a server on your machine, and its Go client is the api package.'
+    source: "From its README and the api package's docs. The Go client lives inside the server's module, so you version them together."
+    repo: "https://github.com/ollama/ollama"
+    version: "v0.40.24"
+    released: "18 Dec 2026"
+    licence: "MIT"
+    advisories: "9 (listed by the Go vulnerability database, details below)"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your teammate says Ollama is running on a machine called `gpu-box`. You set `OLLAMA_HOST=http://gpu-box`, start your program, and it can't connect. The server is up and the name is right. Your program is knocking on port 80, because Ollama's client only fills in its own port, 11434, when you *leave off* the `http://`.
+
+</div>
+
+[Ollama](https://github.com/ollama/ollama) is a program you run, not a package you import. It sits on your machine, downloads open models when you ask, and answers over HTTP at `localhost:11434`. It's written in Go, and the same repository has a Go client, the [`api` package](https://pkg.go.dev/github.com/ollama/ollama/api), which its docs say the `ollama` command-line tool itself uses. This page is about that client, plus the parts of the server you'll meet through it.
+
+## Why it makes sense
+
+You want a language model, and you'd like the prompts to stay on your machine, or you don't want to sign up for anything first. The program below has no account and no API key, and a model answers.
+
+You might not need this package, though. Ollama's [REST API](https://docs.ollama.com/api) is one JSON request to `/api/chat` and a stream of JSON lines back, which `net/http` and `encoding/json` can handle, as the stand-in server further down does. Its docs also say it [supports a subset of the OpenAI API](https://docs.ollama.com/api/openai-compatibility), so code written for an OpenAI client may work if you change the address and the model name. The [OpenAI SDK page](/libraries/openai-sdk/) has that client.
+
+The `api` package earns its keep when you'd like typed requests, the streaming loop written for you, and the model calls (`List`, `Pull`, `Create`).
+
+## Is anyone still looking after it?
+
+Very much. We used v0.40.24, released 18 December 2026, and the last push was the same day. It's MIT licensed and not archived. The version starts with 0, so nothing promises the Go API will stand still.
+
+The advisories need a longer answer, because the health table at the bottom counts nine for this version. The Go vulnerability database lists them with "introduced in version 0" and no fixed version, so a scanner treats every release as affected. GitHub's own records for the same nine give version ranges that end at 0.20.2, and ours is newer. The titles are about the server: an out-of-bounds read, a divide by zero, missing authentication on model management, a path traversal. We didn't test any of them. If you run a server for others, read them. ([Full check at the bottom](#the-health-check-in-full), as of 18 December.)
+
+## A quick example
+
+This program lists the server's models, downloads a small one, asks it a question, then asks for a model that doesn't exist. Before you look: how many chunks do you think a two-sentence answer arrives in?
+
+<Files guide="libraries-ollama" dir="ws" files={['app/main.go', 'go.mod']} />
+
+The server is Ollama v0.40.24 itself, built from source in the runner (CPU only) and started with `ollama serve`. On your own machine you'd install it from [the download page](https://ollama.com/download). The model is `smollm2:135m`, with 135 million parameters. The answer shows it.
+
+<Session guide="libraries-ollama" run="real" only={[5]} />
+
+Thirty-eight chunks, so the callback ran a bit more than once per word. That's the shape of the whole client: `Chat` doesn't return the answer, it calls your function for each piece, and the last piece has `Done` set to true. As for the answer, the second sentence is right and the first is a model clearing its throat.
+
+The `pull:` lines are the download, in five kinds of progress message. The missing model came back as a `StatusError` with a 404, which `errors.As` can pick out.
+
+## What's unusual about it
+
+**The client doesn't return a channel or an iterator.** You give `Chat` a function, and [the docs say](https://pkg.go.dev/github.com/ollama/ollama/api#ChatResponseFunc) that if it returns an error, `Chat` stops generating and returns that error. That's your cancel button.
+
+**Streaming is on unless you say no.** `Stream` is a `*bool`, and [nil means true](https://github.com/ollama/ollama/blob/v0.40.24/api/types.go#L150). To get one big answer, point it at a `false`.
+
+**You're importing the whole project's version number.** There's no separate client module. `go get github.com/ollama/ollama/api` records the server's version, v0.40.24, in your `go.mod`. The imports are small, though:
+
+<Session guide="libraries-ollama" run="deps" />
+
+That `golang.org/x/crypto/ssh` is there because the client can sign its requests with a key from `~/.ollama`. It only does that when `OLLAMA_AUTH` is on or [the host is `ollama.com`](https://github.com/ollama/ollama/blob/v0.40.24/api/client.go#L119), Ollama's hosted service. Neither applied here.
+
+**The same code behaves differently on different machines.** The [docs say](https://docs.ollama.com/context-length) the default context length depends on your VRAM: 4k below 24 GiB, 32k from 24 to 48, 256k above that. So how much of a long conversation the model can see depends on the hardware. We ran on a CPU, so we didn't see the larger ones.
+
+## Where it bites
+
+<details>
+<summary>OLLAMA_HOST with http:// means port 80</summary>
+
+That's the lede. `ClientFromEnvironment` reads `OLLAMA_HOST` through `envconfig.Host`, so we can ask it what it makes of a few values. What do you think `http://myserver` becomes?
+
+<Session guide="libraries-ollama" run="host" />
+
+Without a scheme you get port 11434. With one you get that scheme's usual port, so `http://myserver` is port 80 and `https://myserver` is 443. It's [a switch on the scheme](https://github.com/ollama/ollama/blob/v0.40.24/envconfig/config.go#L25-L37), which makes sense once you see it. If you write the scheme, write the port: `http://myserver:11434`.
+
+<Files guide="libraries-ollama" dir="ws" files={['host/main.go']} />
+
+</details>
+
+<details>
+<summary>An error in the middle of an answer isn't a StatusError</summary>
+
+The 404 above was easy: the server hadn't sent anything yet, so it could use the HTTP status. But what if it dies halfway through an answer? The 200 is long gone by then. A real server won't fail on cue, so this is a stand-in made of `net/http`. Its error text is [the message Ollama's server uses](https://github.com/ollama/ollama/blob/v0.40.24/llm/llama_server.go#L1848) when its model runner dies, and the second case just stops talking.
+
+<Session guide="libraries-ollama" run="errs" />
+
+In the first case the server sent an `{"error": ...}` line into the stream ([it does that](https://github.com/ollama/ollama/blob/v0.40.24/server/routes.go#L2699) once it has started writing), and the client turned it into [a plain `errors.New`](https://github.com/ollama/ollama/blob/v0.40.24/api/client.go#L270). No status, no type. A check like `errors.As(err, &statusErr)` doesn't see it, and your callback has already handled two words of an answer that will never finish.
+
+In the second, the client noticed that the stream ended without a `Done` and [said so](https://github.com/ollama/ollama/blob/v0.40.24/api/client.go#L305). Without that check you'd have taken half an answer for a whole one. So handle the error whatever its type, and decide what to do with the half you've already shown.
+
+<Files guide="libraries-ollama" dir="ws" files={['errs/main.go']} />
+
+</details>
+
+<details>
+<summary>A misspelled option is ignored</summary>
+
+Options go in a `map[string]any`, so any name compiles. You want a bigger context, and you type `num_ctxt`:
+
+<Session guide="libraries-ollama" run="opts" />
+
+The server turns your map into settings with the function this program calls, `FromMap`, [in the request handler](https://github.com/ollama/ollama/blob/v0.40.24/server/routes.go#L161). A name it doesn't know gets [a warning in the server's log](https://github.com/ollama/ollama/blob/v0.40.24/api/types.go#L1277) and nothing else. Your request goes through with the context length you didn't ask for, and the only trace is on the machine running the server, which may not be yours. A wrong *type* does return an error, as the third case shows.
+
+Copy the names from the JSON tags on [`api.Options`](https://pkg.go.dev/github.com/ollama/ollama/api#Options), and if a setting seems to do nothing, read the server log.
+
+<Files guide="libraries-ollama" dir="ws" files={['opts/main.go']} />
+
+</details>
+
+<details>
+<summary>govulncheck says your client code is affected</summary>
+
+You add the client, your CI runs `govulncheck`, and the build goes red. This is the scan of everything on this page, cut down to the interesting lines, and then the trace for one advisory:
+
+<Session guide="libraries-ollama" run="vuln" />
+
+All of them say "Fixed in: N/A", and all are Ollama's: eight of the nine appear in this list. The scanner is guessing. The database entries name no functions ([here's one](https://vuln.go.dev/ID/GO-2025-3557.json), with an empty `ecosystem_specific`), so any call into the module counts. That's how `fmt.Println` ends up blamed, through `api.AuthorizationError.Error`.
+
+So the scanner can't tell you either way. Read each advisory against how you use Ollama, and write down why you're ignoring the ones you ignore.
+
+</details>
+
+## What else is out there
+
+**[LocalAI](/libraries/localai/)** is a self-hosted server that speaks the OpenAI and Anthropic formats, so you use a normal OpenAI client against it, with speech and image models behind the same server. Choose it when your code already speaks OpenAI, or when you need more than text.
+
+**[yzma](/libraries/yzma/)** skips the server. It loads llama.cpp into your own Go program without cgo, so the model runs in your process. Choose it when you can't run a second program next to yours, or when you want to control the model's loop yourself. You manage the model files, the llama.cpp libraries and the tokenising.
+
+## If an AI writes your Ollama code
+
+Your assistant will write the happy path from the README. It will miss the first three of these, and the fourth will turn up in CI. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- When you set OLLAMA_HOST with a scheme, include the port: http://host:11434. Without a port, http:// means 80 and https:// means 443. Without a scheme, the port defaults to 11434.
+- Treat any error returned by Chat as possibly mid-stream. Only an HTTP error status before the first chunk becomes an api.StatusError. A failure later in the answer is a plain error, and the callback may already have shown part of it.
+- Take option names for the Options map from the JSON tags on api.Options. The server ignores a misspelled name and only logs a warning.
+- govulncheck reports Ollama's advisories as affecting any code that imports the module, because the database entries name no functions and no fixed version. Read each advisory against how the project uses Ollama. Don't expect an upgrade to clear them.
+```
+
+## The health check, in full
+
+Ollama, with the two libraries named above for comparison:
+
+<Session guide="libraries-ollama" run="health" />
+
+The command exits with an error because of the nine advisories, which is what `-strict` is for. Two things in the table need a sentence. LocalAI is a server, not a library you import, and the Go proxy only knows an old v1.40.0 from 2023 of it, so most of its row says "unknown". Its [newest release is v5.2.0](https://github.com/mudler/LocalAI/releases/tag/v5.2.0), from 5 December 2026. And GitHub's rate limit for requests without a token left the last two columns "unknown", so on 18 December we asked `gh api` instead. None of the three is archived. Last pushes: Ollama and LocalAI on 18 December, yzma on 17 December.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for what the stand-in server is made of
+- [Context and cancellation](/learn/context/), for how to give a long generation a deadline
+- [Errors](/learn/errors/), for `errors.As` and why the type of an error matters
+- [OpenAI SDK](/libraries/openai-sdk/), for the other way to talk to Ollama
+- [chromem-go](/libraries/chromem-go/), for a vector store that can ask Ollama for embeddings
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Ollama v0.40.24 on Linux (arm64, four CPUs, no GPU). The server was built from that release's source in the runner, along with its llama.cpp server for the CPU, and the model is `smollm2:135m`. Every output is a real run, except that the mid-stream errors come from a `net/http` stand-in, as labelled. We didn't run a GPU, any other model, the `OLLAMA_AUTH` signing, the hosted `ollama.com` service, or any of the nine advisories. The answer from the model, and the health table, change between runs.
+</Aside>

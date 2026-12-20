@@ -1,0 +1,833 @@
+{
+ "id": "articles-job-queue-kill-9",
+ "files": {
+  "v0-inline": {
+   "cmd/app/main.go": "// Command app is the web app, first version: a signup sends the welcome email\n// before it answers.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\n\t\"example.com/welcome/mail\"\n)\n\nfunc main() {\n\tlog.SetFlags(0)\n\tmailer := mail.NewClient(\"http://localhost:4025\")\n\thttp.HandleFunc(\"POST /signup\", func(w http.ResponseWriter, r *http.Request) {\n\t\temail := r.FormValue(\"email\")\n\t\t// (Saving the user is left out: this version is about the email.)\n\t\terr := mailer.Send(r.Context(), mail.Message{To: email, Subject: \"Welcome!\"})\n\t\tif err != nil {\n\t\t\thttp.Error(w, \"could not send your welcome email\", http.StatusBadGateway)\n\t\t\treturn\n\t\t}\n\t\tfmt.Fprintln(w, \"welcome,\", email)\n\t})\n\tlog.Print(\"app listening on localhost:8080\")\n\tlog.Fatal(http.ListenAndServe(\"localhost:8080\", nil))\n}\n"
+  },
+  "v1-channel": {
+   "cmd/app/main.go": "// Command app is the web app, second version: a signup puts the email on a\n// channel and answers at once; a goroutine sends the emails in the background.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\n\t\"example.com/welcome/mail\"\n)\n\nfunc main() {\n\tlog.SetFlags(0)\n\tmailer := mail.NewClient(\"http://localhost:4025\")\n\n\twelcome := make(chan string, 1000)\n\tgo func() {\n\t\tfor email := range welcome {\n\t\t\terr := mailer.Send(context.Background(), mail.Message{To: email, Subject: \"Welcome!\"})\n\t\t\tif err != nil {\n\t\t\t\tlog.Printf(\"welcome email to %s: %v\", email, err)\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tlog.Printf(\"sent welcome email to %s\", email)\n\t\t}\n\t}()\n\n\thttp.HandleFunc(\"POST /signup\", func(w http.ResponseWriter, r *http.Request) {\n\t\temail := r.FormValue(\"email\")\n\t\twelcome <- email\n\t\tw.WriteHeader(http.StatusAccepted)\n\t\tfmt.Fprintln(w, \"welcome email queued for\", email)\n\t})\n\tlog.Print(\"app listening on localhost:8080\")\n\tlog.Fatal(http.ListenAndServe(\"localhost:8080\", nil))\n}\n"
+  },
+  "v2-table": {
+   "cmd/worker/main.go": "// Command worker sends the welcome emails queued in the jobs table.\npackage main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"flag\"\n\t\"log\"\n\t\"sync\"\n\t\"time\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\nfunc main() {\n\tid := flag.String(\"id\", \"A\", \"this worker's name, in the logs and the jobs table\")\n\tdbPath := flag.String(\"db\", \"jobs.db\", \"the SQLite database\")\n\tmailURL := flag.String(\"mail\", \"http://localhost:4025\", \"the mail provider's API\")\n\tn := flag.Int(\"concurrency\", 4, \"jobs in flight at once\")\n\tdrain := flag.Bool(\"drain\", false, \"exit once no job is queued or running\")\n\tflag.Parse()\n\tlog.SetFlags(0)\n\tlog.SetPrefix(*id + \": \")\n\n\tdb, err := queue.Open(*dbPath)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\tmailer := mail.NewClient(*mailURL)\n\tctx := context.Background()\n\n\tvar wg sync.WaitGroup\n\tfor range *n {\n\t\twg.Go(func() {\n\t\t\tfor {\n\t\t\t\tjob, err := queue.Claim(ctx, db, *id)\n\t\t\t\tif errors.Is(err, queue.ErrEmpty) {\n\t\t\t\t\tif *drain && finished(ctx, db) {\n\t\t\t\t\t\treturn\n\t\t\t\t\t}\n\t\t\t\t\ttime.Sleep(50 * time.Millisecond)\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tif err != nil {\n\t\t\t\t\tlog.Printf(\"claim: %v\", err)\n\t\t\t\t\ttime.Sleep(50 * time.Millisecond)\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\trun(ctx, db, mailer, job)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tlog.Print(\"no jobs left\")\n}\n\n// finished reports whether every job is done or failed.\nfunc finished(ctx context.Context, db *sql.DB) bool {\n\tn, err := queue.Pending(ctx, db)\n\treturn err == nil && n == 0\n}\n",
+   "cmd/worker/run.go": "package main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"log\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\n// run sends one job's email and records how it went.\nfunc run(ctx context.Context, db *sql.DB, mailer *mail.Client, job queue.Job) {\n\tlog.Printf(\"job %d: sending to %s, attempt %d\", job.ID, job.Email, job.Attempt)\n\tif err := sendWelcome(ctx, mailer, job); err != nil {\n\t\tlog.Printf(\"job %d: %v\", job.ID, err)\n\t\tif err := queue.Fail(ctx, db, job, err); err != nil {\n\t\t\tlog.Printf(\"job %d: recording the failure: %v\", job.ID, err)\n\t\t}\n\t\treturn\n\t}\n\tif err := queue.Complete(ctx, db, job); err != nil {\n\t\tlog.Printf(\"job %d: sent, but %v\", job.ID, err)\n\t\treturn\n\t}\n\tlog.Printf(\"job %d: sent\", job.ID)\n}\n",
+   "cmd/worker/send.go": "package main\n\nimport (\n\t\"context\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\nfunc sendWelcome(ctx context.Context, mailer *mail.Client, job queue.Job) error {\n\treturn mailer.Send(ctx, mail.Message{To: job.Email, Subject: \"Welcome!\"})\n}\n",
+   "queue/claim.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"sync\"\n)\n\n// The worker's goroutines take turns to claim, so two of them can't take\n// the same job.\nvar claimMu sync.Mutex\n\n// Claim takes the oldest queued job and marks it as running.\nfunc Claim(ctx context.Context, db *sql.DB, worker string) (Job, error) {\n\tclaimMu.Lock()\n\tdefer claimMu.Unlock()\n\n\tvar j Job\n\terr := db.QueryRowContext(ctx, `\n\t\tSELECT id, user_id, email, attempts FROM jobs\n\t\tWHERE status = 'queued'\n\t\tORDER BY id\n\t\tLIMIT 1`,\n\t).Scan(&j.ID, &j.UserID, &j.Email, &j.Attempt)\n\tif errors.Is(err, sql.ErrNoRows) {\n\t\treturn Job{}, ErrEmpty\n\t}\n\tif err != nil {\n\t\treturn Job{}, err\n\t}\n\tj.Attempt++\n\t_, err = db.ExecContext(ctx,\n\t\t`UPDATE jobs SET status = 'running', worker = ?, attempts = ? WHERE id = ?`,\n\t\tworker, j.Attempt, j.ID)\n\treturn j, err\n}\n",
+   "queue/db.go": "// Package queue keeps the welcome-email jobs in SQLite.\npackage queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t_ \"embed\"\n\t\"errors\"\n\n\t_ \"modernc.org/sqlite\"\n)\n\n//go:embed schema.sql\nvar schema string\n\n// Open opens the database at path.\nfunc Open(path string) (*sql.DB, error) {\n\treturn sql.Open(\"sqlite\", path)\n}\n\n// Create makes the tables if they don't exist yet.\nfunc Create(ctx context.Context, db *sql.DB) error {\n\t_, err := db.ExecContext(ctx, schema)\n\treturn err\n}\n\ntype Job struct {\n\tID, UserID int64\n\tEmail      string\n\tAttempt    int // 1 the first time the job is claimed, 2 the second...\n}\n\n// ErrEmpty means no job is ready to claim.\nvar ErrEmpty = errors.New(\"no job ready\")\n\n// Pending counts the jobs that aren't finished: queued, or claimed by a worker.\nfunc Pending(ctx context.Context, db *sql.DB) (int, error) {\n\tvar n int\n\terr := db.QueryRowContext(ctx,\n\t\t`SELECT count(*) FROM jobs WHERE status IN ('queued', 'running')`).Scan(&n)\n\treturn n, err\n}\n",
+   "queue/finish.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n)\n\n// Complete marks the job done.\nfunc Complete(ctx context.Context, db *sql.DB, j Job) error {\n\t_, err := db.ExecContext(ctx, `UPDATE jobs SET status = 'done' WHERE id = ?`, j.ID)\n\treturn err\n}\n\n// Fail marks the job failed, with the reason.\nfunc Fail(ctx context.Context, db *sql.DB, j Job, cause error) error {\n\t_, err := db.ExecContext(ctx,\n\t\t`UPDATE jobs SET status = 'failed', last_error = ? WHERE id = ?`, cause.Error(), j.ID)\n\treturn err\n}\n",
+   "queue/schema.sql": "CREATE TABLE IF NOT EXISTS users (\n\tid    INTEGER PRIMARY KEY,\n\temail TEXT NOT NULL UNIQUE\n);\n\nCREATE TABLE IF NOT EXISTS jobs (\n\tid         INTEGER PRIMARY KEY,\n\tuser_id    INTEGER NOT NULL REFERENCES users (id),\n\temail      TEXT    NOT NULL,\n\tstatus     TEXT    NOT NULL DEFAULT 'queued', -- queued, running, done, failed\n\tattempts   INTEGER NOT NULL DEFAULT 0,\n\tworker     TEXT,                              -- who claimed it\n\tlast_error TEXT\n);\n"
+  },
+  "v3-immediate": {
+   "queue/db.go": "// Package queue keeps the welcome-email jobs in SQLite.\npackage queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t_ \"embed\"\n\t\"errors\"\n\n\t_ \"modernc.org/sqlite\"\n)\n\n//go:embed schema.sql\nvar schema string\n\n// Open opens the database at path. Every connection in the pool waits up to\n// five seconds for a lock instead of failing at once, and uses the\n// write-ahead log, so reading doesn't block writing. Every transaction starts\n// with BEGIN IMMEDIATE: it takes the write lock before its first statement.\nfunc Open(path string) (*sql.DB, error) {\n\treturn sql.Open(\"sqlite\", path+\"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate\")\n}\n\n// Create makes the tables if they don't exist yet.\nfunc Create(ctx context.Context, db *sql.DB) error {\n\t_, err := db.ExecContext(ctx, schema)\n\treturn err\n}\n\ntype Job struct {\n\tID, UserID int64\n\tEmail      string\n\tAttempt    int // 1 the first time the job is claimed, 2 the second...\n}\n\n// ErrEmpty means no job is ready to claim.\nvar ErrEmpty = errors.New(\"no job ready\")\n\n// Pending counts the jobs that aren't finished: queued, or claimed by a worker.\nfunc Pending(ctx context.Context, db *sql.DB) (int, error) {\n\tvar n int\n\terr := db.QueryRowContext(ctx,\n\t\t`SELECT count(*) FROM jobs WHERE status IN ('queued', 'running')`).Scan(&n)\n\treturn n, err\n}\n"
+  },
+  "v3-tx": {
+   "queue/claim.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"sync\"\n)\n\n// The worker's goroutines take turns to claim, so two of them can't take\n// the same job.\nvar claimMu sync.Mutex\n\n// Claim takes the oldest queued job and marks it as running, in one\n// transaction.\nfunc Claim(ctx context.Context, db *sql.DB, worker string) (Job, error) {\n\tclaimMu.Lock()\n\tdefer claimMu.Unlock()\n\n\ttx, err := db.BeginTx(ctx, nil)\n\tif err != nil {\n\t\treturn Job{}, err\n\t}\n\tdefer tx.Rollback()\n\n\tvar j Job\n\terr = tx.QueryRowContext(ctx, `\n\t\tSELECT id, user_id, email, attempts FROM jobs\n\t\tWHERE status = 'queued'\n\t\tORDER BY id\n\t\tLIMIT 1`,\n\t).Scan(&j.ID, &j.UserID, &j.Email, &j.Attempt)\n\tif errors.Is(err, sql.ErrNoRows) {\n\t\treturn Job{}, ErrEmpty\n\t}\n\tif err != nil {\n\t\treturn Job{}, err\n\t}\n\tj.Attempt++\n\t_, err = tx.ExecContext(ctx,\n\t\t`UPDATE jobs SET status = 'running', worker = ?, attempts = ? WHERE id = ?`,\n\t\tworker, j.Attempt, j.ID)\n\tif err != nil {\n\t\treturn Job{}, err\n\t}\n\treturn j, tx.Commit()\n}\n"
+  },
+  "v4-moments": {
+   "cmd/worker/run.go": "package main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\n// run sends one job's email and records how it went. It's the same run as\n// before, with three places where we can ask it to hold still.\nfunc run(ctx context.Context, db *sql.DB, mailer *mail.Client, job queue.Job) {\n\tlog.Printf(\"job %d: sending to %s, attempt %d\", job.ID, job.Email, job.Attempt)\n\n\tfreezeAt(\"before-send\")\n\tif err := sendWelcome(ctx, mailer, job); err != nil {\n\t\tlog.Printf(\"job %d: %v\", job.ID, err)\n\t\tif err := queue.Fail(ctx, db, job, err); err != nil {\n\t\t\tlog.Printf(\"job %d: recording the failure: %v\", job.ID, err)\n\t\t}\n\t\treturn\n\t}\n\n\tfreezeAt(\"after-answer\")\n\tif err := queue.Complete(ctx, db, job); err != nil {\n\t\tlog.Printf(\"job %d: sent, but %v\", job.ID, err)\n\t\treturn\n\t}\n\n\tfreezeAt(\"after-done\")\n\tlog.Printf(\"job %d: sent\", job.ID)\n}\n\n// freezeAt stops the worker dead still if FREEZE names this point, and leaves\n// a file behind to say it got here. moments.sh waits for the file, then does\n// the kill -9 from outside.\nfunc freezeAt(point string) {\n\tif os.Getenv(\"FREEZE\") == point {\n\t\tos.WriteFile(\"frozen\", nil, 0o644)\n\t\ttime.Sleep(time.Hour)\n\t}\n}\n",
+   "moments.sh": "#!/bin/bash\n# The same job, four times. Each time: a fresh database, an empty inbox, one\n# signup, one worker, and a kill -9 at a different moment.\ndie() {\n\ttitle=$1 freeze=$2 ack_delay=$3\n\trm -f jobs.db* frozen\n\t./bin/mailserver -ack-delay \"$ack_delay\" > /dev/null 2>&1 &\n\tmail=$!\n\tuntil curl -s localhost:4025/stats > /dev/null; do sleep 0.1; done\n\t./bin/signup ada@example.com > /dev/null\n\n\tFREEZE=$freeze ./bin/worker -id A -concurrency 1 > a.log 2>&1 &\n\ta=$!\n\tif [ -n \"$freeze\" ]; then\n\t\tuntil [ -e frozen ]; do sleep 0.05; done # until it reaches that line\n\telse\n\t\tcurl -s 'localhost:4025/wait?delivered=1' > /dev/null # until the email has landed\n\tfi\n\t{ kill -9 $a; wait $a; } 2>/dev/null\n\n\techo \"$title\"\n\techo \"    its last words:  $(tail -n 1 a.log)\"\n\techo \"    the jobs table:  $(sqlite3 jobs.db 'SELECT * FROM jobs' | cut -d'|' -f1,3-6)\"\n\techo \"    Ada's inbox:     $(curl -s 'localhost:4025/inbox?to=ada@example.com' | grep -o '[0-9]* email(s)')\"\n\techo\n\t{ kill $mail; wait $mail; } 2>/dev/null || true\n}\n\ndie 'DEATH 1: before it called the mail provider'         before-send  0s\ndie 'DEATH 2: while it waited for the provider to answer' ''           2s\ndie 'DEATH 3: after the answer, before it wrote \"done\"'   after-answer 0s\ndie 'DEATH 4: right after it wrote \"done\"'                after-done   0s\n"
+  },
+  "v4-returning": {
+   "queue/claim.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n)\n\n// Claim takes the oldest queued job and marks it as running. One statement\n// finds it and marks it, so no other worker can claim it in between.\nfunc Claim(ctx context.Context, db *sql.DB, worker string) (Job, error) {\n\tvar j Job\n\terr := db.QueryRowContext(ctx, `\n\t\tUPDATE jobs\n\t\tSET status = 'running', worker = ?, attempts = attempts + 1\n\t\tWHERE id = (\n\t\t\tSELECT id FROM jobs\n\t\t\tWHERE status = 'queued'\n\t\t\tORDER BY id\n\t\t\tLIMIT 1\n\t\t)\n\t\tRETURNING id, user_id, email, attempts`,\n\t\tworker,\n\t).Scan(&j.ID, &j.UserID, &j.Email, &j.Attempt)\n\tif errors.Is(err, sql.ErrNoRows) {\n\t\treturn Job{}, ErrEmpty\n\t}\n\treturn j, err\n}\n"
+  },
+  "v5-lease": {
+   "queue/claim.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"time\"\n)\n\n// Lease is how long a claimed job belongs to its worker. A worker that hasn't\n// finished by then is presumed dead, and the job can be claimed again.\nconst Lease = 3 * time.Second\n\n// Claim takes the oldest job that is queued, or running on a lease that has\n// run out, and marks it as ours until now + Lease.\nfunc Claim(ctx context.Context, db *sql.DB, worker string) (Job, error) {\n\tnow := time.Now()\n\tvar j Job\n\terr := db.QueryRowContext(ctx, `\n\t\tUPDATE jobs\n\t\tSET status = 'running', worker = ?, attempts = attempts + 1, locked_until = ?\n\t\tWHERE id = (\n\t\t\tSELECT id FROM jobs\n\t\t\tWHERE status = 'queued'\n\t\t\t   OR (status = 'running' AND locked_until < ?)\n\t\t\tORDER BY id\n\t\t\tLIMIT 1\n\t\t)\n\t\tRETURNING id, user_id, email, attempts`,\n\t\tworker, now.Add(Lease).UnixMilli(), now.UnixMilli(),\n\t).Scan(&j.ID, &j.UserID, &j.Email, &j.Attempt)\n\tif errors.Is(err, sql.ErrNoRows) {\n\t\treturn Job{}, ErrEmpty\n\t}\n\treturn j, err\n}\n",
+   "queue/finish.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n)\n\n// ErrLostLease means the job's lease ran out and another worker claimed it:\n// what this worker did no longer counts.\nvar ErrLostLease = errors.New(\"lease lost to another worker\")\n\n// Complete marks the job done, if it is still ours: still running, and on the\n// attempt we claimed. A worker whose lease ran out changes nothing.\nfunc Complete(ctx context.Context, db *sql.DB, j Job) error {\n\treturn update(ctx, db, j, `UPDATE jobs SET status = 'done', locked_until = NULL\n\t\tWHERE id = ? AND attempts = ? AND status = 'running'`)\n}\n\n// Fail marks the job failed, with the reason, if it is still ours.\nfunc Fail(ctx context.Context, db *sql.DB, j Job, cause error) error {\n\treturn update(ctx, db, j, `UPDATE jobs SET status = 'failed', locked_until = NULL, last_error = ?\n\t\tWHERE id = ? AND attempts = ? AND status = 'running'`, cause.Error())\n}\n\n// update runs a statement that ends with \"WHERE id = ? AND attempts = ?\", and\n// reports ErrLostLease if it changed nothing.\nfunc update(ctx context.Context, db *sql.DB, j Job, query string, args ...any) error {\n\tres, err := db.ExecContext(ctx, query, append(args, j.ID, j.Attempt)...)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif n, err := res.RowsAffected(); err != nil {\n\t\treturn err\n\t} else if n == 0 {\n\t\treturn ErrLostLease\n\t}\n\treturn nil\n}\n",
+   "queue/schema.sql": "CREATE TABLE IF NOT EXISTS users (\n\tid    INTEGER PRIMARY KEY,\n\temail TEXT NOT NULL UNIQUE\n);\n\nCREATE TABLE IF NOT EXISTS jobs (\n\tid           INTEGER PRIMARY KEY,\n\tuser_id      INTEGER NOT NULL REFERENCES users (id),\n\temail        TEXT    NOT NULL,\n\tstatus       TEXT    NOT NULL DEFAULT 'queued', -- queued, running, done, failed\n\tattempts     INTEGER NOT NULL DEFAULT 0,\n\tworker       TEXT,                              -- who claimed it last\n\tlocked_until INTEGER,                           -- unix ms: the lease on a running job\n\tlast_error   TEXT\n);\n"
+  },
+  "v6-zombie": {
+   "zombie.sh": "#!/bin/bash\n# This time worker A isn't killed. It's paused, for longer than its lease,\n# and then it's allowed to carry on.\nrow() {\n\tsqlite3 jobs.db \"SELECT status || ', attempt ' || attempts || ', worker ' || worker FROM jobs\"\n}\n\n./bin/worker -id A -concurrency 1 -drain > a.log 2>&1 &\na=$!\ncurl -s 'localhost:4025/wait?delivered=1' > /dev/null\nkill -STOP $a\necho \"--- worker A freezes, halfway through its job\"\ncat a.log\necho \"the jobs table: $(row)\"\necho\necho \"--- worker B starts\"\n./bin/worker -id B -concurrency 1 -drain\necho \"the jobs table: $(row)\"\necho\necho \"--- worker A wakes up\"\nseen=$(wc -l < a.log)\nkill -CONT $a\nwait $a\ntail -n +$((seen + 1)) a.log\necho \"the jobs table: $(row)\"\n"
+  },
+  "v8-canceled": {
+   "cmd/worker/run.go": "package main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"log\"\n\t\"time\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\n// run sends one job's email and records how it went.\nfunc run(ctx context.Context, db *sql.DB, mailer *mail.Client, job queue.Job) {\n\tlog.Printf(\"job %d: sending to %s, attempt %d\", job.ID, job.Email, job.Attempt)\n\tvar err error\n\tif job.Attempt > queue.MaxAttempts {\n\t\t// Claimed again and again and never finished: maybe this job is\n\t\t// what kills its workers. Don't run it again.\n\t\terr = errors.New(\"abandoned by its worker too many times\")\n\t} else {\n\t\terr = sendWelcome(ctx, mailer, job)\n\t}\n\n\t// The database gets five seconds to record what happened.\n\tdbctx, cancel := context.WithTimeout(ctx, 5*time.Second)\n\tdefer cancel()\n\n\tswitch {\n\tcase err == nil:\n\t\tif err := queue.Complete(dbctx, db, job); err != nil {\n\t\t\tlog.Printf(\"job %d: sent, but %v\", job.ID, err)\n\t\t\treturn\n\t\t}\n\t\tlog.Printf(\"job %d: sent\", job.ID)\n\tcase ctx.Err() != nil:\n\t\tif err := queue.Release(dbctx, db, job); err != nil {\n\t\t\tlog.Printf(\"job %d: release: %v\", job.ID, err)\n\t\t\treturn\n\t\t}\n\t\tlog.Printf(\"job %d: unfinished, released\", job.ID)\n\tdefault:\n\t\twait, ferr := queue.Fail(dbctx, db, job, err)\n\t\tswitch {\n\t\tcase ferr != nil:\n\t\t\tlog.Printf(\"job %d: %v, and recording it failed: %v\", job.ID, err, ferr)\n\t\tcase wait == 0:\n\t\t\tlog.Printf(\"job %d: %v; attempt %d of %d, moved to the dead letters\", job.ID, err, job.Attempt, queue.MaxAttempts)\n\t\tdefault:\n\t\t\tlog.Printf(\"job %d: %v; attempt %d of %d, next try within %v\", job.ID, err, job.Attempt, queue.MaxAttempts, queue.Ceiling(job.Attempt))\n\t\t}\n\t}\n}\n"
+  },
+  "v9-moments": {
+   "cmd/worker/run.go": "package main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\n// run sends one job's email and records how it went.\nfunc run(ctx context.Context, db *sql.DB, mailer *mail.Client, job queue.Job) {\n\tlog.Printf(\"job %d: sending to %s, attempt %d\", job.ID, job.Email, job.Attempt)\n\tvar err error\n\tif job.Attempt > queue.MaxAttempts {\n\t\t// Claimed again and again and never finished: maybe this job is\n\t\t// what kills its workers. Don't run it again.\n\t\terr = errors.New(\"abandoned by its worker too many times\")\n\t} else {\n\t\tfreezeAt(\"before-send\")\n\t\terr = sendWelcome(ctx, mailer, job)\n\t}\n\tif err == nil {\n\t\tfreezeAt(\"after-answer\")\n\t}\n\n\t// ctx is cancelled when a shutdown's grace period runs out, perhaps in the\n\t// middle of the send. What happened must still be written down, so the\n\t// database gets a context that isn't cancelled with ctx, and five seconds.\n\tdbctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)\n\tdefer cancel()\n\n\tswitch {\n\tcase err == nil:\n\t\tif err := queue.Complete(dbctx, db, job); err != nil {\n\t\t\tlog.Printf(\"job %d: sent, but %v\", job.ID, err)\n\t\t\treturn\n\t\t}\n\t\tfreezeAt(\"after-done\")\n\t\tlog.Printf(\"job %d: sent\", job.ID)\n\tcase ctx.Err() != nil:\n\t\tif err := queue.Release(dbctx, db, job); err != nil {\n\t\t\tlog.Printf(\"job %d: release: %v\", job.ID, err)\n\t\t\treturn\n\t\t}\n\t\tlog.Printf(\"job %d: unfinished, released\", job.ID)\n\tdefault:\n\t\twait, ferr := queue.Fail(dbctx, db, job, err)\n\t\tswitch {\n\t\tcase ferr != nil:\n\t\t\tlog.Printf(\"job %d: %v, and recording it failed: %v\", job.ID, err, ferr)\n\t\tcase wait == 0:\n\t\t\tlog.Printf(\"job %d: %v; attempt %d of %d, moved to the dead letters\", job.ID, err, job.Attempt, queue.MaxAttempts)\n\t\tdefault:\n\t\t\tlog.Printf(\"job %d: %v; attempt %d of %d, next try within %v\", job.ID, err, job.Attempt, queue.MaxAttempts, queue.Ceiling(job.Attempt))\n\t\t}\n\t}\n}\n\n// freezeAt stops the worker dead still if FREEZE names this point, and leaves\n// a file behind to say it got here. moments.sh waits for the file, then does\n// the kill -9 from outside.\nfunc freezeAt(point string) {\n\tif os.Getenv(\"FREEZE\") == point {\n\t\tos.WriteFile(\"frozen\", nil, 0o644)\n\t\ttime.Sleep(time.Hour)\n\t}\n}\n",
+   "moments.sh": "#!/bin/bash\n# The same four deaths, against the finished worker. After each one we start\n# worker B, wait for it to finish, and ask Ada's inbox what happened.\nstat() {\n\tcurl -s localhost:4025/stats | awk -F': ' -v k=\"$1\" '$1 == k { print $2 }'\n}\ndie() {\n\ttitle=$1 freeze=$2 ack_delay=$3\n\trm -f jobs.db* frozen\n\t./bin/mailserver -ack-delay \"$ack_delay\" > /dev/null 2>&1 &\n\tmail=$!\n\tuntil curl -s localhost:4025/stats > /dev/null; do sleep 0.1; done\n\t./bin/signup ada@example.com > /dev/null\n\n\tFREEZE=$freeze ./bin/worker -id A -concurrency 1 > a.log 2>&1 &\n\ta=$!\n\tif [ -n \"$freeze\" ]; then\n\t\tuntil [ -e frozen ]; do sleep 0.05; done # until it reaches that line\n\telse\n\t\tcurl -s 'localhost:4025/wait?delivered=1' > /dev/null # until the email has landed\n\tfi\n\t{ kill -9 $a; wait $a; } 2>/dev/null\n\n\ttimeout 60 ./bin/worker -id B -concurrency 1 -drain > b.log 2>&1\n\n\techo \"$title\"\n\techo \"    worker B says:   $(head -n 1 b.log)\"\n\techo \"    the jobs table:  $(sqlite3 jobs.db 'SELECT status FROM jobs')\"\n\techo \"    the provider:    $(stat requests) request(s), $(stat deduplicated) deduplicated\"\n\techo \"    Ada's inbox:     $(curl -s 'localhost:4025/inbox?to=ada@example.com' | grep -o '[0-9]* email(s)')\"\n\techo\n\t{ kill $mail; wait $mail; } 2>/dev/null || true\n}\n\ndie 'DEATH 1: before it called the mail provider'         before-send  0s\ndie 'DEATH 2: while it waited for the provider to answer' ''           2s\ndie 'DEATH 3: after the answer, before it wrote \"done\"'   after-answer 0s\ndie 'DEATH 4: right after it wrote \"done\"'                after-done   0s\n"
+  },
+  "welcome": {
+   "chaos.sh": "#!/bin/bash\n# Three workers that are restarted whenever they die, and every half second\n# one of them, picked at random, is killed with kill -9. Runs until no job is\n# queued or running.\ndeclare -A pid\nstart() {\n\t./bin/worker -id \"$1\" -drain >> \"$1.log\" 2>&1 &\n\tpid[$1]=$!\n}\npending() {\n\tsqlite3 jobs.db \"SELECT count(*) FROM jobs WHERE status IN ('queued', 'running')\"\n}\n\nfor w in A B C; do start $w; done\nkills=0\nwhile [ \"$(pending)\" != 0 ]; do\n\tsleep 0.5\n\tw=$(shuf -n 1 -e A B C)\n\t# 2>/dev/null hides bash's \"Killed\" notice, which names the process id.\n\t{ kill -9 \"${pid[$w]}\" && wait \"${pid[$w]}\"; } 2>/dev/null\n\tif [ $? = 137 ]; then # 128 + 9: it was running, and SIGKILL ended it\n\t\tkills=$((kills + 1))\n\t\tstart $w\n\tfi\ndone\nwait\necho \"workers killed with kill -9: $kills\"\n",
+   "cmd/app/main.go": "// Command app is the web app. A signup saves the user and queues the welcome\n// email in one transaction, and answers without waiting for the mail server.\npackage main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\n\t\"example.com/welcome/queue\"\n)\n\nfunc main() {\n\tlog.SetFlags(0)\n\tdb, err := queue.Open(\"jobs.db\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif err := queue.Create(context.Background(), db); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\thttp.HandleFunc(\"POST /signup\", signup(db))\n\tlog.Print(\"app listening on localhost:8080\")\n\tlog.Fatal(http.ListenAndServe(\"localhost:8080\", nil))\n}\n\nfunc signup(db *sql.DB) http.HandlerFunc {\n\treturn func(w http.ResponseWriter, r *http.Request) {\n\t\temail := r.FormValue(\"email\")\n\t\tif err := queue.Signup(r.Context(), db, email); err != nil {\n\t\t\tlog.Printf(\"signup %s: %v\", email, err)\n\t\t\thttp.Error(w, \"could not sign you up\", http.StatusInternalServerError)\n\t\t\treturn\n\t\t}\n\t\tw.WriteHeader(http.StatusAccepted)\n\t\tfmt.Fprintln(w, \"welcome email queued for\", email)\n\t}\n}\n",
+   "cmd/mailserver/main.go": "// Command mailserver is a fake email provider's HTTP API, for counting what\n// really arrives. POST /send delivers one message to an inbox in memory; the\n// other endpoints report on what it has seen.\n//\n// Like a real provider it takes an optional Idempotency-Key header: a second\n// request with a key it has already delivered is answered but not delivered\n// again. Its flags make it slow (-ack-delay: deliver at once, answer later),\n// flaky (-flaky: refuse a share of requests with 503 before delivering), and\n// anything sent to @bounce.example is refused with 500, every time.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"log\"\n\t\"math/rand/v2\"\n\t\"net/http\"\n\t\"strconv\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n)\n\ntype server struct {\n\tackDelay time.Duration\n\tflaky    float64\n\n\tmu        sync.Mutex\n\trequests  int            // every POST /send\n\tdelivered int            // messages put in an inbox\n\tdeduped   int            // requests answered from an idempotency key\n\trefused   int            // 500s and 503s\n\tinbox     map[string]int // address -> messages delivered\n\tkeys      map[string]bool\n}\n\nfunc main() {\n\taddr := flag.String(\"addr\", \"localhost:4025\", \"address to listen on\")\n\tackDelay := flag.Duration(\"ack-delay\", 0, \"how long to wait before answering a delivered message\")\n\tflaky := flag.Float64(\"flaky\", 0, \"share of requests refused with 503 (0 to 1)\")\n\tflag.Parse()\n\tlog.SetFlags(0)\n\n\ts := &server{ackDelay: *ackDelay, flaky: *flaky, inbox: map[string]int{}, keys: map[string]bool{}}\n\thttp.HandleFunc(\"POST /send\", s.send)\n\thttp.HandleFunc(\"GET /stats\", s.stats)\n\thttp.HandleFunc(\"GET /inbox\", s.inboxCount)\n\thttp.HandleFunc(\"GET /wait\", s.wait)\n\tlog.Printf(\"mailserver listening on %s\", *addr)\n\tlog.Fatal(http.ListenAndServe(*addr, nil))\n}\n\nfunc (s *server) send(w http.ResponseWriter, r *http.Request) {\n\tvar msg struct{ To, Subject string }\n\tif err := json.NewDecoder(r.Body).Decode(&msg); err != nil || msg.To == \"\" {\n\t\thttp.Error(w, \"bad message\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tkey := r.Header.Get(\"Idempotency-Key\")\n\n\ts.mu.Lock()\n\ts.requests++\n\tswitch {\n\tcase strings.HasSuffix(msg.To, \"@bounce.example\"):\n\t\ts.refused++\n\t\ts.mu.Unlock()\n\t\thttp.Error(w, \"mailbox unavailable\", http.StatusInternalServerError)\n\t\treturn\n\tcase rand.Float64() < s.flaky:\n\t\ts.refused++\n\t\ts.mu.Unlock()\n\t\thttp.Error(w, \"try again later\", http.StatusServiceUnavailable)\n\t\treturn\n\tcase key != \"\" && s.keys[key]:\n\t\ts.deduped++\n\t\ts.mu.Unlock()\n\t\tfmt.Fprintln(w, `{\"status\":\"already sent\"}`)\n\t\treturn\n\t}\n\tif key != \"\" {\n\t\ts.keys[key] = true\n\t}\n\ts.inbox[msg.To]++\n\ts.delivered++\n\ts.mu.Unlock()\n\n\t// The message is in the inbox now. A slow provider takes its time to say so.\n\ttime.Sleep(s.ackDelay)\n\tfmt.Fprintln(w, `{\"status\":\"sent\"}`)\n}\n\nfunc (s *server) stats(w http.ResponseWriter, r *http.Request) {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\ttwice := 0\n\tfor _, n := range s.inbox {\n\t\tif n > 1 {\n\t\t\ttwice++\n\t\t}\n\t}\n\tfmt.Fprintf(w, \"requests: %d\\ndelivered: %d\\nrefused: %d\\ndeduplicated: %d\\n\", s.requests, s.delivered, s.refused, s.deduped)\n\tfmt.Fprintf(w, \"inboxes with mail: %d\\ninboxes with more than one: %d\\n\", len(s.inbox), twice)\n}\n\nfunc (s *server) inboxCount(w http.ResponseWriter, r *http.Request) {\n\tto := r.URL.Query().Get(\"to\")\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tfmt.Fprintf(w, \"%s has %d email(s)\\n\", to, s.inbox[to])\n}\n\n// wait answers once the server has seen ?requests=N requests or delivered\n// ?delivered=N messages, so a script can act at an exact moment.\nfunc (s *server) wait(w http.ResponseWriter, r *http.Request) {\n\tfield := \"requests\"\n\tn, err := strconv.Atoi(r.URL.Query().Get(field))\n\tif err != nil {\n\t\tfield = \"delivered\"\n\t\tn, err = strconv.Atoi(r.URL.Query().Get(field))\n\t}\n\tif err != nil {\n\t\thttp.Error(w, \"want ?requests=N or ?delivered=N\", http.StatusBadRequest)\n\t\treturn\n\t}\n\tfor deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {\n\t\ts.mu.Lock()\n\t\tgot := s.requests\n\t\tif field == \"delivered\" {\n\t\t\tgot = s.delivered\n\t\t}\n\t\ts.mu.Unlock()\n\t\tif got >= n {\n\t\t\tfmt.Fprintf(w, \"%s: %d\\n\", field, got)\n\t\t\treturn\n\t\t}\n\t}\n\thttp.Error(w, \"timed out\", http.StatusGatewayTimeout)\n}\n",
+   "cmd/signup/main.go": "// Command signup signs users up the way the web app does, from the command\n// line: signup ada@example.com grace@example.com, or signup -n 1000.\npackage main\n\nimport (\n\t\"context\"\n\t\"flag\"\n\t\"fmt\"\n\t\"log\"\n\n\t\"example.com/welcome/queue\"\n)\n\nfunc main() {\n\tdbPath := flag.String(\"db\", \"jobs.db\", \"the SQLite database\")\n\tn := flag.Int(\"n\", 0, \"sign up user1@example.com to userN@example.com\")\n\tflag.Parse()\n\tlog.SetFlags(0)\n\tctx := context.Background()\n\n\tdb, err := queue.Open(*dbPath)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\tif err := queue.Create(ctx, db); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\temails := flag.Args()\n\tfor i := 1; i <= *n; i++ {\n\t\temails = append(emails, fmt.Sprintf(\"user%d@example.com\", i))\n\t}\n\tfor _, email := range emails {\n\t\tif err := queue.Signup(ctx, db, email); err != nil {\n\t\t\tlog.Fatalf(\"%s: %v\", email, err)\n\t\t}\n\t}\n\tfmt.Printf(\"signed up %d user(s), %d welcome email(s) queued\\n\", len(emails), len(emails))\n}\n",
+   "cmd/sqlversion/main.go": "// Command sqlversion prints the version of the SQLite compiled into this\n// program by modernc.org/sqlite (not the sqlite3 shell's).\npackage main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\n\t\"example.com/welcome/queue\"\n)\n\nfunc main() {\n\tdb, err := queue.Open(\":memory:\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tvar v string\n\tif err := db.QueryRow(`SELECT sqlite_version()`).Scan(&v); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"SQLite\", v)\n}\n",
+   "cmd/worker/main.go": "// Command worker sends the welcome emails queued in the jobs table. On SIGTERM\n// it stops claiming jobs, gives the ones in flight -grace to finish, and gives\n// back the ones that don't.\npackage main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"flag\"\n\t\"log\"\n\t\"os\"\n\t\"os/signal\"\n\t\"sync\"\n\t\"syscall\"\n\t\"time\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\nfunc main() {\n\tid := flag.String(\"id\", \"A\", \"this worker's name, in the logs and the jobs table\")\n\tdbPath := flag.String(\"db\", \"jobs.db\", \"the SQLite database\")\n\tmailURL := flag.String(\"mail\", \"http://localhost:4025\", \"the mail provider's API\")\n\tn := flag.Int(\"concurrency\", 4, \"jobs in flight at once\")\n\tdrain := flag.Bool(\"drain\", false, \"exit once no job is queued or running\")\n\tgrace := flag.Duration(\"grace\", 10*time.Second, \"on SIGTERM, how long jobs in flight get to finish\")\n\tflag.Parse()\n\tlog.SetFlags(0)\n\tlog.SetPrefix(*id + \": \")\n\n\tdb, err := queue.Open(*dbPath)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\tmailer := mail.NewClient(*mailURL)\n\n\t// stop is cancelled by SIGTERM (what a deploy, `kill` or `docker stop`\n\t// sends) or Ctrl-C: no new jobs after that. work is the jobs' own context,\n\t// cancelled only when the grace period is over.\n\tstop, stopped := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)\n\tdefer stopped()\n\twork, cancelWork := context.WithCancel(context.Background())\n\tdefer cancelWork()\n\n\tvar wg sync.WaitGroup\n\tfor range *n {\n\t\twg.Go(func() {\n\t\t\tfor stop.Err() == nil {\n\t\t\t\tjob, err := queue.Claim(work, db, *id)\n\t\t\t\tif errors.Is(err, queue.ErrEmpty) {\n\t\t\t\t\tif *drain && finished(work, db) {\n\t\t\t\t\t\treturn\n\t\t\t\t\t}\n\t\t\t\t\tsleep(stop, 50*time.Millisecond)\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tif err != nil {\n\t\t\t\t\tlog.Printf(\"claim: %v\", err)\n\t\t\t\t\tsleep(stop, 50*time.Millisecond)\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\trun(work, db, mailer, job)\n\t\t\t}\n\t\t})\n\t}\n\n\tdone := make(chan struct{})\n\tgo func() { wg.Wait(); close(done) }()\n\tselect {\n\tcase <-done:\n\t\tlog.Print(\"no jobs left\")\n\t\treturn\n\tcase <-stop.Done():\n\t}\n\tlog.Printf(\"shutting down: no new jobs; the ones in flight have %v\", *grace)\n\ttime.AfterFunc(*grace, cancelWork)\n\t<-done\n\tlog.Print(\"stopped\")\n}\n\n// finished reports whether every job is done or dead.\nfunc finished(ctx context.Context, db *sql.DB) bool {\n\tn, err := queue.Pending(ctx, db)\n\treturn err == nil && n == 0\n}\n\n// sleep waits for d, or until ctx is done.\nfunc sleep(ctx context.Context, d time.Duration) {\n\tselect {\n\tcase <-ctx.Done():\n\tcase <-time.After(d):\n\t}\n}\n",
+   "cmd/worker/run.go": "package main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"log\"\n\t\"time\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\n// run sends one job's email and records how it went.\nfunc run(ctx context.Context, db *sql.DB, mailer *mail.Client, job queue.Job) {\n\tlog.Printf(\"job %d: sending to %s, attempt %d\", job.ID, job.Email, job.Attempt)\n\tvar err error\n\tif job.Attempt > queue.MaxAttempts {\n\t\t// Claimed again and again and never finished: maybe this job is\n\t\t// what kills its workers. Don't run it again.\n\t\terr = errors.New(\"abandoned by its worker too many times\")\n\t} else {\n\t\terr = sendWelcome(ctx, mailer, job)\n\t}\n\n\t// ctx is cancelled when a shutdown's grace period runs out, perhaps in the\n\t// middle of the send. What happened must still be written down, so the\n\t// database gets a context that isn't cancelled with ctx, and five seconds.\n\tdbctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)\n\tdefer cancel()\n\n\tswitch {\n\tcase err == nil:\n\t\tif err := queue.Complete(dbctx, db, job); err != nil {\n\t\t\tlog.Printf(\"job %d: sent, but %v\", job.ID, err)\n\t\t\treturn\n\t\t}\n\t\tlog.Printf(\"job %d: sent\", job.ID)\n\tcase ctx.Err() != nil:\n\t\tif err := queue.Release(dbctx, db, job); err != nil {\n\t\t\tlog.Printf(\"job %d: release: %v\", job.ID, err)\n\t\t\treturn\n\t\t}\n\t\tlog.Printf(\"job %d: unfinished, released\", job.ID)\n\tdefault:\n\t\twait, ferr := queue.Fail(dbctx, db, job, err)\n\t\tswitch {\n\t\tcase ferr != nil:\n\t\t\tlog.Printf(\"job %d: %v, and recording it failed: %v\", job.ID, err, ferr)\n\t\tcase wait == 0:\n\t\t\tlog.Printf(\"job %d: %v; attempt %d of %d, moved to the dead letters\", job.ID, err, job.Attempt, queue.MaxAttempts)\n\t\tdefault:\n\t\t\tlog.Printf(\"job %d: %v; attempt %d of %d, next try within %v\", job.ID, err, job.Attempt, queue.MaxAttempts, queue.Ceiling(job.Attempt))\n\t\t}\n\t}\n}\n",
+   "cmd/worker/send.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\n\t\"example.com/welcome/mail\"\n\t\"example.com/welcome/queue\"\n)\n\nfunc sendWelcome(ctx context.Context, mailer *mail.Client, job queue.Job) error {\n\treturn mailer.Send(ctx, mail.Message{\n\t\tTo:      job.Email,\n\t\tSubject: \"Welcome!\",\n\t\t// One welcome email per user, however many times this job runs.\n\t\tIdempotencyKey: fmt.Sprintf(\"welcome-%d\", job.UserID),\n\t})\n}\n",
+   "go.mod": "module example.com/welcome\n\ngo 1.27\n\nrequire modernc.org/sqlite v1.63.0\n\nrequire (\n\tgithub.com/dustin/go-humanize v1.1.0 // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/mattn/go-isatty v0.0.24 // indirect\n\tgithub.com/ncruces/go-strftime v1.1.0 // indirect\n\tgithub.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect\n\tgolang.org/x/sys v0.49.0 // indirect\n\tmodernc.org/libc v1.80.1 // indirect\n\tmodernc.org/mathutil v1.7.1 // indirect\n\tmodernc.org/memory v1.12.1 // indirect\n)\n",
+   "go.sum": "github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=\ngithub.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=\ngithub.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=\ngithub.com/google/pprof v0.0.0-20261016150608-1facf8f91b50/go.mod h1:yUo1AMMpsPIDFGuwDK8nLcf8+vvAd5l2O6JDZ6hpwrM=\ngithub.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\ngithub.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=\ngithub.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs4luLUK2k=\ngithub.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=\ngithub.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=\ngithub.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=\ngithub.com/ncruces/go-strftime v1.1.0 h1:vtPmPWMkb539RGV9WpWT9EwJGvrOCKvMNI4obWL47Hk=\ngithub.com/ncruces/go-strftime v1.1.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=\ngithub.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=\ngithub.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=\ngolang.org/x/mod v0.42.0 h1:ICeL3t2L30ljSPHHxDnR4fqVcBt/zR2zJAb9juavmQg=\ngolang.org/x/mod v0.42.0/go.mod h1:u5fzIrRInkL8MaO1cbRkUHT64v303YIT5KEqpNr7jRs=\ngolang.org/x/sync v0.24.0 h1:iqiDrGoDgyuvAKrhLQthUEzU/R378N78gXbBjxed7oA=\ngolang.org/x/sync v0.24.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=\ngolang.org/x/sys v0.49.0 h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=\ngolang.org/x/sys v0.49.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=\ngolang.org/x/tools v0.52.0 h1:ryxg4U63oaUYk7uOLTF37n43f4qgtGvqV4Ioit1BaEs=\ngolang.org/x/tools v0.52.0/go.mod h1:ItcP5UNaVGG+Yc4eIYmaFLNJ4soEopkx5Y2d4lcEurs=\nmodernc.org/cc/v4 v4.30.6-0.20261101114202-1b9d1a076f6b h1:WE5SLOURcNd8s6uPR/n4WV4weQxxYKi5OpEZkfNVvdE=\nmodernc.org/cc/v4 v4.30.6-0.20261101114202-1b9d1a076f6b/go.mod h1:OnovgIhbbMXMu1aISnJ0wvVD1KnW+cAUJkIrAWh+kVI=\nmodernc.org/ccgo/v4 v4.38.1 h1:wdxJVBuFT8JufZnnQyS6Bbz3NOWhViD0xJOGR96Bpd4=\nmodernc.org/ccgo/v4 v4.38.1/go.mod h1:kOpEkJRbFwBvjUWwn4j1j9B7iFHbl1+orhgTMCDkDBk=\nmodernc.org/fileutil v1.4.0 h1:j6ZzNTftVS054gi281TyLjHPp6CPHr2KCxEXjEbD6SM=\nmodernc.org/fileutil v1.4.0/go.mod h1:EqdKFDxiByqxLk8ozOxObDSfcVOv/54xDs/DUHdvCUU=\nmodernc.org/gc/v2 v2.6.5 h1:nyqdV8q46KvTpZlsw66kWqwXRHdjIlJOhG6kxiV/9xI=\nmodernc.org/gc/v2 v2.6.5/go.mod h1:YgIahr1ypgfe7chRuJi2gD7DBQiKSLMPgBQe9oIiito=\nmodernc.org/gc/v3 v3.2.0 h1:/Y3LGDMQaoYf55PebP1qsZ5FDGgAZyG1RYKEHeQzh1o=\nmodernc.org/gc/v3 v3.2.0/go.mod h1:HFK/6AGESC7Ex+EZJhJ2Gni6cTaYpSMmU/cT9RmlfYY=\nmodernc.org/goabi0 v0.2.0 h1:HvEowk7LxcPd0eq6mVOAEMai46V+i7Jrj13t4AzuNks=\nmodernc.org/goabi0 v0.2.0/go.mod h1:CEFRnnJhKvWT1c1JTI3Avm+tgOWbkOu5oPA8eH8LnMI=\nmodernc.org/libc v1.80.1 h1:ejn7HtTV3GknNKbklqWQ1nvUrfX8mTxs1D+xp/JQwy4=\nmodernc.org/libc v1.80.1/go.mod h1:pvo25Rs3OJEbDqhUV9jdEGevxeLJrJeDmNid/AcQV1g=\nmodernc.org/mathutil v1.7.1 h1:GCZVGXdaN8gTqB1Mf/usp1Y/hSqgI2vAGGP4jZMCxOU=\nmodernc.org/mathutil v1.7.1/go.mod h1:4p5IwJITfppl0G4sUEDtCr4DthTaT47/N3aT6MhfgJg=\nmodernc.org/memory v1.12.1 h1:nFMiWrpStgZczNl6XI9GnIk/rWhYIyHGUaR04pGbp9g=\nmodernc.org/memory v1.12.1/go.mod h1:/JP4VbVC+K5sU2wZi9bHoq2MAkCnrt2r98UGeSK7Mjw=\nmodernc.org/opt v0.2.0 h1:tGyef5ApycA7FSEOMraay9SaTk5zmbx7Tu+cJs4QKZg=\nmodernc.org/opt v0.2.0/go.mod h1:03fq9lsNfvkYSfxrfUhZCWPk1lm4cq4N+Bh//bEtgns=\nmodernc.org/sortutil v1.2.1 h1:+xyoGf15mM3NMlPDnFqrteY07klSFxLElE2PVuWIJ7w=\nmodernc.org/sortutil v1.2.1/go.mod h1:7ZI3a3REbai7gzCLcotuw9AC4VZVpYMjDzETGsSMqJE=\nmodernc.org/sqlite v1.63.0 h1:ClxazqRFNfr7XPHTVLbyzTVz2PjWPz+BfJNu2e8JDMs=\nmodernc.org/sqlite v1.63.0/go.mod h1:Jzjh1mt4s0HuQ0KvtB1LIuHiGRmU2D5pgj8dUhW7/SE=\nmodernc.org/strutil v1.2.1 h1:UneZBkQA+DX2Rp35KcM69cSsNES9ly8mQWD71HKlOA0=\nmodernc.org/strutil v1.2.1/go.mod h1:EHkiggD70koQxjVdSBM3JKM7k6L0FbGE5eymy9i3B9A=\nmodernc.org/token v1.1.0 h1:Xl7Ap9dKaEs5kLoOQeQmPWevfnk/DM5qcLcYlA8ys6Y=\nmodernc.org/token v1.1.0/go.mod h1:UGzOrNV1mAFSEB63lOFHIpNRUVMvYTc6yu1SMY/XTDM=\n",
+   "mail/mail.go": "// Package mail is a client for the email provider's HTTP API.\npackage mail\n\nimport (\n\t\"bytes\"\n\t\"context\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"strings\"\n\t\"time\"\n)\n\ntype Client struct {\n\turl  string\n\thttp *http.Client\n}\n\nfunc NewClient(url string) *Client {\n\treturn &Client{url: url, http: &http.Client{Timeout: 30 * time.Second}}\n}\n\ntype Message struct {\n\tTo, Subject string\n\t// IdempotencyKey, if set, makes the provider deliver the message at most\n\t// once, however many times it is sent with the same key.\n\tIdempotencyKey string `json:\"-\"`\n}\n\n// Error is a response other than 200 OK.\ntype Error struct {\n\tStatus int\n\tBody   string\n}\n\nfunc (e *Error) Error() string { return fmt.Sprintf(\"mail provider said %d %s\", e.Status, e.Body) }\n\nfunc (c *Client) Send(ctx context.Context, m Message) error {\n\tbody, err := json.Marshal(m)\n\tif err != nil {\n\t\treturn err\n\t}\n\treq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+\"/send\", bytes.NewReader(body))\n\tif err != nil {\n\t\treturn err\n\t}\n\treq.Header.Set(\"Content-Type\", \"application/json\")\n\tif m.IdempotencyKey != \"\" {\n\t\treq.Header.Set(\"Idempotency-Key\", m.IdempotencyKey)\n\t}\n\tresp, err := c.http.Do(req)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer resp.Body.Close()\n\ttext, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))\n\tif resp.StatusCode != http.StatusOK {\n\t\treturn &Error{Status: resp.StatusCode, Body: strings.TrimSpace(string(text))}\n\t}\n\treturn nil\n}\n",
+   "queue/claim.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"time\"\n)\n\n// Lease is how long a claimed job belongs to its worker. A worker that hasn't\n// finished by then is presumed dead, and the job can be claimed again.\nconst Lease = 3 * time.Second\n\n// Claim takes the next job that is ready: queued and due, or running on a\n// lease that has run out, the one that has been due longest first. One\n// statement finds it and marks it as ours, so no other worker can claim it in\n// between.\nfunc Claim(ctx context.Context, db *sql.DB, worker string) (Job, error) {\n\tnow := time.Now()\n\tvar j Job\n\terr := db.QueryRowContext(ctx, `\n\t\tUPDATE jobs\n\t\tSET status = 'running', worker = ?, attempts = attempts + 1, locked_until = ?\n\t\tWHERE id = (\n\t\t\tSELECT id FROM jobs\n\t\t\tWHERE (status = 'queued' AND run_at <= ?)\n\t\t\t   OR (status = 'running' AND locked_until < ?)\n\t\t\tORDER BY run_at, id\n\t\t\tLIMIT 1\n\t\t)\n\t\tRETURNING id, user_id, email, attempts`,\n\t\tworker, now.Add(Lease).UnixMilli(), now.UnixMilli(), now.UnixMilli(),\n\t).Scan(&j.ID, &j.UserID, &j.Email, &j.Attempt)\n\tif errors.Is(err, sql.ErrNoRows) {\n\t\treturn Job{}, ErrEmpty\n\t}\n\treturn j, err\n}\n",
+   "queue/db.go": "// Package queue keeps the welcome-email jobs in SQLite.\npackage queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t_ \"embed\"\n\t\"errors\"\n\n\t_ \"modernc.org/sqlite\"\n)\n\n//go:embed schema.sql\nvar schema string\n\n// Open opens the database at path. Every connection in the pool waits up to\n// five seconds for a lock instead of failing at once, and uses the\n// write-ahead log, so reading doesn't block writing.\nfunc Open(path string) (*sql.DB, error) {\n\treturn sql.Open(\"sqlite\", path+\"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)\")\n}\n\n// Create makes the tables if they don't exist yet.\nfunc Create(ctx context.Context, db *sql.DB) error {\n\t_, err := db.ExecContext(ctx, schema)\n\treturn err\n}\n\ntype Job struct {\n\tID, UserID int64\n\tEmail      string\n\tAttempt    int // 1 the first time the job is claimed, 2 the second...\n}\n\n// ErrEmpty means no job is ready to claim.\nvar ErrEmpty = errors.New(\"no job ready\")\n\n// Pending counts the jobs that aren't finished: queued, or claimed by a worker.\nfunc Pending(ctx context.Context, db *sql.DB) (int, error) {\n\tvar n int\n\terr := db.QueryRowContext(ctx,\n\t\t`SELECT count(*) FROM jobs WHERE status IN ('queued', 'running')`).Scan(&n)\n\treturn n, err\n}\n",
+   "queue/finish.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"math/rand/v2\"\n\t\"time\"\n)\n\n// MaxAttempts is how many times a job is tried before it goes to the dead\n// letters, where a person has to look at it.\nconst MaxAttempts = 5\n\n// ErrLostLease means the job's lease ran out and another worker claimed it:\n// what this worker did no longer counts.\nvar ErrLostLease = errors.New(\"lease lost to another worker\")\n\n// Complete marks the job done, if it is still ours: still running, and on the\n// attempt we claimed. A worker whose lease ran out changes nothing.\nfunc Complete(ctx context.Context, db *sql.DB, j Job) error {\n\treturn update(ctx, db, j, `UPDATE jobs SET status = 'done', locked_until = NULL\n\t\tWHERE id = ? AND attempts = ? AND status = 'running'`)\n}\n\n// Fail records a failed attempt. The job is queued again after a backoff, and\n// Fail returns that wait; after MaxAttempts it goes to the dead letters\n// instead, and Fail returns 0.\nfunc Fail(ctx context.Context, db *sql.DB, j Job, cause error) (time.Duration, error) {\n\tif j.Attempt >= MaxAttempts {\n\t\treturn 0, update(ctx, db, j, `UPDATE jobs SET status = 'dead', locked_until = NULL, last_error = ?\n\t\t\tWHERE id = ? AND attempts = ? AND status = 'running'`, cause.Error())\n\t}\n\twait := Backoff(j.Attempt)\n\trunAt := time.Now().Add(wait).UnixMilli()\n\treturn wait, update(ctx, db, j, `UPDATE jobs SET status = 'queued', locked_until = NULL, last_error = ?, run_at = ?\n\t\tWHERE id = ? AND attempts = ? AND status = 'running'`, cause.Error(), runAt)\n}\n\n// Backoff is the wait after a job's nth failed attempt: a random duration\n// between zero and a ceiling that doubles with each attempt (100ms, 200ms,\n// 400ms...) up to ten seconds. The randomness (\"full jitter\") spreads out jobs\n// that failed together, so they don't all come back at the same moment.\nfunc Backoff(attempt int) time.Duration {\n\treturn rand.N(Ceiling(attempt))\n}\n\n// Ceiling is the longest wait after the nth failed attempt.\nfunc Ceiling(attempt int) time.Duration {\n\td := 100 * time.Millisecond\n\tfor range attempt - 1 {\n\t\td = min(2*d, 10*time.Second)\n\t}\n\treturn d\n}\n\n// Release gives a job back unfinished, so another worker can take it at once\n// instead of waiting for the lease to run out. The attempt doesn't count.\nfunc Release(ctx context.Context, db *sql.DB, j Job) error {\n\treturn update(ctx, db, j, `UPDATE jobs SET status = 'queued', locked_until = NULL, attempts = attempts - 1\n\t\tWHERE id = ? AND attempts = ? AND status = 'running'`)\n}\n\n// update runs a statement that ends with \"WHERE id = ? AND attempts = ?\", and\n// reports ErrLostLease if it changed nothing.\nfunc update(ctx context.Context, db *sql.DB, j Job, query string, args ...any) error {\n\tres, err := db.ExecContext(ctx, query, append(args, j.ID, j.Attempt)...)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif n, err := res.RowsAffected(); err != nil {\n\t\treturn err\n\t} else if n == 0 {\n\t\treturn ErrLostLease\n\t}\n\treturn nil\n}\n",
+   "queue/schema.sql": "CREATE TABLE IF NOT EXISTS users (\n\tid    INTEGER PRIMARY KEY,\n\temail TEXT NOT NULL UNIQUE\n);\n\nCREATE TABLE IF NOT EXISTS jobs (\n\tid           INTEGER PRIMARY KEY,\n\tuser_id      INTEGER NOT NULL REFERENCES users (id),\n\temail        TEXT    NOT NULL,\n\tstatus       TEXT    NOT NULL DEFAULT 'queued', -- queued, running, done, dead\n\tattempts     INTEGER NOT NULL DEFAULT 0,\n\tworker       TEXT,                              -- who claimed it last\n\tlocked_until INTEGER,                           -- unix ms: the lease on a running job\n\trun_at       INTEGER NOT NULL DEFAULT 0,        -- unix ms: not before this\n\tlast_error   TEXT\n);\n",
+   "queue/signup.go": "package queue\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n)\n\n// Signup creates the user and queues their welcome email in one transaction:\n// afterwards both rows exist, or neither does.\nfunc Signup(ctx context.Context, db *sql.DB, email string) error {\n\ttx, err := db.BeginTx(ctx, nil)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer tx.Rollback() // does nothing once Commit has succeeded\n\tres, err := tx.ExecContext(ctx, `INSERT INTO users (email) VALUES (?)`, email)\n\tif err != nil {\n\t\treturn err\n\t}\n\tuserID, err := res.LastInsertId()\n\tif err != nil {\n\t\treturn err\n\t}\n\t_, err = tx.ExecContext(ctx, `INSERT INTO jobs (user_id, email) VALUES (?, ?)`, userID, email)\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn tx.Commit()\n}\n"
+  }
+ },
+ "sessions": {
+  "inline": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/app",
+    "cmd": "./bin/app",
+    "out": "app listening on localhost:8080\n",
+    "exit": null
+   },
+   {
+    "show": "$ TIMEFORMAT='took %0Rs'; time curl -s -d email=ada@example.com localhost:8080/signup",
+    "cmd": "TIMEFORMAT='took %0Rs'; time curl -s -d email=ada@example.com localhost:8080/signup",
+    "out": "could not send your welcome email\ntook 0s\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 2s",
+    "cmd": "./bin/mailserver -ack-delay 2s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ TIMEFORMAT='took %0Rs'; time curl -s -d email=grace@example.com localhost:8080/signup",
+    "cmd": "TIMEFORMAT='took %0Rs'; time curl -s -d email=grace@example.com localhost:8080/signup",
+    "out": "welcome, grace@example.com\ntook 2s\n",
+    "exit": 0
+   }
+  ],
+  "channel": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 1s",
+    "cmd": "./bin/mailserver -ack-delay 1s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/app > app.log 2>&1 &\nuntil curl -s localhost:8080 > /dev/null; do sleep 0.1; done\nTIMEFORMAT='ten signups took %0Rs'\ntime for i in $(seq 10); do curl -s -d email=user$i@example.com localhost:8080/signup; done\ncurl -s 'localhost:4025/wait?delivered=3'\n{ kill $!; wait $!; } 2>/dev/null    # kill sends SIGTERM, as a deploy does\necho \"app exited with status $?\"\ncat app.log\n",
+    "cmd": "./bin/app > app.log 2>&1 &\nuntil curl -s localhost:8080 > /dev/null; do sleep 0.1; done\nTIMEFORMAT='ten signups took %0Rs'\ntime for i in $(seq 10); do curl -s -d email=user$i@example.com localhost:8080/signup; done\ncurl -s 'localhost:4025/wait?delivered=3'\n{ kill $!; wait $!; } 2>/dev/null    # kill sends SIGTERM, as a deploy does\necho \"app exited with status $?\"\ncat app.log\n",
+    "out": "welcome email queued for user1@example.com\nwelcome email queued for user2@example.com\nwelcome email queued for user3@example.com\nwelcome email queued for user4@example.com\nwelcome email queued for user5@example.com\nwelcome email queued for user6@example.com\nwelcome email queued for user7@example.com\nwelcome email queued for user8@example.com\nwelcome email queued for user9@example.com\nwelcome email queued for user10@example.com\nten signups took 0s\ndelivered: 3\napp exited with status 143\napp listening on localhost:8080\nsent welcome email to user1@example.com\nsent welcome email to user2@example.com\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/app > app.log 2>&1 &\nsleep 5; curl -s localhost:4025/stats\nkill $!\n",
+    "cmd": "./bin/app > app.log 2>&1 &\nsleep 5; curl -s localhost:4025/stats\nkill $!\n",
+    "out": "requests: 3\ndelivered: 3\nrefused: 0\ndeduplicated: 0\ninboxes with mail: 3\ninboxes with more than one: 0\n",
+    "exit": 0
+   }
+  ],
+  "table": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/app > app.log 2>&1 &\nuntil curl -s localhost:8080 > /dev/null; do sleep 0.1; done\nfor i in $(seq 10); do curl -s -d email=user$i@example.com localhost:8080/signup; done\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"app exited with status $?\"\n",
+    "cmd": "./bin/app > app.log 2>&1 &\nuntil curl -s localhost:8080 > /dev/null; do sleep 0.1; done\nfor i in $(seq 10); do curl -s -d email=user$i@example.com localhost:8080/signup; done\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"app exited with status $?\"\n",
+    "out": "welcome email queued for user1@example.com\nwelcome email queued for user2@example.com\nwelcome email queued for user3@example.com\nwelcome email queued for user4@example.com\nwelcome email queued for user5@example.com\nwelcome email queued for user6@example.com\nwelcome email queued for user7@example.com\nwelcome email queued for user8@example.com\nwelcome email queued for user9@example.com\nwelcome email queued for user10@example.com\napp exited with status 137\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "cmd": "sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "out": "queued|10\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -concurrency 1 -drain",
+    "cmd": "./bin/worker -concurrency 1 -drain",
+    "out": "A: job 1: sending to user1@example.com, attempt 1\nA: job 1: sent\nA: job 2: sending to user2@example.com, attempt 1\nA: job 2: sent\nA: job 3: sending to user3@example.com, attempt 1\nA: job 3: sent\nA: job 4: sending to user4@example.com, attempt 1\nA: job 4: sent\nA: job 5: sending to user5@example.com, attempt 1\nA: job 5: sent\nA: job 6: sending to user6@example.com, attempt 1\nA: job 6: sent\nA: job 7: sending to user7@example.com, attempt 1\nA: job 7: sent\nA: job 8: sending to user8@example.com, attempt 1\nA: job 8: sent\nA: job 9: sending to user9@example.com, attempt 1\nA: job 9: sent\nA: job 10: sending to user10@example.com, attempt 1\nA: job 10: sent\nA: no jobs left\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 10\ndelivered: 10\nrefused: 0\ndeduplicated: 0\ninboxes with mail: 10\ninboxes with more than one: 0\n",
+    "exit": 0
+   }
+  ],
+  "locked": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 100",
+    "cmd": "./bin/signup -n 100",
+    "out": "signed up 100 user(s), 100 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ timeout 20 ./bin/worker -drain > worker.log 2>&1; echo \"worker exited with status $?\"",
+    "cmd": "timeout 20 ./bin/worker -drain > worker.log 2>&1; echo \"worker exited with status $?\"",
+    "out": "worker exited with status 124\n",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -c 'database is locked' worker.log",
+    "cmd": "grep -c 'database is locked' worker.log",
+    "out": "104\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ grep -m 3 'database is locked' worker.log",
+    "cmd": "grep -m 3 'database is locked' worker.log",
+    "out": "A: job 1: sent, but database is locked (5) (SQLITE_BUSY)\nA: job 2: sent, but database is locked (5) (SQLITE_BUSY)\nA: job 3: sent, but database is locked (5) (SQLITE_BUSY)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "cmd": "sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "out": "done|5\nrunning|95\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 100\ndelivered: 100\nrefused: 0\ndeduplicated: 0\ninboxes with mail: 100\ninboxes with more than one: 0\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "wal": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 200",
+    "cmd": "./bin/signup -n 200",
+    "out": "signed up 200 user(s), 200 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -drain > worker.log 2>&1; tail -1 worker.log",
+    "cmd": "./bin/worker -drain > worker.log 2>&1; tail -1 worker.log",
+    "out": "A: no jobs left\n",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -c 'database is locked' worker.log",
+    "cmd": "grep -c 'database is locked' worker.log",
+    "out": "0\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 200\ndelivered: 200\nrefused: 0\ndeduplicated: 0\ninboxes with mail: 200\ninboxes with more than one: 0\n",
+    "exit": 0
+   }
+  ],
+  "two": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 200",
+    "cmd": "./bin/signup -n 200",
+    "out": "signed up 200 user(s), 200 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "cmd": "./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 203\ndelivered: 203\nrefused: 0\ndeduplicated: 0\ninboxes with mail: 200\ninboxes with more than one: 3\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "cmd": "sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "out": "done|200\n",
+    "exit": 0
+   },
+   {
+    "show": "$ twice=$(grep -h sending a.log b.log | awk '{print $3}' | sort | uniq -d | head -1)\ngrep -h \"job $twice\" a.log b.log\n",
+    "cmd": "twice=$(grep -h sending a.log b.log | awk '{print $3}' | sort | uniq -d | head -1)\ngrep -h \"job $twice\" a.log b.log\n",
+    "out": "A: job 1: sending to user1@example.com, attempt 1\nA: job 1: sent\nB: job 1: sending to user1@example.com, attempt 1\nB: job 1: sent\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "tx": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 200",
+    "cmd": "./bin/signup -n 200",
+    "out": "signed up 200 user(s), 200 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "cmd": "./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats | grep inboxes",
+    "cmd": "curl -s localhost:4025/stats | grep inboxes",
+    "out": "inboxes with mail: 200\ninboxes with more than one: 0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat a.log b.log | grep -c 'database is locked'",
+    "cmd": "cat a.log b.log | grep -c 'database is locked'",
+    "out": "61\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ cat a.log b.log | grep 'database is locked' | sed 's/^. //' | sort | uniq -c",
+    "cmd": "cat a.log b.log | grep 'database is locked' | sed 's/^. //' | sort | uniq -c",
+    "out": "      5 A: claim: database is locked (5) (SQLITE_BUSY)\n     56 B: claim: database is locked (5) (SQLITE_BUSY)\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "immediate": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 200",
+    "cmd": "./bin/signup -n 200",
+    "out": "signed up 200 user(s), 200 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "cmd": "./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats | grep inboxes",
+    "cmd": "curl -s localhost:4025/stats | grep inboxes",
+    "out": "inboxes with mail: 200\ninboxes with more than one: 0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat a.log b.log | grep -c 'database is locked'",
+    "cmd": "cat a.log b.log | grep -c 'database is locked'",
+    "out": "0\n",
+    "exit": 1,
+    "error": true
+   }
+  ],
+  "returning": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 200",
+    "cmd": "./bin/signup -n 200",
+    "out": "signed up 200 user(s), 200 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "cmd": "./bin/worker -id A -drain > a.log 2>&1 &\n./bin/worker -id B -drain > b.log 2>&1 &\nwait\n",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 200\ndelivered: 200\nrefused: 0\ndeduplicated: 0\ninboxes with mail: 200\ninboxes with more than one: 0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat a.log b.log | grep -c 'database is locked'",
+    "cmd": "cat a.log b.log | grep -c 'database is locked'",
+    "out": "0\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ go run ./cmd/sqlversion",
+    "cmd": "go run ./cmd/sqlversion",
+    "out": "SQLite 3.54.1\n",
+    "exit": 0
+   }
+  ],
+  "stuck": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 2s",
+    "cmd": "./bin/mailserver -ack-delay 2s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup ada@example.com",
+    "cmd": "./bin/signup ada@example.com",
+    "out": "signed up 1 user(s), 1 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?delivered=1'\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "cmd": "./bin/worker -id A > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?delivered=1'\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "out": "delivered: 1\nworker A exited with status 137\nA: job 1: sending to ada@example.com, attempt 1\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "cmd": "sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "out": "1|ada@example.com|running|1|A\n",
+    "exit": 0
+   },
+   {
+    "show": "$ timeout 10 ./bin/worker -id B -drain; echo \"worker B exited with status $?\"",
+    "cmd": "timeout 10 ./bin/worker -id B -drain; echo \"worker B exited with status $?\"",
+    "out": "worker B exited with status 124\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "cmd": "sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "out": "1|ada@example.com|running|1|A\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s 'localhost:4025/inbox?to=ada@example.com'",
+    "cmd": "curl -s 'localhost:4025/inbox?to=ada@example.com'",
+    "out": "ada@example.com has 1 email(s)\n",
+    "exit": 0
+   }
+  ],
+  "lease": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 2s",
+    "cmd": "./bin/mailserver -ack-delay 2s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup ada@example.com",
+    "cmd": "./bin/signup ada@example.com",
+    "out": "signed up 1 user(s), 1 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?delivered=1'\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "cmd": "./bin/worker -id A > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?delivered=1'\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "out": "delivered: 1\nworker A exited with status 137\nA: job 1: sending to ada@example.com, attempt 1\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "cmd": "sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "out": "1|ada@example.com|running|1|A\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id B -drain",
+    "cmd": "./bin/worker -id B -drain",
+    "out": "B: job 1: sending to ada@example.com, attempt 2\nB: job 1: sent\nB: no jobs left\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "cmd": "sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "out": "1|ada@example.com|done|2|B\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s 'localhost:4025/inbox?to=ada@example.com'",
+    "cmd": "curl -s 'localhost:4025/inbox?to=ada@example.com'",
+    "out": "ada@example.com has 2 email(s)\n",
+    "exit": 0
+   }
+  ],
+  "idempotent": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 2s",
+    "cmd": "./bin/mailserver -ack-delay 2s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup ada@example.com",
+    "cmd": "./bin/signup ada@example.com",
+    "out": "signed up 1 user(s), 1 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?delivered=1'\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "cmd": "./bin/worker -id A > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?delivered=1'\n{ kill -9 $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "out": "delivered: 1\nworker A exited with status 137\nA: job 1: sending to ada@example.com, attempt 1\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "cmd": "sqlite3 jobs.db 'SELECT id, email, status, attempts, worker FROM jobs'",
+    "out": "1|ada@example.com|running|1|A\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id B -drain",
+    "cmd": "./bin/worker -id B -drain",
+    "out": "B: job 1: sending to ada@example.com, attempt 2\nB: job 1: sent\nB: no jobs left\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s 'localhost:4025/inbox?to=ada@example.com'",
+    "cmd": "curl -s 'localhost:4025/inbox?to=ada@example.com'",
+    "out": "ada@example.com has 1 email(s)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 2\ndelivered: 1\nrefused: 0\ndeduplicated: 1\ninboxes with mail: 1\ninboxes with more than one: 0\n",
+    "exit": 0
+   }
+  ],
+  "retry": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver",
+    "cmd": "./bin/mailserver",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup ada@example.com nobody@bounce.example grace@example.com",
+    "cmd": "./bin/signup ada@example.com nobody@bounce.example grace@example.com",
+    "out": "signed up 3 user(s), 3 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -concurrency 1 -drain",
+    "cmd": "./bin/worker -concurrency 1 -drain",
+    "out": "A: job 1: sending to ada@example.com, attempt 1\nA: job 1: sent\nA: job 2: sending to nobody@bounce.example, attempt 1\nA: job 2: mail provider said 500 mailbox unavailable; attempt 1 of 5, next try within 100ms\nA: job 3: sending to grace@example.com, attempt 1\nA: job 3: sent\nA: job 2: sending to nobody@bounce.example, attempt 2\nA: job 2: mail provider said 500 mailbox unavailable; attempt 2 of 5, next try within 200ms\nA: job 2: sending to nobody@bounce.example, attempt 3\nA: job 2: mail provider said 500 mailbox unavailable; attempt 3 of 5, next try within 400ms\nA: job 2: sending to nobody@bounce.example, attempt 4\nA: job 2: mail provider said 500 mailbox unavailable; attempt 4 of 5, next try within 800ms\nA: job 2: sending to nobody@bounce.example, attempt 5\nA: job 2: mail provider said 500 mailbox unavailable; attempt 5 of 5, moved to the dead letters\nA: no jobs left\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT id, email, status, attempts, last_error FROM jobs'",
+    "cmd": "sqlite3 jobs.db 'SELECT id, email, status, attempts, last_error FROM jobs'",
+    "out": "1|ada@example.com|done|1|\n2|nobody@bounce.example|dead|5|mail provider said 500 mailbox unavailable\n3|grace@example.com|done|1|\n",
+    "exit": 0
+   }
+  ],
+  "shutdown": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 2s",
+    "cmd": "./bin/mailserver -ack-delay 2s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 3",
+    "cmd": "./bin/signup -n 3",
+    "out": "signed up 3 user(s), 3 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A -concurrency 3 -grace 10s > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?requests=3'\n{ kill -TERM $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "cmd": "./bin/worker -id A -concurrency 3 -grace 10s > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?requests=3'\n{ kill -TERM $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "out": "requests: 3\nworker A exited with status 0\nA: job 1: sending to user1@example.com, attempt 1\nA: job 2: sending to user2@example.com, attempt 1\nA: job 3: sending to user3@example.com, attempt 1\nA: shutting down: no new jobs; the ones in flight have 10s\nA: job 1: sent\nA: job 3: sent\nA: job 2: sent\nA: stopped\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "cmd": "sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "out": "done|3\n",
+    "exit": 0
+   }
+  ],
+  "release": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 10s",
+    "cmd": "./bin/mailserver -ack-delay 10s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 3",
+    "cmd": "./bin/signup -n 3",
+    "out": "signed up 3 user(s), 3 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A -concurrency 3 -grace 2s > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?requests=3'\n{ kill -TERM $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "cmd": "./bin/worker -id A -concurrency 3 -grace 2s > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?requests=3'\n{ kill -TERM $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "out": "requests: 3\nworker A exited with status 0\nA: job 1: sending to user1@example.com, attempt 1\nA: job 2: sending to user2@example.com, attempt 1\nA: job 3: sending to user3@example.com, attempt 1\nA: shutting down: no new jobs; the ones in flight have 2s\nA: job 3: unfinished, released\nA: job 2: unfinished, released\nA: job 1: unfinished, released\nA: stopped\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "cmd": "sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "out": "queued|3\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id B -concurrency 1 -drain",
+    "cmd": "./bin/worker -id B -concurrency 1 -drain",
+    "out": "B: job 1: sending to user1@example.com, attempt 1\nB: job 1: sent\nB: job 2: sending to user2@example.com, attempt 1\nB: job 2: sent\nB: job 3: sending to user3@example.com, attempt 1\nB: job 3: sent\nB: no jobs left\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 6\ndelivered: 3\nrefused: 0\ndeduplicated: 3\ninboxes with mail: 3\ninboxes with more than one: 0\n",
+    "exit": 0
+   }
+  ],
+  "canceled": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 10s",
+    "cmd": "./bin/mailserver -ack-delay 10s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 3",
+    "cmd": "./bin/signup -n 3",
+    "out": "signed up 3 user(s), 3 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/worker -id A -concurrency 3 -grace 2s > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?requests=3'\n{ kill -TERM $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "cmd": "./bin/worker -id A -concurrency 3 -grace 2s > a.log 2>&1 &\ncurl -s 'localhost:4025/wait?requests=3'\n{ kill -TERM $!; wait $!; } 2>/dev/null\necho \"worker A exited with status $?\"\ncat a.log\n",
+    "out": "requests: 3\nworker A exited with status 0\nA: job 1: sending to user1@example.com, attempt 1\nA: job 2: sending to user2@example.com, attempt 1\nA: job 3: sending to user3@example.com, attempt 1\nA: shutting down: no new jobs; the ones in flight have 2s\nA: job 3: release: context canceled\nA: job 1: release: context canceled\nA: job 2: release: context canceled\nA: stopped\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "cmd": "sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "out": "running|3\n",
+    "exit": 0
+   }
+  ],
+  "chaos": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -flaky 0.05 -ack-delay 20ms",
+    "cmd": "./bin/mailserver -flaky 0.05 -ack-delay 20ms",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup -n 1000",
+    "cmd": "./bin/signup -n 1000",
+    "out": "signed up 1000 user(s), 1000 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ bash chaos.sh",
+    "cmd": "bash chaos.sh",
+    "out": "workers killed with kill -9: 20\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats",
+    "cmd": "curl -s localhost:4025/stats",
+    "out": "requests: 1102\ndelivered: 1000\nrefused: 55\ndeduplicated: 47\ninboxes with mail: 1000\ninboxes with more than one: 0\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "cmd": "sqlite3 jobs.db 'SELECT status, count(*) FROM jobs GROUP BY status'",
+    "out": "done|1000\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sqlite3 jobs.db 'SELECT attempts, count(*) FROM jobs GROUP BY attempts'",
+    "cmd": "sqlite3 jobs.db 'SELECT attempts, count(*) FROM jobs GROUP BY attempts'",
+    "out": "1|906\n2|85\n3|9\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ curl -s localhost:4025/stats | grep inboxes",
+    "cmd": "curl -s localhost:4025/stats | grep inboxes",
+    "out": "inboxes with mail: 1000\ninboxes with more than one: 0\n",
+    "exit": 0
+   }
+  ],
+  "moments": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ bash moments.sh",
+    "cmd": "bash moments.sh",
+    "out": "DEATH 1: before it called the mail provider\n    its last words:  A: job 1: sending to ada@example.com, attempt 1\n    the jobs table:  1|ada@example.com|running|1|A\n    Ada's inbox:     0 email(s)\n\nDEATH 2: while it waited for the provider to answer\n    its last words:  A: job 1: sending to ada@example.com, attempt 1\n    the jobs table:  1|ada@example.com|running|1|A\n    Ada's inbox:     1 email(s)\n\nDEATH 3: after the answer, before it wrote \"done\"\n    its last words:  A: job 1: sending to ada@example.com, attempt 1\n    the jobs table:  1|ada@example.com|running|1|A\n    Ada's inbox:     1 email(s)\n\nDEATH 4: right after it wrote \"done\"\n    its last words:  A: job 1: sending to ada@example.com, attempt 1\n    the jobs table:  1|ada@example.com|done|1|A\n    Ada's inbox:     1 email(s)\n\n",
+    "exit": 0
+   }
+  ],
+  "zombie": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./bin/mailserver -ack-delay 2s",
+    "cmd": "./bin/mailserver -ack-delay 2s",
+    "out": "mailserver listening on localhost:4025\n",
+    "exit": null
+   },
+   {
+    "show": "$ ./bin/signup ada@example.com",
+    "cmd": "./bin/signup ada@example.com",
+    "out": "signed up 1 user(s), 1 welcome email(s) queued\n",
+    "exit": 0
+   },
+   {
+    "show": "$ bash zombie.sh",
+    "cmd": "bash zombie.sh",
+    "out": "--- worker A freezes, halfway through its job\nA: job 1: sending to ada@example.com, attempt 1\nthe jobs table: running, attempt 1, worker A\n\n--- worker B starts\nB: job 1: sending to ada@example.com, attempt 2\nB: job 1: sent\nB: no jobs left\nthe jobs table: done, attempt 2, worker B\n\n--- worker A wakes up\nA: job 1: sent, but lease lost to another worker\nA: no jobs left\nthe jobs table: done, attempt 2, worker B\n",
+    "exit": 0
+   }
+  ],
+  "moments-fixed": [
+   {
+    "show": "$ go build -o bin/ ./cmd/...",
+    "cmd": "go build -o bin/ ./cmd/...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ bash moments.sh",
+    "cmd": "bash moments.sh",
+    "out": "DEATH 1: before it called the mail provider\n    worker B says:   B: job 1: sending to ada@example.com, attempt 2\n    the jobs table:  done\n    the provider:    1 request(s), 0 deduplicated\n    Ada's inbox:     1 email(s)\n\nDEATH 2: while it waited for the provider to answer\n    worker B says:   B: job 1: sending to ada@example.com, attempt 2\n    the jobs table:  done\n    the provider:    2 request(s), 1 deduplicated\n    Ada's inbox:     1 email(s)\n\nDEATH 3: after the answer, before it wrote \"done\"\n    worker B says:   B: job 1: sending to ada@example.com, attempt 2\n    the jobs table:  done\n    the provider:    2 request(s), 1 deduplicated\n    Ada's inbox:     1 email(s)\n\nDEATH 4: right after it wrote \"done\"\n    worker B says:   B: no jobs left\n    the jobs table:  done\n    the provider:    1 request(s), 0 deduplicated\n    Ada's inbox:     1 email(s)\n\n",
+    "exit": 0
+   }
+  ]
+ }
+}

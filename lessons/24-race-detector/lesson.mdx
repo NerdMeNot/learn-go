@@ -1,0 +1,272 @@
+## It printed the right answer
+
+You pay 100 into an account. A goroutine does the adding, you give it a moment, and you check the balance:
+
+<Snippet file="deposit.go" />
+
+100, as it should be. Run it again and it's still 100. It would pass a test, and you'd ship it.
+
+It has a bug in it all the same. The kind it has, a **data race**, can stay quiet for months and then give a wrong number on a busy afternoon that nobody can reproduce. You met one in [Sync](/learn/sync/#the-race-a-mutex-prevents), where visitors went missing from a count. There the damage showed. Here nothing does, so you need something that can see it.
+
+## Running with -race
+
+Go comes with a **race detector**. There's nothing to install. You add `-race` to the command you already type:
+
+| Command | What it does |
+|---|---|
+| `go run -race .` | runs your program with the detector watching |
+| `go test -race ./...` | runs your tests with it, the everyday use |
+| `go build -race` | builds a program with the detector inside |
+
+Here's the same code with `-race`. The sleep is 100ms, a very long time for one addition. Do you think the detector will be satisfied?
+
+<Snippet file="report.race.go" mark={[11, 15, 16, 17]} guess />
+
+The balance is right **and** it's reported.
+
+The detector also changes how the run ends. Your program carries on after a report, but at the end it says `Found 1 data race(s)` and exits with status **66** instead of 0. An **exit status** is the number a program hands back when it finishes, and anything but 0 means failure. So a build that runs `go test -race` goes red.
+
+<Coming only="python ruby">
+The GIL (and Ruby's VM lock) let one thread run your code at a time, so many races never show up. Goroutines have no such lock. Code that "worked" with threads can lose updates in Go, and `-race` is how you find out where.
+</Coming>
+
+<Coming only="c cpp">
+Go's detector is [built on the ThreadSanitizer runtime](https://go.dev/blog/race-detector), the one behind `-fsanitize=thread`, and it ships with Go. The report has the same two stacks.
+</Coming>
+
+## Reading a race report, line by line
+
+It looks alarming, and it reads nicely from the top. A **stack** here is the list of function calls a goroutine was in, each with a file and line.
+
+1. **`WARNING: DATA RACE`**: a report starts. There can be several, separated by lines of `=`.
+2. **`Read at 0x… by main goroutine:`**: the access it caught. `main` was reading memory at that address. Under it is `main`'s stack: **line 17**, the `fmt.Println` that reads `balance`.
+3. **`Previous write at 0x… by goroutine …:`**: the earlier access it clashes with, a **write** to the same memory. Its stack shows `main.deposit()` at **line 11**, `balance = balance + amount`. (`gowrap1` is a little wrapper Go makes for `go deposit(100)`.)
+4. **`Goroutine … (finished) created at:`**: where that goroutine was started, **line 15**. "finished" means it had already exited, "running" means it was still going.
+
+That's your whole diagnosis: **this** line read what **that** line wrote. Your fix goes between the two.
+
+The goroutine numbers and addresses can differ on your machine. The line numbers are what you want.
+
+## What a data race is
+
+A **data race** is two goroutines using the same variable, at least one of them writing, with **nothing putting the two in order** ([the Go memory model](https://go.dev/ref/mem)).
+
+"In order" doesn't mean on the clock. The write above did happen 100ms before the read. It means your program **guarantees** that one is finished before the other starts. A sleep guarantees nothing. It only makes it likely. These things do guarantee it:
+
+- a `wg.Done()`, and the `wg.Wait()` it releases
+- a send on a channel, and the receive that gets the value
+- an `Unlock`, and the next `Lock` of the same mutex
+
+So swap the sleep for a `WaitGroup`:
+
+<Snippet file="report.racefree.go" />
+
+Same answer, and the report has gone. ([`wg.Go`](/learn/goroutines/#the-shorter-way-wggo) calls `Done` for you when the function returns.)
+
+<Flow
+  title="A sleep puts nothing in order; Done and Wait do"
+  lanes={['deposit', 'main']}
+  boxes={[{ name: 'balance' }]}
+  tokens={[{ id: 'd', label: 'Done', tone: 'ok' }]}
+  beats={[
+    { part: 'With a sleep', say: '`deposit` writes `balance` while `main` sleeps.',
+      lanes: [['run', 'balance = balance + amount', 'writes'], ['wait', 'time.Sleep(100ms)', 'sleeping']], boxes: ['100'] },
+    { say: '`main` wakes up and reads. Nothing ever passed from one goroutine to the other, so the two are not in order.',
+      lanes: [['done'], ['run', 'fmt.Println("balance:", balance)', 'reads']], boxes: [{ v: '100, but a race', tone: 'bad' }] },
+    { part: 'With a WaitGroup', say: '`main` waits in `wg.Wait()` while `deposit` writes.',
+      lanes: [['run', 'balance = balance + amount', 'writes'], ['wait', 'wg.Wait()', 'blocked: Wait']], boxes: ['100'] },
+    { say: 'The goroutine returns, which calls `Done`. That `Done` is what lets `Wait` return, so it carries "the write is finished" across to `main`.',
+      lanes: [['done', 'wg.Done()'], ['wait', 'wg.Wait()', 'blocked: Wait']], boxes: ['100'], tokens: { d: 'lane:0' } },
+    { say: 'Now the write comes before `Done`, `Done` before the end of `Wait`, and that before the read. In order, so no race.',
+      lanes: [['done'], ['run', 'fmt.Println("balance:", balance)', 'reads']], boxes: [{ v: '100', tone: 'ok' }], tokens: { d: 'lane:1' } },
+  ]}
+  caption="Drawn from a script, not measured. The real runs are `report.race.go` and `report.racefree.go`."
+/>
+
+The rule to carry with you: **a variable used by more than one goroutine, where any of them writes, needs one of those guarantees**, even if you're sure the timing will be fine.
+
+<ForLang only="kotlin">
+
+<details>
+<summary>In Kotlin it depends on the dispatcher</summary>
+
+Coroutines on `Dispatchers.Default` run on several threads and race as goroutines do. Leave the dispatcher off, and `launch` inside `runBlocking` shares one thread, where they take turns only at suspension points:
+
+<Snippet file="one-thread.kt" />
+
+Go has no such mode to rely on.
+
+</details>
+
+</ForLang>
+
+## What the detector cannot see
+
+The detector watches your program **while it runs**. This one has a race on `hits`, but only on a path that runs when you give the program an argument. We run it without one. Will it be reported?
+
+<Snippet file="missed.racefree.go" guess />
+
+Not a word. The documentation says it [only finds races that happen at runtime](https://go.dev/doc/articles/race_detector). A clean run means "no race was seen this time", which is weaker than "there are no races".
+
+So give it something to watch. Run your **tests** with `-race`, and make sure some of them really use several goroutines at once. A test that calls a function from one goroutine will never show you its races. And when it does report something, believe it: the Go blog says it [will not issue false positives](https://go.dev/blog/race-detector).
+
+## Maps: a fatal error, or a report
+
+A map isn't safe to write while anything else is using it. Go watches for this one even without `-race`, and can stop your program:
+
+<Snippet file="map-read-write.panic.go" />
+
+That's a **fatal error**, which `recover` can't catch. But don't count on seeing it. This check is best effort and needs the two to collide at the same instant, which this endless loop makes likely. With one write and one read it will usually notice nothing. The race detector does:
+
+<Snippet file="map-read-write.race.go" />
+
+The `runtime.mapaccess…` lines are the map's own code. Look below them for a `main.` line, which is yours. You may only get one for one of the two halves. The fix is a mutex around every access, reads included. A map that's filled **before** the goroutines start and only read afterwards needs no lock.
+
+## Slices: append is a read and a write
+
+A hundred goroutines each add one result to a slice. How many results will be in it?
+
+<Snippet file="slice-append.race.go" guess />
+
+Far fewer than 100 in this run, and the number changes. `append` reads the slice's length, puts the new item in the next free place, and the `=` stores the new slice back. Two goroutines can read the same length and use the same place:
+
+<Flow
+  title="Two appends, one result"
+  lanes={['i = 7', 'i = 8']}
+  boxes={[{ name: 'length' }, { name: 'results[5]' }]}
+  tokens={[{ id: 'a', label: '49' }, { id: 'b', label: '64', tone: 'bad' }]}
+  beats={[
+    { say: 'Five results are in, and there is room for more. Both goroutines reach `append` and read the same length, 5.',
+      lanes: [['run', 'append(results, i*i)', 'reads len 5'], ['run', 'append(results, i*i)', 'reads len 5']], boxes: ['5', 'empty'], tokens: { a: 'lane:0', b: 'lane:1' } },
+    { say: 'The first puts 49 in place 5.',
+      lanes: [['run', 'append(results, i*i)', 'writes [5]'], ['run', 'append(results, i*i)', 'reads len 5']], boxes: ['5', '49'], tokens: { a: 'box:1', b: 'lane:1' } },
+    { say: 'The second also worked out "place 5", so it writes 64 on top. The 49 is gone.',
+      lanes: [['run', 'results = …', 'stores'], ['run', 'append(results, i*i)', 'writes [5]']], boxes: ['5', { v: '64', tone: 'bad' }], tokens: { b: 'box:1' } },
+    { say: 'Both store a slice of length 6. Two goroutines did their work, and the slice grew by one.',
+      lanes: [['done'], ['done']], boxes: [{ v: '6', tone: 'bad' }, '64'], tokens: { b: 'box:1' } },
+  ]}
+  caption="Drawn from a script, not measured, and one possible order. The real run is `slice-append.race.go` above."
+/>
+
+This fix needs no lock. **Each element of a slice is its own variable.** So make the slice at full length before the goroutines start, and let each one write only its own element:
+
+<Snippet file="slice-index.racefree.go" />
+
+No two goroutines touch the same element, and the results stay in order as a bonus. `wg.Wait()` puts all the writes before your reads. You'll use this shape whenever you do several things at once and collect the answers.
+
+## Fixing a race
+
+You've found one. The fix is nearly always one of these:
+
+| Fix | Use it when |
+|---|---|
+| `sync.Mutex` | several values, or a map, change together |
+| `sync/atomic` | it's one number or flag |
+| a channel | the data moves from one goroutine to another |
+| one element per goroutine | each worker produces its own result |
+| `wg.Wait()` before reading | the reading only happens after the work |
+
+They all do the same job: supply the "this finishes before that starts" which was missing.
+
+That's enough to find races and fix them. The rest of the page is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## Worse than a wrong number
+
+A lost update is the mild case. Without those guarantees, one goroutine may see another's writes in a different order. And a value made of several parts, such as a string, a slice or a map, can be caught half changed, which [can corrupt memory](https://go.dev/ref/mem#restrictions).
+
+The same "each part is its own variable" idea applies to structs. Two goroutines updating **different** fields don't race:
+
+<Snippet file="struct-fields.racefree.go" />
+
+Assign the whole struct, though, and you've written every field, so it now races with a read of any one of them:
+
+<Snippet file="struct-whole.race.go" />
+
+It printed the old port. Another run may print 443, and a reader of both fields could get a new `Host` with an old `Port`. For something that's replaced as a whole while others read it, such as settings, `atomic.Pointer[T]` lets you build the new value and then swap it in one step.
+
+## A stop flag: Go has no volatile
+
+Surely this one is fine: a `bool` that one goroutine sets and another keeps checking, to know when to stop.
+
+<Snippet file="stop-flag.race.go" />
+
+Still a race. With nothing putting them in order, there's [no guarantee the loop ever sees the new value](https://go.dev/ref/mem#badsync). `atomic.Bool` has `Load` and `Store` methods that do give that guarantee:
+
+<Snippet file="stop-flag.racefree.go" />
+
+Atomic types have methods and no operators, so a `++` left behind after you convert a counter won't compile:
+
+<Snippet file="atomic-plusplus.fail.go" />
+
+To stop goroutines in real code, you'll usually close a channel or cancel a [context](/learn/context/).
+
+<Coming only="java kotlin csharp">
+Where you'd write `volatile boolean stop` (or `@Volatile`), use `atomic.Bool`. Go has no `volatile` keyword.
+</Coming>
+
+## Loop variables before Go 1.22
+
+You'll see old code do odd things such as `i := i` at the top of a loop. Here's why.
+
+Until Go 1.22, a `for` loop had **one** variable for all its turns. A goroutine started in the loop read that shared variable later, while the loop was still changing it. Since Go 1.22 each turn gets its own, for programs whose `go.mod` says `go 1.22` or later ([the Go blog](https://go.dev/blog/loopvar-preview)). A `//go:build go1.21` line at the top of a file brings the old rule back for that file:
+
+<Snippet file="loopvar-old.race.vet.go" />
+
+`go vet` flagged it, the detector reported the loop's `i++` racing with the goroutine's read, and all three goroutines saw `3`. The same code under today's rules:
+
+<Snippet file="loopvar.racefree.go" />
+
+So `i := i` and `go func(i int) { … }(i)` were workarounds. They're harmless, and no longer needed.
+
+<Coming only="python typescript ruby">
+The old rule is what Python does with `lambda: i` in a loop, and JavaScript with `var i`. Today's Go behaves like `let` in a JavaScript `for` loop.
+</Coming>
+
+## What -race costs
+
+The detector records every read and write, so it isn't free. The documentation says that for a typical program [memory may go up 5 to 10 times and running time 2 to 20 times](https://go.dev/doc/articles/race_detector#Runtime_Overheads). The same program without it, then with it:
+
+<Snippet file="cost.go" />
+
+<Snippet file="cost.racefree.go" />
+
+The times change with every run and machine. It's why `-race` is mostly for tests and trial servers, and why a test with a tight time limit can pass normally and fail under `-race`.
+
+The detector runs on the common 64-bit systems and needs [cgo](https://go.dev/doc/articles/race_detector#Requirements), Go's bridge to C, to be switched on. The `GORACE` environment variable changes its [behaviour](https://go.dev/doc/articles/race_detector#Options): `halt_on_error=1` stops at the first report, and `log_path=race.log` writes reports to a file.
+
+<ForLang only="c cpp">
+
+For comparison, here is ThreadSanitizer in C on the same kind of counter. Go treats a data race as a bug too, though it [limits what a racy read of a single machine word can do](https://go.dev/ref/mem#restrictions) instead of calling it all undefined behaviour.
+
+<Snippet file="counter.tsan.crash.c" />
+
+</ForLang>
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, then `go test -race`. (The result shown here for the unfinished starter is from plain `go test`.)
+
+<Exercise name="counter" title="A counter many goroutines can use">
+Write `Counter`, with `Inc(name)` and `Get(name)`, safe to call from many goroutines at once. Keep a `sync.Mutex` and a map in the struct, and lock around every access, reads too. An empty `Counter` has to work, so make the map on the first `Inc`. Under `-race` a missing lock is reported even when your totals come out right.
+</Exercise>
+
+<Exercise name="squares" title="Parallel results, in order, without a race">
+Write `Squares(nums)`, which squares each number in its own goroutine and returns the results in the same order. Make the result slice first and let goroutine `i` write only `out[i]`. The tests check an empty input and a thousand numbers.
+</Exercise>
+
+## What you can do now
+
+- Run your program and tests with `-race`, and read a report down to the two lines involved.
+- Say why a sleep doesn't fix a race and a `WaitGroup` does.
+- Collect results from many goroutines without losing any.
+
+Next: what happens when goroutines wait for each other forever, in [Deadlocks and goroutine leaks](/learn/deadlocks-leaks/).
+
+## Read more
+
+- [Data Race Detector](https://go.dev/doc/articles/race_detector) and [Introducing the Go Race Detector](https://go.dev/blog/race-detector).
+- [The Go Memory Model](https://go.dev/ref/mem), on what "in order" means exactly.

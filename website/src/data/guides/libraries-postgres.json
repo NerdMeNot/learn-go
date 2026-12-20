@@ -1,0 +1,256 @@
+{
+ "id": "libraries-postgres",
+ "files": {
+  "prompts": {
+   "batch-and-list.txt": "Add two functions to the userapp project for Postgres: one that creates several users at once (all or nothing), and one that returns every user whose name starts with a given prefix. The users table is in schema.sql and the connection string is in the DATABASE_URL environment variable. Call both from main.\n",
+   "http-lookup.txt": "Add a GET /users endpoint to this server. It takes an email query parameter, looks the user up in Postgres and returns it as JSON. The users table is in schema.sql and the connection string is in the DATABASE_URL environment variable.\n",
+   "lookup.txt": "Add a function that looks up a user by email in Postgres and prints their name. The users table is in schema.sql and the connection string is in the DATABASE_URL environment variable. Call it from main.\n",
+   "vague.txt": "I need a Go function that gets a user from Postgres by email. Just write the code.\n"
+  },
+  "start": {
+   "go.mod": "module userapp\n\ngo 1.27\n",
+   "main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tif len(os.Args) != 2 {\n\t\tfmt.Println(\"usage: userapp EMAIL\")\n\t\tos.Exit(2)\n\t}\n\tfmt.Println(\"looking up\", os.Args[1])\n}\n",
+   "schema.sql": "CREATE TABLE users (\n    id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n    email text NOT NULL UNIQUE,\n    name  text NOT NULL\n);\n"
+  },
+  "start-empty": {
+   "go.mod": "module app\n\ngo 1.27\n"
+  },
+  "start-http": {
+   "go.mod": "module userapi\n\ngo 1.27\n",
+   "main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /healthz\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintln(w, \"ok\")\n\t})\n\n\tlog.Println(\"listening on :8080\")\n\tlog.Fatal(http.ListenAndServe(\":8080\", mux))\n}\n",
+   "schema.sql": "CREATE TABLE users (\n    id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n    email text NOT NULL UNIQUE,\n    name  text NOT NULL\n);\n"
+  },
+  "ws": {
+   "ai-batch/go.mod": "module userapp\n\ngo 1.27\n",
+   "ai-batch/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"os\"\n\n\t\"github.com/jackc/pgx/v5\"\n)\n\nfunc main() {\n\tif len(os.Args) != 2 {\n\t\tfmt.Println(\"usage: userapp EMAIL\")\n\t\tos.Exit(2)\n\t}\n\tfmt.Println(\"looking up\", os.Args[1])\n\n\tif err := run(context.Background()); err != nil {\n\t\tfmt.Fprintln(os.Stderr, \"userapp:\", err)\n\t\tos.Exit(1)\n\t}\n}\n\nfunc run(ctx context.Context) error {\n\turl := os.Getenv(\"DATABASE_URL\")\n\tif url == \"\" {\n\t\treturn fmt.Errorf(\"DATABASE_URL is not set\")\n\t}\n\tconn, err := pgx.Connect(ctx, url)\n\tif err != nil {\n\t\treturn fmt.Errorf(\"connect to database: %w\", err)\n\t}\n\tdefer conn.Close(ctx)\n\n\t// Sample data. Emails are unique, so a second run fails here.\n\terr = CreateUsers(ctx, conn, []User{\n\t\t{Email: \"alice@example.com\", Name: \"Alice\"},\n\t\t{Email: \"alan@example.com\", Name: \"Alan\"},\n\t})\n\tif err != nil {\n\t\treturn err\n\t}\n\n\tusers, err := FindUsersByNamePrefix(ctx, conn, \"Al\")\n\tif err != nil {\n\t\treturn err\n\t}\n\tfor _, u := range users {\n\t\tfmt.Println(u.ID, u.Email, u.Name)\n\t}\n\treturn nil\n}\n",
+   "ai-batch/users.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\n\t\"github.com/jackc/pgx/v5\"\n)\n\n// User is a row of the users table. For new users, ID is ignored:\n// the database assigns it.\ntype User struct {\n\tID    int64\n\tEmail string\n\tName  string\n}\n\n// CreateUsers inserts all of the users in one transaction. If any insert\n// fails (for example, on a duplicate email), none of them are saved.\nfunc CreateUsers(ctx context.Context, conn *pgx.Conn, users []User) error {\n\treturn pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {\n\t\tfor _, u := range users {\n\t\t\t_, err := tx.Exec(ctx,\n\t\t\t\t\"INSERT INTO users (email, name) VALUES ($1, $2)\",\n\t\t\t\tu.Email, u.Name)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf(\"create user %q: %w\", u.Email, err)\n\t\t\t}\n\t\t}\n\t\treturn nil\n\t})\n}\n\n// FindUsersByNamePrefix returns every user whose name starts with prefix,\n// ordered by name. The match is case-sensitive and literal (% and _ are not\n// wildcards). An empty prefix matches all users.\nfunc FindUsersByNamePrefix(ctx context.Context, conn *pgx.Conn, prefix string) ([]User, error) {\n\trows, err := conn.Query(ctx,\n\t\t\"SELECT id, email, name FROM users WHERE starts_with(name, $1) ORDER BY name, id\",\n\t\tprefix)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"find users with prefix %q: %w\", prefix, err)\n\t}\n\tusers, err := pgx.CollectRows(rows, pgx.RowToStructByName[User])\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"find users with prefix %q: %w\", prefix, err)\n\t}\n\treturn users, nil\n}\n",
+   "ai-http/go.mod": "module userapi\n\ngo 1.27\n",
+   "ai-http/main.go": "package main\n\nimport (\n\t\"database/sql\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\n\t_ \"github.com/jackc/pgx/v5/stdlib\"\n)\n\ntype user struct {\n\tID    int64  `json:\"id\"`\n\tEmail string `json:\"email\"`\n\tName  string `json:\"name\"`\n}\n\nfunc getUser(db *sql.DB) http.HandlerFunc {\n\treturn func(w http.ResponseWriter, r *http.Request) {\n\t\temail := r.URL.Query().Get(\"email\")\n\t\tif email == \"\" {\n\t\t\thttp.Error(w, \"missing email query parameter\", http.StatusBadRequest)\n\t\t\treturn\n\t\t}\n\n\t\tvar u user\n\t\terr := db.QueryRowContext(r.Context(),\n\t\t\t\"SELECT id, email, name FROM users WHERE email = $1\", email,\n\t\t).Scan(&u.ID, &u.Email, &u.Name)\n\t\tif errors.Is(err, sql.ErrNoRows) {\n\t\t\thttp.Error(w, \"user not found\", http.StatusNotFound)\n\t\t\treturn\n\t\t}\n\t\tif err != nil {\n\t\t\tlog.Printf(\"get user: %v\", err)\n\t\t\thttp.Error(w, \"internal server error\", http.StatusInternalServerError)\n\t\t\treturn\n\t\t}\n\n\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n\t\tif err := json.NewEncoder(w).Encode(u); err != nil {\n\t\t\tlog.Printf(\"encode user: %v\", err)\n\t\t}\n\t}\n}\n\nfunc main() {\n\tdsn := os.Getenv(\"DATABASE_URL\")\n\tif dsn == \"\" {\n\t\tlog.Fatal(\"DATABASE_URL is not set\")\n\t}\n\tdb, err := sql.Open(\"pgx\", dsn)\n\tif err != nil {\n\t\tlog.Fatalf(\"open database: %v\", err)\n\t}\n\tdefer db.Close()\n\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /healthz\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintln(w, \"ok\")\n\t})\n\tmux.HandleFunc(\"GET /users\", getUser(db))\n\n\tlog.Println(\"listening on :8080\")\n\tlog.Fatal(http.ListenAndServe(\":8080\", mux))\n}\n",
+   "ai-lookup/go.mod": "module userapp\n\ngo 1.27\n",
+   "ai-lookup/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/jackc/pgx/v5\"\n)\n\nfunc main() {\n\tif len(os.Args) != 2 {\n\t\tfmt.Println(\"usage: userapp EMAIL\")\n\t\tos.Exit(2)\n\t}\n\n\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\tdefer cancel()\n\n\tif err := printUserName(ctx, os.Args[1]); err != nil {\n\t\tfmt.Fprintln(os.Stderr, \"error:\", err)\n\t\tos.Exit(1)\n\t}\n}\n\n// printUserName looks up the user with the given email and prints their name.\nfunc printUserName(ctx context.Context, email string) error {\n\turl := os.Getenv(\"DATABASE_URL\")\n\tif url == \"\" {\n\t\treturn errors.New(\"DATABASE_URL is not set\")\n\t}\n\n\tconn, err := pgx.Connect(ctx, url)\n\tif err != nil {\n\t\treturn fmt.Errorf(\"connect to database: %w\", err)\n\t}\n\tdefer conn.Close(context.Background())\n\n\tvar name string\n\terr = conn.QueryRow(ctx, \"SELECT name FROM users WHERE email = $1\", email).Scan(&name)\n\tif errors.Is(err, pgx.ErrNoRows) {\n\t\treturn fmt.Errorf(\"no user with email %q\", email)\n\t}\n\tif err != nil {\n\t\treturn fmt.Errorf(\"look up user: %w\", err)\n\t}\n\n\tfmt.Println(name)\n\treturn nil\n}\n",
+   "ai-vague/go.mod": "module app\n\ngo 1.27\n",
+   "ai-vague/main.go": "// Our harness, not the assistant's: it opens a connection with pgx's database/sql driver\n// and calls the function the assistant wrote (users/users.go, unchanged).\npackage main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\n\t_ \"github.com/jackc/pgx/v5/stdlib\"\n\n\t\"app/users\"\n)\n\nfunc main() {\n\tlog.SetFlags(0)\n\tdb, err := sql.Open(\"pgx\", os.Getenv(\"DATABASE_URL\"))\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\n\tu, err := users.GetUserByEmail(context.Background(), db, \"ada@example.com\")\n\tfmt.Printf(\"ada: %+v, %v\\n\", u, err)\n\n\tu, err = users.GetUserByEmail(context.Background(), db, \"nobody@example.com\")\n\tfmt.Printf(\"nobody: %v, %v, not found: %t\\n\", u, err, errors.Is(err, users.ErrUserNotFound))\n}\n",
+   "ai-vague/users/users.go": "package users\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"fmt\"\n\t\"time\"\n)\n\nvar ErrUserNotFound = errors.New(\"user not found\")\n\ntype User struct {\n\tID        int64\n\tEmail     string\n\tName      string\n\tCreatedAt time.Time\n}\n\nfunc GetUserByEmail(ctx context.Context, db *sql.DB, email string) (*User, error) {\n\tconst query = `SELECT id, email, name, created_at FROM users WHERE email = $1`\n\n\tvar u User\n\terr := db.QueryRowContext(ctx, query, email).Scan(&u.ID, &u.Email, &u.Name, &u.CreatedAt)\n\tif errors.Is(err, sql.ErrNoRows) {\n\t\treturn nil, ErrUserNotFound\n\t}\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"get user by email: %w\", err)\n\t}\n\treturn &u, nil\n}\n",
+   "app/go.mod": "module books\n\ngo 1.27\n\nrequire github.com/jackc/pgx/v5 v5.13.0\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgithub.com/jackc/puddle/v2 v2.2.3 // indirect\n\tgolang.org/x/sync v0.22.0 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+   "app/go.sum": "github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=\ngithub.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:5TJZWKEWniPve33vlWYSoGYefn3gLQRzjfDlhSJ9ZKM=\ngithub.com/jackc/pgx/v5 v5.13.0 h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=\ngithub.com/jackc/pgx/v5 v5.13.0/go.mod h1:u2Fi6no03HCSBYE+ZVdLxbwdu3xyi2vU+K/YNJioSds=\ngithub.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=\ngithub.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngolang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=\ngolang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/text v0.41.0 h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=\ngolang.org/x/text v0.41.0/go.mod h1:jvf1O8ajNzZqhSrQBPbutR/EB83Cc0CFrezNQIwbb5M=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "app/main.go": "// Talk to PostgreSQL with pgx v5: one pool, an insert in a transaction, rows read and\n// closed for you, and \"no such row\" turned into an error your callers can test for.\npackage main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/jackc/pgx/v5\"\n\t\"github.com/jackc/pgx/v5/pgconn\"\n\t\"github.com/jackc/pgx/v5/pgxpool\"\n)\n\ntype User struct {\n\tID    int64\n\tEmail string\n\tName  string\n}\n\nvar ErrNotFound = errors.New(\"user not found\")\n\n// AddUsers inserts every user or none of them: BeginFunc commits when the function\n// returns nil and rolls back when it returns an error.\nfunc AddUsers(ctx context.Context, pool *pgxpool.Pool, users []User) error {\n\treturn pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {\n\t\tfor _, u := range users {\n\t\t\t_, err := tx.Exec(ctx, `INSERT INTO users (email, name) VALUES ($1, $2)`, u.Email, u.Name)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf(\"insert %s: %w\", u.Email, err)\n\t\t\t}\n\t\t}\n\t\treturn nil\n\t})\n}\n\n// UserByEmail returns ErrNotFound when no row matches.\nfunc UserByEmail(ctx context.Context, pool *pgxpool.Pool, email string) (User, error) {\n\tvar u User\n\terr := pool.QueryRow(ctx, `SELECT id, email, name FROM users WHERE email = $1`, email).\n\t\tScan(&u.ID, &u.Email, &u.Name)\n\tif errors.Is(err, pgx.ErrNoRows) {\n\t\treturn User{}, ErrNotFound\n\t}\n\tif err != nil {\n\t\treturn User{}, fmt.Errorf(\"user by email: %w\", err)\n\t}\n\treturn u, nil\n}\n\n// UsersAt returns every user whose address ends in @domain. CollectRows reads all the\n// rows, closes them, and returns the error from reading them.\nfunc UsersAt(ctx context.Context, pool *pgxpool.Pool, domain string) ([]User, error) {\n\trows, err := pool.Query(ctx, `SELECT id, email, name FROM users WHERE email LIKE $1 ORDER BY id`, \"%@\"+domain)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"users at %s: %w\", domain, err)\n\t}\n\treturn pgx.CollectRows(rows, pgx.RowToStructByName[User])\n}\n\nfunc main() {\n\tlog.SetFlags(0)\n\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\tdefer cancel()\n\n\t// One pool for the whole program. It connects when the first query needs it.\n\tpool, err := pgxpool.New(ctx, os.Getenv(\"DATABASE_URL\"))\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer pool.Close()\n\n\tif _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS users`); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tif _, err := pool.Exec(ctx, `CREATE TABLE users (\n\t\tid    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n\t\temail text NOT NULL UNIQUE,\n\t\tname  text NOT NULL)`); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\terr = AddUsers(ctx, pool, []User{\n\t\t{Email: \"ada@example.com\", Name: \"Ada\"},\n\t\t{Email: \"grace@example.com\", Name: \"Grace\"},\n\t\t{Email: \"linus@example.org\", Name: \"Linus\"},\n\t})\n\tfmt.Println(\"add three users:\", err)\n\n\tu, err := UserByEmail(ctx, pool, \"grace@example.com\")\n\tfmt.Printf(\"grace: %+v, %v\\n\", u, err)\n\n\tu, err = UserByEmail(ctx, pool, \"nobody@example.com\")\n\tfmt.Printf(\"nobody: %+v, %v, not found: %t\\n\", u, err, errors.Is(err, ErrNotFound))\n\n\tusers, err := UsersAt(ctx, pool, \"example.com\")\n\tfmt.Println(\"at example.com:\", users, err)\n\n\t// The second user below repeats an address, so the whole batch is rolled back,\n\t// including the first user, which was fine.\n\terr = AddUsers(ctx, pool, []User{\n\t\t{Email: \"new@example.com\", Name: \"New\"},\n\t\t{Email: \"ada@example.com\", Name: \"Ada again\"},\n\t})\n\tvar pgErr *pgconn.PgError\n\tif errors.As(err, &pgErr) {\n\t\tfmt.Println(\"batch failed:\", pgErr.Code, pgErr.ConstraintName)\n\t}\n\t_, err = UserByEmail(ctx, pool, \"new@example.com\")\n\tfmt.Println(\"new@example.com after the rollback:\", err)\n}\n",
+   "inject/go.mod": "module books\n\ngo 1.27\n\nrequire github.com/jackc/pgx/v5 v5.13.0\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgithub.com/jackc/puddle/v2 v2.2.3 // indirect\n\tgolang.org/x/sync v0.22.0 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+   "inject/go.sum": "github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=\ngithub.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:5TJZWKEWniPve33vlWYSoGYefn3gLQRzjfDlhSJ9ZKM=\ngithub.com/jackc/pgx/v5 v5.13.0 h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=\ngithub.com/jackc/pgx/v5 v5.13.0/go.mod h1:u2Fi6no03HCSBYE+ZVdLxbwdu3xyi2vU+K/YNJioSds=\ngithub.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=\ngithub.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngolang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=\ngolang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/text v0.41.0 h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=\ngolang.org/x/text v0.41.0/go.mod h1:jvf1O8ajNzZqhSrQBPbutR/EB83Cc0CFrezNQIwbb5M=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "inject/main.go": "// What building SQL with Sprintf lets a caller do, and what $1 does with the same input.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\n\t\"github.com/jackc/pgx/v5/pgxpool\"\n)\n\nfunc main() {\n\tlog.SetFlags(0)\n\tctx := context.Background()\n\tpool, err := pgxpool.New(ctx, os.Getenv(\"DATABASE_URL\"))\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer pool.Close()\n\n\t// Nobody has this address. It is what a caller of your API could send.\n\tinput := \"nobody@example.com' OR 'a' = 'a\"\n\n\tquery := fmt.Sprintf(`SELECT name FROM users WHERE email = '%s'`, input)\n\tfmt.Println(\"Sprintf:\", query)\n\tvar name string\n\terr = pool.QueryRow(ctx, query).Scan(&name)\n\tfmt.Printf(\"  name=%q err=%v\\n\", name, err)\n\n\tfmt.Printf(\"$1: SELECT name FROM users WHERE email = $1  with $1 = %q\\n\", input)\n\tvar safe string\n\terr = pool.QueryRow(ctx, `SELECT name FROM users WHERE email = $1`, input).Scan(&safe)\n\tfmt.Printf(\"  name=%q err=%v\\n\", safe, err)\n}\n",
+   "leak/go.mod": "module books\n\ngo 1.27\n\nrequire github.com/jackc/pgx/v5 v5.13.0\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgithub.com/jackc/puddle/v2 v2.2.3 // indirect\n\tgolang.org/x/sync v0.22.0 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+   "leak/go.sum": "github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=\ngithub.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:5TJZWKEWniPve33vlWYSoGYefn3gLQRzjfDlhSJ9ZKM=\ngithub.com/jackc/pgx/v5 v5.13.0 h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=\ngithub.com/jackc/pgx/v5 v5.13.0/go.mod h1:u2Fi6no03HCSBYE+ZVdLxbwdu3xyi2vU+K/YNJioSds=\ngithub.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=\ngithub.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngolang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=\ngolang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/text v0.41.0 h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=\ngolang.org/x/text v0.41.0/go.mod h1:jvf1O8ajNzZqhSrQBPbutR/EB83Cc0CFrezNQIwbb5M=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "leak/main.go": "// Rows that are never closed keep their connection. A pool of two makes it show quickly.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/jackc/pgx/v5/pgxpool\"\n)\n\n// hasEmail returns early, in the middle of the loop. Without the deferred Close,\n// rows is never closed and its connection never goes back to the pool.\nfunc hasEmail(ctx context.Context, pool *pgxpool.Pool, want string, closeRows bool) (bool, error) {\n\trows, err := pool.Query(ctx, `SELECT email FROM users ORDER BY id`)\n\tif err != nil {\n\t\treturn false, err\n\t}\n\tif closeRows {\n\t\tdefer rows.Close()\n\t}\n\tfor rows.Next() {\n\t\tvar email string\n\t\tif err := rows.Scan(&email); err != nil {\n\t\t\treturn false, err\n\t\t}\n\t\tif email == want {\n\t\t\treturn true, nil\n\t\t}\n\t}\n\treturn false, rows.Err()\n}\n\nfunc try(closeRows bool) *pgxpool.Pool {\n\tcfg, err := pgxpool.ParseConfig(os.Getenv(\"DATABASE_URL\"))\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tcfg.MaxConns = 2\n\tpool, err := pgxpool.NewWithConfig(context.Background(), cfg)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"closeRows:\", closeRows)\n\tfor i := 1; i <= 4; i++ {\n\t\tctx, cancel := context.WithTimeout(context.Background(), time.Second)\n\t\tfound, err := hasEmail(ctx, pool, \"ada@example.com\", closeRows)\n\t\tcancel()\n\t\tfmt.Printf(\"  call %d: found=%t err=%v (connections in use: %d of 2)\\n\", i, found, err, pool.Stat().AcquiredConns())\n\t}\n\treturn pool\n}\n\nfunc main() {\n\tlog.SetFlags(0)\n\ttry(false) // no pool.Close here: it would wait for the connections that never came back\n\ttry(true).Close()\n}\n",
+   "perrequest/go.mod": "module books\n\ngo 1.27\n\nrequire github.com/jackc/pgx/v5 v5.13.0\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgithub.com/jackc/puddle/v2 v2.2.3 // indirect\n\tgolang.org/x/sync v0.22.0 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+   "perrequest/go.sum": "github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=\ngithub.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:5TJZWKEWniPve33vlWYSoGYefn3gLQRzjfDlhSJ9ZKM=\ngithub.com/jackc/pgx/v5 v5.13.0 h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=\ngithub.com/jackc/pgx/v5 v5.13.0/go.mod h1:u2Fi6no03HCSBYE+ZVdLxbwdu3xyi2vU+K/YNJioSds=\ngithub.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=\ngithub.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngolang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=\ngolang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/text v0.41.0 h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=\ngolang.org/x/text v0.41.0/go.mod h1:jvf1O8ajNzZqhSrQBPbutR/EB83Cc0CFrezNQIwbb5M=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "perrequest/main.go": "// A new pool for every call, against one pool made once.\npackage main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/jackc/pgx/v5/pgconn\"\n\t\"github.com/jackc/pgx/v5/pgxpool\"\n)\n\nfunc lookup(ctx context.Context, pool *pgxpool.Pool) error {\n\tvar name string\n\treturn pool.QueryRow(ctx, `SELECT name FROM users WHERE email = $1`, \"ada@example.com\").Scan(&name)\n}\n\n// perCall is what you get when \"connect to the database\" sits inside the handler.\nfunc perCall(ctx context.Context, url string, closePool bool) error {\n\tpool, err := pgxpool.New(ctx, url)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif closePool {\n\t\tdefer pool.Close()\n\t}\n\treturn lookup(ctx, pool)\n}\n\nfunc main() {\n\tlog.SetFlags(0)\n\tctx := context.Background()\n\turl := os.Getenv(\"DATABASE_URL\")\n\n\tconst n = 50\n\tstart := time.Now()\n\tfor i := 0; i < n; i++ {\n\t\tif err := perCall(ctx, url, true); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t}\n\teach := time.Since(start)\n\n\tpool, err := pgxpool.New(ctx, url)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer pool.Close()\n\tstart = time.Now()\n\tfor i := 0; i < n; i++ {\n\t\tif err := lookup(ctx, pool); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t}\n\tfmt.Printf(\"%d calls, a pool per call: %v, one shared pool: %v\\n\", n,\n\t\teach.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))\n\n\t// The same, but the pool is never closed.\n\tfor i := 1; ; i++ {\n\t\tif err := perCall(ctx, url, false); err != nil {\n\t\t\tvar pgErr *pgconn.PgError\n\t\t\tif errors.As(err, &pgErr) {\n\t\t\t\tfmt.Printf(\"call %d failed: %s (SQLSTATE %s)\\n\", i, pgErr.Message, pgErr.Code)\n\t\t\t} else {\n\t\t\t\tfmt.Printf(\"call %d failed: %v\\n\", i, err)\n\t\t\t}\n\t\t\treturn\n\t\t}\n\t}\n}\n",
+   "std/go.mod": "module books\n\ngo 1.27\n\nrequire github.com/jackc/pgx/v5 v5.13.0\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgithub.com/jackc/puddle/v2 v2.2.3 // indirect\n\tgolang.org/x/sync v0.22.0 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+   "std/go.sum": "github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=\ngithub.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=\ngithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:5TJZWKEWniPve33vlWYSoGYefn3gLQRzjfDlhSJ9ZKM=\ngithub.com/jackc/pgx/v5 v5.13.0 h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=\ngithub.com/jackc/pgx/v5 v5.13.0/go.mod h1:u2Fi6no03HCSBYE+ZVdLxbwdu3xyi2vU+K/YNJioSds=\ngithub.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=\ngithub.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=\ngithub.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=\ngithub.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngolang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=\ngolang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/text v0.41.0 h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=\ngolang.org/x/text v0.41.0/go.mod h1:jvf1O8ajNzZqhSrQBPbutR/EB83Cc0CFrezNQIwbb5M=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "std/main.go": "// The same lookup through database/sql, with pgx as the driver.\npackage main\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\n\t_ \"github.com/jackc/pgx/v5/stdlib\" // registers the driver as \"pgx\"\n)\n\nfunc main() {\n\tlog.SetFlags(0)\n\tctx := context.Background()\n\n\tdb, err := sql.Open(\"pgx\", os.Getenv(\"DATABASE_URL\")) // does not connect yet\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\n\tvar name string\n\terr = db.QueryRowContext(ctx, `SELECT name FROM users WHERE email = $1`, \"ada@example.com\").Scan(&name)\n\tfmt.Println(\"ada:\", name, err)\n\n\terr = db.QueryRowContext(ctx, `SELECT name FROM users WHERE email = $1`, \"nobody@example.com\").Scan(&name)\n\tfmt.Println(\"nobody:\", err, errors.Is(err, sql.ErrNoRows))\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql >/dev/null 2>&1 && ls /usr/lib/postgresql",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql >/dev/null 2>&1 && ls /usr/lib/postgresql",
+    "out": "17\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pg_ctlcluster 17 main start --foreground",
+    "cmd": "pg_ctlcluster 17 main start --foreground",
+    "out": "2026-12-19 14:30:05.746 UTC [2686] LOG:  starting PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit\n2026-12-19 14:30:05.746 UTC [2686] LOG:  listening on IPv6 address \"::1\", port 5432\n2026-12-19 14:30:05.746 UTC [2686] LOG:  listening on IPv4 address \"127.0.0.1\", port 5432\n2026-12-19 14:30:05.746 UTC [2686] LOG:  listening on Unix socket \"/var/run/postgresql/.s.PGSQL.5432\"\n2026-12-19 14:30:05.748 UTC [2690] LOG:  database system was shut down at 2026-12-19 14:30:05 UTC\n2026-12-19 14:30:05.749 UTC [2686] LOG:  database system is ready to accept connections\n",
+    "exit": null
+   },
+   {
+    "show": "$ runuser -u postgres -- psql -c \"CREATE ROLE app LOGIN PASSWORD 'secret'\" -c \"CREATE DATABASE app OWNER app\"",
+    "cmd": "runuser -u postgres -- psql -c \"CREATE ROLE app LOGIN PASSWORD 'secret'\" -c \"CREATE DATABASE app OWNER app\"",
+    "out": "CREATE ROLE\nCREATE DATABASE\n",
+    "exit": 0
+   },
+   {
+    "show": "$ runuser -u postgres -- psql -tAc \"select version()\"",
+    "cmd": "runuser -u postgres -- psql -tAc \"select version()\"",
+    "out": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet .",
+    "cmd": "go vet .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "add three users: <nil>\ngrace: {ID:2 Email:grace@example.com Name:Grace}, <nil>\nnobody: {ID:0 Email: Name:}, user not found, not found: true\nat example.com: [{1 ada@example.com Ada} {2 grace@example.com Grace}] <nil>\nbatch failed: 23505 users_email_key\nnew@example.com after the rollback: user not found\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "ada: Ada <nil>\nnobody: sql: no rows in result set true\n",
+    "exit": 0
+   },
+   {
+    "show": "$ PGPASSWORD=secret psql -h localhost -U app app -c 'SELECT id, email, name FROM users ORDER BY id'",
+    "cmd": "PGPASSWORD=secret psql -h localhost -U app app -c 'SELECT id, email, name FROM users ORDER BY id'",
+    "out": " id |       email       | name  \n----+-------------------+-------\n  1 | ada@example.com   | Ada\n  2 | grace@example.com | Grace\n  3 | linus@example.org | Linus\n(3 rows)\n\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "closeRows: false\n  call 1: found=true err=<nil> (connections in use: 1 of 2)\n  call 2: found=true err=<nil> (connections in use: 2 of 2)\n  call 3: found=false err=context deadline exceeded (connections in use: 2 of 2)\n  call 4: found=false err=context deadline exceeded (connections in use: 2 of 2)\ncloseRows: true\n  call 1: found=true err=<nil> (connections in use: 0 of 2)\n  call 2: found=true err=<nil> (connections in use: 0 of 2)\n  call 3: found=true err=<nil> (connections in use: 0 of 2)\n  call 4: found=true err=<nil> (connections in use: 0 of 2)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "Sprintf: SELECT name FROM users WHERE email = 'nobody@example.com' OR 'a' = 'a'\n  name=\"Ada\" err=<nil>\n$1: SELECT name FROM users WHERE email = $1  with $1 = \"nobody@example.com' OR 'a' = 'a\"\n  name=\"\" err=no rows in result set\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "50 calls, a pool per call: 125ms, one shared pool: 5ms\ncall 97 failed: remaining connection slots are reserved for roles with the SUPERUSER attribute (SQLSTATE 53300)\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "go: finding module for package github.com/jackc/pgx/v5\ngo: found github.com/jackc/pgx/v5 in github.com/jackc/pgx/v5 v5.13.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module userapp\n\ngo 1.27\n\nrequire github.com/jackc/pgx/v5 v5.13.0\n\nrequire (\n\tgithub.com/jackc/pgpassfile v1.0.0 // indirect\n\tgithub.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet .",
+    "cmd": "go vet .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run . grace@example.com",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run . grace@example.com",
+    "out": "Grace\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run . nobody@example.com",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run . nobody@example.com",
+    "out": "error: no user with email \"nobody@example.com\"\nexit status 1\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run . \"x' OR 'a'='a\"",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run . \"x' OR 'a'='a\"",
+    "out": "error: no user with email \"x' OR 'a'='a\"\nexit status 1\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "go: finding module for package github.com/jackc/pgx/v5/stdlib\ngo: found github.com/jackc/pgx/v5/stdlib in github.com/jackc/pgx/v5 v5.13.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "2026/12/05 18:43:33 listening on :8080\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ curl -s -w ' %{http_code}\\n' 'localhost:8080/users?email=grace@example.com'",
+    "cmd": "curl -s -w ' %{http_code}\\n' 'localhost:8080/users?email=grace@example.com'",
+    "out": "{\"id\":2,\"email\":\"grace@example.com\",\"name\":\"Grace\"}\n 200\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s -w ' %{http_code}\\n' 'localhost:8080/users?email=nobody@example.com'",
+    "cmd": "curl -s -w ' %{http_code}\\n' 'localhost:8080/users?email=nobody@example.com'",
+    "out": "user not found\n 404\n",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -s -w ' %{http_code}\\n' \"localhost:8080/users?email=x'%20OR%20'a'='a\"",
+    "cmd": "curl -s -w ' %{http_code}\\n' \"localhost:8080/users?email=x'%20OR%20'a'='a\"",
+    "out": "user not found\n 404\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "go: finding module for package github.com/jackc/pgx/v5\ngo: found github.com/jackc/pgx/v5 in github.com/jackc/pgx/v5 v5.13.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet .",
+    "cmd": "go vet .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run . someone",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run . someone",
+    "out": "looking up someone\n7 alan@example.com Alan\n6 alice@example.com Alice\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run . someone",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run . someone",
+    "out": "looking up someone\nuserapp: create user \"alice@example.com\": ERROR: duplicate key value violates unique constraint \"users_email_key\" (SQLSTATE 23505)\nexit status 1\n",
+    "exit": 1,
+    "error": true
+   },
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "go: finding module for package github.com/jackc/pgx/v5/stdlib\ngo: found github.com/jackc/pgx/v5/stdlib in github.com/jackc/pgx/v5 v5.13.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "ada: <nil>, get user by email: ERROR: column \"created_at\" does not exist (SQLSTATE 42703)\nnobody: <nil>, get user by email: ERROR: column \"created_at\" does not exist (SQLSTATE 42703), not found: false\n",
+    "exit": 0
+   },
+   {
+    "show": "$ PGPASSWORD=secret psql -h localhost -U app app -c 'ALTER TABLE users ADD COLUMN created_at timestamptz NOT NULL DEFAULT now()'",
+    "cmd": "PGPASSWORD=secret psql -h localhost -U app app -c 'ALTER TABLE users ADD COLUMN created_at timestamptz NOT NULL DEFAULT now()'",
+    "out": "ALTER TABLE\n",
+    "exit": 0
+   },
+   {
+    "show": "$ DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "cmd": "DATABASE_URL=postgres://app:secret@localhost/app go run .",
+    "out": "ada: &{ID:1 Email:ada@example.com Name:Ada CreatedAt:2026-12-05 18:43:34.67416 +0000 UTC}, <nil>\nnobody: <nil>, user not found, not found: true\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/jackc/pgx/v5@v5.13.0 github.com/lib/pq@v1.12.3 github.com/sqlc-dev/sqlc@v1.31.1",
+    "cmd": "go run . -strict github.com/jackc/pgx/v5@v5.13.0 github.com/lib/pq@v1.12.3 github.com/sqlc-dev/sqlc@v1.31.1",
+    "out": "Checked 2026-12-05 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                    USED     NEWEST   RELEASED    LICENCE  ADVISORIES  SCORECARD  REPOSITORY                ARCHIVED  LAST PUSH\ngithub.com/jackc/pgx/v5   v5.13.0  v5.13.0  2026-11-11  MIT      0           4.5        github.com/jackc/pgx      no        2026-12-04\ngithub.com/lib/pq         v1.12.3  v1.12.3  2026-04-03  MIT      0           5.1        github.com/lib/pq         no        2026-11-16\ngithub.com/sqlc-dev/sqlc  v1.31.1  v1.31.1  2026-04-22  MIT      0           4.5        github.com/sqlc-dev/sqlc  no        2026-12-03\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

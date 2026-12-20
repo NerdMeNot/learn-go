@@ -1,0 +1,132 @@
+---
+title: "Generate JSON code for Go structs with easyjson"
+description: "easyjson generates marshal and unmarshal code for Go structs, with no reflection. A quick example, two places it bites with real runs, and alternatives."
+sidebar:
+  label: "easyjson"
+lib:
+  name: "easyjson"
+  job: "serialization"
+  facts:
+    what: 'easyjson is "a fast and easy way to marshal/unmarshal Go structs to/from JSON without the use of reflection".'
+    source: "From its README. Besides the standard library it needs one small module, josharian/intern."
+    repo: "https://github.com/mailru/easyjson"
+    version: "v0.9.2"
+    released: "14 Mar 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "14 Mar 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You add a `note` field to your order struct. It compiles, your old tests pass, you ship it. Customers type their notes, and every single one arrives empty. No error, no warning, nothing in the logs. The struct is right and the JSON is right. What's out of date is a file you didn't write, and that's the deal you make with easyjson.
+
+</div>
+
+[easyjson](https://github.com/mailru/easyjson) is a code generator. You point it at your structs, it writes Go that reads and writes their JSON field by field, and your program calls that code. The standard library's [`encoding/json`](https://pkg.go.dev/encoding/json) works out your struct's shape while the program runs, using reflection. easyjson works it out once, on your machine, before you build.
+
+## Why it makes sense
+
+If your service spends a real share of its time turning the same few structs into JSON and back, doing that work ahead of time is an honest way to get it back. The README has benchmark tables, but the comparisons in them date from 2016, so measure your own payloads before you believe any of it, including against today's `encoding/json`.
+
+It suits code where the structs are yours, they're on a hot path and they don't change every other day. Request and response types in a busy API fit that nicely. A config file you read once at startup doesn't.
+
+You probably don't need it if you haven't profiled. `encoding/json` needs no extra build step, can't go out of date with your structs, and is already there. A generator is one more thing to remember, forever, and the section on biting shows what forgetting looks like.
+
+## Is anyone still looking after it?
+
+It's quiet, so know that going in. We used v0.9.2, released on 14 March 2026, and that's also the last time anyone pushed to the repository, nine months ago. It isn't archived, it's MIT licensed and has no known security advisories. It's still on a 0.x version, and the README itself says it's "still early in its development". (As of 19 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Here's an order type and a program that decodes one, adds an item and encodes it again:
+
+<Files guide="libraries-easyjson" dir="ws" files={['shop/order.go', 'app/main.go', 'go.mod']} />
+
+Two comments do the setup. `//easyjson:json` marks a struct for generation, and `//go:generate` records the command so `go generate ./...` can run it. The types live in their own package because the generator [can't work on `package main`](https://github.com/mailru/easyjson#issues-notes-and-limitations).
+
+<Session guide="libraries-easyjson" run="run" />
+
+A new file, `order_easyjson.go`, appeared next to your code with four methods for `Order`. You check it in like any other source file. And the last line of the output shows you haven't traded away type checking: an `id` sent as a string is still rejected.
+
+## What's unusual about it
+
+**It changes what `encoding/json` does, too.** Two of those four methods are `MarshalJSON` and `UnmarshalJSON`, so the standard library calls them whenever it meets an `Order`. Handy, though the README warns that going through `json.Marshal` costs you a good chunk of the speed you came for. Call `easyjson.Marshal` where it matters.
+
+**Unknown fields are skipped unless you say otherwise.** Same as the standard library's default. Generate with `-disallow_unknown_fields` if a surprise key should be an error.
+
+**Some tags go further than the standard ones.** `nocopy` makes a string field point into your input buffer instead of copying it, so only use it when the struct is finished with before the buffer is. `intern` stores a repeated value once. Both are [described in the README](https://github.com/mailru/easyjson#structure-json-tag-options).
+
+**There are helpers for the edges.** [`easyjson.MarshalToHTTPResponseWriter`](https://pkg.go.dev/github.com/mailru/easyjson#MarshalToHTTPResponseWriter) sets `Content-Type` and `Content-Length` and writes the body in one call.
+
+## Where it bites
+
+<details>
+<summary>Change the struct, forget to regenerate, and the field disappears</summary>
+
+We generate the code, then add a `Note` field to `Order` and run a program that receives a note:
+
+<Session guide="libraries-easyjson" run="stale" />
+
+Look at the first run. The struct has a `Note` field, the JSON has a `note` key, and the value is gone. It's also missing from the output, even though we used plain `json.Marshal`, because that calls the old generated method.
+
+The generated decoder is a [`switch` over the field names](https://github.com/mailru/easyjson/blob/v0.9.2/gen/decoder.go#L538-L558) that existed when it was written. `note` wasn't one of them, so it landed in `default` and got skipped like any stranger. Regenerate and it works. The fix that lasts is a CI step that runs `go generate ./...` and then `git diff --exit-code`, so a stale file fails the build.
+
+<Files guide="libraries-easyjson" dir="ws" files={['stale/main.go']} />
+
+</details>
+
+<details>
+<summary>"ID" no longer matches your "id" tag</summary>
+
+`encoding/json` is forgiving about capitals: a key called `ID` fills a field tagged `id`. Some client of yours may be relying on that without anyone knowing. We send `ID` and `Email` three ways:
+
+<Session guide="libraries-easyjson" run="keys" />
+
+easyjson compares keys exactly, so both values are dropped with a nil error. The README [says so](https://github.com/mailru/easyjson#issues-notes-and-limitations). The third line is the sneaky one: it's `json.Unmarshal`, the function you've always called, behaving differently because a generated file now sits in another package. Before switching an existing API, check what your clients really send.
+
+<Files guide="libraries-easyjson" dir="ws" files={['keys/main.go']} />
+
+</details>
+
+## What else is out there
+
+**`encoding/json`** is in the standard library, needs no generated files and is where to start.
+
+**[goccy/go-json](/libraries/goccy-go-json/)** aims to be a drop-in replacement for `encoding/json`: swap the import, no generator.
+
+**[sonic](/libraries/sonic/)** also needs no generator and does its tricks at runtime. Check what it does on your CPU and Go version.
+
+**[fastjson](/libraries/fastjson/)** is for when you don't want structs at all, only a few values out of a document.
+
+For more formats and some of these side by side, see the [serialization comparison](/libraries/serialization/).
+
+## If an AI writes your easyjson code
+
+An assistant will happily add a struct field and stop there, because the code compiles. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After changing a struct marked //easyjson:json, run go generate ./... and commit the *_easyjson.go file. Never edit that file by hand.
+- CI must run go generate ./... followed by git diff --exit-code.
+- JSON keys must match the field tag exactly, including capitals. easyjson does not fold case.
+```
+
+## The health check, in full
+
+easyjson, with two of the libraries above for comparison. The table stamps its date in UTC.
+
+<Session guide="libraries-easyjson" run="health" />
+
+## Related on this site
+
+- [encoding/json](/learn/encoding-json/), for tags and decoding from the start
+- [Serialization libraries compared](/libraries/serialization/), for JSON, YAML, TOML and friends
+- [goccy/go-json](/libraries/goccy-go-json/), if you'd rather not generate anything
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and easyjson v0.9.2 on Linux (arm64). The generator ran in the same sandbox as the programs, and every output is from a real run. We didn't benchmark it. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

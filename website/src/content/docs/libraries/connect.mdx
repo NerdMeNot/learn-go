@@ -1,0 +1,151 @@
+---
+title: "Serve gRPC, curl and the browser with Connect"
+description: "One Go handler called by curl, grpcurl and headless Chromium with Connect, plus three places it bites: CORS, HTTP status codes and zero values in JSON."
+sidebar:
+  label: "Connect"
+lib:
+  name: "Connect"
+  job: "messaging-rpc"
+  facts:
+    what: 'Connect is "a slim library for building browser and gRPC-compatible HTTP APIs".'
+    source: "From its README. You write a Protobuf schema, and it generates the Go server and client code."
+    repo: "https://github.com/connectrpc/connect-go"
+    version: "v2.2.0"
+    released: "9 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "17 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Say you've written a little Go server that tells people where their parcel is. Your web app wants to call it. The team next door wants to call it with gRPC. You just want to poke it with `curl`. That's usually two APIs, or a proxy in the middle translating. We wrote it once with Connect and asked it all three ways, including from a real browser. Same code, same port, same answer every time.
+
+</div>
+
+[Connect](https://github.com/connectrpc/connect-go) is an RPC library. RPC just means calling a function that happens to live on another computer. You write down what the function takes and what it gives back in a `.proto` file, Connect generates the boring Go, and you fill in the body. At the end you have a normal `http.Handler` that speaks gRPC, gRPC-Web and Connect's own protocol, and answers each caller in whichever one they used.
+
+## Why it makes sense
+
+If it's a web app and a couple of scripts, honestly, `net/http` and `encoding/json` will do. The pain starts when you've typed out the same `User` struct in Go, and again in TypeScript, and again in Python, and somebody adds a field to one of them.
+
+gRPC fixes that: you write the shape down once and generate all three. But then you try to call it from a web page and discover that browsers can't speak gRPC. So now you're building a second REST API next to it, or running a proxy whose whole job is translating.
+
+Connect's answer is delightfully boring. In its own protocol, calling a function is just a `POST` with some JSON in it. `curl` can do that. A browser can do that. And your gRPC people can hit the very same URL with gRPC.
+
+## Is anyone still looking after it?
+
+Very. We used v2.2.0, which is about a week old (9 December 2026), and there was a push on 16 December. Apache-2.0, not archived, no known security advisories as of 17 December. [Full check at the bottom](#the-health-check-in-full).
+
+One thing that'll save you an hour: v2 is new. [It came out in October](https://github.com/connectrpc/connect-go/releases/tag/v2.0.0), with a new import path, `connectrpc.com/connect/v2`, and most tutorials you'll find are for v1 and won't compile. There's a [guide to what changed](https://github.com/connectrpc/connect-go/blob/v2.2.0/docs/v2-guide.md).
+
+## A quick example
+
+Let's build "where's my parcel?". Below is the `.proto` file, the whole server and a web page that calls it. (There's also a `gen/` folder that [buf](https://buf.build/docs/) generated from the `.proto`. You never open it, so we don't show it.)
+
+<Files guide="libraries-connect" dir="ws" files={['app/main.go', 'app/proto/parcel/v1/parcel.proto', 'app/web/index.html']} />
+
+Almost all of this is Go you already know. `connecthttp.Mount` is the Connect bit, and `SetUnencryptedHTTP2` is only there so gRPC will talk to us on a laptop without setting up TLS.
+
+Now let's ask it where the parcel is. Once with curl, once with [grpcurl](https://github.com/fullstorydev/grpcurl), and once from an actual Chromium browser loading that page:
+
+<Session guide="libraries-connect" run="run" only={[2, 3, 4, 5]} />
+
+Same answer, three times. Our `Track` function has no idea who it was talking to. (If the spacing in the JSON looks a bit random, you're not imagining it. Go's Protobuf JSON encoder [does that on purpose](https://pkg.go.dev/google.golang.org/protobuf/encoding/protojson#Marshal).)
+
+## What's unusual about it
+
+**You don't pick a protocol.** The caller does. There's no gRPC port and REST port: Connect looks at each request's `Content-Type` and replies in kind. So you can move your services to gRPC one at a time, or never.
+
+**It's a guest in your server.** You made the `http.Server`. You made the mux. Connect just added some routes to it, so a health check or a webhook goes on there with `HandleFunc`, same as always.
+
+**There's a size limit you didn't set.** Anything over [4 MiB is refused by default](https://github.com/connectrpc/connect-go/blob/v2.2.0/connecthttp/option.go#L125-L140), on both ends. `connecthttp.WithReadMaxBytes` changes it. Much nicer to know now than on the day you add profile photos.
+
+## Where it bites
+
+The annoying thing about all three of these is that everything works while you're testing it.
+
+<details>
+<summary>It works in curl and fails in the browser</summary>
+
+In the example, the web page and the API came from the same server. In real life your frontend is somewhere else. So let's serve the exact same page from port 3000 and have it call our server on 8080. Then we'll send, by hand, the question the browser asks first. Then we'll try again with CORS switched on, on 8081:
+
+<Session guide="libraries-connect" run="run" only={[6, 7, 8, 9, 10]} />
+
+`Failed to fetch`, the most helpful error message in the world. Here's what happened. Before a browser will send JSON to a *different* server, it knocks first: it sends an `OPTIONS` request that means "am I allowed to talk to you?". Our server only answers `POST`, so it said 405, and the browser never sent the real request. curl doesn't knock, which is why curl told you everything was fine.
+
+So you need to answer the knock. That's CORS, and Connect leaves it to you. [`connectrpc.com/cors`](https://github.com/connectrpc/cors-go) has the list of methods and headers to allow, and you hand that to a package like `rs/cors`. Name the websites you actually want to let in.
+
+<Files guide="libraries-connect" dir="ws" files={['app/withcors/main.go', 'app/frontend/main.go']} />
+
+</details>
+
+<details>
+<summary>Your dashboard says 200 while gRPC callers get errors</summary>
+
+You're a grown-up, so you log the HTTP status of every request and you have an alert for when errors go up. Now a client asks for a parcel that doesn't exist, over four different protocols. Watch the middle column:
+
+<Session guide="libraries-connect" run="status" />
+
+All four calls failed, and twice your logging said 200. That's because gRPC treats the HTTP part as an envelope: the envelope arrived fine, so it's a 200, and the bad news is in the letter inside. Your dashboard can be solid green while every gRPC caller is getting errors.
+
+So count your errors in an interceptor, which is Connect's version of middleware. It's the function passed to `connect.NewServer` here, and it sees the real error whatever protocol was used.
+
+<Files guide="libraries-connect" dir="ws" files={['app/status/main.go']} />
+
+</details>
+
+<details>
+<summary>A field that is zero isn't in the JSON at all</summary>
+
+`stops_away` counts down as the driver gets closer. 4, 3, 2, 1. What does your web page get when it hits 0, the single most exciting moment?
+
+<Session guide="libraries-connect" run="zero" />
+
+Nothing! The field has vanished. Protobuf [leaves out anything that's zero or empty](https://protobuf.dev/programming-guides/json/) to save space, so in your JavaScript `parcel.stopsAway` is `undefined`, and your customer gets a notification saying their parcel is "undefined stops away".
+
+If something is going to read that JSON directly, turn on `EmitDefaultValues`, like the second line does. And if you need to tell "0" apart from "we don't know yet", mark the field `optional` in the `.proto`.
+
+<Files guide="libraries-connect" dir="ws" files={['app/zero/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[net/http with encoding/json](/libraries/messaging-rpc/#the-standard-library-first-json-over-nethttp)** is great while one team owns both ends. Nothing to generate, nothing to learn. You just have to keep the structs on each side matching.
+
+**[gRPC-Go](/libraries/grpc-go/)** is for when you want all of gRPC's heavy machinery: client-side load balancing, name resolution, xDS for a service mesh. If none of those words mean anything yet, you don't need it yet. Browsers will need something in front of it.
+
+**[grpc-gateway](https://github.com/grpc-ecosystem/grpc-gateway)** generates a REST API in front of a gRPC one. Pick it if your public API has to look properly RESTful, like `GET /v1/parcels/PX-1042`. Connect's URLs are just function names.
+
+## If an AI writes your Connect code
+
+Your AI assistant learned Connect from the internet, and the internet is all v1. These lines will save you that argument, and cover the three above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Use connectrpc.com/connect/v2 and connecthttp. Handlers take and return plain protobuf messages; connect.Request[T] and connect.NewResponse are v1.
+- If a browser on another origin calls the service, wrap the mux in CORS middleware using connectrpc.com/cors, with an explicit list of origins.
+- Measure RPC errors in a connect.ServerInterceptor. gRPC and gRPC-Web failures are HTTP 200.
+- Zero-valued fields are omitted from protobuf JSON. For callers that read raw JSON, set MarshalOptions.EmitDefaultValues on the JSON codec.
+```
+
+## The health check, in full
+
+Connect, with gRPC-Go and grpc-gateway for comparison:
+
+<Session guide="libraries-connect" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the server and mux that Connect mounts on
+- [Interfaces](/learn/interfaces/), for how the generated handler interface works
+- [go generate and code generation](/tooling/generate/), for keeping generated files in step
+- [Messaging and RPC](/libraries/messaging-rpc/), for the same service in gRPC-Go, and NATS and Kafka
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, connectrpc.com/connect/v2 v2.2.0, grpcurl v1.9.4 and Debian 13's Chromium 156 (headless, `--no-sandbox` because the session runs as root) on Linux (arm64). The code in `gen/` was generated with buf v1.76.0, protoc-gen-go v1.36.12 and protoc-gen-connect-go v2.2.0. Every output is from a real run of the programs shown. Calls were unary and over plain HTTP on localhost; we didn't run streaming or TLS here. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,131 @@
+---
+title: "Build SQL queries with optional filters in Go with squirrel"
+description: "What squirrel adds to database/sql in Go: a search with optional filters, how OrderBy turns user input into SQL injection, and when sqlc or sqlx fits better."
+sidebar:
+  label: "squirrel"
+lib:
+  name: "squirrel"
+  job: "databases"
+  facts:
+    what: 'squirrel is a "fluent SQL generator for golang".'
+    source: "From its GitHub description and README. It builds the SQL text and its arguments, and database/sql runs them."
+    repo: "https://github.com/Masterminds/squirrel"
+    version: "v1.5.4"
+    released: "17 Mar 2023"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "24 Apr 2024"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You're writing a search page for books. There's a box for the author, a box for the earliest year and a drop-down for the sort order, and the reader can leave any of them empty. That's eight different queries, and nobody wants to write eight strings. So you glue one together with `+`, put a `WHERE` in front of the first filter and `AND` in front of the rest, and it works. Until the day somebody picks "Concurrency in Go" and an author at the same time and your string has `WHERE AND`. squirrel is the library that glues for you.
+
+</div>
+
+[squirrel](https://github.com/Masterminds/squirrel) builds a SQL string and a list of arguments from method calls: `Select`, `Where`, `OrderBy`, `Limit`. It doesn't talk to the database. You can ask it for the text and arguments and give them to `database/sql` yourself, or let it call `database/sql` for you with `RunWith`. It is not an ORM, and its README says so in bold.
+
+## Why it makes sense
+
+First, a confession: you might not need this. If your queries have a fixed shape, write the SQL by hand in `database/sql`, or let [sqlc](/libraries/sqlc/) generate the Go from it. A fixed query is easier to read as a plain string, and sqlc will check it against your schema before the program runs. squirrel can't do that, because it doesn't know your schema.
+
+squirrel starts to pay when the *shape* changes with the input. Optional filters, a list of ids that can be one long or two hundred long, a `LIMIT` that is sometimes there. The usual alternative is `fmt.Sprintf` and a slice of arguments you keep in step by hand, and the two drift apart sooner or later. With squirrel each `Where` carries its own placeholder and its own argument, so they can't.
+
+It's also a small commitment. Because squirrel only produces text, you can use it for one awkward query and write the other forty by hand. Taking it out means rewriting the queries it built.
+
+## Is anyone still looking after it?
+
+Barely, and the author says so. We used v1.5.4, released on 17 March 2023, and the last push to the repository was on 24 April 2024. It's MIT licensed, not archived and has no known security advisories (as of 18 December 2026, [full check at the bottom](#the-health-check-in-full)). At the top of the README, the maintainer writes ([README at v1.5.4](https://github.com/Masterminds/squirrel/blob/v1.5.4/README.md)):
+
+> Squirrel is "complete". Bug fixes will still be merged (slowly). Bug reports are welcome, but I will not necessarily respond to them.
+
+Read that as "finished", not "abandoned": the API is small and it still builds and runs on Go 1.27.5, as the run below shows. But don't wait for a new feature, and expect a slow answer if you file a bug.
+
+## A quick example
+
+Here's the search from the top of the page, against an in-memory SQLite database. A `Filter` struct holds what the reader chose, and `query` adds a `WHERE` only for the parts they filled in. This is the whole program:
+
+<Files guide="libraries-databases" dir="squirrel" files={['main.go', 'go.mod']} />
+
+Look at `query`. Each `if` adds one condition, and nothing counts commas or decides whether to write `AND`. Let's run it. The program prints each query and its arguments before it runs it:
+
+<Session guide="libraries-databases" run="squirrel" only={[0]} />
+
+Three filters, three different strings. The second one had only a year, the third had an author and a year, and squirrel put `AND` in the right place. The last line is the same builder pointed at PostgreSQL, and it shows `IN ($1,$2)`: a slice handed to `sq.Eq` becomes a list of placeholders.
+
+## What's unusual about it
+
+**Builders are values, not objects you mutate.** Every method returns a new builder, which is why `q = q.Where(...)` has the `q =` in front. Forget it and the filter vanishes without an error. The upside is that you can keep a half-built query, say "published books", and branch it in three places.
+
+**A slice in `sq.Eq` becomes `IN`.** `sq.Eq{"author": []string{"a", "b"}}` writes `author IN (?,?)`, and an empty slice writes a condition that matches nothing instead of invalid SQL. `sq.Or` and `sq.And` nest, and `sq.Like`, `sq.Lt` and friends are there for the rest.
+
+**It can run the query, or leave that to you.** `RunWith(db)` plus `QueryContext` is a shortcut, and `ToSql()` gives you the plain text and arguments for the case where you'd rather call `database/sql` yourself.
+
+## Where it bites
+
+Two things, and the first one is the kind that ends up in a security report.
+
+<details>
+<summary>OrderBy takes SQL, not a value, so a sort order from a request is an injection</summary>
+
+`sq.Eq{"year": 2017}` makes a placeholder. `OrderBy` doesn't: its [source at v1.5.4](https://github.com/Masterminds/squirrel/blob/v1.5.4/select.go#L366-L372) takes strings and writes them into the query as they are. That's necessary, since a placeholder can't stand in for a column name, but it means a `?sort=` from the URL sent straight to `OrderBy` is SQL. We ran three "sort orders" through it. The first is a column. The other two are subqueries against a `users` table the endpoint never meant to show:
+
+<Files guide="libraries-databases" dir="snippet-squirrel-order" files={['main.go']} run="squirrel-order" />
+
+The two subqueries come back in opposite orders. The second asks "does the first character of the admin's password hash equal `a`?" and the rows flip one way. The third asks about `x` and the rows flip the other way, so the answer is "x". Repeat that for each character and the order of a list of books reads out a whole column. Nothing in the query's output looks wrong, and `go vet` is perfectly happy.
+
+The fix is the last line of the program: map the input onto column names you wrote, and refuse anything that isn't in the map. squirrel's API doesn't mark which methods take values and which take SQL text, so for each one you hand input to, read its doc comment first. `Where("...")` and `Suffix` work the same way as `OrderBy`.
+
+</details>
+
+<details>
+<summary>The placeholders are question marks until you say otherwise</summary>
+
+Look at the second line of the run above: `WHERE year >= ?`. That's what squirrel writes by default, and it suits SQLite and MySQL. PostgreSQL wants `$1`, `$2`, and the last line of the same run shows what it takes to get there: a builder made with `PlaceholderFormat(sq.Dollar)`. Build one `StatementBuilder` with that set, and make every query from it, or you'll find the one `Select` you forgot.
+
+We didn't run this against a PostgreSQL server here, because the runner has none, so what we can show is the text squirrel wrote. We looked for a silent wrong answer and didn't find one: a `?` sent to PostgreSQL is a syntax error the first time the query runs. That's still a bad moment to find out, and a test that runs each query once catches it.
+
+</details>
+
+## What else is out there
+
+**[database/sql on its own](/libraries/database-sql/)** is enough if you have ten queries and each is a string that never changes. Add a driver for your database and you're done.
+
+**[sqlc](/libraries/sqlc/)** is the opposite way round: you write the SQL, it writes the Go and checks it against your schema. A query whose shape depends on input fits it badly, so people often use sqlc for most queries and squirrel for the two search pages.
+
+**[sqlx](/libraries/sqlx/)** doesn't build queries at all. It makes scanning rows into structs shorter, and it pairs fine with squirrel's `ToSql()`.
+
+**[pgx](/libraries/pgx/)** is the PostgreSQL driver with its own pool, `COPY` and `LISTEN/NOTIFY`. squirrel's `sq.Dollar` is the setting you want with it.
+
+The others on the [comparison page](/libraries/databases/) are the drivers ([lib/pq](/libraries/lib-pq/), [the SQLite drivers](/libraries/databases/#sqlite-moderncorgsqlite-or-mattngo-sqlite3)) and the migration tools ([goose](/libraries/goose/) and [golang-migrate](/libraries/golang-migrate/)).
+
+## If an AI writes your squirrel code
+
+An assistant will happily write `OrderBy(r.URL.Query().Get("sort"))`, and it looks tidy in review. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never pass request input to squirrel's OrderBy, Where("..."), or Suffix. They write SQL text as given. Map the input to a column name from an allow-list in the code.
+- Make PostgreSQL queries from one StatementBuilder with PlaceholderFormat(sq.Dollar), so no query is left on "?".
+- Keep the "q = q.Where(...)" assignment: squirrel builders return a new value and the old one is unchanged.
+```
+
+## The health check, in full
+
+This is the shared check from the [databases comparison page](/libraries/databases/#health-as-of-the-run), run on 28 November 2026 for every module on that page. The squirrel row is the one to read. We checked it again on 18 December: v1.5.4 is still the newest release, and the last push is still 24 April 2024.
+
+<Session guide="libraries-databases" run="health" />
+
+## Related on this site
+
+- [Go databases and SQL](/libraries/databases/), for squirrel next to the drivers, sqlc, sqlx and the migration tools
+- [sqlc](/libraries/sqlc/), for queries you write once and check against the schema
+- [Interfaces](/learn/interfaces/), for why `RunWith` accepts anything that can run a query
+- [Context and cancellation](/learn/context/), for the `ctx` in `QueryContext`
+
+<Aside type="note" title="How this page was checked">
+The programs and the health table are real runs from the databases comparison page, with Go 1.27.5 and squirrel v1.5.4 on Linux (arm64), against SQLite. The runner has no PostgreSQL server, so nothing here ran against one. Version, date and advisories were re-checked on 18 December 2026. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

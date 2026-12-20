@@ -1,0 +1,180 @@
+---
+title: "Run work on a pool of goroutines in Go with workerpool"
+description: "What workerpool adds to plain goroutines, a quick example with a pool of three, five places it bites with real runs, and when ants, pond or conc fit better."
+sidebar:
+  label: "workerpool"
+lib:
+  name: "workerpool"
+  job: "run-work-on-a-pool-of-goroutines"
+  facts:
+    what: 'workerpool is a "concurrency limiting goroutine pool".'
+    source: "From its README. Besides the standard library it needs one small package, github.com/gammazero/deque."
+    repo: "https://github.com/gammazero/workerpool"
+    version: "v1.3.0"
+    released: "19 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "20 Oct 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Give a pool of one worker a task that never finishes, then hand it a million more. Your loop of a million `Do` calls finishes in a fraction of a second, nothing blocks and nothing complains. All that waiting is happening in a queue with no ceiling, and the only thing watching it is you.
+
+</div>
+
+[workerpool](https://github.com/gammazero/workerpool) is a pool of goroutines with a speed limit. You say how many workers you want, say three, and hand it functions. It never runs more than three at a time. The rest wait their turn, in the order you gave them, and handing over a function never makes you wait.
+
+## Why it makes sense
+
+Goroutines are cheap, so plenty of programs don't need a pool. It matters when each one uses something that runs out, like database connections or a service that falls over at fifty callers. Then you want "at most three at a time".
+
+The standard library can do that. A buffered channel works as three tickets, and [`errgroup.SetLimit`](/concurrency/x-sync/#setlimit-a-bounded-worker-pool-in-one-line) does it in a line. The [ants page](/libraries/ants/) shows the channel version. In both, when all three slots are busy, the loop that's producing work stops and waits. Often that's what you want.
+
+workerpool is for when the producer shouldn't be held up, like an HTTP handler or something reading events. `Do` hands the function over and returns, and if no worker is free it goes on a queue. The README says it "limits the concurrency of task execution, not the number of tasks queued" and "never blocks submitting tasks, no matter how many tasks are queued". That's a real cost, and the last bite below is about it. If you'd rather the producer waited, you don't need this library.
+
+## Is anyone still looking after it?
+
+Looks like it. We used v1.3.0, released on 19 October 2026. The last push to the repository was the next day, so it's been quiet for two months, which for a library this small might just mean there's nothing left to change. MIT, not archived, no known security advisories. (As of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Ten jobs, a pool of three. Each job sleeps for 50 milliseconds and writes its answer into its own slot of a slice, and we keep track of the most jobs that were ever running at once:
+
+<Files guide="libraries-workerpool" dir="ws" files={['app/main.go', 'go.mod']} />
+
+How long do you think the `for` loop takes? And once it's done, how many jobs are still waiting?
+
+<Session guide="libraries-workerpool" run="run" />
+
+The loop took almost no time, because `Do` doesn't wait for a worker. Three jobs were running and seven were in the queue, which is what `WaitingQueueSize()` tells you. The real waiting happens at `wg.Wait()`, your own `sync.WaitGroup`. Also, `Do` takes a plain `func()`, so nothing comes back: the [doc comment](https://github.com/gammazero/workerpool/blob/v1.3.0/workerpool.go#L96-L98) says to capture a channel if you want an answer.
+
+## What's unusual about it
+
+**`Do` never blocks, because there's a queue behind it.** A single dispatcher goroutine receives your function, and either gives it to a free worker, starts a new worker if you're under the limit, or puts it at the back of a [deque](https://github.com/gammazero/workerpool/blob/v1.3.0/workerpool.go#L242-L268). [`doc.go`](https://github.com/gammazero/workerpool/blob/v1.3.0/doc.go) says tasks go to workers "in the order the tasks were received".
+
+**Workers come and go.** None start until there's work, and once the pool has been idle for a whole timeout (two seconds by default) the dispatcher [retires one idle worker](https://github.com/gammazero/workerpool/blob/v1.3.0/workerpool.go#L270-L279) per timeout. `Size()` is the maximum, not the number alive right now.
+
+**The pool has a goroutine of its own.** The dispatcher starts when you call `New`, and the doc comment on `Stop` says "Stop() or StopWait() should be called when the worker pool is no longer needed". Forget, and that's a leaked goroutine.
+
+**`Do` returns an error, but only `ErrStopped`.** `Submit` is the same call that [panics instead](https://github.com/gammazero/workerpool/blob/v1.3.0/workerpool.go#L165-L172), and `DoWait` is `Do` plus waiting for that one task. `Pause(ctx)` and the `pacer` subpackage are in the [docs](https://pkg.go.dev/github.com/gammazero/workerpool@v1.3.0). I didn't run them.
+
+## Where it bites
+
+Five things, and all of them compile and pass `go vet`.
+
+<details>
+<summary>A task that panics takes the whole program with it</summary>
+
+Three images to resize, and one of them is corrupt. Isn't a pool supposed to be a kind of safety net? Here's what happens, and then the same program with a `recover` around each task:
+
+<Session guide="libraries-workerpool" run="panic" />
+
+The first run is a crash with exit status 2, because a worker is just a goroutine. The doc comment on `Do` [says so](https://github.com/gammazero/workerpool/blob/v1.3.0/workerpool.go#L118-L119): "A task that panics crashes the program, as with any goroutine. Recover within the task function to prevent this."
+
+[ants](/libraries/ants/) does the opposite: it catches the panic and logs it. Know which one you have. In the second run, a small `safely` wrapper skips `corrupt.jpg` and the other two are fine.
+
+<Files guide="libraries-workerpool" dir="ws" files={['panic/main.go']} />
+
+</details>
+
+<details>
+<summary>Stop throws away the tasks that haven't started</summary>
+
+Six tasks, two workers, 50 milliseconds each. We call `Do` six times and stop the pool, once with `Stop` and once with `StopWait`. How many of the six finish each time?
+
+<Session guide="libraries-workerpool" run="stop" />
+
+`Stop` waits for the two that were running and drops the other four. No error, no log line, and all six calls to `Do` returned nil. The doc comment is [clear about it](https://github.com/gammazero/workerpool/blob/v1.3.0/workerpool.go#L70-L72): "Pending tasks that are not currently running are abandoned." `StopWait` runs everything that was queued first. Afterwards `Do` gives you `ErrStopped`, as the last line of each run shows. If every task matters, you want `StopWait`.
+
+<Files guide="libraries-workerpool" dir="ws" files={['stop/main.go']} />
+
+</details>
+
+<details>
+<summary>A task that waits for its own pool can wait forever</summary>
+
+You're fetching a page, and the page needs an image, so the page task gives the image to the same pool. The pool has one worker, and it's busy running the page task. First the inner task goes in with `Do`, and then with `DoWait`:
+
+<Session guide="libraries-workerpool" run="nested" />
+
+With `Do`, the outer task hands the inner one over and carries on, so everything finishes. That's the "never blocks" promise working for you, and it's where ants gets stuck. With `DoWait`, the outer task waits for the inner one, but the only worker is the outer task. The queue holds one task, nothing runs it, and nothing is logged. We gave up after a second and asked the pool.
+
+The docs for `DoWait` don't mention this. With a pool of fifty it only happens when fifty page tasks run at once, which is to say under load. Don't wait inside a task: run the inner work inline, or give it a second pool.
+
+<Files guide="libraries-workerpool" dir="ws" files={['nested/main.go']} />
+
+</details>
+
+<details>
+<summary>A pool size of 0 is a pool of 1</summary>
+
+The size comes from an environment variable, and somebody forgets to set it. What does `New(0)` do with eight jobs? Same program, with and without the variable:
+
+<Session guide="libraries-workerpool" run="sizezero" />
+
+No error, and `Size()` says 1, so the eight jobs ran one at a time. In the [source](https://github.com/gammazero/workerpool/blob/v1.3.0/workerpool.go#L22-L25), anything below 1 becomes 1, and the doc comment on `New` doesn't mention it. That's gentler than `ants.NewPool(0)`, which means no limit at all, but a program meant to run four at a time that runs one is quietly slow. Check the number first.
+
+<Files guide="libraries-workerpool" dir="ws" files={['sizezero/main.go']} />
+
+</details>
+
+<details>
+<summary>The queue has no limit, and that's on purpose</summary>
+
+This is the one from the top of the page: one worker, stuck on a task that never finishes, and a million small tasks submitted behind it.
+
+<Session guide="libraries-workerpool" run="queue" />
+
+A million calls to `Do` returned in a fraction of a second, and the queue held all million. Each task is a closure kept in memory: about 23 MB here, for tasks that do nothing. Real tasks capture requests and buffers, so the bill grows.
+
+That's the design working as documented. The README's [usage note](https://github.com/gammazero/workerpool#usage-note) says there is "no upper limit on the number of tasks queued, other than the limits of system resources". Nothing pushes back on a producer that's faster than the workers.
+
+You can add the pushback yourself: check `WaitingQueueSize()` before `Do` and decide whether to refuse, drop or wait. The README also points to [`workers`](https://github.com/gammazero/workers), a sibling library by the same author where submitting blocks when every worker is busy.
+
+<Files guide="libraries-workerpool" dir="ws" files={['queue/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[ants](/libraries/ants/)** (v2.12.1, May 2026) keeps its workers for reuse, and its `Submit` waits when every worker is busy, so a fast producer slows down. It catches panics. It fits when you want the producer held back, or want to resize a running pool. It has [its own page](/libraries/ants/).
+
+**[pond](/libraries/pond/)** (v2.7.3, October 2026) is for when your tasks have an answer. Its README lists tasks that return results or errors, groups of tasks you can wait on, panics "captured and returned as errors", and "bounded or unbounded task queues", so it can behave like workerpool or like a pool that pushes back.
+
+**[conc](/libraries/conc/)** is for when you want a panic to reach whoever started the work. Its README says that in conc "any call to `Wait()` will panic if any of the spawned goroutines panicked", with the child's stack trace attached. It has `pool.New().WithMaxGoroutines(n)` for "three at a time". Its newest tag is v0.3.0 from February 2023, and the repository was last pushed to in November 2026.
+
+## If an AI writes your workerpool code
+
+An assistant will write `wp.Do(func() { ... })` all day, and each of these five compiles. Unless you tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- workerpool does not catch panics: a panic in a task crashes the program. Recover inside every task you give to Do.
+- Use StopWait() to finish everything that was submitted. Stop() silently drops the tasks that haven't started, and Do afterwards returns ErrStopped.
+- Never call DoWait or SubmitWait from inside a task of the same pool. A busy pool can't run the inner task, so the outer one waits forever. Use Do, a second pool, or run the work inline.
+- Do never blocks and the queue has no limit. If the producer can outrun the workers, check WaitingQueueSize() before Do and decide what to do when it's too long.
+- New(n) with n below 1 gives one worker, with no error. Validate the size first, and call Stop or StopWait when the pool is finished with.
+```
+
+## The health check, in full
+
+workerpool, with the three libraries named above for comparison:
+
+<Session guide="libraries-workerpool" run="health" />
+
+GitHub's rate limit left the last two columns empty. From `gh api` on 18 December 2026: none of the four is archived, and the last pushes were workerpool on 20 October, ants on 19 September, pond on 24 October and conc on 12 November.
+
+## Related on this site
+
+- [Worker pools and pipelines](/learn/worker-pools-pipelines/), for building a pool out of channels yourself
+- [x/sync](/concurrency/x-sync/), for `errgroup.SetLimit` and `semaphore`
+- [defer, panic and recover](/learn/defer-panic-recover/), for the `recover` that keeps a task from crashing the program
+- [Deadlocks and leaks](/learn/deadlocks-leaks/), for programs that wait forever, and goroutines nobody stopped
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and workerpool v1.3.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. The queue's memory and the time a million calls take will differ on your machine. `Pause`, `WithIdleTimeout` and `pacer` were not run, and the other pools are described only from their READMEs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,162 @@
+---
+title: "Call someone else's API in Go with req"
+description: "What req adds to Go's net/http client, a quick example that prints the whole request, four places it bites with real runs, and when Heimdall fits better."
+sidebar:
+  label: "req"
+lib:
+  name: "req"
+  job: "call-someone-else-s-api"
+  facts:
+    what: 'req is a "Simple Go HTTP client with Black Magic".'
+    source: "From its README and go.mod. One import brings in eleven other modules, including quic-go and utls."
+    repo: "https://github.com/imroc/req"
+    version: "v3.61.0"
+    released: "13 Aug 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "11 Sep 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+The other service says `400 Bad Request` and nothing else. Your code looks right. What you want is the exact bytes you sent, headers and body, next to the exact bytes that came back. With req that's one call: `resp.Dump()`. It's lovely, right up until you paste a dump into a bug report and notice your API token is sitting in the middle of it.
+
+</div>
+
+[req](https://github.com/imroc/req) is an HTTP client. You build a request by chaining calls (`SetBody`, `SetPathParam`, `SetSuccessResult`), send it, and get back a response already decoded into your struct. The same chain gives you retries, a dump of the whole conversation, and timing.
+
+## Why it makes sense
+
+Go's own [`http.Client`](https://pkg.go.dev/net/http#Client) is good, and for one or two calls you should keep using it. But a JSON API call costs the same lines every time: marshal the body, build the request, set the content type, send it, check the status, decode the answer, close the body. Ten calls later you have ten copies, or a helper you maintain.
+
+req is that helper, already written. Set the base URL once on the client, say what struct a good answer and a bad one go into, and the call site shrinks to the part that's different.
+
+It's not a trap: `client.GetClient()` hands back the `*http.Client` underneath, and the [README](https://github.com/imroc/req/blob/v3.61.0/README.md) says the transport can replace the one in an existing `http.Client`.
+
+## Is anyone still looking after it?
+
+Yes, though it's quiet right now. We used v3.61.0, released 13 August 2026. The last push to the repository was 11 September, about three months before we checked on 18 December. It shipped four releases between 1 July and 13 August 2026 (v3.58 to v3.61), after a gap since 16 December 2025, so it works in bursts. MIT licence, not archived, no known security advisories. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+A small API runs inside the program with `httptest`, so there's nothing to sign up for. First we fetch a user and let req decode it. Then we post an order and print the whole exchange.
+
+<Files guide="libraries-req" dir="ws" files={['app/main.go', 'go.mod']} />
+
+(The `tidy` function is mine. It turns the dump's Windows-style line endings into plain ones, and swaps the test server's random port for `PORT`.)
+
+<Session guide="libraries-req" run="run" />
+
+The dump is the request as req sent it: the method and path, a `User-Agent` req added, a `Content-Length` it worked out, and a `Content-Type` it picked because you handed it a struct. Then the response, headers and body. `EnableDump()` turned that on. You can also turn it on for every request from a client, which needs care, as the last bite shows.
+
+## What's unusual about it
+
+**It decodes the answer for you, with two different destinations.** `SetSuccessResult(&x)` is filled in for a status from 200 to 299. `SetErrorResult(&e)` (or `SetCommonErrorResult` on the client) is filled in for 400 and up. The [source](https://github.com/imroc/req/blob/v3.61.0/middleware.go#L385-L415) reads the status first, then decides which struct to unmarshal into.
+
+**A new client waits two minutes by default.** `req.C()` creates an `http.Client` with a [`Timeout` of two minutes](https://github.com/imroc/req/blob/v3.61.0/client.go#L1731-L1734). That's better than `http.DefaultClient`, which has none, but still long. `SetTimeout` changes it. (Read from the source, not run.)
+
+**It's built to do HTTP/3 and to look like a browser.** The README lists HTTP/1.1, HTTP/2 and HTTP/3, and "http fingerprint impersonation", which lets the client present itself like a particular browser, for getting past sites that block crawlers. That's why one import is bigger than you'd expect:
+
+<Session guide="libraries-req" run="deps" />
+
+Thirteen modules, but one is our own program and one is req itself. The other eleven include [`quic-go`](/libraries/quic-go/) for HTTP/3 and [`utls`](https://github.com/refraction-networking/utls) for the browser impression, and you carry them even if all you do is call a JSON API over HTTPS. We ran no HTTP/2, HTTP/3 or impersonation: every program here talks to a local HTTP/1.1 test server.
+
+## Where it bites
+
+All four compile, pass `go vet` and look right in a code review.
+
+<details>
+<summary>A 404 or a 503 comes back with no error</summary>
+
+The first loop is what most Go programmers would write: ask for a user, check `err`, print a greeting. Three users: one exists, one doesn't (404 with a JSON message), and one request lands while the server is overloaded (503).
+
+<Session guide="libraries-req" run="notfound" />
+
+It says hello to nobody, and nothing complained. For req, a response that arrives is a success: `err` is for things like a refused connection or a timeout, and the status code is yours to check, as with `net/http`. `SetSuccessResult` feels like req is looking after you, but it only fills the struct in for a 2xx, and otherwise you get an empty struct and `err == nil`.
+
+The second loop is the fix: ask [`resp.IsSuccessState()`](https://pkg.go.dev/github.com/imroc/req/v3@v3.61.0#Response.IsSuccessState) after the call. The README's "More Advanced GET" shows how to turn an error response into a Go `error` once for the whole client, with `OnAfterResponse`.
+
+<Files guide="libraries-req" dir="ws" files={['notfound/main.go']} />
+
+</details>
+
+<details>
+<summary>SetCommonRetryCount doesn't retry a 503</summary>
+
+APIs sometimes say "come back in a second" with a 503, so you add `SetCommonRetryCount(3)`. The test server answers 503 twice, with a `Retry-After: 1` header, then 200. Then we add a condition that 5xx should be retried, and send a POST through the same client.
+
+<Session guide="libraries-req" run="retry" />
+
+With only a count, the server saw one request and you got the 503. The [source](https://github.com/imroc/req/blob/v3.61.0/request.go#L678-L692) starts from `needRetry := err != nil`, so out of the box it retries a request that failed to *arrive*, not one that arrived and was refused. [req's retry documentation](https://req.cool/docs/tutorial/retry/) says: "If the retry condition is not set, `err != nil` is used by default."
+
+With a condition it works, and two more things show up. The wait between attempts is 100 milliseconds by default, whatever the server says ([`defaultGetRetryInterval`](https://github.com/imroc/req/blob/v3.61.0/retry.go#L9-L11) ignores the response), so `Retry-After: 1` wasn't obeyed: both retries finished in under a second. And the POST was sent three times, because req doesn't know your POST charges a card. Retry a POST only if the API takes an idempotency key, and check that in the retry condition.
+
+<Files guide="libraries-req" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+<details>
+<summary>A retry condition that reads the status code panics when there is no response</summary>
+
+You wrote a condition for 5xx. Now the server hangs up on the first request without answering at all, and the condition just says `resp.StatusCode >= 500`:
+
+<Session guide="libraries-req" run="conn" />
+
+The first run panicked. When the connection drops there's an error and no HTTP response, so the `Response` handed to your condition has nothing inside it, and `resp.StatusCode` dereferences a nil pointer. The panic is in your function, called from [`shouldRetry`](https://github.com/imroc/req/blob/v3.61.0/request.go#L686). A condition replaces `err != nil`, so the error is your job now. The second run starts the condition with `err != nil` and the server sees two requests, as it should.
+
+<Files guide="libraries-req" dir="ws" files={['conn/main.go']} />
+
+</details>
+
+<details>
+<summary>The dump prints your Authorization header</summary>
+
+You set a bearer token on the client, turn on `EnableDumpEachRequest()`, and log `resp.Dump()` whenever the status is wrong, as the README does. Here's the log:
+
+<Session guide="libraries-req" run="leak" />
+
+The `Authorization` header is there in full in the first half. (The token is made up.) I searched [`dump.go`](https://github.com/imroc/req/blob/v3.61.0/dump.go) and the `internal/dump` folder for anything that hides headers and found nothing, so a dump is the request as sent. `DevMode()`, which the README's first example uses, turns dumping on for everything. The second half runs the dump through a small `redact` function of mine first. Logs end up in tickets and chats, so do something like that before they get there.
+
+<Files guide="libraries-req" dir="ws" files={['leak/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[net/http](https://pkg.go.dev/net/http#Client)** is the right answer for a handful of calls, or where an extra dependency (and its eleven friends) is a problem. You write the marshalling and the status check yourself. The [http clients page](/libraries/http-clients/) writes a careful retry loop in plain `net/http` and compares five more libraries (go-retryablehttp, resty, failsafe-go, backoff and gobreaker) against one server that fails on purpose.
+
+**[Heimdall](/libraries/heimdall/)** is Gojek's HTTP client. Its [README](https://github.com/gojek/heimdall/blob/master/README.md) lists circuit breaking ("hystrix-like"), in-memory retries with your own retry strategy, and clients with different timeouts for every request. It returns the standard `*http.Response`, so there's no chained request builder or built-in dump. The current version is v8.0.0, from 1 July 2026, Apache-2.0, and the import path changes with the major version (`github.com/gojek/heimdall/v8`).
+
+## If an AI writes your req code
+
+An assistant will write a req client that looks like the README's, and every line is plausible:
+
+```text title="AGENTS.md or CLAUDE.md"
+- After every req call, check err and then resp.IsSuccessState() (or IsErrorState()). A 404 or 503 comes back with err == nil and an empty result struct.
+- SetCommonRetryCount only retries when err != nil. To retry 5xx, add a retry condition, and start it with "err != nil ||" because resp has no status when the connection failed.
+- req retries wait 100ms by default and ignore Retry-After. Do not retry a POST unless the API takes an idempotency key.
+- Never log resp.Dump() as it is: it includes the Authorization header. Redact it first.
+```
+
+## The health check, in full
+
+req, with Heimdall next to it:
+
+<Session guide="libraries-req" run="health" />
+
+GitHub's rate limit ran out, so the last two columns say "unknown". Asking the GitHub API directly on 18 December 2026: [imroc/req](https://github.com/imroc/req) is not archived, MIT, last pushed on 11 September 2026. [gojek/heimdall](/libraries/heimdall/) is not archived, Apache-2.0, last pushed on 1 July 2026.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the client and server that req wraps
+- [HTTP clients and resilience](/libraries/http-clients/), for timeouts, retries and circuit breakers compared
+- [Errors](/learn/errors/), for why "no error" isn't "success"
+- [Context](/learn/context/), for deadlines on a request
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and req v3.61.0 on Linux (arm64). Every output is from a real run against a local `httptest` server on plain HTTP/1.1. Not run: HTTP/2, HTTP/3, browser impersonation, downloads and uploads, proxies, digest authentication, and anything over the internet. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

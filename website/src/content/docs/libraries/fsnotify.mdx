@@ -1,0 +1,163 @@
+---
+title: "Watch files and folders for changes in Go with fsnotify"
+description: "How fsnotify tells a Go program when a file or folder changes: a quick example, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "fsnotify"
+lib:
+  name: "fsnotify"
+  job: "manage-files-and-folders"
+  facts:
+    what: 'fsnotify is "a Go library to provide cross-platform filesystem notifications on Windows, Linux, macOS, BSD, and illumos".'
+    source: "From its README. One dependency outside the standard library: golang.org/x/sys."
+    repo: "https://github.com/fsnotify/fsnotify"
+    version: "v1.10.1"
+    released: "4 May 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "11 May 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You tell your program to reload `config.txt` whenever it changes. You edit the file: reload. Edit again: reload. Then you save the file the way a lot of editors do, with a temporary file and a rename, and your program reloads once more. After that it never hears about that file again. No error, no log line. The watch is just gone.
+
+</div>
+
+[fsnotify](https://github.com/fsnotify/fsnotify) asks the operating system to tell you when something happens in a folder, and hands you the answers on a Go channel: a file was created, written to, renamed, removed. Most of what goes wrong is about what "something happened" means.
+
+## Why it makes sense
+
+The standard library can't do this. [`os.Stat`](https://pkg.go.dev/os#Stat) tells you a file's modification time, so you can poll: look every second, compare, act if it changed. For one config file that's fine. It works on network drives, which fsnotify's README says it doesn't.
+
+fsnotify pays off when you'd rather be told than ask: reloading config on save, rebuilding when sources change, noticing a file landed in an upload folder. If you'd just restart the process when the config changes, you don't need it.
+
+It's also what other libraries use. [Viper](https://github.com/spf13/viper/blob/master/viper.go)'s `WatchConfig` creates an fsnotify watcher (the current `master` branch, read on 18 December).
+
+## Is anyone still looking after it?
+
+Yes, at a slow pace. We used v1.10.1, released on 4 May 2026, and the last push was 11 May. BSD-3-Clause, not archived, no known security advisories. That's seven months of quiet as of 18 December, which is normal here: v1.6.0 in October 2022, v1.7.0 in October 2023, v1.8.0 in October 2024, v1.9.0 in April 2025, then v1.10.0 and v1.10.1 within a week of each other in spring 2026. It asks for Go 1.23 or newer ([its go.mod](https://github.com/fsnotify/fsnotify/blob/v1.10.1/go.mod)). [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+We watch a folder and do four things to a file: write it, append to it, rename it, delete it. The program prints every event until things go quiet. How many does the rename make?
+
+<Files guide="libraries-fsnotify" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-fsnotify" run="run" />
+
+Two. The old name gets a `RENAME` and the new name gets a `CREATE`, which says where it came from. Writing a new file made two events, a create and a write, because `os.WriteFile` makes the file and then puts bytes in it.
+
+The names are `./notes.txt` because I called `Add(".")`. The [docs](https://github.com/fsnotify/fsnotify/blob/v1.10.1/fsnotify.go#L175-L177) say event paths are relative to whatever you passed in, so `Add("/var/uploads")` gives you `/var/uploads/file.txt`.
+
+## What's unusual about it
+
+**It watches a folder, not a tree.** Add a folder and you hear about everything directly inside it, including later files, but not subfolders. The [Add docs](https://github.com/fsnotify/fsnotify/blob/v1.10.1/fsnotify.go#L322-L326) say it's non-recursive, and the README has a recursive watcher on the roadmap ([issue 18](https://github.com/fsnotify/fsnotify/issues/18)).
+
+**An event is a hint.** `Op` is a bitmask, so test with `ev.Has(fsnotify.Write)`, not `==`. A `Write` means "something was written", not "it's finished". Here's a file written in five pieces, 20 milliseconds apart, with a reload that waits until it's been quiet for 100:
+
+<Session guide="libraries-fsnotify" run="burst" />
+
+Five writes, one reload. The docs say a big compile can give you "hundreds of Write events" and point to a [`dedup` example](https://github.com/fsnotify/fsnotify/blob/v1.10.1/cmd/fsnotify/dedup.go) with the same reset-a-timer trick. Without it, you'd reload on half a file.
+
+<Files guide="libraries-fsnotify" dir="ws" files={['burst/main.go']} />
+
+**The "renamed from" is only for printing.** That `← ./notes.txt` came out of `Event.String()`. In v1.10.1 the field is [unexported](https://github.com/fsnotify/fsnotify/blob/v1.10.1/fsnotify.go#L194), so to pair a rename up you match the `Rename` with the `Create` that follows.
+
+**You must read both channels.** The README's FAQ says you have to read `Events` and `Errors`, from one goroutine with a `select` if you like.
+
+**Chmod is noise.** The README says it's "typically best to ignore Chmod events".
+
+## Where it bites
+
+Three things that look fine in your first test, all run on Linux.
+
+<details>
+<summary>Watching one file works until an editor saves it</summary>
+
+A `config.txt` with a watch on the file itself. We edit it in place, then save it the careful way (write `config.txt.tmp`, rename it over `config.txt`), twice. Last, the fix the docs suggest: watch the folder and keep only the events named `config.txt`.
+
+<Session guide="libraries-fsnotify" run="onefile" />
+
+The in-place edit is seen. The careful save sends a `CHMOD` and a `REMOVE`, the watch list is now empty, and the second careful save arrives as nothing. The watch was on the old file, which the rename replaced. The `Add` docs [spell this out](https://github.com/fsnotify/fsnotify/blob/v1.10.1/fsnotify.go#L328-L340): watching individual files "is generally not recommended", because "the watcher on the original file is now lost".
+
+The folder watch caught both saves, as a `CREATE` of `config.txt` coming from `config.txt.tmp`. Viper does the same, commenting that it has to watch the entire directory "to pick up renames/atomic saves in a cross-platform way". If you watch one file, watch its folder.
+
+<Files guide="libraries-fsnotify" dir="ws" files={['onefile/main.go']} />
+
+</details>
+
+<details>
+<summary>Files in new subfolders are invisible, and watching them as they appear is a race</summary>
+
+We watch a folder, make `a` inside it, and write a file into `a`. Then the usual fix: when a `CREATE` is a directory, `Add` it. First `b` with a pause (so the watch is in place), then `c` with the file written right away.
+
+<Session guide="libraries-fsnotify" run="subdirs" />
+
+`a` shows up as a `CREATE`, and `inside.txt` isn't mentioned. With the fix, `b/inside.txt` comes through. But `c/fast.txt` was written before we'd added `c`, and nothing reports what already happened. Make the folder and the file together, as a `git checkout` or an unzip does, and the file isn't reported. Here the miss is certain, because the program reads events only after both operations are done; in a real program it's a race. After adding a new folder, list it (`os.ReadDir`) and handle what's already there, recursively. To watch a whole tree from the start, walk it with `filepath.WalkDir` and `Add` every folder.
+
+<Files guide="libraries-fsnotify" dir="ws" files={['subdirs/main.go']} />
+
+</details>
+
+<details>
+<summary>A deleted file is "removed" at different times depending on what you watch</summary>
+
+The package docs say that on Linux, "a Remove event won't be emitted until all file descriptors are closed, and deletes will always emit a Chmod". We delete a file while holding it open, once with a watch on the file and once on its folder.
+
+<Session guide="libraries-fsnotify" run="openremove" />
+
+With the watch on the file, the docs are right: `CHMOD` on delete, `REMOVE` only when we close it. With the watch on the folder, `REMOVE` arrived straight away, with the file still open. The [source](https://github.com/fsnotify/fsnotify/blob/v1.10.1/backend_inotify.go#L536-L538) turns both into `Remove`, and the operating system reports them at different moments. So "Remove always waits for close" is wrong for folder watches.
+
+<Files guide="libraries-fsnotify" dir="ws" files={['openremove/main.go']} />
+
+</details>
+
+Two more problems are documented, not run. The README says [watching NFS, SMB, FUSE, `/proc` or `/sys` doesn't work](https://github.com/fsnotify/fsnotify/blob/v1.10.1/README.md), and that on Linux the number of watches per user is capped by `fs.inotify.max_user_watches`, with "no space left on device" as the error when you hit it. I didn't try to hit it, since the limit is per user. macOS, BSD, Windows and illumos use other mechanisms, with other quirks (on kqueue and Windows, for instance, a `Write` can also mean a folder's contents changed). None of that ran here, so everything above is Linux.
+
+## What else is out there
+
+None of these five watch for changes. They're the other file libraries on this site, for when fsnotify wasn't what you needed.
+
+**[afero](/libraries/afero/)** is a filesystem interface with an in-memory version, so code that reads and writes files can be tested without a disk.
+
+**[doublestar](/libraries/doublestar/)** adds `**` to glob patterns, so `**/*.go` matches at any depth. Its README says v4 uses `io/fs` for filesystem access. It helps pick which paths you care about once an event arrives.
+
+**[renameio](/libraries/renameio/)** writes a file atomically, so applications "never see unexpected file content (a half-written file, or a 0-byte file)". It's the safe version of the temp-file-then-rename save above, and the README says it covers atomicity, not durability.
+
+**[archives](/libraries/archives/)** creates and extracts archives behind one API, and can show them as `io/fs` filesystems. It's at v0.1.5, so not 1.0.
+
+**[compress](/libraries/compress/)** is the one for compression itself: zstd, S2, and replacements for the standard gzip, zip and zlib packages. Its README says S2 is superseded by MinLZ.
+
+## If an AI writes your fsnotify code
+
+An assistant will write the README example, which watches a path and prints events, and it works. These lines come from the three bites:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Don't call fsnotify's Add on a single file you expect to change. Editors and renameio replace files by renaming, which ends the watch. Watch the parent folder and filter on Event.Name.
+- fsnotify isn't recursive. When a Create is a directory, Add it, then read its contents with os.ReadDir, because files created before the Add never produce events.
+- Treat Write as "changed", not "finished". Debounce with a timer that resets on every event before you reload or process the file.
+- Use Event.Has(op), never ==, and ignore Chmod unless you need it.
+- A Remove event on a folder watch arrives even while another process still has the file open. On a watch of the file itself it waits until that process closes it.
+```
+
+## The health check, in full
+
+fsnotify and the five above:
+
+<Session guide="libraries-fsnotify" run="health" />
+
+## Related on this site
+
+- [Files and I/O](/learn/os-io/), for the `os` calls behind these events
+- [Select](/learn/select/), for reading `Events` and `Errors` in one loop
+- [Channels](/learn/channels/), for what `w.Events` and `w.Errors` are
+- [afero](/libraries/afero/), for faking a disk in tests
+- [CLI and config libraries](/libraries/cli-config/), for config loading, where reload-on-save usually lives
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and fsnotify v1.10.1 on Linux (arm64), which uses inotify. Every output is from a real run. The health table is one run. Not run here: macOS, BSD, Windows and illumos, network filesystems, and the inotify limits, which come from the README and the package docs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

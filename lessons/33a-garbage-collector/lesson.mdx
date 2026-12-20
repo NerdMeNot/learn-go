@@ -1,0 +1,201 @@
+You've written plenty of Go by now, and not once have you freed anything. So what happens to a value when you're done with it?
+
+If it stayed on the stack, it vanished when its function returned. If it [escaped to the heap](/learn/allocations-escape-analysis/), somebody has to come and clear it. That somebody is the **garbage collector**, part of the program Go builds for you. (Outputs come from Go 1.27.5 on Linux (64-bit ARM, 4 CPUs).)
+
+## Make a mess, and watch it get cleared
+
+Here's a program that asks for 1 KB, drops it, and does that a million times. In total that's far more memory than it ever needs at once. [`runtime.ReadMemStats`](https://pkg.go.dev/runtime#MemStats) fills in a struct of figures about memory, so we can ask what happened:
+
+<Snippet file="cycles.go" />
+
+The memory was asked for, and nearly all of it is already gone. Every so often the collector made a pass, which is called a **cycle**.
+
+A cycle works by looking for what you're still using. It starts from the variables your program can get at directly (package variables, and the local variables of every goroutine), called the **roots**. It follows every pointer from there. Whatever it can reach is **live** and stays. Everything else is garbage, and that memory is free to use again ([GC guide](https://go.dev/doc/gc-guide#Tracing_Garbage_Collection)).
+
+Your program keeps running while this goes on, apart from two very short pauses in each cycle.
+
+## When a cycle starts: GOGC
+
+It isn't a timer. A cycle is due when the heap has grown enough since the last one, and a setting called `GOGC` says what "enough" is. It's a percentage. At the default, 100, the heap may grow by about as much again as is live.
+
+Let's hold on to 20 MB and ask, for three settings, how big the heap may get before the next cycle:
+
+<Snippet file="gogc.go" />
+
+At 100, holding 20 MB, the heap can reach about 40 before the next cycle. At 400 it can reach about 100.
+
+So `GOGC` is a trade, like how often you take the bins out. A bigger number means fewer cycles, so less processor time spent collecting, and more memory used. A smaller number is the opposite. You can set it from outside, as in `GOGC=200 ./server`, or in code with [`debug.SetGCPercent`](https://pkg.go.dev/runtime/debug#SetGCPercent).
+
+The exact rule, from the [GC guide](https://go.dev/doc/gc-guide#GOGC):
+
+> Target heap memory = Live heap + (Live heap + GC roots) \* GOGC / 100
+
+"GC roots" there means the size of the roots it has to search. The target is also never below 4 MB × `GOGC` / 100 (`heapMinimum` in [mgcpacer.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/mgcpacer.go)). And if your program allocates nothing at all, a cycle is still forced every two minutes ([proc.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/proc.go)).
+
+## A ceiling: GOMEMLIMIT
+
+`GOGC` is relative. "You may roughly double" stays true however much you're holding, so it never says "stop at this size". The second setting does. `GOMEMLIMIT` is a **memory limit**, such as `GOMEMLIMIT=512MiB` (or [`debug.SetMemoryLimit`](https://pkg.go.dev/runtime/debug#SetMemoryLimit) in code). As the program gets near it, the collector works more often.
+
+The clearest way to see it is to switch `GOGC` off altogether, so that only the limit can start a cycle:
+
+<Snippet file="gogc-off.go" />
+
+First line: no collector, so the garbage piled up. Second line: still `GOGC=off`, but with a 64 MiB limit (a MiB is 1024 × 1024 bytes), and the collector came back and kept the heap under it.
+
+The limit counts all the memory Go itself manages, not only the heap. It doesn't count memory used by C code. And it's **soft**: if your program really needs more, it gets more ([GC guide](https://go.dev/doc/gc-guide#Memory_limit)).
+
+## A limit set too low
+
+So what if the limit is smaller than what you're using? Here's a program that truly needs 100 MB, told to stay under 50. What happens?
+
+<Snippet file="thrash.go" guess />
+
+It ran cycle after cycle, stayed over the limit anyway, and finished. Each cycle found everything still in use, so it couldn't help. This is **thrashing**. Go caps the collector at about half the processor time, so the guide says the program "will slow down at most by 2x" instead of grinding to a halt ([GC guide](https://go.dev/doc/gc-guide#Memory_limit)). Don't use a limit to squeeze a program that already barely fits.
+
+## Freed doesn't mean given back
+
+Say a big job fills a 200 MB cache, then drops it, and you even call `runtime.GC()` to collect it at once. Will your program's memory go back down?
+
+<Snippet file="kept.go" guess />
+
+The collector did its job: nothing is in use. But Go hung on to the empty memory so it can reuse it, and returns it to the operating system only gradually. [`debug.FreeOSMemory`](https://pkg.go.dev/runtime/debug#FreeOSMemory) hands back as much as it can right away.
+
+This is why the memory your dashboard shows for a process (often called **RSS**, resident set size) can stay high long after a spike. That isn't a leak. To check for a leak, look at the heap in use, not RSS.
+
+`FreeOSMemory` suits a one-off spike in a batch job. Keep it, and `runtime.GC()`, out of the code that handles each request. A forced cycle does all at once the work Go would have spread out.
+
+## In a container
+
+A **container** is a boxed-off environment your program runs in, often with its own cap on processors and memory. Go 1.25 and later read the processor cap and fit themselves to it ([release notes](https://go.dev/doc/go1.25#container-aware-gomaxprocs)). **Nothing like that happens for memory.** The limit stays unset unless you set it ([`SetMemoryLimit`](https://pkg.go.dev/runtime/debug#SetMemoryLimit)). Here's what a program can see in the container this page runs in, where neither cap is set:
+
+<Snippet file="container.go" />
+
+So give your container 512 MiB, and Go has no idea. The heap keeps growing as `GOGC` allows, and the system may kill the process. That death is quiet: the system [kills the process outright](https://man7.org/linux/man-pages/man7/signal.7.html), so there's no Go error and no stack trace, only [exit status 137](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
+
+Set the limit yourself, a bit under the container's. The guide suggests leaving 5 to 10% spare for memory Go doesn't know about ([suggested uses](https://go.dev/doc/gc-guide#Suggested_uses)). You can do it where you deploy (Kubernetes can [fill `GOMEMLIMIT` from the container's own limit](https://kubernetes.io/docs/tasks/inject-data-application/environment-variable-expose-pod-information/), then take off the headroom), or in the program, by reading `/sys/fs/cgroup/memory.max` when it starts. That file holds the container's cap in bytes, or the word `max` for none. You'll write that in the second exercise.
+
+<Coming only="java kotlin">
+The JVM's [container support](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) reads the memory cap for you, and it's on by default. Go doesn't, so set `GOMEMLIMIT`.
+</Coming>
+
+<Coming only="csharp">
+.NET caps its heap at [75% of a container's limit](https://learn.microsoft.com/en-us/dotnet/core/runtime-config/garbage-collector#heap-hard-limit-percent) by itself. Go does nothing of the kind.
+</Coming>
+
+<Coming only="c cpp">
+Nothing runs when a value goes out of scope. Memory is the collector's job, but closing files and unlocking are still yours: use `defer`.
+</Coming>
+
+That's what you need to run a Go program sensibly: leave the defaults alone, and set a memory limit in a container. You can stop here and go to the [exercises](#your-turn).
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## How marking keeps up with your program
+
+The guide describes the collector as tracing, mark-sweep, non-moving and mostly concurrent. You've met tracing: follow pointers from the roots. **Mark-sweep** means two passes, one to mark what was reached and one to sweep the rest back into the free pile. **Non-moving** means live values stay at the same address. **Concurrent** means your goroutines run while it marks. It takes about a quarter of the processors for this ([mgcpacer.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/mgcpacer.go)).
+
+How can it follow pointers while you're changing them? It gives each value a colour. White means not seen yet, grey means seen but its pointers not followed, black means done. It starts with the roots grey, and turns grey things black one at a time, greying whatever they point to. When no grey is left, white is garbage.
+
+The danger is that your code stores a pointer to a white value inside a black one, which will never be looked at again. So while marking is on, a few extra instructions run on every pointer write to stop that. This is the **write barrier** ([Getting to Go](https://go.dev/blog/ismmkeynote)).
+
+Many collectors also split the heap into young and old values and clean the young part more often. Go's doesn't. Escape analysis already keeps many short-lived values off the heap, and the Go team's [history of the collector](https://go.dev/blog/ismmkeynote) explains why their attempts at generations lost. It doesn't shuffle values together to close gaps either. Instead it keeps values of similar size together.
+
+Since Go 1.26 the default is a design called **Green Tea**, which marks small values a page at a time and makes better use of the processor's cache ([the Go blog](https://go.dev/blog/greenteagc), [release notes](https://go.dev/doc/go1.26#new-garbage-collector)). Nothing you set or read on this page changes.
+
+## A line for every cycle
+
+Set `GODEBUG=gctrace=1` and Go writes one line to standard error for each cycle. The setting is read when a program starts, so this program runs itself again with it on, just like typing `GODEBUG=gctrace=1 ./prog`:
+
+<Snippet file="gctrace.go" />
+
+The numbers change from run to run, and the format "is subject to change" ([`runtime`](https://pkg.go.dev/runtime#hdr-Environment_Variables)). Here `#` stands for a number:
+
+| Part of the line | Means |
+|---|---|
+| `gc #` | which cycle this is |
+| `@#s` | seconds since the program started |
+| `#%` | share of processor time spent collecting so far |
+| `#+#+# ms clock` | time of the first pause, the marking, and the second pause |
+| `#+#/#/#+# ms cpu` | the same as processor time, with marking split three ways |
+| `#->#-># MB` | heap at the start, at the end of marking, and what was live |
+| `# MB goal` | the size the cycle aimed to finish by |
+| `# MB stacks`, `# MB globals` | roots it had to search |
+| `# P` | how many processors Go was using |
+| `(forced)` | started by `runtime.GC()` |
+
+The first cycles aim at 4 MB, the floor. Once the garbage starts coming fast, some cycles show a "live" figure well above what the program really keeps. Nothing is leaking: values made while marking is running count as live until the next cycle.
+
+## Reading the figures from your program
+
+For dashboards, use [`runtime/metrics`](https://pkg.go.dev/runtime/metrics). You ask for a figure by name, and the name includes the unit. Let's make 1000 allocations and ask how many it saw:
+
+<Snippet file="metrics.go" />
+
+992, not 1000. Each processor keeps its own count, they're added up in batches, and reading doesn't stop the program to collect them, so the figure can lag a little. When you need an exact count, use `testing.AllocsPerRun`. Also, each figure has a type, and asking for the wrong one panics:
+
+<Snippet file="metrics-kind.panic.go" />
+
+That one is a **histogram** (counts sorted into ranges), so there's no single number. Check `s.Value.Kind()` first.
+
+The older way is `runtime.ReadMemStats`, which you've been using. It wants a pointer, so that it can fill your struct:
+
+<Snippet file="memstats-value.fail.go" />
+
+It pauses the whole program briefly to get exact numbers ([mstats.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/runtime/mstats.go)), so don't call it in busy code. Here are its main fields through the same 200 MB story:
+
+<Snippet file="memstats.go" />
+
+| Field | Means | In this run |
+|---|---|---|
+| `HeapAlloc` | live values, plus garbage not yet swept | 200, then 0 |
+| `HeapInuse` | memory in pages holding at least one value | follows `HeapAlloc` |
+| `HeapIdle` | memory in empty pages | 200 after the collection |
+| `HeapReleased` | the part of `HeapIdle` given back to the system | 200 only after `FreeOSMemory` |
+| `Sys` | all the address space Go has reserved | never goes down |
+
+`Sys` minus `HeapReleased` is [what the memory limit measures](https://pkg.go.dev/runtime/debug#SetMemoryLimit). Don't expect it to match RSS exactly, because it leaves out things such as the program's own code and memory taken by C.
+
+## What a cycle costs, and what to set
+
+Marking only visits live values, so a cycle costs about as much as what you're *keeping*, not what you threw away. How often cycles happen depends on how fast you allocate and how much room `GOGC` gives. If you allocate faster than marking can keep up, your goroutines are made to help before carrying on, which is called **assist**. So allocating less is the best tuning there is. The [GC guide](https://go.dev/doc/gc-guide#Understanding_costs) has interactive graphs of all this.
+
+| Situation | Setting |
+|---|---|
+| you don't know yet | the defaults |
+| a container, with your program alone in it | `GOMEMLIMIT` at 90 to 95% of the cap |
+| the same, and you want the least collecting | that, plus `GOGC=off` |
+| plenty of memory, and a profile shows the collector | a higher `GOGC`, after cutting allocations |
+| little memory, spare processor | a lower `GOGC` |
+
+Don't use the `GOGC=off` row if you share the memory with programs you don't control, since yours will grow to the whole limit. Before changing anything, check that the collector really is the cost: a CPU profile shows it in `runtime.gcBgMarkWorker` and `runtime.mallocgc` ([identifying costs](https://go.dev/doc/gc-guide#Identifying_costs)).
+
+If you want to run code when a value is collected, that's [`runtime.AddCleanup`](/learn/unique-weak-cleanup/), with sharp edges and its own lesson.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Each exercise is a file and a test file. Put both in a folder, run `go mod init example` once, and run `go test`.
+
+<Exercise name="heap-goal" title="Work out the heap goal">
+Write `HeapGoal(live, roots, gogc)`, the size the next cycle aims for: `live + (live + roots) * gogc / 100`, never below 4 MiB × `gogc` / 100. A negative `gogc` means `GOGC=off`, so return the largest `uint64` (`math.MaxUint64`). The tests include a tiny heap that gets the minimum, and `GOGC=0`.
+</Exercise>
+
+<Exercise name="cgroup-limit" title="A memory limit from the container">
+Write `MemoryLimit(memoryMax, headroom)`, which turns the text of a `memory.max` file into a value for `debug.SetMemoryLimit`. The file holds a number of bytes or `max`, then a newline. Keep `headroom` back (0.1 means 10%), and return `false` for `max`, an empty file, zero, or anything that isn't a number. A real program would call it at start-up, and leave the limit alone if `GOMEMLIMIT` is already set.
+</Exercise>
+
+## What you can do now
+
+- Say what the collector keeps and what it clears.
+- Trade memory for processor time with `GOGC`, and set a ceiling with `GOMEMLIMIT`.
+- Set the limit in a container, and tell kept memory from a leak.
+
+Next: [memory layout](/learn/memory-layout/), on how your values sit in that memory.
+
+## Read more
+
+- [A guide to the Go garbage collector](https://go.dev/doc/gc-guide): the best single page on all of this.
+- [Getting to Go](https://go.dev/blog/ismmkeynote) and [The Green Tea garbage collector](https://go.dev/blog/greenteagc), the Go blog.
+- [`runtime/debug`](https://pkg.go.dev/runtime/debug), [`runtime/metrics`](https://pkg.go.dev/runtime/metrics) and [the `GODEBUG` settings](https://pkg.go.dev/runtime#hdr-Environment_Variables).
+- Release notes: [Go 1.19](https://go.dev/doc/go1.19#runtime) (the memory limit), [Go 1.25](https://go.dev/doc/go1.25#container-aware-gomaxprocs), [Go 1.26](https://go.dev/doc/go1.26#new-garbage-collector).

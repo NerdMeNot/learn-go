@@ -1,0 +1,139 @@
+---
+title: "Match GOMAXPROCS to a container's CPU limit in Go with automaxprocs"
+description: "What automaxprocs does that Go 1.25 now does itself, a real run, where the two differ on rounding, and when a service still wants the library."
+sidebar:
+  label: "automaxprocs"
+lib:
+  name: "automaxprocs"
+  job: "keep-a-service-up"
+  facts:
+    what: 'automaxprocs will "Automatically set `GOMAXPROCS` to match Linux container CPU quota."'
+    source: "From its README. Its go.mod lists two modules, and both are for its tests: building it adds nothing else."
+    repo: "https://github.com/uber-go/automaxprocs"
+    version: "v1.6.0"
+    released: "23 Sep 2024"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "2 Nov 2025"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your service is allowed two CPUs. It's running on a 64-core machine, and Go looks around, sees 64 cores, and sets up 64 slots to run Go code in. Every 100 milliseconds the kernel hands your container its two CPUs' worth of time. Your 64 slots use it up in a few milliseconds, and then the kernel freezes the whole process until the next period starts. Your median latency looks fine and your slowest requests are awful. For years the fix was one blank import. Since Go 1.25 it's mostly "upgrade", which makes this page about a library you may not need.
+
+</div>
+
+[automaxprocs](https://github.com/uber-go/automaxprocs) is a small library from Uber. When your program starts, it reads the container's CPU limit from the Linux cgroup files and calls `runtime.GOMAXPROCS` with a number that matches. `GOMAXPROCS` is how many goroutines may run Go code at the same instant ([the scheduler lesson](/learn/scheduler/#gomaxprocs-how-many-ps) has the picture).
+
+## Why it makes sense
+
+**Go does this by itself now.** From Go 1.25, the runtime's default `GOMAXPROCS` is the smallest of the CPU count, the CPU affinity mask, and the container's CPU limit, and it keeps checking while the program runs ([runtime.GOMAXPROCS](https://pkg.go.dev/runtime#GOMAXPROCS), [the Go blog post](https://go.dev/blog/container-aware-gomaxprocs)). If you're on Go 1.25 or later, your `go.mod` says `go 1.25` or higher, and you don't mind how it rounds, close this tab. You don't need a library.
+
+You'd still want it in three situations:
+
+- Your `go.mod` has an older `go` line and you can't move it yet. Go only switches its own container awareness on for modules that say 1.25 or later (we'll run that below).
+- You build with a Go older than 1.25.
+- You care about the rounding. The two disagree for limits like 0.5 or 2.5 CPUs. In [issue 96](https://github.com/uber-go/automaxprocs/issues/96) a maintainer suspected the module "will stay as is" "to preserve the rounding down behavior", and later wrote that they aren't planning to change any existing behaviour.
+
+On Linux with no CPU limit, or on a Mac, it does nothing: [`Set` is a no-op](https://github.com/uber-go/automaxprocs/blob/v1.6.0/maxprocs/maxprocs.go#L86-L91) in both.
+
+## Is anyone still looking after it?
+
+It's finished more than it's busy. We used v1.6.0, released on 23 September 2024, still the newest version, and the latest commit on `master` is that release. GitHub shows a push on 2 November 2025, and a maintainer answered issues that day. It's MIT licensed, not archived, and has no known security advisories (as of 18 December 2026, [full check at the bottom](#the-health-check-in-full)). The README calls the project "Stable", with "no breaking changes" in the 1.x series. An open pull request, [number 99](https://github.com/uber-go/automaxprocs/pull/99), wants the README to explain how it differs from Go 1.25's own behaviour. Fifteen months without a commit would worry me for most libraries. This one reads a kernel file format that doesn't change much, but you are depending on something nobody is adding to.
+
+## A quick example
+
+The whole setup is a blank import. This program imports it and prints what Go ended up with:
+
+<Files guide="libraries-automaxprocs" dir="ws" files={['app/main.go', 'go.mod']} />
+
+First as it is, then with `GOMAXPROCS=2` in the environment:
+
+<Session guide="libraries-automaxprocs" run="run" />
+
+This is the honest part: **the machine these runs came from has no CPU limit, and we couldn't give it one.** Its cgroup files are read-only, so the library said "CPU quota undefined" and left `GOMAXPROCS` alone at 4. What a real limit does to the number is not run here. The [source](https://github.com/uber-go/automaxprocs/blob/v1.6.0/maxprocs/maxprocs.go#L119-L122) handles this case first, and it's the same case as your laptop. The second run shows something we can see: if `GOMAXPROCS` is already set in the environment, the library [steps aside](https://github.com/uber-go/automaxprocs/blob/v1.6.0/maxprocs/maxprocs.go#L109-L112). Whoever wrote the manifest wins.
+
+For what a real limit does, the README has Uber's own measurement from a load balancer with a 2 CPU quota: P99.9 latency of 26.38 ms with `GOMAXPROCS` at 2, and 76.19 ms at the default of 24. Those are their figures, not ours.
+
+## What's unusual about it
+
+**It rounds down, and Go rounds up.** The library [floors the quota](https://github.com/uber-go/automaxprocs/blob/v1.6.0/internal/runtime/runtime.go#L37-L40) and never goes below 1. Go's runtime [rounds up and never goes below 2](https://github.com/golang/go/blob/go1.27.4/src/runtime/cgroup_linux.go). So a 0.5 CPU limit gives you 1 from the library and 2 from Go, and 2.5 gives you 2 against 3. We read both rules from the source, since we can't run a quota here. If you want the other behaviour, `maxprocs.RoundQuotaFunc` and `maxprocs.Min` [change it](https://pkg.go.dev/go.uber.org/automaxprocs/maxprocs#Option).
+
+**It reads the limit once.** `maxprocs.Set` looks at the quota, calls `runtime.GOMAXPROCS(n)` and returns an undo function. Go's own approach keeps watching, but the [docs](https://pkg.go.dev/runtime#GOMAXPROCS) say that calling `GOMAXPROCS` yourself switches the automatic updates off. So if you import the library on Go 1.25 and your container has a limit, you've swapped a live setting for a fixed one. That matters if your platform changes CPU limits on running containers. (`runtime.SetDefaultGOMAXPROCS` gets Go's behaviour back.)
+
+## Where it bites
+
+Two things. Both compile and pass `go vet`.
+
+<details>
+<summary>The blank import logs in its own style, in the middle of your JSON logs</summary>
+
+Here's a service that logs JSON, with the blank import. Then the same service, calling `maxprocs.Set` with a logger that writes through `slog`:
+
+<Session guide="libraries-automaxprocs" run="noisy" />
+
+The blank import runs the library's `init` function, which uses the standard `log` package. So its line goes to standard error before `main` starts, with the old `2026/12/18 11:01:17` timestamp and no JSON. A log collector will drop it or file it as a parse error. The second program has the same line as a normal JSON record, and `maxprocs.Set` is also the form that returns an error.
+
+<Files guide="libraries-automaxprocs" dir="ws" files={['noisy/main.go', 'quiet/main.go']} />
+
+</details>
+
+<details>
+<summary>A newer Go doesn't switch on Go's own version until the go line says so</summary>
+
+You upgraded the toolchain to 1.27, so you have container awareness, right? Not if your `go.mod` still says `go 1.24`. The `go` line picks which [GODEBUG defaults](https://go.dev/doc/godebug) your program is built with, and the two that matter here, `containermaxprocs` and `updatemaxprocs`, are off for 1.24 and below. This program prints the defaults baked into its own binary. We build it with the module as it is, and with a copy of `go.mod` whose `go` line says 1.24:
+
+<Session guide="libraries-automaxprocs" run="gate" />
+
+With `go 1.27` there's nothing to switch on: the defaults are the new behaviour. With `go 1.24`, `containermaxprocs=0` and `updatemaxprocs=0` are there in the binary. Without a CPU limit we can't show the effect on `GOMAXPROCS`, only the setting, which the [runtime source](https://github.com/golang/go/blob/go1.27.4/src/runtime/cgroup_linux.go) reads. This is where automaxprocs still earns its place: it ignores the `go` line.
+
+<Files guide="libraries-automaxprocs" dir="ws" files={['gate/main.go']} />
+
+</details>
+
+We also looked for a bite in the quota maths. The rounding difference is the nearest thing, and it's a choice, not a bug.
+
+## What else is out there
+
+The real alternative is **Go itself**, from 1.25, with a `go` line to match.
+
+The rest are tools for other parts of keeping a service up. None replaces this one, and they're listed at equal weight.
+
+**[OpenFeature](/libraries/openfeature/)** is for feature flags without tying your code to one vendor. You code against its API and plug in a provider for whichever flag service you use.
+
+**[httprate](/libraries/httprate/)** is rate limiting as `net/http` middleware, using a sliding window counter. Its README now warns that the keys that trust client-sent IP headers are deprecated, because a client can fake them, so read that before choosing a key.
+
+**[Sentry SDK](/libraries/sentry-sdk/)** is the official Go client for Sentry. It sends errors and panics there, so you need a Sentry account or your own server.
+
+**[gofakeit](/libraries/gofakeit/)** makes realistic fake data, with over 300 functions by its README's count, for tests, seeds and load tests.
+
+## If an AI writes your automaxprocs code
+
+An assistant will often add the blank import to every service, as it would have before Go 1.25. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Before adding go.uber.org/automaxprocs, check the go line in go.mod and the Go version. From Go 1.25 with "go 1.25" or later, the runtime already follows the container CPU limit.
+- If the library is used, call maxprocs.Set with a logger that writes through the service's own logger. Do not use the blank import in a service that logs JSON.
+- Do not set the GOMAXPROCS environment variable in a manifest next to it: the library steps aside when it is set.
+- If a CPU limit is below 2 or not a whole number, say which rounding is wanted. automaxprocs rounds down, Go rounds up with a minimum of 2.
+```
+
+## The health check, in full
+
+automaxprocs, with the four libraries named above:
+
+<Session guide="libraries-automaxprocs" run="health" />
+
+## Related on this site
+
+- [The scheduler: goroutines, threads and GOMAXPROCS](/learn/scheduler/), for what a P is and what Go 1.25 changed
+- [OOMKilled at 40% memory](/articles/oomkilled-at-40-percent/), for the memory side of the same cgroup limits, with real kills
+- [Logging and observability](/libraries/logging-observability/), for structured logging in services
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and automaxprocs v1.6.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The runner's container has no CPU limit and a read-only cgroup, so no run shows a quota being applied. Everything about quotas and rounding comes from the library's source and Go's docs, and says so. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,177 @@
+---
+title: "Handle Unicode, legacy encodings and languages in Go with x/text"
+description: "What golang.org/x/text adds to Go's strings: Turkish casing, Unicode normalization, legacy encodings, sorting by language. Real runs, bites, alternatives."
+sidebar:
+  label: "x/text"
+lib:
+  name: "x/text"
+  job: "work-with-strings-and-text"
+  facts:
+    what: 'x/text is, in its README, "supplementary Go packages for text processing, many involving Unicode".'
+    source: "From its README. A program that imports it needs no other module: the go.sum for this page's programs has only x/text's two lines."
+    repo: "https://github.com/golang/text"
+    version: "v0.45.0"
+    released: "9 Dec 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "9 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Ask Go for the upper case of `istanbul` and you get `ISTANBUL`. Ask x/text with Turkish rules and you get `İSTANBUL`, with a dot on the capital I. Try `straße` too: Go gives you `STRAßE`, which still has the lowercase ß in it. `strings.ToUpper` isn't broken. It does the same thing for every language.
+
+</div>
+
+[x/text](https://github.com/golang/text) is the Go team's collection of packages for everything `strings` leaves out: casing by language, Unicode normalization, language-aware sorting, local number formats, language tags like `de-CH`, and old character encodings such as Shift JIS and Windows-1252. You import the packages you need: [`cases`](https://pkg.go.dev/golang.org/x/text/cases), [`collate`](https://pkg.go.dev/golang.org/x/text/collate), [`encoding`](https://pkg.go.dev/golang.org/x/text/encoding) (with `charmap`, `japanese` and friends), [`language`](https://pkg.go.dev/golang.org/x/text/language), [`message`](https://pkg.go.dev/golang.org/x/text/message) and [`unicode/norm`](https://pkg.go.dev/golang.org/x/text/unicode/norm), plus `runes` and `transform`.
+
+## Why it makes sense
+
+A Go string is a pile of UTF-8 bytes, and the standard library treats it that way. [`sort.Strings`](https://pkg.go.dev/sort#Strings) sorts by bytes, so every capital letter comes before every lowercase one. `==` compares bytes, so two strings that look identical can differ. And [`strings.Title`](https://pkg.go.dev/strings#Title) is deprecated, pointing to `golang.org/x/text/cases`.
+
+The standard library covers some of it: [`strings.EqualFold`](https://pkg.go.dev/strings#EqualFold) compares ignoring case, and [`unicode/utf8`](https://pkg.go.dev/unicode/utf8) handles UTF-8. You'll want x/text when text comes from outside and isn't English: a file from a Japanese system that predates UTF-8, an `Accept-Language` header, a list a Swedish user expects in Swedish order.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.45.0, released on 9 December 2026, the same day as the last push. It has shipped about monthly: v0.42.0 on 8 September, v0.43.0 on 9 October, v0.44.0 on 9 November ([dates from deps.dev](https://api.deps.dev/v3/systems/go/packages/golang.org%2Fx%2Ftext)). It's still version 0.x, under BSD-3-Clause.
+
+[github.com/golang/text](https://github.com/golang/text) is a mirror. The README says the repository is [go.googlesource.com/text](https://go.googlesource.com/text), and issues go to [go.dev/issues](https://go.dev/issues) with "x/text:" at the start of the title. As of 18 December the mirror isn't archived, and v0.45.0 has no known advisories.
+
+Older versions do: a [denial of service from a crafted `Accept-Language` header](https://pkg.go.dev/vuln/GO-2022-1059) (fixed in v0.3.8), an [infinite loop on invalid input in normalization](https://pkg.go.dev/vuln/GO-2026-5970) (v0.39.0), and a [panic parsing crafted input in `secure/precis`](https://pkg.go.dev/vuln/GO-2026-6629) (v0.41.0). All three involve input the program didn't write. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Five questions the standard library answers one way:
+
+<Files guide="libraries-x-text" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-x-text" run="run" />
+
+Upper-casing took a language: Turkish gives the dotted İ, and German turns ß into SS. The two spellings of `café` are five bytes against six, because one is a single é and the other is an `e` plus a separate accent mark. `norm.NFC` turns both into the single-character form, and then they match. `message` printed one number three ways, and `japanese.ShiftJIS` turned six bytes into 日本語. Sorting differs too: plain `sort.Strings` puts `Zoo` first, English collation puts `ärger` after `apple`, and Swedish collation puts `ärger` and `öl` after `Zoo`.
+
+## What's unusual about it
+
+**Every transformation is a `transform.Transformer`.** Casing, normalizing, removing characters and encoding all share it, so [`transform.Chain`](https://pkg.go.dev/golang.org/x/text/transform#Chain) can run several in a row, and [`transform.String`](https://pkg.go.dev/golang.org/x/text/transform#String) applies the result to a string.
+
+**The data travels with your program.** The rules for languages and character sets are generated tables ([the README](https://github.com/golang/text/blob/v0.45.0/README.md) says how to regenerate them), and they end up in your binary. Four tiny programs: one that prints a line, one using `cases`, one using `message`, and one using those plus collation and two Asian encodings.
+
+<Session guide="libraries-x-text" run="sizes" />
+
+That's about 2.3 MB for the plain one, 2.7 for `cases`, 2.9 for `message` and 4.7 for the last.
+
+## Where it bites
+
+<details>
+<summary>One Caser shared between goroutines gives wrong answers</summary>
+
+A `cases.Caser` looks like a plain value, so you build one at the top and use it everywhere. Eight goroutines sharing one, then the same eight with one each:
+
+<Session guide="libraries-x-text" run="bite1" />
+
+Every answer should be `Hello World`, but some have NUL bytes and others have capitals in the wrong places. The [doc comment](https://github.com/golang/text/blob/v0.45.0/cases/cases.go#L35-L36) says it: "A Caser may be stateful and should therefore not be shared between goroutines." The wrong answers vary from run to run, and an earlier scratch version panicked inside `cases.(*context).next`. Make one `Caser` per goroutine. [`cases.Fold`](https://github.com/golang/text/blob/v0.45.0/cases/cases.go#L86-L88) is the exception: its doc says it is stateless and safe to share.
+
+<Files guide="libraries-x-text" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>Title casing lowercases the rest of every word</summary>
+
+The old `strings.Title` next to `cases.Title`, with and without `NoLower`:
+
+<Session guide="libraries-x-text" run="bite2" />
+
+`strings.Title` turned `McDonald's` into `McDonald'S`. `cases.Title` fixes that, but lowercases everything after the first letter of each word, so `iPhone`, `McDonald's` and `USA` all lose their capitals. [`NoLower`](https://github.com/golang/text/blob/v0.45.0/cases/cases.go#L107-L108) switches that off, and then `iPhone` becomes `IPhone`. No setting gets all three right, so keep your own list of brand names and check it first.
+
+<Files guide="libraries-x-text" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Removing accents leaves Ø, Ł and Æ behind</summary>
+
+The usual recipe for "café" to "cafe" is a chain: split letters into base and accents with `norm.NFD`, drop the accents with `runes.Remove`, and recombine with `norm.NFC`. The second column is that. The third adds a replacer for what's left:
+
+<Session guide="libraries-x-text" run="bite3" />
+
+The recipe handled `Crème brûlée` and `Đà Nẵng` (except the Đ), but `Søren`, `Łukasz`, `Ærø` and `straße` came out unchanged, with no error. NFD only splits a letter Unicode defines as a base plus an accent, and those aren't. The replacer is a choice: `ø` could become `o` or `oe`.
+
+<Files guide="libraries-x-text" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>Encoders refuse, replace or escape, and decoders never complain</summary>
+
+Latin-1 has no euro sign. Three ways to write one, then two decodes of invalid bytes:
+
+<Session guide="libraries-x-text" run="bite4" />
+
+The plain encoder gives an error and an empty string, so the `café` that would have worked is gone too. `ReplaceUnsupported` writes the byte `0x1a`, the ASCII substitute character, in the euro sign's place, with no error. Its [doc comment](https://github.com/golang/text/blob/v0.45.0/encoding/encoding.go#L228-L235) calls its use "strongly discouraged". `HTMLEscapeUnsupported` writes `&#8364;`, and its [doc](https://github.com/golang/text/blob/v0.45.0/encoding/encoding.go#L217-L223) warns the result can't be told from real input.
+
+Both decoders returned a nil error on garbage and put `�` in the text, so look for U+FFFD yourself.
+
+<Files guide="libraries-x-text" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+<details>
+<summary>language.Make hides its errors, and a Matcher's tag isn't language.German</summary>
+
+`language.Make` against `language.Parse` on three strings, then a `Matcher` holding English, German and Japanese, asked about a Swiss German user:
+
+<Session guide="libraries-x-text" run="bite5" />
+
+`Make` is [documented](https://github.com/golang/text/blob/v0.45.0/language/language.go#L41-L43) as `Parse` without the error: "In case of an error, a sensible default is returned." For `"english"` that default is `und`, "undetermined". For `"xx-not-valid"` it's `not`, which nobody meant, while `Parse` says `xx` is well-formed but unknown. Use `Parse` on user input.
+
+The matched tag for `de-CH` is `de-u-rg-chzzzz`, German with an extension that carries the user's region. The [`NewMatcher` docs](https://github.com/golang/text/blob/v0.45.0/language/match.go#L72-L76) say the tag is "augmented with the Unicode extension" of what the user asked for, so `tag == language.German` is false even though it matched. The index, 1 here, is the dependable part: it points at the German entry in your supported list.
+
+<Files guide="libraries-x-text" dir="ws" files={['bite5/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[strcase](/libraries/strcase/)** converts identifiers (snake_case, camelCase, kebab-case), unlike the natural-language casing `cases` does. Its README says it treats `ID` as `Id` out of the box, with a way to configure acronyms. The newest release is v0.3.0 (July 2023) and the last push was November 2023.
+
+**[slug](/libraries/slug/)** turns a title into a URL slug: its README turns `Hellö Wörld хелло ворлд` into `hello-world-khello-vorld`, and `影師` into `ying-shi`. It needs one other module, `gosimple/unidecode`, is MPL-2.0 licensed, and the newest release, v1.15.0, is from December 2024.
+
+**[levenshtein](/libraries/levenshtein/)** counts the edits between two strings, for "did you mean". Its README says it works with non-ASCII strings but doesn't normalize them, so normalize first (`norm.NFC` from this page). The newest release is v1.2.2, from October 2026.
+
+**[fuzzy](/libraries/fuzzy/)** is the matching an editor's file finder does, "in the style of Sublime Text, VSCode, IntelliJ IDEA" per its README, tuned for filenames and code symbols and Unicode-aware, with only the standard library as a dependency. The newest release is v0.1.3, from June 2026.
+
+**[regexp2](/libraries/regexp2/)** is for patterns Go's own [`regexp`](https://pkg.go.dev/regexp) leaves out, such as lookahead and backreferences. Its README says you're "likely better off" with `regexp` unless you need very complex patterns or .NET compatibility, and now says to install `github.com/dlclark/regexp2/v2` (a v2 release from 17 December, in the table below). The v1 line's newest is v1.12.0, from April 2026.
+
+## If an AI writes your x/text code
+
+All of these compile:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never share a cases.Caser between goroutines. Create one per goroutine. Only cases.Fold is documented as safe to share.
+- cases.Title lowercases the rest of each word, so "iPhone" and "McDonald's" come out wrong. Do not use strings.Title. Keep a list of exceptions for brand names.
+- Stripping accents with norm.NFD, runes.Remove and norm.NFC leaves ø, ł, æ, đ and ß alone. Add a strings.NewReplacer for them and decide what each becomes.
+- Do not use encoding.ReplaceUnsupported to avoid an encoding error. It writes a control character. Decoders never return an error, so check the result for U+FFFD.
+- Use language.Parse for user input, not language.Make. Use the index a Matcher returns, not tag == language.German.
+```
+
+## The health check, in full
+
+x/text and the five libraries above:
+
+<Session guide="libraries-x-text" run="health" />
+
+The GitHub columns say "unknown" because GitHub's limit for requests without a token ran out. From `gh api` on 18 December, none of the six is archived, and the last pushes were: x/text 9 December 2026, strcase 29 November 2023, slug 23 December 2024, levenshtein 17 October 2026, fuzzy 24 June 2026, regexp2 17 December 2026.
+
+## Related on this site
+
+- [Strings, bytes and runes](/learn/strings-bytes-runes/), for what a Go string is
+- [Goroutines](/learn/goroutines/), for why a shared `Caser` goes wrong
+- [strcase](/libraries/strcase/), [slug](/libraries/slug/), [levenshtein](/libraries/levenshtein/) and [fuzzy](/libraries/fuzzy/), for four of the libraries above
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and golang.org/x/text v0.45.0 on Linux (arm64). Every program is complete and every output is from a real run. The `Caser` output and the health table are one run each and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

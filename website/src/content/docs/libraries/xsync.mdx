@@ -1,0 +1,174 @@
+---
+title: "Share maps and counters between goroutines in Go with xsync"
+description: "What xsync gives Go for concurrent maps, counters and queues, timed against a mutex and sync.Map, with four real gotchas, a health check and alternatives."
+sidebar:
+  label: "xsync"
+lib:
+  name: "xsync"
+  job: "reach-for-another-data-structure"
+  facts:
+    what: 'xsync is "Concurrent data structures for Go".'
+    source: "From its GitHub description. It has no dependencies of its own, and needs Go 1.24 or newer."
+    repo: "https://github.com/puzpuzpuz/xsync"
+    version: "v4.5.2"
+    released: "13 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "13 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Let two goroutines write to the same Go map and the runtime kills your program with `fatal error: concurrent map writes`. So you put a mutex round it, and now every goroutine queues at one door. xsync is a map (and a counter, and some queues) built so they mostly don't have to wait for each other.
+
+</div>
+
+[xsync](https://github.com/puzpuzpuz/xsync) offers "more scalable alternatives for some of the data structures from the standard `sync` package, but not only": a concurrent `Map`, a `Counter`, a reader-biased `RBMutex` and three kinds of queue.
+
+## Why it makes sense
+
+Go's [own FAQ](https://go.dev/doc/faq#atomic_maps) says plain maps aren't safe for concurrent writes because making every map pay for a mutex "would slow down most programs and add safety to few". So the usual answer is a `map` and a `sync.RWMutex`, and for most programs that's the right one. There's also [`sync.Map`](https://pkg.go.dev/sync#Map), but its docs say "most code should use a plain Go map instead, with separate locking", and that it's tuned for keys written once and read often, or goroutines that each use their own keys.
+
+xsync is for the case in between: many goroutines, many cores, one map they all read and write. The same work done each way, from one goroutine per CPU: a shared counter, then a map that's read 95% of the time:
+
+<Session guide="libraries-xsync" run="bench" />
+
+That's one run on a shared 4-CPU arm64 VM, so read it loosely. The mutex was last at counting. Of the maps, `xsync.Map` came first and `sync.Map` last. I ran it four more times: `sync.Map` was last every time, and `xsync.Map` was first in three and tied with the mutex in the fourth.
+
+`atomic.Int64` beat `xsync.Counter` here, and won three of four more runs. With four CPUs there's hardly a crowd. `Counter` [spreads its count over one cache line per stripe](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/counter.go#L23-L36), and its docs say a plain `atomic.Int64` suits counters that exist in large numbers. The README's [benchmarks](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/BENCHMARKS.md) came from a bigger machine, so I haven't quoted them.
+
+With a few cores, or a handful of goroutines, you won't see a reason to switch, and a mutex round a map is easy to reason about.
+
+## Is anyone still looking after it?
+
+Yes. We used v4.5.2, released on 13 December 2026, and the last push was that same day. It's Apache-2.0, not archived, with no known advisories, as of 18 December. It's on its fourth major version, so the import path ends in `/v4`. The README says v4 removed the non-generic types and kept the old `*Of` names as aliases. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Eight goroutines serve a website. Every request bumps the counter for its page, and a running total:
+
+<Files guide="libraries-xsync" dir="ws" files={['app/main.go', 'app/go.mod']} />
+
+<Session guide="libraries-xsync" run="run" />
+
+Eight thousand, and the pages add up. `Compute` runs your function on the old value while holding a lock on that one part of the map, so "read, add one, write back" can't be interrupted, and other keys carry on. `Size` reads a count without walking the map.
+
+## What's unusual about it
+
+**You build everything with a `New` function.** A `sync.Map` works as soon as you declare it, but the [docs say](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/map.go#L93-L95) "the zero value is not usable" for an `xsync.Map`. The same goes for `Counter` and the queues. `RBMutex` is the exception: its zero value works but loses its speed advantage.
+
+**`LoadOrCompute` fills a cache once.** If a hundred goroutines ask for the same missing key together, the README says the value [isn't computed over and over](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/README.md): once one has stored it, the rest get that value without running their own function. For that plus expiry and eviction, you want a cache library, like [otter](/libraries/otter/) (xsync's README says its data structures can be found in otter's source).
+
+**The queues each have one job.** `MPMCQueue` is bounded, with many producers and consumers. `SPSCQueue` is bounded, with exactly one of each. `UMPSCQueue` has no limit, many producers and exactly one consumer. The `Try` methods never block, and the README warns that a failed `TryEnqueue` [doesn't prove the queue is full](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/README.md): it can lose a race, so you retry.
+
+An `MPMCQueue` [rounds its capacity up to a power of two](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/mpmcqueue.go#L80-L82). The unbounded queue's docs say that with nobody reading it "will eventually consume all available memory and crash the process". Five million integers into one, with no reader:
+
+<Files guide="libraries-xsync" dir="ws" files={['queues/main.go']} />
+
+<Session guide="libraries-xsync" run="queues" />
+
+1,000 turned into 1,024, and the producer never waited. That's what the unbounded queue is for, and exactly its problem: a buffered channel would have stopped the producer when its buffer filled. (The heap figure is one run.)
+
+## Where it bites
+
+<details>
+<summary>The zero value panics</summary>
+
+If you're used to `sync.Map` and `sync.Mutex`, you'll declare a variable and start using it. First a `sync.Map`, then an `xsync.Map`:
+
+<Session guide="libraries-xsync" run="zero" />
+
+The `sync.Map` was fine. The `xsync.Map` died with a nil pointer dereference inside `Store`, because nothing had set up its table. The fix is `xsync.NewMap[string, int]()`, called in the constructor of any struct with a map field.
+
+<Files guide="libraries-xsync" dir="ws" files={['zero/main.go']} />
+
+</details>
+
+<details>
+<summary>Load then Store loses updates</summary>
+
+The map is safe for concurrent use, so surely this is fine: read the number, add one, write it back. Eight goroutines each do that a thousand times, next to a `Compute` doing the same job:
+
+<Session guide="libraries-xsync" run="lost" />
+
+Nothing crashed, and most of the counts vanished (this run kept 2,146 of 8,000). Each call is safe on its own, but between your `Load` and your `Store`, somebody else loaded the same number and wrote back the same answer. Safe isn't atomic. If the new value depends on the old one, use `Compute`. (A `sync.Map` loses counts the same way.)
+
+<Files guide="libraries-xsync" dir="ws" files={['lost/main.go']} />
+
+</details>
+
+<details>
+<summary>Calling the map from inside Compute can deadlock</summary>
+
+`Compute` holds a lock while your function runs. If your function writes to the same map, on the same key, it asks for a lock it already holds:
+
+<Session guide="libraries-xsync" run="reentrant" />
+
+That's Go's deadlock detector, and the trace shows `Store` waiting on a `sync.Mutex`. We had one goroutine, so the runtime could see nobody would wake us. In a real program other goroutines keep running and the detector stays quiet.
+
+The [docs for `Compute`](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/map.go#L688-L694) say the function "must not modify the map, including calls to `Map.Clear`, or iterate it", and that such calls "may wait for the locked bucket, directly or through a concurrent resize". So a different key might pass your test and hang in production. Reads that don't lock, like `Load` and `Size`, are fine.
+
+<Files guide="libraries-xsync" dir="ws" files={['reentrant/main.go']} />
+
+</details>
+
+<details>
+<summary>LoadAndStore on a missing key returns your own value</summary>
+
+`sync.Map` has `Swap`, and xsync's version is called `LoadAndStore`. For a missing key, they return different things:
+
+<Session guide="libraries-xsync" run="swap" />
+
+`Swap` hands back `nil` and `false`. `LoadAndStore` hands back the value you just stored, and `false`. `if previous != 0` as "there was something here" is now true for every new key. The [doc comment](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/map.go#L524-L534) says so: look at `loaded`, and ignore the first result unless it's `true`.
+
+<Files guide="libraries-xsync" dir="ws" files={['swap/main.go']} />
+
+</details>
+
+One more is in the docs, and I haven't run it. `Map` [stores copies of your values](https://github.com/puzpuzpuz/xsync/blob/v4.5.2/map.go#L97-L100), so if the value is a pointer, a slice or a map, "access to the data it refers to is not synchronized by the Map".
+
+## What else is out there
+
+**[golang-set](/libraries/golang-set/)** is a generic set, with a thread-safe version and a non-thread-safe one (README). Its current major version is v3 (September 2026), after v2.9.0 in April.
+
+**[gods](/libraries/gods/)** is the big box: lists, stacks, queues, trees, heaps, sets and ordered maps. Its README says thread safety "is not a concern of this project, this should be handled at a higher level", so the mutex is yours to add. The last push was March 2025. The newest version the module proxy lists for the main path is v1.18.1, from April 2022, plus a `v2.0.0-alpha` tag from January 2024.
+
+**[roaring](/libraries/roaring/)** is for very large sets of integers. Its README describes keeping the set of all documents or rows that match some property, with fast unions and intersections.
+
+**[bloom](/libraries/bloom/)** answers "have I probably seen this?" in very little memory. Its README says it can give false positives but never false negatives, and you need to know how many items to expect up front.
+
+## If an AI writes your xsync code
+
+An assistant that knows `sync.Map` will write xsync code that compiles and then breaks in one of the ways above. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Create xsync.Map, Counter and the queues with their New functions. Never declare a zero value (var m xsync.Map[K, V]): it panics on first use.
+- Change a stored value from its old value with Map.Compute. Load followed by Store loses updates between goroutines.
+- Inside the function you give Compute or LoadOrCompute, do not write to, clear or iterate the same map. Load and Size are fine. It can deadlock.
+- Map.LoadAndStore returns the value you passed in when the key was missing. Check its loaded result, not whether the first result is zero.
+- For a plain counter use atomic.Int64. Use xsync.Counter only for one hot counter written from many cores.
+- UMPSCQueue never blocks the producer, so it never pushes back. Use a bounded queue if nothing guarantees the consumer keeps up.
+```
+
+## The health check, in full
+
+xsync, with the four libraries named above:
+
+<Session guide="libraries-xsync" run="health" />
+
+GitHub's unauthenticated limit ran out during that run, so the last two columns say "unknown". From GitHub on 18 December 2026: none of the five is archived. Last pushes were 13 December (xsync), 12 December (roaring), 19 November (bloom), 2 October (golang-set) and 12 March 2025 (gods).
+
+## Related on this site
+
+- [sync](/learn/sync/), for `Mutex`, `RWMutex`, `Once` and `sync.Map` from the start
+- [The race detector](/learn/race-detector/), for finding the Load-then-Store bug
+- [Atomics and the memory model](/learn/memory-model-atomics/), for what `atomic.Int64` is doing
+- [Caching](/libraries/caching/), for when what you want is a cache and not a map
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and xsync v4.5.2 on Linux (arm64, 4 CPUs). Every output is from a real run. The timings, the heap figure and the lost count are single runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

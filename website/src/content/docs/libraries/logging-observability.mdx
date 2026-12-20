@@ -1,0 +1,259 @@
+---
+title: "Go logging and observability: slog, zap, zerolog, OpenTelemetry, Prometheus"
+description: "Go logging and observability by running them: log/slog first, then zap, zerolog, OpenTelemetry traces and metrics, Prometheus /metrics and pprof."
+sidebar:
+  label: "Logging and observability"
+library:
+  order: 12
+  group: "Run it in production"
+  need: "See what it's doing"
+  libs:
+    - { name: "log/slog", at: "the-standard-library-first-logslog", about: "Built-in structured logging. Start here." }
+    - { name: "zap", at: "zap", about: "Very fast structured logging, with a lot of control." }
+    - { name: "zerolog", at: "zerolog", about: "Very fast JSON logging with a chained API." }
+    - { name: "OpenTelemetry", at: "traces-metrics-and-logs-opentelemetry", about: "Traces and metrics you can send to almost any backend." }
+    - { name: "Prometheus", at: "metrics-for-prometheus-client_golang", about: "Counters and histograms on a /metrics endpoint." }
+    - { name: "pprof", at: "profiling-a-running-program-nethttppprof", about: "Built in. Shows where a running program spends its time and memory." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+When a service misbehaves in production, you need to see inside it. That's three jobs: writing logs, exporting metrics and traces, and profiling the program while it runs. The standard library does the first and the last, with [`log/slog`](https://pkg.go.dev/log/slog) (since Go 1.21) and [`net/http/pprof`](https://pkg.go.dev/net/http/pprof). You'll run each of those first and see when it's enough.
+
+Then come the libraries people add: the two fast loggers, zap and zerolog, each with its handler for slog; OpenTelemetry for traces, metrics and logs; and the Prometheus client for a `/metrics` endpoint. One benchmark compares the loggers on the same log line.
+
+Every library is at its newest release on 28 November 2026 (the versions are in the note at the end), run with Go 1.27.5.
+
+<Remember>Log with `log/slog` and call its API everywhere. Move to zerolog or zap only when a benchmark of your own logging shows the cost. Use OpenTelemetry for traces, the Prometheus client for a Prometheus stack, and serve pprof on a port the public cannot reach.</Remember>
+
+## The standard library first: log/slog
+
+`log/slog` is structured logging in the standard library. Each record has a time, a level, a message and key-value attributes, and a [`Handler`](https://pkg.go.dev/log/slog#Handler) decides how it's written. Two handlers come with it, [`TextHandler`](https://pkg.go.dev/log/slog#TextHandler) (`key=value`) and [`JSONHandler`](https://pkg.go.dev/log/slog#JSONHandler). This program uses both, adds fields to every line with `With`, nests some with `WithGroup`, and lets two types decide how they're logged:
+
+<Files guide="libraries-logging-observability" dir="slog" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="slog" only={[0]} />
+
+What the output shows:
+
+- **The same call in two formats.** The handler is the only thing that changed between the first two lines. Code that logs takes a `*slog.Logger`, and `main` decides the format.
+- **`With` and `WithGroup`.** `request_id` appears on every line from `req` without being repeated in each call, and the fields after `WithGroup("http")` are nested under `"http"`.
+- **A type decides how it is logged.** `User` and `Token` implement [`LogValuer`](https://pkg.go.dev/log/slog#LogValuer), "any Go value that can convert itself into a Value for logging". The user became `{"id":7,"domain":"example.com"}`, without the email, and the token became `"REDACTED"`. That holds in every handler and every call site, which a rule like "remember not to log the token" doesn't.
+- **The `Debug` line is missing.** `HandlerOptions.Level` "reports the minimum record level that will be logged", and "If Level is nil, the handler assumes LevelInfo". The second logger takes a [`LevelVar`](https://pkg.go.dev/log/slog#LevelVar), so its level changes while the program runs: its `Debug` line printed, and its `Info` line after `level.Set(slog.LevelWarn)` did not.
+- **No time on any line**, because `ReplaceAttr` removed it. `ReplaceAttr` "is called to rewrite each non-group attribute before it is logged", and "If ReplaceAttr returns a zero Attr, the attribute is discarded" ([HandlerOptions](https://pkg.go.dev/log/slog#HandlerOptions)). It's here only so the page's output is the same on every run. The same hook renames keys or redacts by key.
+
+Look at `took` on the last line: `1500000`. `JSONHandler` writes a `time.Duration` as an integer number of nanoseconds (its source says "Do what json.Marshal does"). zap and zerolog each use a different unit, as their runs below show.
+
+### Gotcha: a missing key or value still compiles
+
+The logging methods take their key-value pairs as `...any`, so the compiler can't check that they pair up. The doc of [`Logger.Log`](https://pkg.go.dev/log/slog#Logger.Log) says what happens to one that doesn't: "the argument is treated as a value with key "!BADKEY"":
+
+<Files guide="libraries-logging-observability" dir="snippet-slog-badkey" files={['main.go']} run="slog-badkey" />
+
+The program ran, exited 0 and wrote `"!BADKEY":"admin"` and `"!BADKEY":3`. A dashboard that filters on `admin` or `attempt` finds nothing. `go vet` found both: its [slog check](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/slog) "reports calls where an argument in a key position is neither a string nor a slog.Attr, and where a final key is missing its value". But `go test` doesn't run it. It runs "a high-confidence subset of the default go vet checks", and the list in `go help test` (atomic, bools, buildtag, directive, errorsas, ifaceassert, nilfunc, printf, stdversion, stringintconv, tests) has no `slog`. Tests pass on this code, so run `go vet ./...` itself in CI. The third call mixes an `Attr` and a pair and is fine. Using `slog.Int`, `slog.String` and the other `Attr` constructors (or `LogAttrs`, which takes only `Attr`s) makes the mistake impossible.
+
+### Gotcha: SetDefault takes over the log package, at Info
+
+[`slog.SetDefault`](https://pkg.go.dev/log/slog#SetDefault) makes a logger the one that `slog.Info` and the other top-level functions use. Its doc goes on: "After this call, output from the log package's default Logger (as with log.Print, etc.) will be logged using l's Handler". So if your program or any library it uses still calls `log.Printf`, those lines change format and get a level:
+
+<Files guide="libraries-logging-observability" dir="snippet-slog-default" files={['main.go']} run="slog-default" />
+
+Before `SetDefault`, `slog.Info` wrote through the `log` package (`INFO slog before SetDefault n=1`) and `slog.Debug` was dropped. After it, `log.Print` became a JSON record at `INFO`. Then the default became a handler at `Warn`, and the line `log.Print with a Warn-level default: dropped` never appeared. Every `log.Print` in the program, and in every library it uses, disappeared without an error. [`slog.SetLogLoggerLevel`](https://pkg.go.dev/log/slog#SetLogLoggerLevel) "sets the level at which those calls are logged" after `SetDefault`, so after `SetLogLoggerLevel(slog.LevelWarn)` the line came back as `WARN`. If you raise the default level, decide what level `log.Print` lines should have.
+
+### When slog is enough
+
+For most services, slog is enough. It has levels, structured fields, JSON output, groups, redaction through `LogValuer`, a level that can change at run time, and `go vet` checks its calls. Because it's in the standard library, any library can accept a `*slog.Logger` without making you depend on its choice of logger. The program has no dependencies and builds to 4.0 MB ([the numbers](#dependencies)).
+
+What slog doesn't do: sampling (dropping repeats of a noisy line), log rotation, writing to several places with a level each, or a console format with colours. Each of these is a `Handler` you write or import. Speed is the other reason people give for zap and zerolog, and the [benchmark below](#what-the-benchmark-shows) measures it on this page's log line.
+
+## The pick: slog's API, with zerolog or zap when you need the speed
+
+The pick on this page is to write `slog` calls everywhere, and change only the handler if logging turns out to cost too much. Both fast loggers now ship a `slog.Handler`, so the choice of backend stays in `main`. Whether swapping the handler saves the cost is another question, and the [benchmark](#what-the-benchmark-shows) answers it: in its run, slog over zerolog cost about as much as slog's own JSON handler. The speed of zap and zerolog is in their own APIs. Code in a hot path that has to log fast has to call them directly.
+
+### zap
+
+zap is "Blazing fast, structured, leveled logging in Go" from Uber ([zap README, v1.28.0](https://github.com/uber-go/zap/blob/v1.28.0/README.md)). It has two APIs. The `Logger` takes a typed field per value (`zap.Int`, `zap.String`) and "allocates far less, but it only supports structured logging". The `SugaredLogger` takes key-value pairs and `printf`-style formats, like slog. Its README says it is stable: "All APIs are finalized, and no breaking changes will be made in the 1.x series of releases". The slog handler lives in a separate module, `go.uber.org/zap/exp`, at v0.3.0. It's v0, and the [Go docs](https://go.dev/doc/modules/version-numbers) say a v0 module "makes no stability or backward compatibility guarantees": its v0.3.0 [changelog](https://github.com/uber-go/zap/blob/exp/v0.3.0/exp/CHANGELOG.md) lists "Breaking changes", and its newest release was in October 2024.
+
+<Files guide="libraries-logging-observability" dir="zap" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="zap" only={[0]} />
+
+`zap.NewProductionConfig()` gives JSON at `Info` and above with "Stacktraces are included on logs of ErrorLevel and above" ([NewProductionConfig](https://pkg.go.dev/go.uber.org/zap#NewProductionConfig)), which the `save failed` line shows. The time and the caller were switched off here so the output stays the same on every run. The production encoder writes the time as `"ts"` in seconds since 1970 (`EpochTimeEncoder`). The duration came out as `0.0015`: the production encoder writes seconds (`SecondsDurationEncoder`). The last line went through `zapslog`, slog's API with zap's encoder underneath.
+
+### Gotcha: the production logger drops repeated lines
+
+`zap.NewProduction` samples. Its doc says: "Sampling is enabled at 100:100 by default, meaning that after the first 100 log entries with the same level and message in the same second, it will log every 100th entry with the same level and message in the same second." That protects a service from a log storm, and it also drops lines you may be looking for:
+
+<Files guide="libraries-logging-observability" dir="snippet-zap-sampling" files={['main.go']} run="zap-sampling" />
+
+1,000 warnings, each with a different order number, became 109 lines: the first 100, then the 200th, 300th, and so on. 891 orders aren't in the log, and nothing in the output says lines were dropped. That's fine if "payment declined" only matters as a rate. It's wrong if each line is a record someone will search for by order number during an incident. Set `cfg.Sampling = nil` for such loggers, or give them a message of their own.
+
+### zerolog
+
+zerolog calls itself a "Zero Allocation JSON Logger": "The zerolog package provides a fast and simple logger dedicated to JSON output", whose "unique chaining API allows zerolog to write JSON (or CBOR) log events by avoiding allocations and reflection" ([zerolog README, v1.35.1](https://github.com/rs/zerolog/blob/v1.35.1/README.md)). Each event is a chain: a level, typed fields, then `Msg`. Since v1.35.0 (March 2026) zerolog has its own slog handler, [`zerolog.NewSlogHandler`](https://pkg.go.dev/github.com/rs/zerolog#NewSlogHandler); before that, you needed a third-party module such as samber/slog-zerolog. It's in the main module, at v1, so this page uses it:
+
+<Files guide="libraries-logging-observability" dir="zerolog" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="zerolog" only={[0]} />
+
+The clock is fixed through `zerolog.TimestampFunc` so the output stays the same. Leave it alone in a real program. `took` is `1.5`: zerolog writes durations in milliseconds (`DurationFieldUnit = time.Millisecond` in its `globals.go`). The README says the slog handler "supports all `slog` features including `WithAttrs`, `WithGroup`, nested groups". The group came out as a dotted key, `"http.method":"GET"`, where slog's JSON handler and zap's handler both wrote a nested object, `"http":{"method":"GET"}`. A log pipeline that parses one shape won't find the other.
+
+So the same `1500 * time.Microsecond` was `1500000` in slog, `0.0015` in zap and `1.5` in zerolog. If you move from one logger to another, or run two in one fleet, check the units first. Otherwise an alert on `took > 1000` means something different on each service.
+
+### Gotcha: a zerolog event without Msg is never written
+
+The README says it as a warning: "the chain must have either the `Msg` or `Msgf` method call. If you forget to add either of these, the log will not occur and there is no compile time error to alert you of this":
+
+<Files guide="libraries-logging-observability" dir="snippet-zerolog-msg" files={['main.go']} run="zerolog-msg" />
+
+The `bob` error never appeared, and `go vet` printed nothing: it has no check for this. A missing `Msg` on an error path means the one line you need during an outage was never written. `Send()` writes an event with no message, as the `cy` line shows. The same run shows that fields aren't de-duplicated: the last line is a JSON object with `"user"` twice, and for such an object RFC 8259 says "the behavior of software that receives such an object is unpredictable" ([RFC 8259, section 4](https://www.rfc-editor.org/rfc/rfc8259#section-4)).
+
+### zap or zerolog
+
+Both are mature, MIT-licensed and at v1. zerolog was the faster of the two in [this page's benchmark](#what-the-benchmark-shows), its slog handler is in the main module at v1, and its API is one chain per event. zap has more built in: sampling, a level that can change at run time (`AtomicLevel`) and cores that write to several places, and Uber maintains it. Its slog handler is v0 in a separate module. Pick zerolog for the smallest, fastest JSON logger, and zap when you want its configuration and are already using it.
+
+## What the benchmark shows
+
+The speed claims above come from this benchmark, not from either project's README. Each benchmark writes the same line to `io.Discard`: a message and four fields (two strings, an int and a duration) as JSON with a time. The `Disabled` ones log at `Debug` to a logger at `Info`, which is what most `Debug` calls in production do:
+
+<Files guide="libraries-logging-observability" dir="bench" files={['bench_test.go']} />
+<Session guide="libraries-logging-observability" run="bench" />
+
+The times are one run on the runner image's machine, with other programs running beside it. They change from run to run, so run the benchmark on your own machine and your own log lines before you rely on them. In this run:
+
+- **zerolog's own API was the fastest** (about 300 ns per line, 0 allocations), roughly three times faster than slog's JSON handler (about 940 ns, 0 allocations).
+- **zap was slower than slog here** (about 1,550 ns and 1 allocation of 256 bytes, for the four fields). zap's README reports zap faster than slog, with "Log a message and 10 fields" as its case. Ten fields is a different line, and slog stores up to five attributes in the record without allocating. Measure your own.
+- **slog over zerolog or zap was no faster than slog alone** (about 1,040 ns and 2,140 ns). The cost of the slog API (`...any` arguments, building a `Record`) is paid before the handler runs.
+- **A disabled call is cheap in slog and zerolog** (about 20 ns and 9 ns, 0 allocations), but a disabled zap call still allocated 256 bytes, the size of the four `zap.Field` values (64 bytes each), although `Debug` wrote nothing. `if ce := log.Check(zap.DebugLevel, "request"); ce != nil { ce.Write(...) }` brought it to about 28 ns and 0 allocations.
+
+The allocation counts are the stable part and come out the same on every run. At about 1 µs a line, a service that writes 1,000 lines a second spends about a millisecond of CPU per second on logging. That's why slog is the pick for most services, and why the fast loggers matter only at much higher volumes.
+
+## Traces, metrics and logs: OpenTelemetry
+
+[OpenTelemetry](https://opentelemetry.io/docs/languages/go/) is the vendor-neutral standard for traces, metrics and logs. You instrument once with its API, and an exporter sends the data to whichever backend you use (Jaeger, Tempo, Honeycomb, Datadog, a collector). Its README marks all three signals in Go as stable: "Traces | Stable", "Metrics | Stable", "Logs | Stable" ([OpenTelemetry-Go README, v1.47.0](https://github.com/open-telemetry/opentelemetry-go/blob/v1.47.0/README.md)). For traces it is the pick, because there is no standard-library alternative and nothing else has its range of backends.
+
+This program uses all three signals with the stdout exporters, so it runs offline. A real service swaps them for OTLP exporters and changes nothing else. One request makes a span and a child span, a log record from slog through the [otelslog bridge](https://pkg.go.dev/go.opentelemetry.io/contrib/bridges/otelslog), a counter and a histogram:
+
+<Files guide="libraries-logging-observability" dir="otel" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="otel" only={[0]} />
+
+Trace and span ids are random in real programs, and the exporters write times. Both were fixed or left out so the output stays the same here. The output shows the parts that matter:
+
+- **Spans are exported when they end**, so the child (`SELECT books`) came first. Its `Parent` is the outer span's id, `00f0000000000001`, and both share one `TraceID`. That link is what a tracing UI draws as a tree.
+- **The log record carries the trace.** `InfoContext(ctx, ...)` was given the span's context, and the record has the same `TraceID` and `SpanID`. A backend can jump from this log line to the request it belongs to, which plain logs can't.
+- **The metrics were exported once, at `mp.Shutdown`**: the counter at `2`, and the histogram with `BucketCounts` `[0,1,1,0]` for the bounds `[10,50,100]` (one value between 10 and 50, one between 50 and 100), `Sum` 82.
+
+The stdout exporters are for development. The log exporter's doc says it "is intended to be used for testing and debugging; it is not meant for production use" ([stdoutlog](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/stdout/stdoutlog)), and it's v0.23.0, while the log SDK itself is v1.47.0. `WithSyncer` is also for examples: the SDK doc calls it "not recommended for production use" and says "The WithBatcher option is recommended for production use instead" ([sdk/trace](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace#WithSyncer)). That leads to the gotcha.
+
+### Gotcha: spans lost without an error
+
+There are two common ways to lose every span, and neither tells you. A tracer taken from the global provider before `otel.SetTracerProvider` has run belongs to the default, a no-op. And `WithBatcher` queues spans and exports them in the background, so a program that returns without `Shutdown` loses what's still queued:
+
+<Files guide="libraries-logging-observability" dir="snippet-otel-lost" files={['main.go']} run="otel-lost" />
+
+The first span wasn't recording. The second was recording, ended, and never printed: the program returned before the batcher exported it. No error appeared in either case, so you'd find out only when a trace you need is missing. Set the providers up first thing in `main`, and `defer` their `Shutdown` with a context that has a timeout, so a service that stops sends what it still holds.
+
+## Metrics for Prometheus: client_golang
+
+If your metrics go to Prometheus, the [Prometheus Go client](/libraries/prometheus/) is the direct route: you define metrics, and `promhttp` serves them at `/metrics` for Prometheus to scrape. OpenTelemetry can do this too, with its [Prometheus exporter](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/prometheus), but in a Prometheus stack client_golang is the project's own library, and the one [Prometheus's guide to instrumenting a Go application](https://prometheus.io/docs/guides/go-application/) uses. This program counts requests by route and status code, observes a histogram, and makes the scrape Prometheus would make:
+
+<Files guide="libraries-logging-observability" dir="prometheus" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="prometheus" only={[0]} />
+
+- **The counter has one series per combination of labels**: `code="200"` with 2 and `code="404"` with 1. Every distinct label value is a new series that Prometheus stores. A label filled from a user id or a raw path makes series without limit. Keep label values to a small, known set (the route pattern, not the URL).
+- **The histogram** wrote cumulative buckets (`le="0.05"` counts everything up to 50 ms, so 3), a `_sum` and a `_count`.
+- **`books_db_errors_total` is missing.** It was registered, but a `CounterVec` has no series until `WithLabelValues` is called for some labels. An alert on `rate(books_db_errors_total[5m]) > 0` sees no data, not zero, until the first error. Call `failures.WithLabelValues("insert")` at start-up for each label value you know, so the series starts at 0.
+
+The program registered its metrics on `prometheus.NewRegistry()`, not the default registry. The reason is the next gotcha.
+
+### Gotcha: the default registry, and registering twice
+
+`promhttp.Handler()` serves the default registry, which "comes registered with a Collector for Go runtime metrics (via NewGoCollector) and a Collector for process metrics (via NewProcessCollector)" ([package doc, v1.25.0](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus)). And `MustRegister` panics on a second metric with the same name:
+
+<Files guide="libraries-logging-observability" dir="snippet-prom-default" files={['main.go']} run="prometheus-default" />
+
+The default registry exported 40 metric families before the program defined any: 29 `go_*`, 9 `process_*` and 2 `promhttp_*`. Those are useful, but they cost scrape time and storage on every instance. The panic is the other surprise: `panic: duplicate metrics collector registration attempted`. It happens when a constructor that registers metrics runs twice, as in a test that builds the server once per test case. A registry per server, passed in, avoids both problems.
+
+## Profiling a running program: net/http/pprof
+
+The standard library also serves profiles over HTTP. The [package doc](https://pkg.go.dev/net/http/pprof) says it "is typically only imported for the side effect of registering its HTTP handlers", which "all begin with /debug/pprof/". `go tool pprof` reads the CPU, heap, goroutine, mutex and block profiles it serves, from a live program. This program serves pprof's handlers on their own mux, apart from the public one, does some work, and fetches two profiles:
+
+<Files guide="libraries-logging-observability" dir="pprof" files={['main.go']} />
+<Session guide="libraries-logging-observability" run="pprof" only={[1, 2]} />
+
+The public server answered `/debug/pprof/` with 404 and the debug server with 200. `goroutine?debug=1` is the text form, with the number of goroutines on its first line. The heap profile, read by `go tool pprof -top`, puts `main.main` at the top with about 128 MB in use: the 2,000 buffers of 64 KiB the program kept (125 MiB). The heap profile is sampled, so its figures are estimates and change a little between runs (this session is one run). For a CPU profile, `go tool pprof http://host:port/debug/pprof/profile?seconds=30` works the same way. The [diagnostics guide](https://go.dev/doc/diagnostics) covers the rest.
+
+### Gotcha: the blank import serves pprof on your public server
+
+`import _ "net/http/pprof"` registers its handlers on `http.DefaultServeMux`, the mux that `http.ListenAndServe(addr, nil)` and `http.HandleFunc` use. A service whose public server serves `DefaultServeMux` serves the profiles to anyone:
+
+<Files guide="libraries-logging-observability" dir="snippet-pprof-default" files={['main.go']} run="pprof-default" />
+
+Both `/debug/pprof/` and `/debug/pprof/cmdline` answered 200 on the public server. That second one is the program's command line, where some programs pass secrets. Register the handlers on a mux of your own, as the main program does, and serve it only on localhost or an internal port.
+
+## Dependencies
+
+Each session ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts). The takeaway: both fast loggers are light, and OpenTelemetry and client_golang are where the weight is. Here's the slog program:
+
+<Session guide="libraries-logging-observability" run="slog" only={[1, 2, 3, 4]} />
+
+For zap with zapslog:
+
+<Session guide="libraries-logging-observability" run="zap" only={[1, 2, 3, 4]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| log/slog | 3,986,591 | 2 | 1 | 1 |
+| zap v1.28.0 + zap/exp v0.3.0 | 6,878,940 | 23 | 11 | 4 |
+| zerolog v1.35.1 | 4,293,744 | 16 | 8 | 5 |
+| OpenTelemetry v1.47.0 (three signals, stdout) | 8,837,911 | 174 | 30 | 18 |
+| client_golang v1.25.0 | 13,561,625 | 69 | 33 | 10 |
+| net/http/pprof | 9,680,049 | 2 | 1 | 1 |
+
+<Session guide="libraries-logging-observability" run="zerolog" only={[1, 2, 3, 4]} title="zerolog" />
+<Session guide="libraries-logging-observability" run="otel" only={[1, 2, 3, 4]} title="OpenTelemetry" />
+<Session guide="libraries-logging-observability" run="prometheus" only={[1, 2, 3, 4]} title="client_golang" />
+<Session guide="libraries-logging-observability" run="pprof" only={[0, 3, 4, 5]} title="net/http/pprof" />
+
+The sizes of the last three include `net/http` and `httptest`, which the logging programs don't use. So compare those three with each other, and the loggers with slog. Both loggers are light: zap compiles itself, its `exp` module and `multierr`; zerolog compiles itself, `golang.org/x/sys` and two of mattn's terminal modules (`go-colorable`, `go-isatty`, for its console writer):
+
+<Session guide="libraries-logging-observability" run="zerolog" only={[5]} title="zerolog" />
+
+OpenTelemetry has the heaviest graph on the page, 174 lines, though most of its 18 compiled modules are its own (one module per signal, SDK and exporter):
+
+<Session guide="libraries-logging-observability" run="otel" only={[5]} title="OpenTelemetry" />
+
+client_golang compiles 10 modules, among them Protocol Buffers (`google.golang.org/protobuf`, for the protobuf exposition format) and `procfs`, which reads `/proc` for the process metrics:
+
+<Session guide="libraries-logging-observability" run="prometheus" only={[5]} title="client_golang" />
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for every module this page uses, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-logging-observability" run="health" />
+
+Nothing to flag: no advisories, nothing deprecated or archived, every one the newest release, all permissively licensed. zap/exp is the one to watch. It's v0, and it hasn't released since October 2024, although the zap repository it lives in is still maintained.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| Structured logs for a service | `log/slog` with `JSONHandler`, `Attr` constructors and `go vet` |
+| Secrets kept out of logs | A `LogValue` method on the type, or `ReplaceAttr` by key |
+| The fastest JSON logging, measured on your own lines | zerolog's own API (its `NewSlogHandler` for code that uses slog) |
+| Sampling, run-time levels and several outputs, built in | zap, with `Sampling` set for what you can afford to drop |
+| Distributed traces, and logs linked to them | OpenTelemetry, with `WithBatcher` and a deferred `Shutdown` |
+| Metrics scraped by Prometheus | client_golang with a registry of your own |
+| Profiles from a running service | `net/http/pprof` on a separate mux and a private port |
+
+The community agrees more here than on the web page. Since Go 1.21, slog has been the standard library's answer for structured logging, and both fast loggers now ship a handler for it. zap and zerolog remain the choice where logging volume is high, and in code written before slog. For metrics the split is between client_golang and OpenTelemetry's metrics. In a Prometheus stack client_golang is simpler, and if you already send traces through OpenTelemetry you can send metrics the same way.
+
+## Read more
+
+- [log/slog](https://pkg.go.dev/log/slog), the [Go blog post on slog](https://go.dev/blog/slog), the [slog handler guide](https://github.com/golang/example/blob/master/slog-handler-guide/README.md), [net/http/pprof](https://pkg.go.dev/net/http/pprof) and the [diagnostics guide](https://go.dev/doc/diagnostics).
+- [zap](https://pkg.go.dev/go.uber.org/zap), [zapslog](https://pkg.go.dev/go.uber.org/zap/exp/zapslog), [zerolog](https://pkg.go.dev/github.com/rs/zerolog), [OpenTelemetry Go](https://opentelemetry.io/docs/languages/go/), [client_golang](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus).
+- The [net/http lesson](/learn/net-http/) for the servers these programs run, and the [benchmarks and profiles lesson](/learn/benchmarks-profiles/) for `go test -bench` and pprof from tests.
+- [How this section picks libraries](/libraries/how-we-pick/) and the [command line and configuration page](/libraries/cli-config/).
+
+<Aside type="note" title="How this page was checked">
+On 28 November 2026 (UTC) the newest releases of zap (v1.28.0), zap/exp (v0.3.0), zerolog (v1.35.1), OpenTelemetry Go (v1.47.0, with stdoutlog v0.23.0 and contrib/bridges/otelslog v0.21.0) and client_golang (v1.25.0) were the newest on proxy.golang.org, and every program on this page ran against them in the site's runner image with Go 1.27.5. The versions are pinned in each folder's `go.mod` and `go.sum`, written by `go get` and `go mod tidy` in the same image. Every output shown is from those runs. The benchmark, the pprof session and the health table change between runs and are one run each. Quotations are from each project's README and source at the pinned tag, from the package docs at those versions, and from the Go 1.27.4 standard library's docs. The health table is re-run weekly. A newer release may change a detail here, and a detail found out of date is a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

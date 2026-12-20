@@ -1,0 +1,341 @@
+# Redis in a weekend: one Go module (redis/, standard library only) that grows a Redis stage
+# by stage. The judge is the real redis-cli (and redis-benchmark), from Debian's redis-tools,
+# installed inside each session. redis-server is installed only in the sessions that compare
+# against the real thing, which come last.
+#
+# redis/pong/    answers +PONG to anything.
+# redis/listen/  prints the bytes redis-cli sends.
+# redis/naive/   SET and GET, one conn.Read per command.
+# redis/resp/    the RESP reader and writers that the later stages share.
+# redis/framed/  reads whole commands, one client at a time.
+# redis/many/    a goroutine per client, and a map with no lock.
+# redis/locked/  get and set each take a mutex, and INCR is a get then a set.
+# redis/atomic/  the mutex is held for the whole command.
+# redis/expire/  SET ... EX, keys checked when they're read.
+# redis/sweep/   plus a goroutine that samples keys and deletes the dead ones.
+# redis/aof/     plus an append-only file of every write, replayed on start.
+# redis/pxat/    the same, writing down a date where the client said EX.
+# redis/final/   the same, with Redis's error messages and its idea of an integer.
+# redis/compare.sh asks a real Redis and ours the questions in redis/questions.txt.
+name: redis
+sessions:
+  pong:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./pong
+      - cmd: ./ourredis
+        background: true
+        ready: listening
+      - cmd: redis-cli ping
+      - cmd: redis-cli get password
+      - cmd: redis-cli launch the missiles
+
+  listen:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./listen
+      - cmd: ./ourredis 2>&1 | tee heard.txt
+        background: true
+        ready: listening
+      - cmd: redis-cli set name gopher
+      - cmd: sleep 0.5; tail -n 1 heard.txt
+        show: "$ tail -n 1 heard.txt"
+
+  naive:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./naive
+      - cmd: ./ourredis 2>&1 | tee server.log
+        show: "$ ./ourredis"
+        background: true
+        ready: listening
+      - cmd: redis-cli set name gopher
+      - cmd: redis-cli get name
+      - cmd: redis-cli get nobody
+      - cmd: seq 2000 > numbers.txt
+      - cmd: tail -n 3 numbers.txt
+      - cmd: redis-cli -x set count < numbers.txt
+      - cmd: sleep 0.5; tail -n 3 server.log
+        show: "$ tail -n 3 server.log"
+        varies: true
+      - cmd: redis-cli get count | tail -n 3
+
+  framed:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./framed
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: seq 2000 > numbers.txt
+      - cmd: redis-cli -x set count < numbers.txt
+      - cmd: redis-cli get count | tail -n 3
+      - cmd: (sleep 30 | redis-cli) > /dev/null 2>&1 & sleep 1
+        show: "$ sleep 30 | redis-cli &     # a client that connects and then says nothing"
+      - cmd: timeout -v 5 redis-cli ping
+        expect: fail
+
+  many:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./many
+      - cmd: ./ourredis 2>&1 | tee server.log
+        show: "$ ./ourredis"
+        background: true
+        ready: listening
+      - cmd: (sleep 30 | redis-cli) > /dev/null 2>&1 & sleep 1
+        show: "$ sleep 30 | redis-cli &     # our silent friend again"
+      - cmd: timeout -v 5 redis-cli ping
+      - cmd: redis-benchmark -c 50 -n 200000 -r 100000 -t set > /dev/null 2>&1; sleep 2
+        show: "$ redis-benchmark -c 50 -n 200000 -r 100000 -t set"
+        expect: any
+        timeout: 120
+      - cmd: grep -m 1 -A 9 'fatal error' server.log
+        varies: true
+
+  locked:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./locked
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-benchmark -c 50 -n 100000 incr visitors > /dev/null 2>&1
+        show: "$ redis-benchmark -c 50 -n 100000 incr visitors"
+        timeout: 180
+      - cmd: redis-cli get visitors
+        varies: true
+
+  race:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: CGO_ENABLED=1 go build -race -o ourredis ./locked
+        show: "$ go build -race -o ourredis ./locked"
+      - cmd: ./ourredis 2>&1 | tee server.log
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-benchmark -c 50 -n 20000 incr visitors > /dev/null 2>&1
+        show: "$ redis-benchmark -c 50 -n 20000 incr visitors"
+        timeout: 180
+      - cmd: redis-cli get visitors
+        varies: true
+      - cmd: grep -c 'DATA RACE' server.log
+        expect: any
+
+  atomic:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./atomic
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-benchmark -c 50 -n 100000 incr visitors > /dev/null 2>&1
+        show: "$ redis-benchmark -c 50 -n 100000 incr visitors"
+        timeout: 180
+      - cmd: redis-cli get visitors
+
+  expire:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./expire
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli set reset-token k7Qp2x ex 3
+      - cmd: redis-cli get reset-token
+      - cmd: sleep 4
+      - cmd: redis-cli get reset-token
+      - cmd: seq -f 'set session:%g logged-in ex 1' 10000 | redis-cli > /dev/null
+      - cmd: sleep 5
+      - cmd: redis-cli dbsize
+
+  sweep:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./sweep
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: seq -f 'set session:%g logged-in ex 1' 10000 | redis-cli > /dev/null
+      - cmd: sleep 5
+      - cmd: redis-cli dbsize
+
+  amnesia:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./sweep
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli set name gopher
+      - cmd: kill -9 $(pidof ourredis)
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli get name
+
+  aof:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./aof
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli set name gopher
+      - cmd: kill -9 $(pidof ourredis); sleep 0.5
+        show: "$ kill -9 $(pidof ourredis)"
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli get name
+      - cmd: tr -d '\r' < appendonly.aof
+        show: "$ cat appendonly.aof"
+
+  reset:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./aof
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli set reset-token k7Qp2x ex 3
+      - cmd: redis-cli get reset-token
+      - cmd: sleep 5
+      - cmd: redis-cli get reset-token
+      - cmd: kill -9 $(pidof ourredis); sleep 0.5
+        show: "$ kill -9 $(pidof ourredis)"
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli get reset-token
+      - cmd: tr -d '\r' < appendonly.aof
+        show: "$ cat appendonly.aof"
+
+  pxat:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./pxat
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli set reset-token k7Qp2x ex 3
+      - cmd: redis-cli get reset-token
+      - cmd: sleep 5
+      - cmd: redis-cli get reset-token
+      - cmd: kill -9 $(pidof ourredis); sleep 0.5
+        show: "$ kill -9 $(pidof ourredis)"
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli get reset-token
+      - cmd: tr -d '\r' < appendonly.aof
+        show: "$ cat appendonly.aof"
+        varies: true
+
+  real-aof:
+    dir: redis
+    steps:
+      - cmd: command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)
+        timeout: 600
+      - cmd: redis-server --appendonly yes --save '' | grep --line-buffered 'Ready to accept'
+        show: "$ redis-server --appendonly yes --save '' &     # the real one"
+        background: true
+        ready: Ready to accept connections
+      - cmd: redis-cli set reset-token k7Qp2x ex 3
+      - cmd: sleep 1.5; cat appendonlydir/*.incr.aof | tr -d '\r'
+        show: "$ cat appendonlydir/*.incr.aof"
+        varies: true
+
+  compare-before:
+    dir: redis
+    steps:
+      - cmd: command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./pxat
+      - cmd: redis-server --save '' | grep --line-buffered 'Ready to accept'
+        show: "$ redis-server --port 6379 &     # the real one"
+        background: true
+        ready: Ready to accept connections
+      - cmd: ./ourredis -addr :6380
+        show: "$ ./ourredis -addr :6380 &     # ours"
+        background: true
+        ready: listening
+      - cmd: bash compare.sh
+
+  compare-after:
+    dir: redis
+    steps:
+      - cmd: command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./final
+      - cmd: redis-server --save '' | grep --line-buffered 'Ready to accept'
+        show: "$ redis-server --port 6379 &     # the real one"
+        background: true
+        ready: Ready to accept connections
+      - cmd: ./ourredis -addr :6380
+        show: "$ ./ourredis -addr :6380 &     # ours"
+        background: true
+        ready: listening
+      - cmd: bash compare.sh
+
+  tell:
+    dir: redis
+    steps:
+      - cmd: command -v redis-cli >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go build -o ourredis ./final
+      - cmd: ./ourredis
+        show: "$ ./ourredis &"
+        background: true
+        ready: listening
+      - cmd: redis-cli lpush groceries eggs
+      - cmd: redis-cli launch the missiles
+
+  versions:
+    dir: redis
+    steps:
+      - cmd: command -v redis-server >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends redis-tools redis-server >/dev/null 2>&1)
+        timeout: 600
+      - cmd: go version && redis-cli --version && redis-server --version

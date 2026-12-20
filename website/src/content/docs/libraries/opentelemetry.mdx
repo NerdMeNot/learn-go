@@ -1,0 +1,134 @@
+---
+title: "Trace, measure and log a request in Go with OpenTelemetry"
+description: "What OpenTelemetry adds to Go services: traces, metrics and logs linked by one trace id, a runnable example, two places it bites, and what else is out there."
+sidebar:
+  label: "OpenTelemetry"
+lib:
+  name: "OpenTelemetry"
+  job: "logging-observability"
+  facts:
+    what: 'OpenTelemetry-Go is "the Go implementation of OpenTelemetry", a set of APIs "to directly measure performance and behavior of your software and send this data to observability platforms".'
+    source: "From its README. The README marks traces, metrics and logs as Stable."
+    repo: "https://github.com/open-telemetry/opentelemetry-go"
+    version: "v1.47.0 (used here; v1.48.0 came out on 3 Dec 2026)"
+    released: "2 Oct 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+A request takes four seconds. It went through your API, asked a second service for a price, then asked a database for a row. Your logs say each of those finished. They don't say which one ate the four seconds, and the log line from the second service has nothing on it that matches the log line from the first. OpenTelemetry's answer is to stamp one id on everything the request touches, so a tool can lay the pieces out as a tree.
+
+</div>
+
+[OpenTelemetry](https://opentelemetry.io/docs/languages/go/) (people say "otel") is a standard for three kinds of data about a running program. A *trace* is the tree of timed steps one request took. A *metric* is a number you keep counting, like requests per route. A *log* is the line of text you already write. You add its API to your code once, and an *exporter* sends the data to whichever backend your team runs. This page is about the Go library, [opentelemetry-go](https://github.com/open-telemetry/opentelemetry-go), and how the three kinds fit together.
+
+## Why it makes sense
+
+Start with what you may not need. If you have one service and you only want to read what happened, [`log/slog`](https://pkg.go.dev/log/slog) in the standard library is enough, and you can stop here. If all you want is a `/metrics` page for Prometheus, its own client is the shorter road.
+
+Traces are where OpenTelemetry has no real rival on this page. The standard library has nothing for them, and the other libraries here don't do them. The moment a request crosses two programs, you need an id that travels with it, and this is the standard that tracing backends such as Jaeger, Tempo, Honeycomb and Datadog agree on. Moving to a different backend means changing the exporter, a few lines in `main`.
+
+The cost is size, and we count it below.
+
+## Is anyone still looking after it?
+
+Yes, a lot. The recorded runs on this page used v1.47.0 (2 October 2026). By 18 December there was a newer one, v1.48.0, from 3 December, so you'll get a slightly newer library than we ran. The repository was pushed to on 18 December, it isn't archived, it's licensed Apache-2.0, and deps.dev lists no security advisories for either version. The README marks traces, metrics and logs as Stable. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+This program uses all three signals, and it runs offline because the exporters write to standard output. In a real service you'd swap them for OTLP exporters that send to a collector, and the rest of the code stays as it is. One request makes a span with a child span, writes a log line through `slog`, and updates a counter and a histogram:
+
+<Files guide="libraries-logging-observability" dir="otel" files={['main.go']} />
+
+And here is what it printed:
+
+<Session guide="libraries-logging-observability" run="otel" only={[0]} />
+
+We fixed the random ids and left out the times so the output is the same on every run. Three things to look at:
+
+- **The child came out first.** A span is exported when it ends, so `SELECT books` printed before `GET /books/{id}`. Its `Parent` is the outer span's id, `00f0000000000001`, and both have the same `TraceID`. That link is what a tracing screen draws as a tree.
+- **The log line knows which request it came from.** We called `InfoContext(ctx, ...)` with the span's context, and the log record has the same `TraceID` and `SpanID`. From a log line you can jump to the whole request. Plain logs can't do that.
+- **The metrics printed once, at the end.** They came out when `mp.Shutdown` ran: the counter at `2`, and a histogram where one request fell between 10 and 50 ms and one between 50 and 100 ms.
+
+## What's unusual about it
+
+**You write against the API, and the SDK is a separate module.** Library code can create spans with only the small `otel` API module and doesn't care what's behind it. Your `main` picks the real SDK and exporters. If nobody does, the calls quietly do nothing, which is both useful and, as you'll see below, a trap.
+
+**Your logs stay `slog`.** The [otelslog bridge](https://pkg.go.dev/go.opentelemetry.io/contrib/bridges/otelslog) is a `slog.Handler` that turns each record into an OpenTelemetry log record and attaches the trace from the context you passed.
+
+**Some modules have their own version numbers.** The SDKs are v1.47.0, but the stdout log exporter is v0.23.0 and the otelslog bridge is v0.21.0. The exporter's docs say it ["is intended to be used for testing and debugging; it is not meant for production use"](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/stdout/stdoutlog), which is why this example is only an example.
+
+## Where it bites
+
+Two things, both with real output from the run above.
+
+<details>
+<summary>Spans disappear and nothing says so</summary>
+
+There are two easy ways to lose every span without an error. The first is asking for a tracer from the global provider before `otel.SetTracerProvider` has run: that tracer belongs to the default provider, which does nothing. The second is `WithBatcher`, the option the [SDK docs recommend for production](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace#WithSyncer). It queues spans and exports them in the background, so a program that returns without calling `Shutdown` throws away whatever is still queued. (The example above used `WithSyncer`, which the same docs call "not recommended for production use", and that's the only reason its spans printed.)
+
+<Files guide="libraries-logging-observability" dir="snippet-otel-lost" files={['main.go']} run="otel-lost" />
+
+The first span reported `recording: false`. The second was recording, ended normally, and never printed a thing. No error in either case, so you find out when the trace you need isn't in your backend. Set the providers up first thing in `main`, and `defer` their `Shutdown` with a context that has a timeout, so a service that's stopping still sends what it holds.
+
+</details>
+
+<details>
+<summary>It's the heaviest dependency on the comparison page</summary>
+
+This isn't a bug, but it's something that bites a small tool. We built the three-signal example above and counted what it pulled in. Plain `log/slog`, for comparison, was a 3,986,591-byte program with 2 lines in `go mod graph` and 1 module.
+
+<Session guide="libraries-logging-observability" run="otel" only={[1, 2, 3, 4]} />
+
+That's 8,837,911 bytes, 174 graph lines, 30 modules in the build list and 18 compiled in, the most of the libraries on the comparison page. Most of the 18 are OpenTelemetry's own, one module per signal, SDK and exporter. It's fine for a service and a lot for a small command-line tool. Add only the signals you use: a service that wants traces doesn't have to install the metrics and log SDKs.
+
+</details>
+
+## What else is out there
+
+The [comparison page](/libraries/logging-observability/#traces-metrics-and-logs-opentelemetry) runs them side by side. They do different jobs, so you may well use several.
+
+**[log/slog](/libraries/slog/)** is built in, and it's where to start. It writes the logs, and it's the thing OpenTelemetry's bridge plugs into.
+
+**[zap](/libraries/zap/)** is very fast structured logging with a lot of control. It's for programs that log at high volume. It has no traces.
+
+**[zerolog](/libraries/zerolog/)** is very fast JSON logging with a chained API. Same job as zap, a different feel.
+
+**[Prometheus's Go client](/libraries/logging-observability/#metrics-for-prometheus-client_golang)** gives you counters and histograms on a `/metrics` endpoint. If your stack is Prometheus and you don't need traces, it's the direct route. OpenTelemetry can feed Prometheus too, through its own [Prometheus exporter](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/prometheus).
+
+**[pprof](/libraries/pprof/)** is built in. It shows where a running program spends its time and memory, which is a different question from where a request spent its time.
+
+## If an AI writes your OpenTelemetry code
+
+An assistant can produce a tracing setup that compiles, runs, and exports nothing. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In main, create the tracer, meter and logger providers and call otel.SetTracerProvider before any code calls otel.Tracer.
+- Use sdktrace.WithBatcher in services, and defer each provider's Shutdown with a context that has a timeout. WithSyncer and the stdout exporters are for examples and tests.
+- Pass the request's context to slog (InfoContext, not Info) so log records carry the trace and span ids.
+- Install only the OpenTelemetry modules for the signals the service uses. The full set adds about 18 compiled modules.
+```
+
+## The health check, in full
+
+This is the shared health check from the comparison page. It covers every module that page uses, so OpenTelemetry's rows are the ones starting `go.opentelemetry.io`. It ran on 28 November 2026 against v1.47.0; the figures I quote above for 18 December (newest version, last push, no advisories) come from the Go module proxy, GitHub and deps.dev on that day.
+
+<Session guide="libraries-logging-observability" run="health" />
+
+## Related on this site
+
+- [Logging and observability](/libraries/logging-observability/), for the same program written with slog, zap, zerolog, Prometheus and pprof
+- [Context and cancellation](/learn/context/), for the `ctx` that carries the trace from one function to the next
+- [Error and log style](/learn/error-log-style/), for what a log line should say before you add a trace to it
+- [Graceful shutdown](/learn/shutdown-structured/), for where the deferred `Shutdown` calls belong
+
+<Aside type="note" title="How this page was checked">
+The programs and outputs on this page are the recorded runs from the comparison page, made on 19 December 2026 with Go 1.27.5 and OpenTelemetry-Go v1.47.0 on Linux (arm64). Nothing here was run again. Everything printed is from a real run, with trace ids fixed and times left out. Sending data to a real backend (OTLP, a collector, Jaeger) was not run here. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

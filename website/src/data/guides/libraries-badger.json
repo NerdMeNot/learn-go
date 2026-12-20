@@ -1,0 +1,69 @@
+{
+ "id": "libraries-badger",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/dgraph-io/badger/v4\"\n)\n\nfunc main() {\n\tdir, err := os.MkdirTemp(\"\", \"links\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer os.RemoveAll(dir)\n\n\tdb, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\n\t// One transaction: all three keys land together, or none do.\n\terr = db.Update(func(txn *badger.Txn) error {\n\t\tfor k, v := range map[string]string{\n\t\t\t\"link/go\":     \"https://go.dev\",\n\t\t\t\"link/gopher\": \"https://go.dev/blog/gopher\",\n\t\t\t\"user/ana\":    \"ana@example.com\",\n\t\t} {\n\t\t\tif err := txn.Set([]byte(k), []byte(v)); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t\treturn nil\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t// Read one key.\n\terr = db.View(func(txn *badger.Txn) error {\n\t\titem, err := txn.Get([]byte(\"link/go\"))\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn item.Value(func(v []byte) error {\n\t\t\tfmt.Printf(\"link/go -> %s\\n\", v)\n\t\t\treturn nil\n\t\t})\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t// Walk every key that starts with \"link/\", in sorted order.\n\terr = db.View(func(txn *badger.Txn) error {\n\t\tit := txn.NewIterator(badger.DefaultIteratorOptions)\n\t\tdefer it.Close()\n\t\tfor it.Seek([]byte(\"link/\")); it.ValidForPrefix([]byte(\"link/\")); it.Next() {\n\t\t\tfmt.Printf(\"%s\\n\", it.Item().Key())\n\t\t}\n\t\treturn nil\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t// A key that expires by itself.\n\terr = db.Update(func(txn *badger.Txn) error {\n\t\treturn txn.SetEntry(badger.NewEntry([]byte(\"session/ana\"), []byte(\"abc123\")).WithTTL(time.Second))\n\t})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\ttime.Sleep(1500 * time.Millisecond)\n\terr = db.View(func(txn *badger.Txn) error {\n\t\t_, err := txn.Get([]byte(\"session/ana\"))\n\t\treturn err\n\t})\n\tfmt.Println(\"session/ana after 1.5s:\", err, errors.Is(err, badger.ErrKeyNotFound))\n}\n",
+   "conflict/main.go": "package main\n\nimport (\n\t\"encoding/binary\"\n\t\"errors\"\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\n\t\"github.com/dgraph-io/badger/v4\"\n)\n\nfunc read(txn *badger.Txn, key []byte) (uint64, error) {\n\titem, err := txn.Get(key)\n\tif errors.Is(err, badger.ErrKeyNotFound) {\n\t\treturn 0, nil\n\t}\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\tvar n uint64\n\terr = item.Value(func(v []byte) error {\n\t\tn = binary.BigEndian.Uint64(v)\n\t\treturn nil\n\t})\n\treturn n, err\n}\n\nfunc write(txn *badger.Txn, key []byte, n uint64) error {\n\tb := make([]byte, 8)\n\tbinary.BigEndian.PutUint64(b, n)\n\treturn txn.Set(key, b)\n}\n\nfunc main() {\n\tdir, err := os.MkdirTemp(\"\", \"counter\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer os.RemoveAll(dir)\n\tdb, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer db.Close()\n\n\tkey := []byte(\"visits\")\n\n\t// Two requests both read the counter, both add one, both try to save.\n\ta := db.NewTransaction(true)\n\tb := db.NewTransaction(true)\n\tna, _ := read(a, key)\n\tnb, _ := read(b, key)\n\tfmt.Println(\"a read\", na, \"and b read\", nb)\n\twrite(a, key, na+1)\n\twrite(b, key, nb+1)\n\tfmt.Println(\"a commit:\", a.Commit())\n\tfmt.Println(\"b commit:\", b.Commit())\n\n\t// b lost, so its work is gone. The fix is to run the whole\n\t// read-modify-write again in a fresh transaction.\n\terr = db.Update(func(txn *badger.Txn) error {\n\t\tn, err := read(txn, key)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn write(txn, key, n+1)\n\t})\n\tvar final uint64\n\tdb.View(func(txn *badger.Txn) error {\n\t\tfinal, _ = read(txn, key)\n\t\treturn nil\n\t})\n\tfmt.Println(\"after b runs again:\", final, err)\n}\n",
+   "footprint/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n\t\"syscall\"\n\n\t\"github.com/dgraph-io/badger/v4\"\n)\n\nfunc main() {\n\tdir, err := os.MkdirTemp(\"\", \"footprint\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer os.RemoveAll(dir)\n\tdb, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdb.Update(func(txn *badger.Txn) error {\n\t\treturn txn.Set([]byte(\"hello\"), []byte(\"world\"))\n\t})\n\n\tlist := func(label string) {\n\t\tfmt.Println(label)\n\t\tentries, _ := os.ReadDir(dir)\n\t\tfor _, e := range entries {\n\t\t\tinfo, _ := e.Info()\n\t\t\tst := info.Sys().(*syscall.Stat_t)\n\t\t\tfmt.Printf(\"  %-14s size %10d bytes, %10d on disk\\n\", e.Name(), info.Size(), st.Blocks*512)\n\t\t}\n\t}\n\tlist(\"one key written, database open:\")\n\n\t// Opening the same directory a second time.\n\t_, err = badger.Open(badger.DefaultOptions(dir).WithLogger(nil))\n\tfmt.Println(\"second Open:\", err)\n\n\tdb.Close()\n\tlist(\"after Close:\")\n}\n",
+   "go.mod": "module example.com/badger\n\ngo 1.27\n\nrequire github.com/dgraph-io/badger/v4 v4.9.6\n\nrequire (\n\tgithub.com/cespare/xxhash/v2 v2.3.0 // indirect\n\tgithub.com/dgraph-io/ristretto/v2 v2.2.0 // indirect\n\tgithub.com/dustin/go-humanize v1.0.1 // indirect\n\tgithub.com/go-logr/logr v1.4.3 // indirect\n\tgithub.com/go-logr/stdr v1.2.2 // indirect\n\tgithub.com/google/flatbuffers v25.2.10+incompatible // indirect\n\tgithub.com/klauspost/compress v1.18.0 // indirect\n\tgo.opentelemetry.io/auto/sdk v1.2.1 // indirect\n\tgo.opentelemetry.io/otel v1.41.0 // indirect\n\tgo.opentelemetry.io/otel/metric v1.41.0 // indirect\n\tgo.opentelemetry.io/otel/trace v1.41.0 // indirect\n\tgolang.org/x/sys v0.41.0 // indirect\n\tgoogle.golang.org/protobuf v1.36.7 // indirect\n)\n",
+   "go.sum": "github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=\ngithub.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/dgraph-io/badger/v4 v4.9.6 h1:IQqMPVGLNCQr1b4Mu8lHkYm/xyqFRsyKaFEtyLi9CCQ=\ngithub.com/dgraph-io/badger/v4 v4.9.6/go.mod h1:Xa9dAupjbwAacupWFCpa6YEn9E1PjBXkfZYr2I/8aWg=\ngithub.com/dgraph-io/ristretto/v2 v2.2.0 h1:bkY3XzJcXoMuELV8F+vS8kzNgicwQFAaGINAEJdWGOM=\ngithub.com/dgraph-io/ristretto/v2 v2.2.0/go.mod h1:RZrm63UmcBAaYWC1DotLYBmTvgkrs0+XhBd7Npn7/zI=\ngithub.com/dgryski/go-farm v0.0.0-20240924180020-3414d57e47da h1:aIftn67I1fkbMa512G+w+Pxci9hJPB8oMnkcP3iZF38=\ngithub.com/dgryski/go-farm v0.0.0-20240924180020-3414d57e47da/go.mod h1:SqUrOPUnsFjfmXRMNPybcSiG0BgUW2AuFH8PAnS2iTw=\ngithub.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=\ngithub.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=\ngithub.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=\ngithub.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=\ngithub.com/go-logr/logr v1.4.3/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=\ngithub.com/go-logr/stdr v1.2.2 h1:hSWxHoqTgW2S2qGc0LTAI563KZ5YKYRhT3MFKZMbjag=\ngithub.com/go-logr/stdr v1.2.2/go.mod h1:mMo/vtBO5dYbehREoey6XUKy/eSumjCCveDpRre4VKE=\ngithub.com/google/flatbuffers v25.2.10+incompatible h1:F3vclr7C3HpB1k9mxCGRMXq6FdUalZ6H/pNX4FP1v0Q=\ngithub.com/google/flatbuffers v25.2.10+incompatible/go.mod h1:1AeVuKshWv4vARoZatz6mlQ0JxURH0Kv5+zNeJKJCa8=\ngithub.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=\ngithub.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=\ngithub.com/klauspost/compress v1.18.0 h1:c/Cqfb0r+Yi+JtIEq73FWXVkRonBlf0CRNYc8Zttxdo=\ngithub.com/klauspost/compress v1.18.0/go.mod h1:2Pp+KzxcywXVXMr50+X0Q/Lsb43OQHYWRCY2AiWywWQ=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=\ngithub.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=\ngo.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=\ngo.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=\ngo.opentelemetry.io/otel v1.41.0 h1:YlEwVsGAlCvczDILpUXpIpPSL/VPugt7zHThEMLce1c=\ngo.opentelemetry.io/otel v1.41.0/go.mod h1:Yt4UwgEKeT05QbLwbyHXEwhnjxNO6D8L5PQP51/46dE=\ngo.opentelemetry.io/otel/metric v1.41.0 h1:rFnDcs4gRzBcsO9tS8LCpgR0dxg4aaxWlJxCno7JlTQ=\ngo.opentelemetry.io/otel/metric v1.41.0/go.mod h1:xPvCwd9pU0VN8tPZYzDZV/BMj9CM9vs00GuBjeKhJps=\ngo.opentelemetry.io/otel/trace v1.41.0 h1:Vbk2co6bhj8L59ZJ6/xFTskY+tGAbOnCtQGVVa9TIN0=\ngo.opentelemetry.io/otel/trace v1.41.0/go.mod h1:U1NU4ULCoxeDKc09yCWdWe+3QoyweJcISEVa1RBzOis=\ngolang.org/x/sys v0.41.0 h1:Ivj+2Cp/ylzLiEU89QhWblYnOE9zerudt9Ftecq2C6k=\ngolang.org/x/sys v0.41.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=\ngoogle.golang.org/protobuf v1.36.7 h1:IgrO7UwFQGJdRNXH/sQux4R1Dj1WAKcLElzeeRaXV2A=\ngoogle.golang.org/protobuf v1.36.7/go.mod h1:jduwjTPXsFjZGTmRluh+L6NjiWu7pchiJ2/5YcXBHnY=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "link/go -> https://go.dev\nlink/go\nlink/gopher\nsession/ana after 1.5s: Key not found true\n",
+    "exit": 0
+   }
+  ],
+  "conflict": [
+   {
+    "show": "$ go run ./conflict",
+    "cmd": "go run ./conflict",
+    "out": "a read 0 and b read 0\na commit: <nil>\nb commit: Transaction Conflict. Please retry\nafter b runs again: 2 <nil>\n",
+    "exit": 0
+   }
+  ],
+  "footprint": [
+   {
+    "show": "$ go run ./footprint",
+    "cmd": "go run ./footprint",
+    "out": "one key written, database open:\n  000001.vlog    size 2147483646 bytes,       4096 on disk\n  00001.mem      size  134217728 bytes,       4096 on disk\n  DISCARD        size    1048576 bytes,       4096 on disk\n  KEYREGISTRY    size         28 bytes,       4096 on disk\n  LOCK           size          4 bytes,       4096 on disk\n  MANIFEST       size         16 bytes,       4096 on disk\nsecond Open: Cannot acquire directory lock on \"/tmp/footprint4120610276\".  Another process is using this Badger database. err: resource temporarily unavailable\nafter Close:\n  000001.sst     size        181 bytes,       4096 on disk\n  000001.vlog    size         20 bytes,       4096 on disk\n  DISCARD        size    1048576 bytes,       4096 on disk\n  KEYREGISTRY    size         28 bytes,       4096 on disk\n  MANIFEST       size         30 bytes,       4096 on disk\n",
+    "exit": 0
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy && cat go.mod",
+    "cmd": "go mod tidy && cat go.mod",
+    "out": "module example.com/badger\n\ngo 1.27\n\nrequire github.com/dgraph-io/badger/v4 v4.9.6\n\nrequire (\n\tgithub.com/cespare/xxhash/v2 v2.3.0 // indirect\n\tgithub.com/dgraph-io/ristretto/v2 v2.2.0 // indirect\n\tgithub.com/dustin/go-humanize v1.0.1 // indirect\n\tgithub.com/go-logr/logr v1.4.3 // indirect\n\tgithub.com/go-logr/stdr v1.2.2 // indirect\n\tgithub.com/google/flatbuffers v25.2.10+incompatible // indirect\n\tgithub.com/klauspost/compress v1.18.0 // indirect\n\tgo.opentelemetry.io/auto/sdk v1.2.1 // indirect\n\tgo.opentelemetry.io/otel v1.41.0 // indirect\n\tgo.opentelemetry.io/otel/metric v1.41.0 // indirect\n\tgo.opentelemetry.io/otel/trace v1.41.0 // indirect\n\tgolang.org/x/sys v0.41.0 // indirect\n\tgoogle.golang.org/protobuf v1.36.7 // indirect\n)\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ test -z \"$(gofmt -l .)\"",
+    "cmd": "test -z \"$(gofmt -l .)\"",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/dgraph-io/badger/v4@v4.9.6 go.etcd.io/bbolt github.com/cockroachdb/pebble/v2 github.com/duckdb/duckdb-go/v2",
+    "cmd": "go run . -strict github.com/dgraph-io/badger/v4@v4.9.6 go.etcd.io/bbolt github.com/cockroachdb/pebble/v2 github.com/duckdb/duckdb-go/v2",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                            USED    NEWEST      RELEASED    LICENCE                        ADVISORIES  SCORECARD  REPOSITORY                     ARCHIVED  LAST PUSH\ngithub.com/dgraph-io/badger/v4    v4.9.6  v4.9.6      2026-08-05  Apache-2.0                     0           6.0        github.com/dgraph-io/badger    no        2026-12-09\ngo.etcd.io/bbolt                  -       v1.5.1      2026-12-07  MIT                            0           7.3        github.com/etcd-io/bbolt       no        2026-12-17\ngithub.com/cockroachdb/pebble/v2  -       v2.1.7      2026-08-24  BSD-3-Clause, Apache-2.0, MIT  0           3.6        github.com/cockroachdb/pebble  no        2026-12-18\ngithub.com/duckdb/duckdb-go/v2    -       v2.20001.0  2026-11-23  MIT                            0           none       github.com/duckdb/duckdb-go    no        2026-12-17\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

@@ -1,0 +1,165 @@
+---
+title: "Handle background events in Go with Watermill"
+description: "What Watermill gives Go services that react to events: one handler over memory, Postgres, Kafka or NATS, three real gotchas with runs, and alternatives."
+sidebar:
+  label: "Watermill"
+lib:
+  name: "Watermill"
+  job: "do-work-in-the-background"
+  facts:
+    what: 'Watermill is "a Go library for working efficiently with message streams".'
+    source: "From its README. The brokers are separate modules: only the in-memory one and the Postgres one ran here."
+    repo: "https://github.com/ThreeDotsLabs/watermill"
+    version: "v1.5.3"
+    released: "25 Aug 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "20 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Ada signs up, and you publish "Ada signed up" a moment before the worker starts listening. Nothing happens. No welcome email, no error, no log line, and `Publish` even returned `nil`. Watermill's in-memory pub/sub did exactly what its docs say, and this page shows where.
+
+</div>
+
+[Watermill](https://github.com/ThreeDotsLabs/watermill) is a library for programs that react to messages. You write a function that takes one message and maybe returns some more. Watermill calls it whenever a message arrives on a topic, and decides what to do with the answer. The messages can travel through memory, Postgres, Kafka, NATS, RabbitMQ and a [longer list](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/README.md#pubsubs), and the function you wrote doesn't need to know which.
+
+## Why it makes sense
+
+Say three things care that somebody signed up: email, billing, analytics. You could call all three from the signup handler, and then a slow billing service makes signups slow. So you put "somebody signed up" on a topic and let each of them listen. Now somebody has to write the loop that reads messages, decides when one is finished, retries the failures and sets aside the ones that can never work. That loop is what Watermill is.
+
+It also helps if you're not sure which broker you'll end up on. The code that reads and writes messages is [two small interfaces](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/README.md#pubsubs), `Publisher` and `Subscriber`, and your handlers only see those.
+
+You may not need it. If everything lives in one process and losing a message on a restart is fine, a channel and a goroutine do the job. If what you want is a job queue, with jobs you can look at and a web page, see the last section: Watermill delivers messages and doesn't keep a record of jobs. And to find out whether you need a broker at all, [we built the welcome email three ways](/articles/you-probably-dont-need-kafka/), from goroutines up to Kafka.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.5.3, released 25 August 2026, and the last push was 20 November. MIT, not archived, no known security advisories, as of 18 December ([the full check is at the bottom](#the-health-check-in-full)). The README says [v1.0.0 "is production-ready. The public API is stable and will not change without changing the major version"](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/README.md#stability).
+
+Each broker is its own module with its own versions, so check the one you pick. `watermill-sql` is at v4.1.5 (14 May 2026, last push 19 November), `watermill-kafka` at v3.1.4 (29 July 2026, last push 28 October) and `watermill-nats` at v2.2.0 (15 May 2026, last push 28 October). None is archived.
+
+## A quick example
+
+Two people sign up. One handler sends the welcome email, then returns a second message announcing it. That message goes to another topic, where a second handler records it. Everything here is in memory (`gochannel`, Watermill's built-in pub/sub), so there's no broker to start:
+
+<Files guide="libraries-watermill" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-watermill" run="run" />
+
+The first handler takes one message and returns a list. When it returns without an error, Watermill sends that list to the next topic and [acks](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/message/router.go#L25-L28) the message it was given. "Ack" is short for acknowledge: "this one is done, don't send it again." The `<-router.Running()` line is [from the docs](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/message/router.go#L536-L545), and it waits until the handlers are listening. That matters, as the first problem below shows.
+
+## What's unusual about it
+
+**A handler is a function, and its return value is the ack.** Return `nil` and the message is acked. Return an error and it's [nacked](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/message/router.go#L817-L852), which means "I couldn't do this one, send it again". You don't call `Ack` yourself, so you can't forget to.
+
+**Swapping the pub/sub doesn't touch the handler.** Here's the signup again with Postgres in the middle. Ada's signup commits. Bob's is published inside a transaction that rolls back, because his card was declined. Both happen before any worker exists:
+
+<Files guide="libraries-watermill" dir="ws" files={['sqlswap/main.go']} />
+
+<Session guide="libraries-watermill" run="sqlswap" only={[3]} />
+
+This ran against a real PostgreSQL 17 inside the runner. The worker started late and still got Ada's message, because Postgres kept it. It never got Bob's, because the publisher was handed the transaction (the [docs say to do this](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/docs/content/pubsubs/sql.md), one publisher per transaction) and the rollback took the message with it. Kafka, NATS and RabbitMQ are separate modules behind the same two interfaces, and we didn't run them.
+
+**The boring parts are included.** There's a directory of [middleware](https://github.com/ThreeDotsLabs/watermill/tree/v1.5.3/message/router/middleware): `Retry`, `PoisonQueue`, `Recoverer`, `Throttle`, `Timeout`, `CircuitBreaker`, `Deduplicator` and a few more. And a directory of [components](https://github.com/ThreeDotsLabs/watermill/tree/v1.5.3/components) for CQRS, an outbox `forwarder`, request/reply and delayed messages. We ran two of them, below.
+
+**At-least-once is the stated promise.** The docs say it plainly: [if an error occurs while processing a message and an Ack can't be sent, the message will be redelivered, and "you need to keep it in mind and build your application to be idempotent"](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/docs/content/docs/pub-sub.md#L45-L50). "Idempotent" means that doing it twice has the same effect as doing it once.
+
+## Where it bites
+
+The first two are written in Watermill's docs and comments. They're easy to read past, and I'd have walked into both.
+
+<details>
+<summary>Publish before anyone subscribes, and the message is gone</summary>
+
+This is the lede. We publish a welcome job, and only then start a worker. First with the default in-memory pub/sub, then with `Persistent: true`:
+
+<Session guide="libraries-watermill" run="lost" />
+
+With the default config, a message published to a topic with no subscribers [is discarded](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/pubsub/gochannel/pubsub.go#L60-L63), and `Publish` still returns `nil`. That's why the quick example waits for `Running()` before it publishes.
+
+`Persistent: true` [replays every earlier message to a new subscriber](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/pubsub/gochannel/pubsub.go#L20-L24), and its comment warns that all of them are kept in memory. That fits a test. For anything you can't lose, use a pub/sub that writes to disk, like the Postgres one above. Either way, wait for `Running()` before you publish.
+
+<Files guide="libraries-watermill" dir="ws" files={['lost/main.go']} />
+
+</details>
+
+<details>
+<summary>A handler that always fails is called again immediately, forever</summary>
+
+One photo is corrupt, and the handler returns an error for it every time. Guess how many times it's called in one second with nothing else configured. The second run adds `Retry` (three retries, waiting longer each time) and `PoisonQueue`, which publishes a message that keeps failing to another topic and moves on:
+
+<Session guide="libraries-watermill" run="poison" />
+
+That's one real run, and the number changes every time: 338,685 calls in a second. When the handler returns an error the message is nacked, and the in-memory pub/sub [sends it straight back](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/pubsub/gochannel/pubsub.go#L412-L414). Nothing waits and nothing counts. (We used a silent logger. With a real one, the router logs every failure.)
+
+Other pub/subs behave differently. The SQL subscriber has a [`ResendInterval` that defaults to one second](https://github.com/ThreeDotsLabs/watermill-sql/blob/v4.1.5/pkg/sql/subscriber.go#L42-L44), so I'd expect a slower loop there, but we didn't run it. The cure is the same: a limit, and somewhere for the message to go. With the two middleware, the handler ran four times (the first try and three retries), and the message ended up on the `poison` topic with the reason attached.
+
+Order matters. [The first middleware added runs outermost](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/message/router.go#L652), so `PoisonQueue` goes first and catches whatever `Retry` gives up on.
+
+<Files guide="libraries-watermill" dir="ws" files={['poison/main.go']} />
+
+</details>
+
+<details>
+<summary>Retry runs the whole handler again, so the email goes twice</summary>
+
+The handler sends the email and then saves a note that it did. Saving fails the first time, and `Retry` is on, so it runs the handler again from the top. Here it is as written, and then with a guard:
+
+<Session guide="libraries-watermill" run="twice" />
+
+`Retry` has no idea which half of the handler succeeded, and neither does the pub/sub. Ada has two emails. That's the at-least-once promise from above, and a real broker doesn't change it.
+
+The guard has to come from your data. `msg.UUID` looks like the obvious key, but its [docs](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/message/message.go#L25-L30) say it's "only used by Watermill for debugging" and "can be empty", so we put our own `signup_id` in the metadata, which [is saved to the pub/sub](https://github.com/ThreeDotsLabs/watermill/blob/v1.5.3/message/message.go#L32-L38). The map here disappears with the program. Real code needs a unique row in your database, or an idempotency key your email provider accepts.
+
+<Files guide="libraries-watermill" dir="ws" files={['twice/main.go']} />
+
+</details>
+
+## What else is out there
+
+Watermill isn't a job queue, so the others here are a different shape of tool. Which one fits depends on what you already run.
+
+**[Asynq](/libraries/asynq/)** is a job queue on Redis. Its README lists retries, scheduled and periodic tasks, priority queues and a web UI and command line to look at the queues. It's still v0, and the README says the API [could change before 1.0](https://github.com/hibiken/asynq#stability-and-compatibility). It fits when Redis is already there and you're thinking in "tasks" more than "events".
+
+**[Temporal](/libraries/temporal/)** is for work that is a long story of steps and waiting, and has to survive crashes in the middle. It's the client half: the SDK talks to a Temporal server, and the README's integration tests connect to one on `localhost:7233`. It fits when you'd otherwise write more resume-after-crash code than business logic.
+
+**[Machinery](/libraries/machinery/)** describes itself as "an asynchronous task queue/job queue based on distributed message passing", over brokers like AMQP, and its README lists chains, groups and chords of tasks. It recommends the `v2` module. The latest release is v2.0.16 from 22 August 2025 and the last push was 15 November 2025, so it's been quiet for about a year.
+
+**[River](/libraries/river/)** is a job queue that lives in your Postgres, so a job can be saved in the same transaction as your data. It fits when you already have Postgres and want jobs you can look at with a `SELECT`.
+
+## If an AI writes your Watermill code
+
+An assistant will happily write a router that works on the first run and loses messages on the second. Four lines help:
+
+```text title="AGENTS.md or CLAUDE.md"
+- With gochannel, start the router and wait for router.Running() before publishing. A message published with no subscriber is discarded, and Publish still returns nil.
+- Put middleware.PoisonQueue first and middleware.Retry after it on any router whose handlers can return errors. Without a limit, a failing message is redelivered at once, forever.
+- Handlers run at least once. Guard every side effect (email, payment, webhook) with an ID from the event, kept in metadata. Do not use msg.UUID for this.
+- Brokers are separate modules with their own versions (watermill-sql/v4, watermill-kafka/v3, watermill-nats/v2). Pin each one.
+```
+
+## The health check, in full
+
+Watermill, three of the libraries above, and three broker modules (SQL, Kafka and NATS). River has its own check on its page.
+
+<Session guide="libraries-watermill" run="health" />
+
+GitHub's rate limit is shared with everyone else checking libraries, so the last two columns say "unknown". Read with the GitHub API on 18 December instead: last pushes were Watermill 20 November 2026, Asynq 11 November 2026, Temporal 18 December 2026 and Machinery 15 November 2025, and none of the four is archived.
+
+## Related on this site
+
+- [You probably don't need Kafka](/articles/you-probably-dont-need-kafka/), for the same welcome email done with channels, a Postgres outbox and then Kafka
+- [You kill -9 the worker mid-email. Did it go out twice, or never?](/articles/job-queue-kill-9/), for why every queue has the "twice" problem
+- [Run background jobs on Postgres with River](/libraries/river/), for the job-queue version of this page
+- [Messaging and RPC](/libraries/messaging-rpc/), for NATS and Kafka clients
+- [Channels](/learn/channels/), for the thing `gochannel` is made of
+- [Shutdown and structured concurrency](/learn/shutdown-structured/), for stopping a router cleanly
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5, Watermill v1.5.3, watermill-sql v4.1.5 and pgx v5.9.2 on Linux (arm64), against the PostgreSQL 17 package from Debian 13 installed inside the same runner. Every program on the page is complete and every output is from a real run of it. Watermill's in-memory pub/sub stands in for a broker in every program except the Postgres one. Nothing was run against Kafka, NATS, RabbitMQ, Asynq, Temporal, Machinery or River. The call count in the poison example and the health table are one run each and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

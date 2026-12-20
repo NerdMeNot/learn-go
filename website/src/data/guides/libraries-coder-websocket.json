@@ -1,0 +1,106 @@
+{
+ "id": "libraries-coder-websocket",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/coder/websocket\"\n\t\"github.com/coder/websocket/wsjson\"\n)\n\ntype update struct {\n\tStep string `json:\"step\"`\n\tPct  int    `json:\"pct\"`\n}\n\nfunc main() {\n\tleft := make(chan struct{})\n\n\t// The server: push three updates, then wait for the browser to go away.\n\tfeed := func(w http.ResponseWriter, r *http.Request) {\n\t\tc, err := websocket.Accept(w, r, nil)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\tdefer c.CloseNow()\n\n\t\tctx := c.CloseRead(context.Background())\n\t\tfor _, u := range []update{{\"checkout\", 25}, {\"build\", 60}, {\"deploy\", 100}} {\n\t\t\tif err := wsjson.Write(ctx, c, u); err != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t\ttime.Sleep(50 * time.Millisecond)\n\t\t}\n\t\t<-ctx.Done()\n\t\tfmt.Println(\"server: the browser left\")\n\t\tclose(left)\n\t}\n\tsrv := httptest.NewServer(http.HandlerFunc(feed))\n\tdefer srv.Close()\n\n\t// A Go client stands in for the browser's page.\n\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\tdefer cancel()\n\n\tc, _, err := websocket.Dial(ctx, srv.URL, nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer c.CloseNow()\n\n\tfor range 3 {\n\t\tvar u update\n\t\tif err := wsjson.Read(ctx, c, &u); err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tfmt.Printf(\"page: %-8s %3d%%\\n\", u.Step, u.Pct)\n\t}\n\tc.Close(websocket.StatusNormalClosure, \"bye\")\n\t<-left\n}\n",
+   "fanout/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"slices\"\n\t\"strings\"\n\t\"sync\"\n\t\"time\"\n\n\t\"github.com/coder/websocket\"\n\t\"github.com/coder/websocket/wsjson\"\n)\n\n// hub is the part the library leaves to you: who is connected right now.\ntype hub struct {\n\tmu    sync.Mutex\n\tconns map[*websocket.Conn]struct{}\n}\n\nfunc (h *hub) add(c *websocket.Conn) {\n\th.mu.Lock()\n\tdefer h.mu.Unlock()\n\th.conns[c] = struct{}{}\n}\n\nfunc (h *hub) remove(c *websocket.Conn) {\n\th.mu.Lock()\n\tdefer h.mu.Unlock()\n\tdelete(h.conns, c)\n}\n\nfunc (h *hub) count() int {\n\th.mu.Lock()\n\tdefer h.mu.Unlock()\n\treturn len(h.conns)\n}\n\nfunc (h *hub) publish(msg string) {\n\th.mu.Lock()\n\tconns := make([]*websocket.Conn, 0, len(h.conns))\n\tfor c := range h.conns {\n\t\tconns = append(conns, c)\n\t}\n\th.mu.Unlock()\n\n\tfor _, c := range conns {\n\t\tctx, cancel := context.WithTimeout(context.Background(), time.Second)\n\t\terr := wsjson.Write(ctx, c, msg)\n\t\tcancel()\n\t\tif err != nil {\n\t\t\th.remove(c)\n\t\t\tc.CloseNow()\n\t\t}\n\t}\n}\n\nfunc (h *hub) serve(w http.ResponseWriter, r *http.Request) {\n\tc, err := websocket.Accept(w, r, nil)\n\tif err != nil {\n\t\treturn\n\t}\n\tdefer c.CloseNow()\n\n\th.add(c)\n\tdefer h.remove(c)\n\t<-c.CloseRead(context.Background()).Done()\n}\n\nfunc waitFor(n int, h *hub) {\n\tfor h.count() != n {\n\t\ttime.Sleep(5 * time.Millisecond)\n\t}\n}\n\nfunc main() {\n\th := &hub{conns: map[*websocket.Conn]struct{}{}}\n\tsrv := httptest.NewServer(http.HandlerFunc(h.serve))\n\tdefer srv.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\tdefer cancel()\n\n\t// Three pages connect. Page c only stays for two updates.\n\tvar (\n\t\twg   sync.WaitGroup\n\t\tmu   sync.Mutex\n\t\tseen []string\n\t)\n\tfor _, p := range []struct {\n\t\tname string\n\t\twant int\n\t}{{\"a\", 3}, {\"b\", 3}, {\"c\", 2}} {\n\t\tc, _, err := websocket.Dial(ctx, srv.URL, nil)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\twg.Add(1)\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tdefer c.CloseNow()\n\t\t\tvar got []string\n\t\t\tfor range p.want {\n\t\t\t\tvar msg string\n\t\t\t\tif err := wsjson.Read(ctx, c, &msg); err != nil {\n\t\t\t\t\tpanic(err)\n\t\t\t\t}\n\t\t\t\tgot = append(got, msg)\n\t\t\t}\n\t\t\tc.Close(websocket.StatusNormalClosure, \"\")\n\t\t\tmu.Lock()\n\t\t\tseen = append(seen, fmt.Sprintf(\"page %s got: %s\", p.name, strings.Join(got, \", \")))\n\t\t\tmu.Unlock()\n\t\t}()\n\t}\n\twaitFor(3, h)\n\tfmt.Println(\"connected:\", h.count())\n\n\th.publish(\"build started\")\n\th.publish(\"build passed\")\n\twaitFor(2, h) // page c has read two updates and left\n\tfmt.Println(\"connected:\", h.count())\n\th.publish(\"deployed\")\n\n\twg.Wait()\n\tslices.Sort(seen)\n\tfor _, s := range seen {\n\t\tfmt.Println(s)\n\t}\n}\n",
+   "go.mod": "module example.com/feed\n\ngo 1.27.5\n\nrequire github.com/coder/websocket v1.8.16\n",
+   "go.sum": "github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufwo=\ngithub.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=\n",
+   "limit/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\t\"time\"\n\n\t\"github.com/coder/websocket\"\n)\n\nfunc main() {\n\t// The server pushes one 40,000 byte snapshot to whoever connects.\n\tsnapshot := []byte(strings.Repeat(\"x\", 40000))\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tc, err := websocket.Accept(w, r, nil)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\tdefer c.CloseNow()\n\t\tctx := c.CloseRead(context.Background())\n\t\tif err := c.Write(ctx, websocket.MessageText, snapshot); err != nil {\n\t\t\treturn\n\t\t}\n\t\t<-ctx.Done()\n\t}))\n\tdefer srv.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\tdefer cancel()\n\n\tfor _, limit := range []int64{0, 64 * 1024} {\n\t\tc, _, err := websocket.Dial(ctx, srv.URL, nil)\n\t\tif err != nil {\n\t\t\tpanic(err)\n\t\t}\n\t\tlabel := \"default\"\n\t\tif limit > 0 {\n\t\t\tc.SetReadLimit(limit)\n\t\t\tlabel = fmt.Sprint(limit)\n\t\t}\n\t\t_, msg, err := c.Read(ctx)\n\t\tif err != nil {\n\t\t\tfmt.Printf(\"limit %-8s read failed: %v\\n\", label, err)\n\t\t\tfmt.Printf(\"                   ErrMessageTooBig: %v\\n\", errors.Is(err, websocket.ErrMessageTooBig))\n\t\t} else {\n\t\t\tfmt.Printf(\"limit %-8s read %d bytes\\n\", label, len(msg))\n\t\t}\n\t\tc.CloseNow()\n\t}\n}\n",
+   "noreader/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/coder/websocket\"\n\t\"github.com/coder/websocket/wsjson\"\n)\n\nfunc main() {\n\t// A push-only server that never reads, and never calls CloseRead.\n\tstopped := make(chan struct{})\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tc, err := websocket.Accept(w, r, nil)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\tdefer c.CloseNow()\n\t\tfor {\n\t\t\tctx, cancel := context.WithTimeout(context.Background(), time.Second)\n\t\t\terr := wsjson.Write(ctx, c, \"tick\")\n\t\t\tcancel()\n\t\t\tif err != nil {\n\t\t\t\tfmt.Println(\"server: stopped pushing\")\n\t\t\t\tclose(stopped)\n\t\t\t\treturn\n\t\t\t}\n\t\t\ttime.Sleep(50 * time.Millisecond)\n\t\t}\n\t}))\n\tdefer srv.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)\n\tdefer cancel()\n\n\tc, _, err := websocket.Dial(ctx, srv.URL, nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer c.CloseNow()\n\n\tvar tick string\n\tif err := wsjson.Read(ctx, c, &tick); err != nil {\n\t\tpanic(err)\n\t}\n\tfmt.Println(\"page got:\", tick)\n\n\tstart := time.Now()\n\terr = c.Close(websocket.StatusNormalClosure, \"bye\")\n\tfmt.Printf(\"page closed after %v: %v\\n\", time.Since(start).Round(time.Second), err)\n\t<-stopped\n}\n",
+   "origin/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/coder/websocket\"\n)\n\nfunc main() {\n\thello := func(opts *websocket.AcceptOptions) http.HandlerFunc {\n\t\treturn func(w http.ResponseWriter, r *http.Request) {\n\t\t\tc, err := websocket.Accept(w, r, opts)\n\t\t\tif err != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tc.Close(websocket.StatusNormalClosure, \"hi\")\n\t\t}\n\t}\n\tmux := http.NewServeMux()\n\tmux.Handle(\"/default\", hello(nil))\n\tmux.Handle(\"/allowed\", hello(&websocket.AcceptOptions{OriginPatterns: []string{\"localhost:5173\"}}))\n\tsrv := httptest.NewServer(mux)\n\tdefer srv.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\tdefer cancel()\n\n\ttry := func(path, origin string) {\n\t\theader := http.Header{}\n\t\tif origin != \"\" {\n\t\t\theader.Set(\"Origin\", origin)\n\t\t}\n\t\t_, resp, err := websocket.Dial(ctx, srv.URL+path, &websocket.DialOptions{HTTPHeader: header})\n\t\tif err != nil {\n\t\t\tfmt.Printf(\"%-9s origin %-24q refused: %d\\n\", path, origin, resp.StatusCode)\n\t\t\treturn\n\t\t}\n\t\tfmt.Printf(\"%-9s origin %-24q connected: %d\\n\", path, origin, resp.StatusCode)\n\t}\n\n\ttry(\"/default\", \"\")\n\ttry(\"/default\", \"http://localhost:5173\")\n\ttry(\"/allowed\", \"http://localhost:5173\")\n\ttry(\"/allowed\", \"https://evil.example\")\n}\n",
+   "sse/main.go": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\t\"time\"\n)\n\nfunc main() {\n\t// The same three updates as the WebSocket version, with nothing but net/http.\n\tevents := func(w http.ResponseWriter, r *http.Request) {\n\t\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n\t\trc := http.NewResponseController(w)\n\t\tfor _, line := range []string{\"checkout 25%\", \"build 60%\", \"deploy 100%\"} {\n\t\t\tfmt.Fprintf(w, \"data: %s\\n\\n\", line)\n\t\t\trc.Flush()\n\t\t\ttime.Sleep(50 * time.Millisecond)\n\t\t}\n\t}\n\tsrv := httptest.NewServer(http.HandlerFunc(events))\n\tdefer srv.Close()\n\n\t// A Go client stands in for the browser's EventSource.\n\tresp, err := http.Get(srv.URL)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer resp.Body.Close()\n\tfmt.Println(\"content type:\", resp.Header.Get(\"Content-Type\"))\n\n\tsc := bufio.NewScanner(resp.Body)\n\tfor sc.Scan() {\n\t\tif data, ok := strings.CutPrefix(sc.Text(), \"data: \"); ok {\n\t\t\tfmt.Println(\"page:\", data)\n\t\t}\n\t}\n}\n",
+   "timeout/main.go": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"time\"\n\n\t\"github.com/coder/websocket\"\n)\n\nfunc main() {\n\t// The server has news, but only after 300ms.\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tc, err := websocket.Accept(w, r, nil)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\tdefer c.CloseNow()\n\t\tctx := c.CloseRead(context.Background())\n\t\tselect {\n\t\tcase <-time.After(300 * time.Millisecond):\n\t\t\tc.Write(ctx, websocket.MessageText, []byte(\"news\"))\n\t\tcase <-ctx.Done():\n\t\t}\n\t\t<-ctx.Done()\n\t}))\n\tdefer srv.Close()\n\n\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n\tdefer cancel()\n\n\tc, _, err := websocket.Dial(ctx, srv.URL, nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer c.CloseNow()\n\n\t// \"Wait up to 100ms for a message, and if there isn't one, try again.\"\n\tfor attempt := 1; attempt <= 2; attempt++ {\n\t\treadCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)\n\t\t_, msg, err := c.Read(readCtx)\n\t\tcancel()\n\t\tif err != nil {\n\t\t\tfmt.Printf(\"attempt %d: %v\\n\", attempt, err)\n\t\t\tcontinue\n\t\t}\n\t\tfmt.Printf(\"attempt %d: %s\\n\", attempt, msg)\n\t}\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "page: checkout  25%\npage: build     60%\npage: deploy   100%\nserver: the browser left\n",
+    "exit": 0
+   }
+  ],
+  "fanout": [
+   {
+    "show": "$ go run ./fanout",
+    "cmd": "go run ./fanout",
+    "out": "connected: 3\nconnected: 2\npage a got: build started, build passed, deployed\npage b got: build started, build passed, deployed\npage c got: build started, build passed\n",
+    "exit": 0
+   }
+  ],
+  "limit": [
+   {
+    "show": "$ go run ./limit",
+    "cmd": "go run ./limit",
+    "out": "limit default  read failed: failed to read: websocket: message too big: read limited at 32769 bytes\n                   ErrMessageTooBig: true\nlimit 65536    read 40000 bytes\n",
+    "exit": 0
+   }
+  ],
+  "origin": [
+   {
+    "show": "$ go run ./origin",
+    "cmd": "go run ./origin",
+    "out": "/default  origin \"\"                       connected: 101\n/default  origin \"http://localhost:5173\"  refused: 403\n/allowed  origin \"http://localhost:5173\"  connected: 101\n/allowed  origin \"https://evil.example\"   refused: 403\n",
+    "exit": 0
+   }
+  ],
+  "timeout": [
+   {
+    "show": "$ go run ./timeout",
+    "cmd": "go run ./timeout",
+    "out": "attempt 1: failed to get reader: context deadline exceeded\nattempt 2: failed to get reader: use of closed network connection\n",
+    "exit": 0
+   }
+  ],
+  "noreader": [
+   {
+    "show": "$ go run ./noreader",
+    "cmd": "go run ./noreader",
+    "out": "page got: tick\npage closed after 5s: failed to close WebSocket: context deadline exceeded\nserver: stopped pushing\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "sse": [
+   {
+    "show": "$ go run ./sse",
+    "cmd": "go run ./sse",
+    "out": "content type: text/event-stream\npage: checkout 25%\npage: build 60%\npage: deploy 100%\n",
+    "exit": 0
+   }
+  ],
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/coder/websocket@v1.8.16 github.com/gorilla/websocket github.com/centrifugal/centrifuge github.com/olahol/melody github.com/starfederation/datastar-go",
+    "cmd": "go run . -strict github.com/coder/websocket@v1.8.16 github.com/gorilla/websocket github.com/centrifugal/centrifuge github.com/olahol/melody github.com/starfederation/datastar-go",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                                 USED     NEWEST   RELEASED    LICENCE            ADVISORIES  SCORECARD  REPOSITORY                             ARCHIVED  LAST PUSH\ngithub.com/coder/websocket             v1.8.16  v1.8.16  2026-12-04  ISC                0           none       github.com/coder/websocket             unknown   unknown\ngithub.com/gorilla/websocket           -        v1.5.3   2024-06-14  BSD-2-Clause       0           3.9        github.com/gorilla/websocket           unknown   unknown\ngithub.com/centrifugal/centrifuge      -        v0.40.1  2026-10-20  MIT, BSD-2-Clause  0           4.0        github.com/centrifugal/centrifuge      unknown   unknown\ngithub.com/olahol/melody               -        v1.4.0   2025-10-28  BSD-2-Clause       0           3.3        github.com/olahol/melody               unknown   unknown\ngithub.com/starfederation/datastar-go  -        v1.2.2   2026-06-02  MIT                0           none       github.com/starfederation/datastar-go  unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

@@ -1,0 +1,156 @@
+---
+title: "Read email over IMAP in Go with go-imap"
+description: "Read a mailbox from Go with go-imap v2: a runnable example, three places it bites with real runs (marks mail read, shifting numbers, hangs), and alternatives."
+sidebar:
+  label: "go-imap"
+lib:
+  name: "go-imap"
+  job: "send-an-email"
+  facts:
+    what: 'go-imap is "an IMAP library for Go clients and servers".'
+    source: "From the repository description. Version 2 depends on go-message and go-sasl, both under the same GitHub user."
+    repo: "https://github.com/emersion/go-imap"
+    version: "v2.0.0-beta.10"
+    released: "11 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "11 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You write a small program that goes through your inbox and prints the subject of every unread message. It works. You run it a second time and there's nothing unread left, because the first run read all of it for you. On an IMAP server, looking at a message's body counts as reading it, and the server marks it that way unless you ask it not to.
+
+</div>
+
+[go-imap](https://github.com/emersion/go-imap) is a library for talking IMAP, the protocol your mail app uses to look at a mailbox that lives on somebody else's computer. You don't download the mail. You ask the server for pieces of it: the list of folders, the subject lines, one message's attachments. The library has a client (`imapclient`) and a server (`imapserver`). This page is about the client.
+
+One thing before we start. IMAP only reads and organises mail. Sending is a different protocol, SMTP, and that's what the two libraries near the bottom are for.
+
+## Why it makes sense
+
+Go's standard library has [`net/mail`](https://pkg.go.dev/net/mail), which "implements parsing of mail messages", and [`net/smtp`](https://pkg.go.dev/net/smtp) for sending, which says it "is frozen and is not accepting new features". It has no IMAP client. So if your program needs to *read* a mailbox, like a support inbox, or replies to a newsletter, or invoices that arrive as attachments, you need a library, and this is the one that's still moving.
+
+You may not need one at all. If you only send mail, skip this page. If your mail provider can hand you incoming messages another way, such as a webhook, that is usually less work than keeping a connection to a mailbox open. Check what yours offers first.
+
+## Is anyone still looking after it?
+
+Yes, but read the version number. We used `v2.0.0-beta.10`, released on 11 December 2026. The last push was the same day. It's MIT-licensed, not archived, and deps.dev lists no advisories (the [health table](#the-health-check-in-full) is at the bottom, and I read the GitHub facts with `gh api` on 18 December, because the table's GitHub columns came back "unknown" when GitHub's rate limit ran out).
+
+Every version 2 release is a beta. The [README](https://github.com/emersion/go-imap/blob/v2/README.md) says "This new major version is still in development". The last four are beta.7 (18 September 2025), beta.8 (7 February 2026), beta.9 (14 November 2026) and beta.10, and the GitHub release pages for the last three have no notes. So pin the exact version, and read the diff before you move to the next one.
+
+Then there's version 1, which is the one you get if you're not careful:
+
+<Session guide="libraries-go-imap" run="which" />
+
+Without the `/v2` on the import path, `go get` gives you v1.2.1, whose newest release is from May 2022, and its [README](https://github.com/emersion/go-imap/blob/v1/README.md) is for a different package layout (`.../client`). The two have different import paths, so both can sit in one `go.mod`, as the last command shows.
+
+## A quick example
+
+There's no mail server in our runner, so this uses the one that ships with go-imap: an [in-memory IMAP server](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapserver/imapmemserver/server.go) that starts on a local port, inside the same program. It is a stand-in. It isn't Gmail or Dovecot, so things like TLS, OAuth logins and what real servers do with huge mailboxes are not run here. With a real server you'd dial `imapclient.DialTLS("mail.example.org:993", nil)` instead of `DialInsecure`.
+
+This helper starts it and puts messages in the inbox:
+
+<Files guide="libraries-go-imap" dir="ws" files={['fakemail/fakemail.go']} />
+
+And this is the program. It lists the folders, fetches the envelope, flags and UID of every message, opens the one with an attachment, and asks for the unread ones. Guess first: after we've opened message 2, how many are unread?
+
+<Files guide="libraries-go-imap" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-go-imap" run="run" />
+
+Three. The program opened message 2 and the server still thinks it's unread, because of `Peek: true` on the body request. We'll see what happens without it in a minute.
+
+## What's unusual about it
+
+**A command isn't finished when the call returns.** `c.Login(...)` sends the command and gives you a handle, and `.Wait()` is where you find out how it went. The [client's docs](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapclient/client.go#L134-L136) say the methods "will block until the command has been sent to the server, but won't block until the server sends a response". That's so you can send login, select and fetch together and wait for all three, which the package [shows as an example](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapclient/example_test.go#L56-L78). It also means you can forget the waiting, and nothing complains.
+
+**The type of the number decides the command.** `imap.SeqSetNum(2)` and `imap.UIDSetNum(2)` both hold a 2. Hand one to `Fetch` and you get `FETCH`, hand it the other and you get `UID FETCH`, because the library [switches on the type](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/internal/imapwire/num.go#L25-L34). That's clever, and the next section is about why the difference matters.
+
+**You get bytes, not an email.** A fetched body is the raw message. The package's own example hands it to [go-message](https://github.com/emersion/go-message)'s `mail.CreateReader` to find the text and the attachments, and so does the program above.
+
+**Other character sets need a setting.** The [package docs](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapclient/client.go#L1-L16) say that "by default, only basic charset decoding is performed", and suggest `Options.WordDecoder` with go-message's charset package. The code [throws away the decoding error](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapclient/fetch.go#L844) for the subject. I tried to reproduce this with a Shift_JIS subject and couldn't: the in-memory server decodes subjects before it sends them, so even the default client printed it fine. I'd expect a real server to send the encoded form, but I couldn't check that here.
+
+## Where it bites
+
+<details>
+<summary>Reading a message marks it as read</summary>
+
+Two unread messages. We read message 1 the plain way and message 2 with `Peek: true`, then look at the flags.
+
+<Session guide="libraries-go-imap" run="bite1" />
+
+That's how the protocol works. The IMAP spec says that `BODY[...]` in a FETCH "implicitly" sets `\Seen`, and `BODY.PEEK[...]` is [the form that doesn't](https://www.rfc-editor.org/rfc/rfc9051.html#section-6.4.5). go-imap spells that `Peek: true` on the `FetchItemBodySection`, and the zero value is the one that marks mail as read. If your program is meant to watch an inbox that humans also use, that's a lot of quietly read mail.
+
+<Files guide="libraries-go-imap" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>Message number 2 stops being message number 2</summary>
+
+A user sees a list: Lunch is 1, Invoice is 2, Build is 3. They click the invoice. In between, message 1 gets deleted, by another mail app or a rule or whatever.
+
+<Session guide="libraries-go-imap" run="bite2" />
+
+Sequence numbers are just positions, and positions close up when something before them goes away. The UID stays with the message. The [spec](https://www.rfc-editor.org/rfc/rfc9051.html#section-2.3.1.1) says a UID "MUST NOT change during the session", and that a change between sessions has to be detectable through the mailbox's UIDVALIDITY. So save UIDs, plus the `UIDValidity` you got from `Select`, and use `imap.UIDSetNum` and `UIDSearch`. Both sets of numbers compile, so only a test will tell you that you picked the wrong one.
+
+<Files guide="libraries-go-imap" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>A Fetch you don't finish stops the whole connection, including Close</summary>
+
+We ask for a message body, and then never read it and never close the command. Next we send a NOOP, which is IMAP's "are you still there?" and should come back right away. I'm only willing to wait three seconds for it. Then we try `Close`, which sounds like it ought to get us out.
+
+<Session guide="libraries-go-imap" run="bite3" />
+
+Neither came back. The docs for `Fetch` [say so](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapclient/fetch.go#L18-L19): "The caller must fully consume the FetchCommand", and [`FetchCommand.Close`](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapclient/fetch.go#L201-L204) "unblocks the IMAP client decoder and lets it read the next responses". Until then the part of the client that reads from the server is waiting for you. `Client.Close` [waits for that same reader](https://github.com/emersion/go-imap/blob/v2.0.0-beta.10/imapclient/client.go#L411) before it returns.
+
+It's in the docs, but nothing in the types tells you. You can't return early from a loop over messages and walk away. Use `Collect()` for small things, or write `defer cmd.Close()` on the line after the `Fetch`. The docs for `List` and `Expunge` ask for the same.
+
+<Files guide="libraries-go-imap" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+Both of these *send* mail. Neither reads a mailbox, so they sit next to go-imap more than against it. A program that gets a message and replies to it needs one of each.
+
+**[go-mail](/libraries/go-mail/)** describes itself as an "easy to use, yet comprehensive library for sending mails with Go". Its README lists implicit TLS and STARTTLS, a long list of SMTP login methods, and attachments. Its newest release at the time of writing is v0.8.2 from 8 November 2026. It fits when you run, or can reach, an SMTP server and want to send from your own code. There's a [page about it on this site](/libraries/go-mail/).
+
+**[The Resend SDK](/libraries/resend-sdk/)** is "Resend's Official Go SDK". It fits if you send through Resend, which means an API key from their dashboard and calls to their service, per its README, rather than speaking SMTP yourself. It's at v4.18.0 from 17 December 2026, and its module path ends in `/v4`.
+
+And if you're stuck on `net/smtp`, it works, with the caveat from above that it's frozen.
+
+## If an AI writes your go-imap code
+
+Most of what an assistant has read about go-imap is probably about version 1, and none of the three bites above would stand out in a code review. These lines come only from what we ran on this page:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Import github.com/emersion/go-imap/v2 and github.com/emersion/go-imap/v2/imapclient, and pin the exact version in go.mod (it is a beta). Plain github.com/emersion/go-imap is version 1, from 2022.
+- Fetch bodies with Peek: true unless the message should be marked as read. The zero value sets \Seen.
+- Keep UIDs (imap.UIDSetNum, c.UIDSearch) and the mailbox's UIDValidity between commands. Sequence numbers change when messages are deleted.
+- Every Fetch (and List, Expunge) must be fully read: use Collect() or defer cmd.Close() right after the call. An unfinished Fetch that has a body blocks later commands and Client.Close.
+```
+
+## The health check, in full
+
+go-imap with the two libraries named above. The two GitHub columns say "unknown" because GitHub's limit for requests without a token had run out; the facts at the top of the page come from `gh api` on 18 December 2026 (not archived, last push 11 December).
+
+<Session guide="libraries-go-imap" run="health" />
+
+## Related on this site
+
+- [Errors](/learn/errors/), because every `Wait()` hands back an error and nothing makes you look at it
+- [Reading and writing: os and io](/learn/os-io/), for the `io.Reader` that a message body arrives as
+- [go-mail](/libraries/go-mail/), for sending the replies
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-imap v2.0.0-beta.10 on Linux (arm64). Every program on the page is complete and every output is from a real run of it, against go-imap's in-memory server on a local port. No real mail server, TLS connection or account was used. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

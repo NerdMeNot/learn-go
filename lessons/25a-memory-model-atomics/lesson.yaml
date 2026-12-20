@@ -1,0 +1,156 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "The memory model and sync/atomic"
+seo_title: "Go memory model and sync/atomic: happens-before, atomic.Int64, CompareAndSwap, atomic.Pointer"
+part: "concurrency-depth"
+description: "The Go memory model in plain words: happens-before, why a done flag races, atomic types, CompareAndSwap loops, atomic.Pointer and false sharing."
+layout: steps
+intro: >-
+  You set a variable in one goroutine and read it in another. Will the reader see the new value?
+  Only if you arrange it, and this lesson shows you how, using a little web server that has a
+  start-up flag, a request limit and some settings to keep straight.
+coming_from:
+  python: >-
+    In Python's standard library there are no atomic integers. You put a `threading.Lock`
+    around a shared number, and the GIL quietly forgives you when you don't. Go has
+    `atomic.Int64` and friends, and no GIL. Goroutines really do run at once, so every rule
+    on this page matters.
+  typescript: >-
+    The nearest thing you know is `Atomics.add` and `Atomics.compareExchange` on a
+    `SharedArrayBuffer`, and you only need those with worker threads. In Go every goroutine
+    shares memory with every other, all the time. So `atomic.Int64`, `CompareAndSwap` and
+    the memory model are everyday tools.
+  ruby: >-
+    Core Ruby has no atomics (the concurrent-ruby gem does), and you've mostly got away with
+    it, because the VM lock makes most unguarded counters come out right. Go runs goroutines
+    in parallel, so a plain shared variable goes wrong. `sync/atomic` is built in, and
+    `atomic.Int64` is the usual fix.
+  php: >-
+    PHP shares nothing between requests in memory, so when you've wanted an atomic counter
+    you've gone to APCu or Redis. A Go server handles every request in one process, at once.
+    A counter they share is an `atomic.Int64`, and the memory model says what each goroutine
+    can see.
+  java: >-
+    You'll feel at home: Go's memory model is built on happens-before, like the JMM.
+    `atomic.Int64` is `AtomicLong`, `atomic.Pointer[T]` is `AtomicReference<T>`, and every
+    Go atomic behaves like a `volatile` access. There's no `volatile` keyword and no weaker
+    access mode to choose.
+  kotlin: >-
+    You know this problem from `Dispatchers.Default`, where coroutines share memory across
+    threads just like goroutines. And you know the tools, because Kotlin's atomics are the
+    JVM's: `atomic.Int64` is `AtomicLong`, `atomic.Pointer[T]` is `AtomicReference<T>`. You
+    won't find `updateAndGet`, though. You write the `CompareAndSwap` loop out.
+  csharp: >-
+    `atomic.Int64.Add` is your `Interlocked.Add`, and `CompareAndSwap` is `CompareExchange`.
+    They're methods on a type, so you can't accidentally do a plain read beside them. And
+    every Go atomic is sequentially consistent, so there's no choosing between
+    `Volatile.Read` and plain access.
+  c: >-
+    `atomic.Int64` is `_Atomic int64_t`, if `memory_order_seq_cst` were the only order you
+    were allowed. Go has no relaxed, acquire or release. A data race is a bug, as in C11,
+    but Go limits what a racy single-word read may see, and the race detector finds races
+    that happen.
+  cpp: >-
+    `atomic.Int64` is `std::atomic<int64_t>` with `memory_order_seq_cst` and no other order
+    on offer. For a config swap, `atomic.Pointer[T]` plus the garbage collector does what
+    you'd use `std::atomic<std::shared_ptr<T>>` for. The collector also makes ABA far rarer
+    than you're used to.
+notes:
+  - >-
+    Once one of them writes to it, two goroutines can only share a variable safely when
+    something orders their accesses: a channel operation, a mutex, a `WaitGroup`, a `Once`, or an atomic. A sleep doesn't
+    count, and neither does luck.
+  - >-
+    `atomic.Int64`, `atomic.Bool` and `atomic.Pointer[T]` are types with methods, so there's
+    no way to touch them except atomically. The older functions, `atomic.AddInt64(&n, 1)`,
+    work on plain variables, and one plain access beside them is a race.
+  - >-
+    `CompareAndSwap(old, new)` says: store `new`, but only if the value is still `old`. Put
+    it in a loop and "read, decide, write" becomes one step that tries again if another
+    goroutine got there first. That's what `Observe` is doing for the slowest request.
+  - >-
+    Each atomic operation is indivisible on its own, and that's all. If you check one and
+    then change it, or two atomics have to change together, you need a `CompareAndSwap` loop
+    or a mutex. That's the gotcha below.
+gotcha:
+  title: "A limit checked with Load, then taken with Add"
+  kind: wrong
+  expected: "rounds that let in more than 100 requests: 0 of 1000"
+  looks_fine: >-
+    You've been careful. Every access to `used` goes through `sync/atomic`: `Load` to check
+    the limit, `Add` to take a place. There isn't a plain read or write anywhere, the race
+    detector has nothing to report, and in a single goroutine the limiter is obviously right.
+  go_does: >-
+    Hundreds of the 1,000 rounds let in more than 100 requests. Two goroutines can both
+    `Load` 99, both think "great, room for one more", and both `Add`: 101. Each operation is
+    atomic, but the pair isn't, and someone changed the value between your check and your
+    change. `go run -race` stays silent, because this is a race condition, not a data race.
+  why: >-
+    Atomics make one operation indivisible, and the memory model orders them, but nothing
+    glues two of them into one. The fix makes the decision and the change a single step:
+    `CompareAndSwap(n, n+1)` takes a place only if `used` is still the `n` you checked, and
+    otherwise loops round to look again. A mutex around the check and the add works too.
+  langs:
+    python:
+      status: race
+      says: >-
+        This is the same check-then-add on a plain integer, with four threads released
+        together by a `Barrier`. Every round came out right on this run, because the GIL
+        rarely switches threads between two lines. That's luck, not a guarantee, and nothing
+        reports it.
+    typescript:
+      status: runs
+      says: >-
+        No round goes over. Async handlers share one thread, and with no `await` between the
+        check and the `++`, nothing can get in between them. Worker threads with
+        `Atomics.load` and `Atomics.add` would have Go's problem.
+    ruby:
+      status: race
+      says: >-
+        Every round came out right on this run, because CRuby's VM lock lets one thread run
+        Ruby code at a time. But the check and the `+=` are still two steps, and nothing
+        will tell you.
+    php:
+      status: none
+      says: >-
+        Standard PHP has no threads in one process. You'd keep a shared limit in Redis or
+        APCu, where the same check-then-increment race exists and an atomic increment is the
+        fix.
+    java:
+      status: wrong
+      says: >-
+        `get()` then `incrementAndGet()` on an `AtomicLong` has the same gap, and some rounds
+        let in more than 100. The fix is the same idea too: a `compareAndSet` loop, or
+        `updateAndGet`.
+    kotlin:
+      status: wrong
+      says: >-
+        Same `AtomicLong`, same check-then-increment, same gap, and rounds over the limit.
+    csharp:
+      status: wrong
+      says: >-
+        `Interlocked.Read` and then `Interlocked.Increment`. Each is atomic, the pair isn't,
+        and some rounds let in more than 100. You fix it with an
+        `Interlocked.CompareExchange` loop.
+    c:
+      status: wrong
+      says: >-
+        `atomic_load` then `atomic_fetch_add` with C11 atomics: the same gap, and rounds over
+        the limit. ThreadSanitizer would stay silent too, for the same reason `-race` does.
+        Every access is atomic.
+    cpp:
+      status: wrong
+      says: >-
+        `load` then `fetch_add` on a `std::atomic<long>`, and rounds go over the limit. The
+        fix is a `compare_exchange_weak` loop, the same shape as Go's.
+faq:
+  - q: "Should I use atomics or a mutex?"
+    a: >-
+      Use a mutex, unless the shared state is one number, one flag or one pointer. Even the
+      `sync/atomic` documentation tries to talk you out of it: "Except for special, low-level
+      applications, synchronization is better done with channels or the facilities of the
+      sync package." Atomics cost less when nothing contends (the benchmark on this page
+      measures it on one machine), but if two values have to stay in step you need a lock
+      anyway, and code with a lock is easier to get right and to change.
+output_varies:
+  - falseshare.bench_test.go
+  - cost.bench_test.go

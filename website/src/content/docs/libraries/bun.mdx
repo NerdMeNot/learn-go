@@ -1,0 +1,186 @@
+---
+title: "Use an ORM instead of SQL in Go with Bun"
+description: "What Bun does for Go and SQL, a quick example, five places it bites with real runs (update from a struct, zero times, reused queries), and the alternatives."
+sidebar:
+  label: "Bun"
+lib:
+  name: "Bun"
+  job: "use-an-orm-instead-of-sql"
+  facts:
+    what: 'Bun is a "SQL-first Golang ORM": "a modern ORM that embraces SQL rather than hiding it".'
+    source: "From its README. The database driver and the SQL dialect are separate modules."
+    repo: "https://github.com/uptrace/bun"
+    version: "v1.3.0"
+    released: "1 Oct 2026"
+    licence: "BSD-2-Clause"
+    advisories: "0"
+    pushed: "27 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You want to deactivate user 1. All you have is the ID and the new value, so you build `&User{ID: 1, Active: false}` and hand it to Bun's update. No error, and the row changes. Then you print the whole row, and the name and the email are empty strings too.
+
+</div>
+
+[Bun](https://github.com/uptrace/bun) is an ORM, an object-relational mapper, which is a long name for "it copies rows into structs and back". The odd part is how much SQL you still write. A condition is a string, `Where("active = ?", true)`, and Bun builds the statement around it and scans the rows into your struct. This page runs it against SQLite.
+
+## Why it makes sense
+
+Without an ORM you'd use [`database/sql`](https://pkg.go.dev/database/sql), in the standard library, and for each query you also write the code that copies columns into fields. If that's most of your typing, Bun removes it and leaves the SQL where you can see it.
+
+Its README also lists relations, bulk inserts, migrations, soft deletes and OpenTelemetry, for PostgreSQL, MySQL, MSSQL, SQLite and Oracle (we only ran SQLite).
+
+You might not need it if you have a dozen queries you know in advance. [sqlc](/libraries/sqlc/) turns SQL files into Go functions, and [pgx](/libraries/pgx/) is a plain PostgreSQL driver. Bun's conditions are strings, so a typo in a column name is no compile error (you'll see below).
+
+## Is anyone still looking after it?
+
+Yes, though releases come in lumps. We used v1.3.0, the newest, from 1 October 2026. The one before it, v1.2.18, is from 28 February 2026. Meanwhile `master` was last pushed to on 27 November and has 49 commits that the v1.3.0 tag doesn't, the newest being "fix: release blockers (#1488)". We found no newer tag as of 18 December.
+
+BSD-2-Clause, not archived, no known security advisories. GitHub's open-issues count, which includes pull requests, was 49. Its README says Bun is "brought to you by" [Uptrace](https://github.com/uptrace/uptrace), an open-source monitoring tool, and promotes it. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+One file: create a table from a struct, add a user, add two more in one go, then read, filter and change some. At the end we ask Bun to print a query without running it.
+
+<Files guide="libraries-bun" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-bun" run="run" />
+
+`CreateTable` made a `users` table from `User` (the struct's name pluralised, its fields as columns). `Insert` filled in the IDs. In the last line, `LIKE 'A%'` has the value *inside* the SQL.
+
+## What's unusual about it
+
+**Bun writes the final SQL itself.** The `?` in `Where("name LIKE ?", "A%")` is Bun's placeholder, not the database's. See [`ExecContext`](https://github.com/uptrace/bun/blob/v1.3.0/db.go#L355-L363): it formats the query, values and all, and then calls the standard library's `ExecContext` with that string and no arguments. That's why `q.String()` can show you exactly what will run. So pass values through the `?` and never glue them into the string.
+
+**Mistakes come back as ordinary Go errors.** A delete with no `Where`, a misspelt column, and the door Bun leaves open:
+
+<Session guide="libraries-bun" run="bite6" />
+
+Bun [refuses an `Update` or `Delete` with no `Where`](https://github.com/uptrace/bun/blob/v1.3.0/query_base.go#L831-L838), and both rows were still there afterwards. It only checks that a condition exists, so `Where("1 = 1")` gets through. `actve` is just a string to Bun: the database said "no such column" when the query ran.
+
+<Files guide="libraries-bun" dir="ws" files={['guard/main.go']} />
+
+**Three modules, not one.** You require `github.com/uptrace/bun`, a dialect (`sqlitedialect`) and a driver (`sqliteshim`), each at its own version. The shim picks [modernc.org/sqlite](https://github.com/uptrace/bun/blob/v1.3.0/driver/sqliteshim/modernc.go#L1-L9) on the common platforms, including Linux arm64, with no cgo. On other platforms it uses mattn/go-sqlite3 if cgo is on, or you can ask for mattn with the `cgosqlite` build tag. (The two SQLite drivers are compared on [the databases page](/libraries/databases/).)
+
+## Where it bites
+
+Five of them, and only the last is a panic.
+
+<details>
+<summary>An update from a struct writes every column</summary>
+
+That's the one from the top, then two ways of saying "only this".
+
+<Session guide="libraries-bun" run="bite1" />
+
+Without `Column`, [Bun updates every data field of the model](https://github.com/uptrace/bun/blob/v1.3.0/query_base.go#L570-L575), and the empty `Name` and `Email` went in with it: `SET "name" = '', "email" = '', "active" = FALSE`.
+
+`Column("active")` names what to write, as the [update docs](https://bun.uptrace.dev/guide/query-update.html) show for "a single column". `OmitZero()` skips any zero field. It left the email alone and wrote the new name, but `Active` in the last line is still `true`, because a zero value is exactly what `OmitZero` leaves out.
+
+<Files guide="libraries-bun" dir="ws" files={['wipe/main.go']} />
+
+</details>
+
+<details>
+<summary>A zero time.Time is stored as the year 1</summary>
+
+A trial has an end date, empty until it ends. `EndedAt` is a plain `time.Time`, and `Left` has `bun:",nullzero"`. We insert one trial that hasn't ended.
+
+<Session guide="libraries-bun" run="bite3" />
+
+Without `nullzero` the zero time is a real date, `0001-01-01 00:00:00+00:00`, and `WHERE ended_at IS NULL` finds nothing. With it, it's `NULL`. Read back into the struct, both say `IsZero()` is `true`, so your Go code can't see the difference. Your SQL can. The tag is [one of the options](https://github.com/uptrace/bun/blob/v1.3.0/schema/table.go#L566-L580) Bun reads, and the [models guide](https://bun.uptrace.dev/guide/models.html) lists it as "Convert Go zero values to SQL NULL". The same guide lists pointer types, such as `*time.Time`, first among the ways to handle `NULL`, marked "Recommended".
+
+<Files guide="libraries-bun" dir="ws" files={['clock/main.go']} />
+
+</details>
+
+<details>
+<summary>A query you keep in a variable keeps every Where</summary>
+
+Three active users, aged 28, 31 and 45. You build "active users" once and reuse it, then count those 30 or over and those under 30. That should be 2 and 1.
+
+<Session guide="libraries-bun" run="bite4" />
+
+The second answer is 0 because `Where` [adds to the query and hands you the same one back](https://github.com/uptrace/bun/blob/v1.3.0/query_select.go#L163-L166). There's only one query, and it now says `active AND age >= 30 AND age < 30`. [`Clone()`](https://github.com/uptrace/bun/blob/v1.3.0/query_select.go#L1182-L1183) makes a copy to add to, and with it the answers are 2 and 1.
+
+<Files guide="libraries-bun" dir="ws" files={['reuse/main.go']} />
+
+</details>
+
+<details>
+<summary>SELECT * breaks when the table gets a column your struct lacks</summary>
+
+Somebody adds a column to the table after your program was built.
+
+<Session guide="libraries-bun" run="bite2" />
+
+The first query is fine, because `Model(&users).Scan` makes Bun list the struct's columns. A raw `SELECT *` gets a column Bun has no field for and [returns an error](https://github.com/uptrace/bun/blob/v1.3.0/model_table_struct.go#L293-L300), and every query like that fails until the struct gets the field. [`bun.WithDiscardUnknownColumns()`](https://github.com/uptrace/bun/blob/v1.3.0/db.go#L40-L46) skips it instead, though then a column you forgot to add disappears quietly too.
+
+<Files guide="libraries-bun" dir="ws" files={['unknown/main.go']} />
+
+</details>
+
+<details>
+<summary>A many-to-many relation panics until you register its join table</summary>
+
+An order has many items and an item is in many orders, with a join table between them. You write the struct tags from the docs.
+
+<Session guide="libraries-bun" run="bite5" />
+
+Bun [looks for the join table by name](https://github.com/uptrace/bun/blob/v1.3.0/schema/table.go#L948-L954) when it first builds the model, and if you haven't called `db.RegisterModel` for it, it panics. The message tells you what to do, and the second half of the run shows it works. A compiler can't catch it, so give every relation a test.
+
+<Files guide="libraries-bun" dir="ws" files={['m2m/main.go']} />
+
+</details>
+
+## What else is out there
+
+Same job, and these four disagree about how much the library should do for you.
+
+**[GORM](/libraries/gorm/)** is "the fantastic ORM library for Golang, aims to be developer friendly". It sits at the "full-featured ORM" end: its README lists associations, hooks, eager loading and auto migrations.
+
+**[ent](/libraries/ent/)** describes your schema in Go code and generates a typed client. Its README promises a "100% statically typed and explicit API using code generation", so a misspelt field is a compile error, and you have a generate step to run.
+
+**[Bob](/libraries/bob/)** is a query builder with code generation that reads your database, adoptable a layer at a time, "from raw SQL query strings, to fully typed queries with models and factories". Its README links a [comparison with GORM](https://bob.stephenafamo.com/vs/gorm) and one with Ent, written by Bob's side.
+
+**[go-jet](/libraries/go-jet/)** is a type-safe SQL builder generated from your schema. Its README says plainly: "Jet is __not__ an ORM." It builds SQL in Go and maps the rows back onto your structs.
+
+None of the four is archived or has a known advisory ([table at the bottom](#the-health-check-in-full)).
+
+## If an AI writes your Bun code
+
+Every one of these compiles and runs. Put this in its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never update from a partial struct. NewUpdate().Model(&u) writes every column, zero values included. Name the columns with Column("active"), or use Set("active = ?", false).
+- Give every time.Time column that can be empty the nullzero tag, or use a *time.Time. A plain zero time.Time is stored as 0001-01-01, not NULL.
+- Never reuse a *bun.SelectQuery after adding a Where. Call Clone() first, or build the base query again in a function.
+- Do not run SELECT * into a struct. Use Model(&rows).Scan, or list the columns, so a new column in the table does not break the query.
+- Call db.RegisterModel for every join table of an m2m relation before the first query, and cover each relation with a test.
+```
+
+## The health check, in full
+
+Bun, with the four libraries named above:
+
+<Session guide="libraries-bun" run="health" />
+
+GitHub's rate limit ran out for the "archived" and "last push" columns, so they say `unknown`. Asked separately on 18 December: none of the five is archived, and the last pushes were Bun on 27 November, ent on 15 December, Bob on 26 November, go-jet on 7 November and GORM on 9 December.
+
+## Related on this site
+
+- [Errors](/learn/errors/), for why a function that hands back an `error` is hard to forget
+- [Structs and embedding](/learn/structs-embedding/), for the tags Bun reads
+- [Pointers](/learn/pointers/), for why every `Where` changes the same `*SelectQuery`
+- [Databases](/libraries/databases/), for `database/sql`, drivers and the cgo question
+- [sqlc](/libraries/sqlc/), for generating Go from your SQL
+- [GORM](/libraries/gorm/), for the same job with structs
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Bun v1.3.0 (with its sqlitedialect and sqliteshim modules, also v1.3.0) on Linux (arm64). Every program is complete and every output is from a real run, against an SQLite file in a temporary folder. Nothing was run against PostgreSQL, MySQL, MSSQL or Oracle. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

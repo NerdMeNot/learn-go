@@ -1,0 +1,137 @@
+---
+title: "Read CPU, memory, disk and processes in Go with gopsutil"
+description: "What gopsutil gives a Go tool that wants to see the machine: a quick example, two real gotchas (containers and CPU percent), and what else ships a tool."
+sidebar:
+  label: "gopsutil"
+lib:
+  name: "gopsutil"
+  job: "ship-it-and-see-the-machine"
+  facts:
+    what: 'gopsutil is "psutil for golang", a port of the Python psutil library.'
+    source: "From its repository description and README. It is written without cgo."
+    repo: "https://github.com/shirou/gopsutil"
+    version: "v4.26.11"
+    released: "29 Nov 2026"
+    licence: "BSD-3-Clause"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You give your container 256 MiB of memory. Inside it, your program asks the machine how much memory there is, and the answer comes back: 7,923 MiB (on our runner). Nothing is broken, because the library did exactly what it says. It answered a question about the computer, and you wanted to know about the box you were put in. Knowing which question you're asking is most of using gopsutil well.
+
+</div>
+
+[gopsutil](https://github.com/shirou/gopsutil) answers questions about the machine your program is running on: how many CPUs, how much memory is free, how full the disks are, how long it has been up, and what the other processes are doing. It's a port of Python's [psutil](https://github.com/giampaolo/psutil), and it works the same way on Linux, macOS, Windows and the BSDs.
+
+## Why it makes sense
+
+The standard library knows a little about the machine. `runtime.NumCPU()` gives you the core count, and `os.Hostname()` gives you the name. It also has `runtime.ReadMemStats`, but that only describes your own Go program. For "how much memory does this machine have, and how much is free?" or "how long has it been up?" or "what is process 4121 doing?", it has nothing. On Linux you can read `/proc` files yourself, and then you have to write the same thing again for macOS and Windows.
+
+That's the job gopsutil takes off you, and it's the reason to use it: a diagnostic command (`mytool doctor`), a bug report that says what machine it ran on, a check that refuses to start with too little disk, or a small agent that sends numbers somewhere.
+
+You can skip it when you only need your own process's numbers (the `runtime` package is enough), or when all you want is the core count.
+
+## Is anyone still looking after it?
+
+Yes. We used v4.26.11, released on 29 November 2026, and the repository was pushed to on 17 December. The licence is BSD-3-Clause (GitHub's own detector says "NOASSERTION", but the LICENSE file is the BSD text, and [deps.dev](https://deps.dev) reads it that way too). It isn't archived and has no known advisories. The version number is a date: v4.26.11 means major version 4, released in 2026, in month 11. The README says it tags at the end of each month and keeps backwards compatibility within a major version. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's the start of a `doctor` command: one screen that says where the program is running.
+
+<Files guide="libraries-gopsutil" dir="ws" files={['app/main.go', 'go.mod']} />
+
+Each package is a topic (`host`, `cpu`, `mem`, `disk`) and each call returns a struct. If you print the struct, you get JSON, which is handy when you'd rather ship the numbers than format them. Let's run it:
+
+<Session guide="libraries-gopsutil" run="run" />
+
+The numbers are from one run on our runner, so yours will differ. On the `cpu` line, `cpu.Counts(true)` and Go's own `runtime.NumCPU()` agreed. The next section is about memory, where the machine and your share of it come apart.
+
+## What's unusual about it
+
+**There's no cgo.** The README says the library is written by porting C structs to Go structs, so you don't need a C compiler to build it. To check, we built the program above with `CGO_ENABLED=0` for three other systems. We only built them and didn't run them, because the runner is Linux:
+
+<Session guide="libraries-gopsutil" run="cross" />
+
+**Platform differences are out in the open.** Some facts exist on one system and not on another, so for those the library has `Ex` types, like `mem.NewExLinux()`, that you can only reach by naming the platform. That way a Windows-only field can't sneak into code you thought was portable.
+
+**You can point it somewhere else.** It reads `/proc` and friends, and the environment variable `HOST_PROC` moves where it looks. If your tool runs in a container and the host's `/proc` is mounted at some other path, that's how you read the host.
+
+## Where it bites
+
+There were two things we wanted to test, and both are real.
+
+<details>
+<summary>In a container, it reports the machine, not your limit</summary>
+
+This is the lede. We ran this program in a container with a 256 MiB memory limit. It asks gopsutil twice: once with `mem.VirtualMemory`, and once with the `docker` package's `CgroupMemOwn`, which reads the limit of the container the program is in.
+
+<Session guide="libraries-gopsutil" run="limit" />
+
+`VirtualMemory` read the machine's `/proc/meminfo` and had no way to know about the limit. Its [source](https://github.com/shirou/gopsutil/blob/v4.26.11/mem/mem_linux.go#L33-L35) reads that one file. The container's limit lives in a different place (the cgroup), and `CgroupMemOwn` ([source](https://github.com/shirou/gopsutil/blob/v4.26.11/docker/docker_linux.go#L342-L348)) is how you reach it. Despite the package name, it works for any process in a cgroup, and it needs no container ID. It's Linux only, so build-tag it, or expect an error on other systems.
+
+So if your tool sizes a cache as "a quarter of memory", ask which memory you mean.
+
+<Files guide="libraries-gopsutil" dir="ws" files={['limit/main.go']} />
+
+</details>
+
+<details>
+<summary>Process.CPUPercent is an average over the whole life of the process</summary>
+
+You'd expect `CPUPercent` to say how busy a process is right now. This program works for one second, then sleeps for three, and asks both ways:
+
+<Session guide="libraries-gopsutil" run="lifetime" />
+
+The process used a bit under a second of CPU, then used no more at all, and `CPUPercent` kept falling as the process got older. That's because [it divides total CPU time by the process's age](https://github.com/shirou/gopsutil/blob/v4.26.11/process/process.go#L365-L383). It's a fine number for "how hard has this worked since it started" and a poor one for "is it busy now". `Percent(interval)` measures what happened during the interval, and it said 0.0%, which is the truth. (The first line isn't 100% because the process was already about a third of a second old when our loop began. It had to start up first.)
+
+The doc comment on `Percent` says that with an interval of zero it returns the change since the last call. The [source](https://github.com/shirou/gopsutil/blob/v4.26.11/process/process.go#L276-L281) returns 0 on the very first one, so you need to call it once to start the clock. We read this and didn't run it.
+
+<Files guide="libraries-gopsutil" dir="ws" files={['lifetime/main.go']} />
+
+</details>
+
+## What else is out there
+
+The libraries on this list don't compete with gopsutil, they do the other parts of shipping a tool, at equal weight.
+
+**[GoReleaser](/libraries/goreleaser/)** builds, signs and publishes binaries for every platform from one config file. It is the step after your program works.
+
+**[godotenv](/libraries/godotenv/)** loads a `.env` file into the environment, for the settings that change between your laptop and production. Its newest release is v1.5.1 from February 2023, though the repository was pushed to in August 2026.
+
+**[go-selfupdate](/libraries/go-selfupdate/)** lets a tool update itself from a release on GitHub, Gitea or GitLab.
+
+**[Wails](/libraries/wails/)** turns a Go program into a desktop app with a web frontend. The v2 line is the stable one we checked, and v3 exists as a newer major version.
+
+## If an AI writes your gopsutil code
+
+Your assistant will happily call `mem.VirtualMemory()` to decide how much of something to allocate, and the code will pass every test on your laptop. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- gopsutil's mem.VirtualMemory and cpu.Counts describe the whole machine, not the container's limit. In a container, read the limit with docker.CgroupMemOwn (Linux only) before sizing anything from memory.
+- Never show Process.CPUPercent as "how busy it is now". It is CPU time divided by the process's age. Use Process.Percent(interval) for current use.
+- Import github.com/shirou/gopsutil/v4, and check each field for your target systems before you rely on it.
+```
+
+## The health check, in full
+
+gopsutil, with the four libraries named above for comparison:
+
+<Session guide="libraries-gopsutil" run="health" />
+
+## Related on this site
+
+- [OS and I/O](/learn/os-io/), for files, `/proc` and what the standard library gives you
+- [Time](/learn/time/), for the durations that uptime and intervals turn into
+- [cobra](/libraries/cobra/), for the command-line frame around a `doctor` command
+- [Prometheus](/libraries/prometheus/), for sending machine numbers somewhere to be graphed
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and gopsutil v4.26.11 on Linux (arm64), in a container. The programs are complete and every output is from a real run. The three cross-builds were compiled but not run, since there was no macOS, Windows or FreeBSD machine. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

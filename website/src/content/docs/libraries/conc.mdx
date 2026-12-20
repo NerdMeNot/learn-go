@@ -1,0 +1,195 @@
+---
+title: "Run work on a pool of goroutines in Go with conc"
+description: "What conc adds to plain goroutines: panics that come back out of Wait, a quick example, five places it bites with real runs, and how it compares with ants."
+sidebar:
+  label: "conc"
+lib:
+  name: "conc"
+  job: "run-work-on-a-pool-of-goroutines"
+  facts:
+    what: 'conc is "your toolbelt for structured concurrency in go, making common tasks easier and safer".'
+    source: "From its README. Using it added nothing but itself to go.mod; its testify and multierr requirements are for tests and old Go versions."
+    repo: "https://github.com/sourcegraph/conc"
+    version: "v0.3.0"
+    released: "25 Feb 2023"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "12 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You put a `recover` in `main`, start a goroutine, and the goroutine panics. Your `recover` does nothing, because a panic belongs to the goroutine it happened in, and the whole program dies. conc carries the panic back to whoever started the work, so the `recover` in `main` works after all.
+
+</div>
+
+[conc](https://github.com/sourcegraph/conc) is a small set of helpers for starting goroutines and waiting for them: a `WaitGroup` that remembers panics, pools that run at most N tasks at a time (with variants for errors, results or a context), and `iter.Map` for working through a slice in parallel.
+
+## Why it makes sense
+
+You can do most of this with the standard library. A `sync.WaitGroup` and a buffered channel give you "three at a time" ([here's a version](/libraries/ants/#why-it-makes-sense)), and `errgroup` has [`SetLimit`](/concurrency/x-sync/#setlimit-a-bounded-worker-pool-in-one-line). If your tasks can't panic, or you'd rather the program crash when one does, you may be done.
+
+The tedious part by hand is the panic. To bring one back to the caller you need a `defer`, a `recover`, a copy of the stack (it's gone once you've recovered), somewhere to put both, and something that re-panics later. The README's stdlib version is a screenful, against three lines. `errgroup` leaves this to you on purpose, and [the x/sync page](/concurrency/x-sync/#a-panic-is-not-an-error) explains why. conc is for a long-lived program where a task's panic should arrive somewhere that can act on it.
+
+## Is anyone still looking after it?
+
+The newest tagged release is v0.3.0, from 25 February 2023, nearly four years ago. The README's Status section says the package is "pre-1.0" and that "a 1.0 is targeted for March 2023".
+
+The repository isn't archived, and was pushed to on 12 November 2026, but that push [pins the GitHub Actions in its workflows to commit hashes](https://github.com/sourcegraph/conc/commit/ace06147), and the commit before it is from 21 January 2024. The code on `main` has moved on since v0.3.0 (commits such as "Reusable pools (#129)" were never tagged). Open pull requests with fixes from October to December 2026 are waiting, like [#166](https://github.com/sourcegraph/conc/pull/166), which the stream bite is about. [An issue asking whether the project is still maintained](https://github.com/sourcegraph/conc/issues/148) is open, with a September 2026 comment and no maintainer reply that I could find.
+
+MIT, no known advisories, and everything here ran against v0.3.0 (as of 18 December; [full check at the bottom](#the-health-check-in-full)). It looks finished or paused rather than dead, and I can't say which.
+
+## A quick example
+
+Five photos to resize, two workers at a time, and two of the photos aren't images.
+
+<Files guide="libraries-conc" dir="ws" files={['app/main.go', 'go.mod']} />
+
+(The "width" is the file name's length times 100. conc brings nothing else along: `go mod tidy` added nothing to `go.mod`.)
+
+<Session guide="libraries-conc" run="run" />
+
+Both errors came back, joined into one. The pool's widths are `[700 1000 700]`: `cat.jpg` is quick and `sunset.jpg` is slow, so `cat` came first. The result pool promises no order, as its [doc comment](https://github.com/sourcegraph/conc/blob/v0.3.0/pool/result_pool.go#L22-L24) says. The two bad photos have no width, because by default [a failed task's result is thrown away](https://github.com/sourcegraph/conc/blob/v0.3.0/pool/result_error_pool.go#L43-L44).
+
+`iter.MapErr` keeps the input order: `[1000 700 0 700 0]`, with zeros where the errors were.
+
+## What's unusual about it
+
+**A panic comes back out of `Wait`.** First, what Go does by itself: a panic in a plain goroutine, with a `recover` waiting in `main`:
+
+<Files guide="libraries-conc" dir="ws" files={['plain/main.go']} />
+
+<Session guide="libraries-conc" run="plain" />
+
+The program is dead and "recovered in main" never printed, as the [spec](https://go.dev/ref/spec#Handling_panics) says. Now the same panic from a `conc.WaitGroup`:
+
+<Files guide="libraries-conc" dir="ws" files={['caught/main.go']} />
+
+<Session guide="libraries-conc" run="caught" />
+
+`Wait` panicked in `main`, where the `recover` could see it, and only [re-panics](https://github.com/sourcegraph/conc/blob/v0.3.0/waitgroup.go#L38-L43) once every goroutine has finished. The stack in the value is from the goroutine that panicked: it mentions `resize`.
+
+**Pools are scoped to a `Wait`.** Workers are [started lazily](https://github.com/sourcegraph/conc/blob/v0.3.0/pool/pool.go#L21-L22), and `Wait` closes the channel they read from, so they all exit. That's the README's "scoped concurrency".
+
+**`iter.Map` and `iter.ForEach` use `GOMAXPROCS` goroutines.** The [source](https://github.com/sourcegraph/conc/blob/v0.3.0/iter/iter.go#L12) is `runtime.GOMAXPROCS(0)`. For tasks that wait on the network you probably want more, which `iter.Mapper` takes as `MaxGoroutines`. I didn't run this one.
+
+**`stream` runs tasks in parallel but hands back results in order.** Each task returns a callback, and the callbacks run one at a time, in submission order.
+
+## Where it bites
+
+Five things, all of which compile and pass `go vet`. Every `With...` method also [panics](https://github.com/sourcegraph/conc/blob/v0.3.0/pool/pool.go#L111) if called after the first `Go`.
+
+<details>
+<summary>The panic you get isn't the one you threw, and it's only one of them</summary>
+
+Three tasks panic: one at once with an error value, and two more 50ms and 100ms later. We `recover` around `Wait`.
+
+<Session guide="libraries-conc" run="first" />
+
+`Wait` re-panics with a [`*panics.Recovered`](https://github.com/sourcegraph/conc/blob/v0.3.0/panics/panics.go#L36-L40), so `r.(error)` fails even though you panicked with an error. Your value is in its `Value` field.
+
+Only the first panic is kept: the [`CompareAndSwap(nil, ...)`](https://github.com/sourcegraph/conc/blob/v0.3.0/panics/panics.go#L29) throws the later ones away without a word.
+
+For an error, a `conc.WaitGroup` has `WaitAndRecover().AsError()`, as the last line shows: `errors.Is` finds your error through it. The pools have no `WaitAndRecover`, so use `recover` and `.Value`.
+
+<Files guide="libraries-conc" dir="ws" files={['first/main.go']} />
+
+</details>
+
+<details>
+<summary>pool.New() has no limit</summary>
+
+Twenty tasks, 50ms each, and we track the most that ran at once: on `pool.New()` as it comes, then with a limit of three, then (because somebody always tries it) zero.
+
+<Session guide="libraries-conc" run="unbounded" />
+
+Twenty at once. The doc comment on `WithMaxGoroutines` says [it "defaults to unlimited"](https://github.com/sourcegraph/conc/blob/v0.3.0/pool/pool.go#L88), but the name `pool` makes you expect a limit. Zero [panics straight away](https://github.com/sourcegraph/conc/blob/v0.3.0/pool/pool.go#L92) instead of meaning "no limit", so a size from an unset environment variable fails loudly.
+
+<Files guide="libraries-conc" dir="ws" files={['unbounded/main.go']} />
+
+</details>
+
+<details>
+<summary>stream.New() with no limit runs two tasks at a time</summary>
+
+Six tasks, 100ms each, in a `stream` (about 100ms if all run at once). Without a limit, then with one:
+
+<Session guide="libraries-conc" run="stream" />
+
+Two at a time, and 300ms instead of 100. In [the source](https://github.com/sourcegraph/conc/blob/v0.3.0/stream/stream.go#L112), the queue that keeps results in order is the pool's limit plus one. With no limit that's one, so a third task has to wait for the oldest callback. An [issue](https://github.com/sourcegraph/conc/issues/153) has been open since July 2025, with a fix waiting in [#166](https://github.com/sourcegraph/conc/pull/166). Give every stream a `WithMaxGoroutines`.
+
+<Files guide="libraries-conc" dir="ws" files={['stream/main.go']} />
+
+</details>
+
+<details>
+<summary>A task can't add work to its own pool</summary>
+
+A task calls `p.Go` on its own pool, after 50ms so `main` is already in `Wait`:
+
+<Session guide="libraries-conc" run="subtask" />
+
+`Wait` closes the channel the workers read from, and the subtask tried to send on it. The panic came out of `Wait` like any other. This is [issue #133](https://github.com/sourcegraph/conc/issues/133). With a limit set, the same call could block for good, because the task holding the last slot is the one asking for another (not run here, but [the ants page](/libraries/ants/#where-it-bites) runs that trap). Submit follow-up work after `Wait`, or give it its own pool.
+
+<Files guide="libraries-conc" dir="ws" files={['subtask/main.go']} />
+
+</details>
+
+<details>
+<summary>WithContext doesn't cancel anything on its own</summary>
+
+One task fails after 20ms. The other two wait on the context, or for 300ms. Does the failure stop them? Without and then with `WithCancelOnError`:
+
+<Session guide="libraries-conc" run="cancel" />
+
+In the first run both tasks ran to the end. The doc for [`WithCancelOnError`](https://github.com/sourcegraph/conc/blob/v0.3.0/pool/context_pool.go#L71-L72) says: "By default, the pool's context is not canceled until the parent context is canceled." [`errgroup.WithContext`](https://pkg.go.dev/golang.org/x/sync/errgroup#WithContext) does cancel on an error, so you might expect the same here. It takes a second call.
+
+<Files guide="libraries-conc" dir="ws" files={['cancel/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[ants](/libraries/ants/)** (v2.12.1, May 2026) keeps its workers alive between tasks and reuses them. It catches panics too, but by default logs them and carries on, which [its page](/libraries/ants/#where-it-bites) shows leaving a `Wait` hanging.
+
+**[pond](/libraries/pond/)** (v2.7.3, October 2026) is for tasks that have answers. Its README lists tasks that return results or errors, groups that wait "for them to complete or the first error to occur", subpools, and "panics are captured and returned as errors".
+
+**[workerpool](/libraries/workerpool/)** (v1.3.0, October 2026) limits "the concurrency of task execution, not the number of tasks queued", and "never blocks submitting tasks". The queue's memory is yours to watch.
+
+**conc** puts panics and cleanup first: a panic comes back out of `Wait` with the stack of the goroutine that caused it, and everything you start has an owner.
+
+## If an AI writes your conc code
+
+An assistant will write `pool.New()` and a loop of `p.Go(...)`, and an unbounded pool looks exactly like a bounded one in the code. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Always call WithMaxGoroutines(n) when the point is to limit concurrency. pool.New() and stream.New() have no useful limit: an unlimited pool ran 20 tasks at once, and a stream with no limit ran only 2 at once.
+- Never call p.Go from inside a task on the same pool. After Wait starts, it panics with "send on closed channel". Collect follow-up work and submit it after Wait, or use a second pool.
+- A pool Wait() re-panics with a *panics.Recovered holding only the first panic, not your original value. Use .Value, or conc.WaitGroup.WaitAndRecover().AsError() if you want an error for errors.Is.
+- WithContext(ctx) alone does not stop other tasks when one fails. Add WithCancelOnError(), and WithFirstError() if you only want the first error.
+- Result pools return results in the order the tasks finished, and drop the result of any task that returned an error. For input order, use iter.Map or iter.MapErr.
+- conc has no release since v0.3.0 (February 2023), and main differs from it. Pin v0.3.0 and test the behaviour you rely on.
+```
+
+## The health check, in full
+
+conc and the three above:
+
+<Session guide="libraries-conc" run="health" />
+
+GitHub's rate limit was used up, so the last two columns say "unknown". The repository facts come from `gh api`, run on 18 December 2026: none archived, all MIT, last pushed 12 November (conc), 19 September (ants), 24 October (pond) and 20 October (workerpool).
+
+## Related on this site
+
+- [Worker pools and pipelines](/learn/worker-pools-pipelines/), for building a pool from channels
+- [x/sync](/concurrency/x-sync/), for `errgroup.SetLimit`, `errgroup.WithContext` and `semaphore`
+- [defer, panic and recover](/learn/defer-panic-recover/), for what a `recover` sees
+- [Context](/learn/context/), for the cancellation `ContextPool` passes to its tasks
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and conc v0.3.0 on Linux (arm64). Every output is from a real run. The health table is one run. Not run: `iter.Map`'s goroutine count, `stream`'s ordered callbacks, the overhead figures in the doc comments, the code on `main` (so the open pull requests are untested), and a task that submits to a full pool. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

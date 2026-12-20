@@ -1,0 +1,179 @@
+---
+title: "Render and read PDFs in Go with go-pdfium"
+description: "How to render PDF pages to images and pull out their text in Go with go-pdfium, a quick example, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "go-pdfium"
+lib:
+  name: "go-pdfium"
+  job: "work-with-pdfs"
+  facts:
+    what: 'go-pdfium is an "Easy to use PDF library using Go and PDFium".'
+    source: "From its README and repository description. It runs PDFium through cgo, through cgo in worker processes, or compiled to WebAssembly inside your program."
+    repo: "https://github.com/klippa-app/go-pdfium"
+    version: "v1.22.0"
+    released: "16 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You need the text out of a PDF, or a picture of its first page for a preview. The libraries you find want a licence key, or a C library installed on every server, or a whole copy of Chromium. go-pdfium carries Google's PDF engine, compiled to WebAssembly, and runs it inside your Go program. There's nothing to install. The price is that your program spends over a second getting ready, and the first time you skip a `Cleanup()` call, you get to watch your memory climb.
+
+</div>
+
+[go-pdfium](https://github.com/klippa-app/go-pdfium) is a Go wrapper around PDFium, the PDF library from Google. [PDFium's own page](https://pdfium.googlesource.com/pdfium/) says it lives in Chromium's source tree.
+
+## Why it makes sense
+
+Go's standard library doesn't know what a PDF is, so which job you have matters. Reading and showing PDFs that already exist is what go-pdfium is for. Its README lists rendering, plain and positioned text, metadata, bookmarks, forms, annotations and some editing. To *make* a PDF, look at maroto or gopdf below. To merge, split or stamp one, there's pdfcpu, and HTML to PDF is Gotenberg's job.
+
+You may not need it. If your PDFs are simple and you only want their text, a small reader like ledongthuc/pdf might be enough, and your program stays small and starts fast.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.22.0, released 16 December 2026, and the last push was the same day. Before that, the module proxy shows v1.21.3 on 9 October and v1.21.0 on 23 September. MIT licence, not archived, no known security advisories as of 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+One thing to check before you trust it: the WebAssembly PDFium is a prebuilt file of about 6 MB committed to the repository (`internal/pdfium_wasm/pdfium.wasm`). The project's [own comparison of the two engines](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/NATIVE_VS_WEBASSEMBLY.md) says it comes from a patched fork of `pdfium-binaries`, while the cgo engine uses the stock builds.
+
+## A quick example
+
+Let's open a two-page invoice, count the pages, read the text of each, and render page 1 as an image. The PDF is built by hand in a tiny package called `sample` (the second tab), so every program here opens the same file.
+
+<Files guide="libraries-go-pdfium" dir="ws" files={['app/main.go', 'sample/sample.go', 'go.mod']} />
+
+Every call is a method on the `pdfium` instance that takes a request struct, and the names copy PDFium's C functions (`FPDF_GetPageCount`). Pages count from 0, and `defer render.Cleanup()` hands the bitmap back.
+
+<Session guide="libraries-go-pdfium" run="run" />
+
+Two surprises in the text: each line ends in `\r\n`, and "Desk lamp" and "24.50" have just one space between them ([more below](#where-it-bites)). The render worked too: we asked for two pixels, and the margin is white and the rule under the title is black.
+
+## What's unusual about it
+
+**One interface, three engines.** The README describes [three ways to run PDFium](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/README.md#singlemulti-threading): `single_threaded` (cgo, in your process), `multi_threaded` (cgo, in worker processes) and `webassembly`. The first two need PDFium installed on your machine. The code above used WebAssembly. Here's the same job on the cgo engine, with a Linux arm64 build from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8193) (the release the README's pkg-config example uses):
+
+<Session guide="libraries-go-pdfium" run="native" only={[0, 1, 2]} />
+
+<Files guide="libraries-go-pdfium" dir="ws" files={['native/main.go']} />
+
+Only the import and the `Init` line changed.
+
+**Getting ready isn't free.** `webassembly.Init` compiles the whole PDFium module, which [the README](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/README.md#webassembly-with-wazy-experimental) says "takes about a second on a fast machine". Here's our VM:
+
+<Session guide="libraries-go-pdfium" run="cost" />
+
+That's 1.39 seconds and about 60 MB, once. Asking for an instance afterwards took 18 microseconds, the program is 14.9 MB, and the cgo engine said "engine ready after 1ms". So make one pool when your program starts, not one per request. The README also says WebAssembly is [about twice as slow as cgo](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/README.md#webassembly), which our little invoice is too small to show.
+
+**The sandbox has your whole disk mounted.** The README says PDFium running inside WebAssembly can't crash your Go process or reach other local resources. But [by default](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/webassembly/webassembly.go#L92-L109), on Linux, it's given `/`. Here's what it can see, and what it sees after you pass an `FSConfig` that mounts only one folder:
+
+<Session guide="libraries-go-pdfium" run="fs" />
+
+`/etc/hostname` isn't a PDF, but the error says "incorrect format", not "unable to read file": PDFium read it. With the folder mounted as `/`, that path is gone. Paths have to be absolute and POSIX style.
+
+<Files guide="libraries-go-pdfium" dir="ws" files={['fs/main.go']} />
+
+## Where it bites
+
+<details>
+<summary>The image you kept is borrowed, and Cleanup() takes it back</summary>
+
+You render a page, call `Cleanup()`, and keep the image to encode later. This program copies the pixels right after the render, then counts how many bytes of the image differ from the copy:
+
+<Session guide="libraries-go-pdfium" run="keep" />
+
+Nothing differed at first, then 24 bytes did, and after the next render, 18,183. The image doesn't own its pixels. [The code](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/internal/implementation_webassembly/render.go#L635) says "Create a view of the underlying memory, not a copy", and [the docs](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/responses/render.go#L145-L156) on the response say the image is only good until `Cleanup()`. After that, PDFium reuses that memory, and your image quietly turns into a different image, with no error.
+
+Finish with the image *before* you call `Cleanup()`, or `bytes.Clone` the `Pix` first.
+
+<Files guide="libraries-go-pdfium" dir="ws" files={['keep/main.go']} />
+
+</details>
+
+<details>
+<summary>Forget Cleanup() and memory climbs with every render</summary>
+
+This renders the same page 40 times at 150 dpi, once without `Cleanup()` and once with, and prints the process's memory every ten renders:
+
+<Session guide="libraries-go-pdfium" run="leak" />
+
+Without `Cleanup()`, memory went from 50 MB to 465 MB. With it, it settled at 58 MB. The README warns that WebAssembly memory [can't be returned to the system](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/README.md#webassembly) once it's been claimed, so a leak lasts until you close the instance.
+
+<Files guide="libraries-go-pdfium" dir="ws" files={['leak/main.go']} />
+
+</details>
+
+<details>
+<summary>The text has \r\n in it, and the columns have been squashed together</summary>
+
+You split the text with `strings.Split(text, "\n")`, compare a line to `"Total 45.75"`, and it doesn't match. Here's page 1 split that way, and then asked for with positions:
+
+<Session guide="libraries-go-pdfium" run="text" />
+
+Every line but the last still has a `\r` on it. And the invoice has two columns, with the prices drawn at 440 points from the left edge and the names at 72, but plain text gives you `Desk lamp 24.50` with one space between. `GetPageTextStructured` gives each piece its `left` and `top`, so you can group by `top` and sort by `left` to rebuild the table. The names carry a trailing space of their own (`"Desk lamp "`), so trim them.
+
+<Files guide="libraries-go-pdfium" dir="ws" files={['text/main.go']} />
+
+</details>
+
+<details>
+<summary>An instance you never closed makes the next GetInstance wait</summary>
+
+An early `return` skips the `Close`. With a pool allowed one instance, the next caller waits for one that's never coming back:
+
+<Session guide="libraries-go-pdfium" run="pool" />
+
+The `Init` comment [says it plainly](https://github.com/klippa-app/go-pdfium/blob/v1.22.0/webassembly/webassembly.go#L68-L71): if the pool is used up, it waits, "So it's important that you close instances when you're done with them". The wait ends at your timeout with the error above. `defer pdfium.Close()` on the line after `GetInstance` fixes it.
+
+<Files guide="libraries-go-pdfium" dir="ws" files={['pool/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[maroto](/libraries/maroto/)** builds invoices and reports from rows and columns. Latest release v2.4.4, from 22 October 2026.
+
+**[gopdf](/libraries/gopdf/)** is for drawing a PDF yourself: text (its README lists Unicode subfont embedding), lines, shapes and images. Latest release v0.39.1, from 12 December 2026.
+
+**[pdfcpu](/libraries/pdfcpu/)** is for PDFs that already exist: validate, optimize, encrypt, sign, assemble, extract content. Written in Go, with a command-line tool and an API. v0.16.4, from 27 October 2026.
+
+**[ledongthuc/pdf](/libraries/ledongthuc-pdf/)** is a small reader that gets you the plain text, or text with its font information. It has no version tags, so Go sees a pseudo-version, the newest from 9 December 2026.
+
+**[go-fitz](/libraries/go-fitz/)** turns pages from PDF (and EPUB, DOCX and others) into images, text, HTML or SVG, using MuPDF. Check the licence: it's AGPL-3.0. Its README says the default build uses cgo, with an experimental `nocgo` mode.
+
+**[Gotenberg](/libraries/gotenberg/)** is a service you run in Docker: send it HTML and Office files, get a PDF back. There's a server to run. v9.16.0, from 17 December 2026.
+
+**[UniPDF](/libraries/unipdf/)** is a full toolkit, and a commercial one: its README says it "requires a license code to operate", with a free metered tier you sign up for.
+
+## If an AI writes your go-pdfium code
+
+An AI's first draft will follow the README, which works for one test file:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Call webassembly.Init once at program start (it compiles PDFium and takes over a second), never per request.
+- Always `defer instance.Close()` straight after pool.GetInstance. With MaxTotal workers all out, the next GetInstance waits until its timeout and fails.
+- Call render.Cleanup() on every render result, and finish with the image first: encode it or bytes.Clone its Pix before Cleanup. Never keep the image after Cleanup.
+- Plain page text ends its lines with "\r\n" and joins columns with one space. Trim the "\r", and use GetPageTextStructured with its positions to rebuild tables.
+- Set webassembly.Config.FSConfig to mount only the folder the PDFs are in. The default mounts "/".
+```
+
+## The health check, in full
+
+go-pdfium, with the seven libraries named above for comparison. (For UniPDF the table checks the newest major version, v5.)
+
+<Session guide="libraries-go-pdfium" run="health" />
+
+## Related on this site
+
+- [os and io](/learn/os-io/), for `io.ReadSeeker` and reading files
+- [defer, panic and recover](/learn/defer-panic-recover/), for why `defer instance.Close()` goes right after the line that needs it
+- [Context](/learn/context/), for `GetInstanceWithContext`, which takes a context instead of a timeout
+- [excelize](/libraries/excelize/), for another file format you'd rather not write by hand
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and go-pdfium v1.22.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The WebAssembly engine ran everything except the cgo example (pdfium-binaries release chromium/8193). We checked renders by reading pixels, and the sample PDF is hand-made, so real-world files may behave differently. Times and memory figures are one run on a shared arm64 VM. Not run: the multi-process engine, the experimental backends, and any other operating system. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

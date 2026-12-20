@@ -1,0 +1,368 @@
+{
+ "id": "interfaces-in-practice",
+ "title": "Interfaces in practice",
+ "seo_title": "Go interfaces in practice: why there is no implements, and how to check a type",
+ "part": "behaviour",
+ "layout": "steps",
+ "description": "Why Go has no implements keyword: consumer-side interfaces, compile-time checks, test fakes, decorators, and upgrading an interface without breaking it.",
+ "intro": "You know what an interface is: a list of methods, and any type that has them fits. This lesson is the day-to-day part. Where do you write that list, how do you check that a type fits, and what can go wrong when you put your own type around someone else's?",
+ "coming_from": {
+  "python": "Imagine `typing.Protocol` with the type checker built into the compiler. You write the interface beside the function that needs it, and any object with the methods fits. The difference is when you find out about a misfit. Go refuses it at build time. Python, without mypy, runs it and fails only when the missing method is called.",
+  "typescript": "You won't get much closer to home than this. TypeScript is structural too, and `process.stdout` will fit an interface it never heard of. Two differences will matter. Only methods count. And a Go interface still exists at run time, so `w.(Flusher)` can ask whether a value has a method, which is something `instanceof` on a TypeScript interface can't do.",
+  "ruby": "This is duck typing, except you write the duck down. The methods your code relies on get a name and sit right beside that code. It's checked when the program is built, so a missing method is a build error instead of a `NoMethodError` at run time.",
+  "php": "It's `implements` turned around. The code that uses the interface is the one that declares it, and a type fits by having the methods. Which means a built-in or third-party type can fit your interface exactly as it is, and you don't write the adapter class PHP would want.",
+  "java": "There's no `implements` to write. The caller declares the interface it needs and existing types fit by having the methods, including standard library types you could never change. A lot of the places where you'd reach for an adapter or a method reference (`sb::append`) need nothing at all in Go.",
+  "kotlin": "No `: LineWriter`, no adapter lambda. The caller declares the interface and any type with the methods fits, including types from other libraries. You know how an extension function still doesn't make a type fit a Kotlin interface? In Go you never need the extension in the first place.",
+  "csharp": "No `: ILineWriter`, and no `I` prefix either. The caller declares the interface and any type with the methods fits, so something like `Console.Out` wouldn't need an adapter class. In C#, extension methods won't make a type implement an interface. In Go there's nothing extra to do.",
+  "c": "You've written this by hand: a struct of function pointers plus a `void *self`. Go builds that table for you whenever a value is used as an interface. It also checks every slot at compile time, and it never leaves a slot `NULL`.",
+  "cpp": "Think C++20 concept rather than abstract base class: structural, checked at compile time, nothing to inherit. But unlike a concept, you don't need templates. An interface value can hold any type that fits, at run time, the way a `virtual` base pointer can."
+ },
+ "notes": [
+  "Look at where `lineWriter` is declared: same file as `report`, its only user, listing the one method `report` actually calls. That's where Go interfaces usually live, with the code that uses them and not with the types.",
+  "`*os.File` (`os.Stdout`), `*strings.Builder` and `*bytes.Buffer` all happen to have a `WriteString(s string) (int, error)` method, so all three fit. Not one of them has heard of `lineWriter`.",
+  "This is still statically checked. Pass `report` a type without `WriteString` and you get a build error that names the missing method. The only implicit part is the declaration."
+ ],
+ "gotcha": {
+  "title": "A wrapper that hides a method",
+  "kind": "wrong",
+  "expected": "status: 200\nflushed: true",
+  "looks_fine": "You want to log status codes, so you write the standard bit of middleware. `statusRecorder` embeds the `http.ResponseWriter` it wraps, so every method passes through, and overrides `WriteHeader` to note the status. The handler flushes each event, and the writer underneath supports flushing. What could go wrong?",
+  "go_does": "It says `flushed: false`. Your logging middleware just switched off streaming! Embedding `http.ResponseWriter` gets you that interface's three methods, `Header`, `Write` and `WriteHeader`, and nothing else. `Flush` belongs to the value inside and not to the interface, so `*statusRecorder` has no `Flush`, the handler's `w.(http.Flusher)` check fails, and the event is never flushed. On a real server it sits in the response buffer. No error, no warning.",
+  "why": "Some abilities in the standard library are optional (`http.Flusher`, `io.WriterTo`). They're second interfaces, which code looks for with a type assertion at run time, and a wrapper hides every method it doesn't declare. The `http.Flusher` documentation does warn you: wrappers may not support it, and handlers should test at run time. To fix it, give the wrapper an `Unwrap` method and flush through `http.NewResponseController` (Go 1.20), which follows `Unwrap` down to a writer that can flush. Or forward `Flush` by hand.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\n// statusRecorder wraps a ResponseWriter to remember the status code.\n// Embedding the interface brings Header, Write and WriteHeader along.\ntype statusRecorder struct {\n\thttp.ResponseWriter\n\tstatus int\n}\n\nfunc (r *statusRecorder) WriteHeader(code int) {\n\tr.status = code\n\tr.ResponseWriter.WriteHeader(code)\n}\n\n// logStatus is middleware: it hands the handler a wrapped writer.\nfunc logStatus(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {\n\t\trec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}\n\t\tnext.ServeHTTP(rec, req)\n\t\tfmt.Println(\"status:\", rec.status)\n\t})\n}\n\n// events streams: it sends each event to the client right away.\nfunc events(w http.ResponseWriter, req *http.Request) {\n\tfmt.Fprintln(w, \"event: 1\")\n\tif f, ok := w.(http.Flusher); ok {\n\t\tf.Flush()\n\t}\n}\n\nfunc main() {\n\tw := httptest.NewRecorder() // a ResponseWriter that is also a Flusher\n\tlogStatus(http.HandlerFunc(events)).ServeHTTP(w, httptest.NewRequest(\"GET\", \"/events\", nil))\n\tfmt.Println(\"flushed:\", w.Flushed)\n}\n",
+   "cmd": "$ go run .",
+   "out": "status: 200\nflushed: false\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n)\n\ntype statusRecorder struct {\n\thttp.ResponseWriter\n\tstatus int\n}\n\nfunc (r *statusRecorder) WriteHeader(code int) {\n\tr.status = code\n\tr.ResponseWriter.WriteHeader(code)\n}\n\n// Unwrap gives http.ResponseController the writer underneath.\nfunc (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }\n\nfunc logStatus(next http.Handler) http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {\n\t\trec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}\n\t\tnext.ServeHTTP(rec, req)\n\t\tfmt.Println(\"status:\", rec.status)\n\t})\n}\n\n// events asks a ResponseController to flush. It follows Unwrap down to a\n// writer that can, and says so if none can.\nfunc events(w http.ResponseWriter, req *http.Request) {\n\tfmt.Fprintln(w, \"event: 1\")\n\tif err := http.NewResponseController(w).Flush(); err != nil {\n\t\tfmt.Println(\"flush:\", err)\n\t}\n}\n\nfunc main() {\n\tw := httptest.NewRecorder()\n\tlogStatus(http.HandlerFunc(events)).ServeHTTP(w, httptest.NewRequest(\"GET\", \"/events\", nil))\n\tfmt.Println(\"flushed:\", w.Flushed)\n}\n",
+   "cmd": "$ go run .",
+   "out": "status: 200\nflushed: true\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "wrong",
+    "says": "Python prints `flushed: false` too. The wrapper class has no `flush`, so `hasattr` is false. (A wrapper that forwards everything with `__getattr__` would have passed `flush` through.)",
+    "code": "class Response:\n    \"\"\"Stands in for the server's response: it can write and flush.\"\"\"\n\n    def __init__(self) -> None:\n        self.body = \"\"\n        self.flushed = False\n\n    def write(self, s: str) -> None:\n        self.body += s\n\n    def flush(self) -> None:\n        self.flushed = True\n\n\nclass StatusRecorder:\n    \"\"\"Wraps a response to remember the status code.\"\"\"\n\n    def __init__(self, w: Response) -> None:\n        self.w = w\n        self.status = 200\n\n    def write(self, s: str) -> None:\n        self.w.write(s)\n\n    def write_header(self, code: int) -> None:\n        self.status = code\n\n\ndef events(w) -> None:\n    w.write(\"event: 1\\n\")\n    if hasattr(w, \"flush\"):\n        w.flush()\n\n\ndef log_status(handler):\n    def wrapped(w) -> None:\n        rec = StatusRecorder(w)\n        handler(rec)\n        print(\"status:\", rec.status)\n    return wrapped\n\n\nw = Response()\nlog_status(events)(w)\nprint(\"flushed:\", str(w.flushed).lower())\n",
+    "cmd": "$ python3 main.py",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   },
+   "typescript": {
+    "status": "wrong",
+    "says": "TypeScript prints `flushed: false`, because the wrapper object has no `flush` property and `\"flush\" in w` is false. The type checker can't save you: this is a question about the object at run time.",
+    "code": "interface Writer {\n  write(s: string): void;\n}\ninterface Flusher {\n  flush(): void;\n}\n\nclass Response implements Writer, Flusher {\n  body = \"\";\n  flushed = false;\n  write(s: string) { this.body += s; }\n  flush() { this.flushed = true; }\n}\n\n// Wraps a Writer to remember the status code.\nclass StatusRecorder implements Writer {\n  status = 200;\n  constructor(private w: Writer) {}\n  write(s: string) { this.w.write(s); }\n  writeHeader(code: number) { this.status = code; }\n}\n\nfunction events(w: Writer): void {\n  w.write(\"event: 1\\n\");\n  if (\"flush\" in w) (w as Flusher).flush();\n}\n\nfunction logStatus(handler: (w: Writer) => void) {\n  return (w: Writer) => {\n    const rec = new StatusRecorder(w);\n    handler(rec);\n    console.log(\"status:\", rec.status);\n  };\n}\n\nconst w = new Response();\nlogStatus(events)(w);\nconsole.log(\"flushed:\", w.flushed);\n",
+    "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "Ruby gets away with it and prints `flushed: true`. `SimpleDelegator`, the standard library's wrapper, forwards every method it doesn't define, `flush` included, so `respond_to?` sees it.",
+    "code": "require \"delegate\"\n\nclass Response\n  attr_reader :flushed\n  def initialize = (@body = +\"\"; @flushed = false)\n  def write(s) = @body << s\n  def flush = @flushed = true\nend\n\n# Wraps a response to remember the status code. SimpleDelegator forwards\n# every method it does not define to the wrapped object.\nclass StatusRecorder < SimpleDelegator\n  attr_reader :status\n  def initialize(w)\n    super\n    @status = 200\n  end\n  def write_header(code) = @status = code\nend\n\ndef events(w)\n  w.write(\"event: 1\\n\")\n  w.flush if w.respond_to?(:flush)\nend\n\ndef log_status(handler)\n  ->(w) {\n    rec = StatusRecorder.new(w)\n    handler.call(rec)\n    puts \"status: #{rec.status}\"\n  }\nend\n\nw = Response.new\nlog_status(method(:events)).call(w)\nputs \"flushed: #{w.flushed}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "status: 200\nflushed: true\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "wrong",
+    "says": "PHP prints `flushed: false`. The wrapper implements `Writer` and nothing more, so `instanceof Flusher` is false.",
+    "code": "<?php\ninterface Writer { public function write(string $s): void; }\ninterface Flusher { public function flush(): void; }\n\nclass Response implements Writer, Flusher\n{\n    public string $body = \"\";\n    public bool $flushed = false;\n    public function write(string $s): void { $this->body .= $s; }\n    public function flush(): void { $this->flushed = true; }\n}\n\n// Wraps a Writer to remember the status code.\nclass StatusRecorder implements Writer\n{\n    public int $status = 200;\n    public function __construct(private Writer $w) {}\n    public function write(string $s): void { $this->w->write($s); }\n    public function writeHeader(int $code): void { $this->status = $code; }\n}\n\nfunction events(Writer $w): void\n{\n    $w->write(\"event: 1\\n\");\n    if ($w instanceof Flusher) {\n        $w->flush();\n    }\n}\n\nfunction logStatus(callable $handler): callable\n{\n    return function (Writer $w) use ($handler): void {\n        $rec = new StatusRecorder($w);\n        $handler($rec);\n        echo \"status: {$rec->status}\\n\";\n    };\n}\n\n$w = new Response();\nlogStatus('events')($w);\necho \"flushed: \", $w->flushed ? \"true\" : \"false\", \"\\n\";\n",
+    "cmd": "$ php main.php",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   },
+   "java": {
+    "status": "wrong",
+    "says": "Java prints `flushed: false`. The wrapper implements `Writer` only, so `instanceof Flusher` is false. You get the same bug with any decorator: it hides every interface it doesn't declare.",
+    "code": "import java.util.function.Consumer;\n\npublic class Main {\n    interface Writer { void write(String s); }\n    interface Flusher { void flush(); }\n\n    static class Response implements Writer, Flusher {\n        StringBuilder body = new StringBuilder();\n        boolean flushed;\n        public void write(String s) { body.append(s); }\n        public void flush() { flushed = true; }\n    }\n\n    // Wraps a Writer to remember the status code.\n    static class StatusRecorder implements Writer {\n        final Writer w;\n        int status = 200;\n        StatusRecorder(Writer w) { this.w = w; }\n        public void write(String s) { w.write(s); }\n        void writeHeader(int code) { status = code; }\n    }\n\n    static void events(Writer w) {\n        w.write(\"event: 1\\n\");\n        if (w instanceof Flusher f) f.flush();\n    }\n\n    static Consumer<Writer> logStatus(Consumer<Writer> handler) {\n        return w -> {\n            StatusRecorder rec = new StatusRecorder(w);\n            handler.accept(rec);\n            System.out.println(\"status: \" + rec.status);\n        };\n    }\n\n    public static void main(String[] args) {\n        Response w = new Response();\n        logStatus(Main::events).accept(w);\n        System.out.println(\"flushed: \" + w.flushed);\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "wrong",
+    "says": "Kotlin prints `flushed: false`. `Writer by w` delegates `Writer`'s methods and no others, so the wrapper `is Flusher` is false. It's the same rule as Go's embedding.",
+    "code": "interface Writer { fun write(s: String) }\ninterface Flusher { fun flush() }\n\nclass Response : Writer, Flusher {\n    val body = StringBuilder()\n    var flushed = false\n    override fun write(s: String) { body.append(s) }\n    override fun flush() { flushed = true }\n}\n\n// Wraps a Writer to remember the status code. `by w` delegates every\n// Writer method to w, and only Writer's methods.\nclass StatusRecorder(w: Writer) : Writer by w {\n    var status = 200\n    fun writeHeader(code: Int) { status = code }\n}\n\nfun events(w: Writer) {\n    w.write(\"event: 1\\n\")\n    if (w is Flusher) w.flush()\n}\n\nfun logStatus(handler: (Writer) -> Unit): (Writer) -> Unit = { w ->\n    val rec = StatusRecorder(w)\n    handler(rec)\n    println(\"status: ${rec.status}\")\n}\n\nfun main() {\n    val w = Response()\n    logStatus(::events)(w)\n    println(\"flushed: ${w.flushed}\")\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "wrong",
+    "says": "C# prints `flushed: false`. The wrapper implements `IWriter` and that's all, so `w is IFlusher` is false.",
+    "code": "using System.Text;\n\nvar w = new Response();\nLogStatus(Events)(w);\nConsole.WriteLine($\"flushed: {w.Flushed.ToString().ToLower()}\");\n\nstatic void Events(IWriter w)\n{\n    w.Write(\"event: 1\\n\");\n    if (w is IFlusher f) f.Flush();\n}\n\nstatic Action<IWriter> LogStatus(Action<IWriter> handler) => w =>\n{\n    var rec = new StatusRecorder(w);\n    handler(rec);\n    Console.WriteLine($\"status: {rec.Status}\");\n};\n\ninterface IWriter { void Write(string s); }\ninterface IFlusher { void Flush(); }\n\nclass Response : IWriter, IFlusher\n{\n    public StringBuilder Body = new();\n    public bool Flushed;\n    public void Write(string s) => Body.Append(s);\n    public void Flush() => Flushed = true;\n}\n\n// Wraps an IWriter to remember the status code.\nclass StatusRecorder(IWriter w) : IWriter\n{\n    public int Status = 200;\n    public void Write(string s) => w.Write(s);\n    public void WriteHeader(int code) => Status = code;\n}\n",
+    "cmd": "$ dotnet run",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "wrong",
+    "says": "C prints `flushed: false`. The wrapper's table leaves `flush` as `NULL`, so the handler skips it, which is C's version of an unforwarded method.",
+    "code": "#include <stdbool.h>\n#include <stdio.h>\n#include <string.h>\n\n/* A writer is a table of function pointers; flush may be NULL. */\nstruct writer {\n    void (*write)(void *self, const char *s);\n    void (*flush)(void *self);\n    void *self;\n};\n\nstruct response { char body[64]; bool flushed; };\nstatic void response_write(void *self, const char *s) {\n    struct response *r = self;\n    strncat(r->body, s, sizeof r->body - strlen(r->body) - 1);\n}\nstatic void response_flush(void *self) { ((struct response *)self)->flushed = true; }\n\n/* Wraps a writer to remember the status code. Its table fills in write\n   and leaves flush empty, like a wrapper written before flush existed. */\nstruct status_recorder { struct writer inner; int status; };\nstatic void recorder_write(void *self, const char *s) {\n    struct status_recorder *r = self;\n    r->inner.write(r->inner.self, s);\n}\n\nstatic void events(struct writer w) {\n    w.write(w.self, \"event: 1\\n\");\n    if (w.flush) w.flush(w.self);\n}\n\nstatic void log_status(void (*handler)(struct writer), struct writer w) {\n    struct status_recorder rec = {w, 200};\n    handler((struct writer){recorder_write, NULL, &rec});\n    printf(\"status: %d\\n\", rec.status);\n}\n\nint main(void) {\n    struct response r = {\"\", false};\n    log_status(events, (struct writer){response_write, response_flush, &r});\n    printf(\"flushed: %s\\n\", r.flushed ? \"true\" : \"false\");\n    return 0;\n}\n",
+    "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   },
+   "cpp": {
+    "status": "wrong",
+    "says": "C++ prints `flushed: false`. The wrapper derives from `Writer` only, so `dynamic_cast<Flusher*>` hands back `nullptr`.",
+    "code": "#include <functional>\n#include <iostream>\n#include <string>\n\nstruct Writer {\n    virtual void write(const std::string& s) = 0;\n    virtual ~Writer() = default;\n};\nstruct Flusher {\n    virtual void flush() = 0;\n    virtual ~Flusher() = default;\n};\n\nstruct Response : Writer, Flusher {\n    std::string body;\n    bool flushed = false;\n    void write(const std::string& s) override { body += s; }\n    void flush() override { flushed = true; }\n};\n\n// Wraps a Writer to remember the status code.\nstruct StatusRecorder : Writer {\n    Writer& w;\n    int status = 200;\n    explicit StatusRecorder(Writer& inner) : w(inner) {}\n    void write(const std::string& s) override { w.write(s); }\n    void write_header(int code) { status = code; }\n};\n\nvoid events(Writer& w) {\n    w.write(\"event: 1\\n\");\n    if (auto f = dynamic_cast<Flusher*>(&w)) f->flush();\n}\n\nstd::function<void(Writer&)> log_status(std::function<void(Writer&)> handler) {\n    return [handler](Writer& w) {\n        StatusRecorder rec(w);\n        handler(rec);\n        std::cout << \"status: \" << rec.status << \"\\n\";\n    };\n}\n\nint main() {\n    Response w;\n    log_status(events)(w);\n    std::cout << \"flushed: \" << std::boolalpha << w.flushed << \"\\n\";\n}\n",
+    "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+    "out": "status: 200\nflushed: false\n",
+    "exit": 0
+   }
+  }
+ },
+ "order": 15,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n)\n\n// The code that needs something says what it needs: somewhere to put\n// strings. The interface lives here, beside its only user.\ntype lineWriter interface {\n\tWriteString(s string) (int, error)\n}\n\nfunc report(w lineWriter, items []string) {\n\tfor i, item := range items {\n\t\tw.WriteString(fmt.Sprintf(\"%d. %s\\n\", i+1, item))\n\t}\n}\n\nfunc main() {\n\titems := []string{\"plug\", \"socket\"}\n\n\t// Three standard library types, written long before lineWriter.\n\t// None of them mentions it, and each one fits.\n\treport(os.Stdout, items)\n\n\tvar sb strings.Builder\n\treport(&sb, items)\n\tfmt.Printf(\"strings.Builder holds %q\\n\", sb.String())\n\n\tvar buf bytes.Buffer\n\treport(&buf, items)\n\tfmt.Println(\"bytes.Buffer holds\", buf.Len(), \"bytes\")\n}\n",
+   "cmd": "$ go run .",
+   "out": "1. plug\n2. socket\nstrings.Builder holds \"1. plug\\n2. socket\\n\"\nbytes.Buffer holds 18 bytes\n",
+   "exit": 0
+  },
+  "python": {
+   "code": "import io\nimport sys\nfrom typing import Protocol\n\n\n# Structural, like Go's, but checked only by a type checker such as mypy.\nclass LineWriter(Protocol):\n    def write(self, s: str, /) -> int: ...\n\n\ndef report(w: LineWriter, items: list[str]) -> None:\n    for i, item in enumerate(items, start=1):\n        w.write(f\"{i}. {item}\\n\")\n\n\nitems = [\"plug\", \"socket\"]\n\n# Two standard library objects; neither mentions LineWriter.\nreport(sys.stdout, items)\n\nsb = io.StringIO()\nreport(sb, items)\nprint(f\"StringIO holds {sb.getvalue()!r}\")\n",
+   "cmd": "$ python3 main.py",
+   "out": "1. plug\n2. socket\nStringIO holds '1. plug\\n2. socket\\n'\n",
+   "exit": 0
+  },
+  "typescript": {
+   "code": "// Structural, like Go's: anything with a matching write method fits.\ninterface LineWriter {\n  write(s: string): unknown;\n}\n\nfunction report(w: LineWriter, items: string[]): void {\n  items.forEach((item, i) => w.write(`${i + 1}. ${item}\\n`));\n}\n\nconst items = [\"plug\", \"socket\"];\n\n// Node's stdout never mentions LineWriter, and fits.\nreport(process.stdout, items);\n\n// An object literal fits too: only its shape is checked.\nconst parts: string[] = [];\nreport({ write: (s: string) => parts.push(s) }, items);\nconsole.log(`the literal holds ${JSON.stringify(parts.join(\"\"))}`);\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "1. plug\n2. socket\nthe literal holds \"1. plug\\n2. socket\\n\"\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "require \"stringio\"\n\n# Duck typing: report needs something that responds to write.\n# Nothing declares it; a missing method fails when it is called.\ndef report(w, items)\n  items.each.with_index(1) { |item, i| w.write(\"#{i}. #{item}\\n\") }\nend\n\nitems = [\"plug\", \"socket\"]\n\nreport($stdout, items)\n\nsb = StringIO.new\nreport(sb, items)\nputs \"StringIO holds #{sb.string.inspect}\"\n",
+   "cmd": "$ ruby main.rb",
+   "out": "1. plug\n2. socket\nStringIO holds \"1. plug\\n2. socket\\n\"\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// Nominal: a class fits only if it says `implements LineWriter`.\ninterface LineWriter\n{\n    public function writeString(string $s): void;\n}\n\nfunction report(LineWriter $w, array $items): void\n{\n    foreach ($items as $i => $item) {\n        $w->writeString(($i + 1) . \". $item\\n\");\n    }\n}\n\n$items = [\"plug\", \"socket\"];\n\n// Built-in streams cannot implement it, so each gets an adapter class.\nreport(new class implements LineWriter {\n    public function writeString(string $s): void { fwrite(STDOUT, $s); }\n}, $items);\n\n$sb = new class implements LineWriter {\n    public string $text = \"\";\n    public function writeString(string $s): void { $this->text .= $s; }\n};\nreport($sb, $items);\necho \"the adapter holds \", json_encode($sb->text), \"\\n\";\n",
+   "cmd": "$ php main.php",
+   "out": "1. plug\n2. socket\nthe adapter holds \"1. plug\\n2. socket\\n\"\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "public class Main {\n    // Nominal: a class fits only if it says `implements LineWriter`.\n    interface LineWriter {\n        void writeString(String s);\n    }\n\n    static void report(LineWriter w, String[] items) {\n        for (int i = 0; i < items.length; i++) {\n            w.writeString((i + 1) + \". \" + items[i] + \"\\n\");\n        }\n    }\n\n    static class StdoutWriter implements LineWriter {\n        public void writeString(String s) { System.out.print(s); }\n    }\n\n    public static void main(String[] args) {\n        String[] items = {\"plug\", \"socket\"};\n\n        report(new StdoutWriter(), items);\n\n        // StringBuilder cannot be made a LineWriter. A method reference\n        // builds an adapter object that is one (LineWriter has one method).\n        StringBuilder sb = new StringBuilder();\n        report(sb::append, items);\n        System.out.println(\"StringBuilder holds \\\"\" + sb.toString().replace(\"\\n\", \"\\\\n\") + \"\\\"\");\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "1. plug\n2. socket\nStringBuilder holds \"1. plug\\n2. socket\\n\"\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "// Nominal: a class fits only if it declares `: LineWriter`.\nfun interface LineWriter {\n    fun writeString(s: String)\n}\n\nfun report(w: LineWriter, items: List<String>) {\n    items.forEachIndexed { i, item -> w.writeString(\"${i + 1}. $item\\n\") }\n}\n\nclass StdoutWriter : LineWriter {\n    override fun writeString(s: String) = print(s)\n}\n\nfun main() {\n    val items = listOf(\"plug\", \"socket\")\n\n    report(StdoutWriter(), items)\n\n    // StringBuilder cannot be made a LineWriter; a lambda adapts it\n    // (a `fun interface` has one method, so a lambda can stand in for it).\n    val sb = StringBuilder()\n    report({ s -> sb.append(s) }, items)\n    println(\"StringBuilder holds \\\"${sb.toString().replace(\"\\n\", \"\\\\n\")}\\\"\")\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "1. plug\n2. socket\nStringBuilder holds \"1. plug\\n2. socket\\n\"\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Text;\n\nstring[] items = [\"plug\", \"socket\"];\n\n// Console.Out and a StringWriter are both TextWriters, but neither is an\n// ILineWriter: an adapter class has to say `: ILineWriter` for them.\nReport(new TextWriterAdapter(Console.Out), items);\n\nvar sw = new StringWriter();\nReport(new TextWriterAdapter(sw), items);\nConsole.WriteLine($\"StringWriter holds \\\"{sw.ToString().Replace(\"\\n\", \"\\\\n\")}\\\"\");\n\nstatic void Report(ILineWriter w, string[] items)\n{\n    for (int i = 0; i < items.Length; i++)\n        w.WriteString($\"{i + 1}. {items[i]}\\n\");\n}\n\n// Nominal: a class fits only if it declares `: ILineWriter`.\ninterface ILineWriter\n{\n    void WriteString(string s);\n}\n\nclass TextWriterAdapter(TextWriter w) : ILineWriter\n{\n    public void WriteString(string s) => w.Write(s);\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "1. plug\n2. socket\nStringWriter holds \"1. plug\\n2. socket\\n\"\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n#include <string.h>\n\n/* C has no interfaces: a struct of function pointers plays the part,\n   with a pointer to the data each function works on. */\nstruct line_writer {\n    void (*write_string)(void *self, const char *s);\n    void *self;\n};\n\nstatic void report(struct line_writer w, const char **items, int n) {\n    char line[64];\n    for (int i = 0; i < n; i++) {\n        snprintf(line, sizeof line, \"%d. %s\\n\", i + 1, items[i]);\n        w.write_string(w.self, line);\n    }\n}\n\nstatic void file_write(void *self, const char *s) { fputs(s, (FILE *)self); }\n\nstruct builder { char text[256]; };\nstatic void builder_write(void *self, const char *s) {\n    struct builder *b = self;\n    strncat(b->text, s, sizeof b->text - strlen(b->text) - 1);\n}\n\nint main(void) {\n    const char *items[] = {\"plug\", \"socket\"};\n\n    report((struct line_writer){file_write, stdout}, items, 2);\n\n    struct builder b = {\"\"};\n    report((struct line_writer){builder_write, &b}, items, 2);\n    printf(\"the builder holds %zu bytes\\n\", strlen(b.text));\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "1. plug\n2. socket\nthe builder holds 18 bytes\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <iostream>\n#include <sstream>\n#include <string>\n#include <vector>\n\n// Nominal: an abstract base class, and a class fits only by deriving from it.\nstruct LineWriter {\n    virtual void write_string(const std::string& s) = 0;\n    virtual ~LineWriter() = default;\n};\n\nvoid report(LineWriter& w, const std::vector<std::string>& items) {\n    for (size_t i = 0; i < items.size(); i++)\n        w.write_string(std::to_string(i + 1) + \". \" + items[i] + \"\\n\");\n}\n\n// std::ostream cannot derive from LineWriter, so an adapter does.\nstruct OstreamWriter : LineWriter {\n    std::ostream& out;\n    explicit OstreamWriter(std::ostream& o) : out(o) {}\n    void write_string(const std::string& s) override { out << s; }\n};\n\nint main() {\n    std::vector<std::string> items{\"plug\", \"socket\"};\n\n    OstreamWriter to_stdout(std::cout);\n    report(to_stdout, items);\n\n    std::ostringstream ss;\n    OstreamWriter to_string(ss);\n    report(to_string, items);\n    std::cout << \"the ostringstream holds \" << ss.str().size() << \" bytes\\n\";\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "1. plug\n2. socket\nthe ostringstream holds 18 bytes\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "add-method.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// Version 2 of a Store interface adds Delete.\ntype Store interface {\n\tGet(key string) (string, bool)\n\tPut(key, value string)\n\tDelete(key string) // new in version 2\n}\n\n// Two implementations, written against version 1.\ntype memStore map[string]string\n\nfunc (m memStore) Get(k string) (string, bool) { v, ok := m[k]; return v, ok }\nfunc (m memStore) Put(k, v string)             { m[k] = v }\n\ntype nullStore struct{}\n\nfunc (nullStore) Get(string) (string, bool) { return \"\", false }\nfunc (nullStore) Put(string, string)        {}\n\nfunc save(s Store) { s.Put(\"lang\", \"go\") }\n\nfunc main() {\n\tsave(memStore{})\n\tsave(nullStore{})\n\tfmt.Println(\"saved\")\n}\n",
+   "error": "# example\n./main.go:26:7: cannot use memStore{} (value of map type memStore) as Store value in argument to save: memStore does not implement Store (missing method Delete)\n./main.go:27:7: cannot use nullStore{} (value of struct type nullStore) as Store value in argument to save: nullStore does not implement Store (missing method Delete)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "assert.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n)\n\n// Logger's Write forgets the byte count that io.Writer's Write returns.\ntype Logger struct{ lines []string }\n\nfunc (l *Logger) Write(p []byte) error {\n\tl.lines = append(l.lines, string(p))\n\treturn nil\n}\n\n// Celsius has String, but on the pointer type only.\ntype Celsius float64\n\nfunc (c *Celsius) String() string { return fmt.Sprintf(\"%.1f°C\", float64(*c)) }\n\n// Compile-time checks: each line says \"this type must satisfy this\n// interface\", next to the type, before any caller needs it.\nvar (\n\t_ io.Writer    = (*Logger)(nil)\n\t_ fmt.Stringer = Celsius(0)\n)\n\nfunc main() {}\n",
+   "error": "# example\n./main.go:24:19: cannot use (*Logger)(nil) (value of type *Logger) as io.Writer value in variable declaration: *Logger does not implement io.Writer (wrong type for method Write)\n\t\thave Write([]byte) error\n\t\twant Write([]byte) (int, error)\n./main.go:25:19: cannot use Celsius(0) (constant 0 of float64 type Celsius) as fmt.Stringer value in variable declaration: Celsius does not implement fmt.Stringer (method String has pointer receiver)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "check-std.go": {
+   "code": "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n\t\"sort\"\n\t\"time\"\n)\n\n// Each pair of assignments proves that the standard interface has exactly\n// the methods the lesson's table lists: no more (first line), no fewer\n// (second line).\nvar (\n\t_ interface{ Read([]byte) (int, error) } = io.Reader(nil)\n\t_ io.Reader                              = interface{ Read([]byte) (int, error) }(nil)\n\n\t_ interface{ Write([]byte) (int, error) } = io.Writer(nil)\n\t_ io.Writer                               = interface{ Write([]byte) (int, error) }(nil)\n\n\t_ interface{ Close() error } = io.Closer(nil)\n\t_ io.Closer                  = interface{ Close() error }(nil)\n\n\t_ interface {\n\t\tio.Reader\n\t\tio.Writer\n\t\tio.Closer\n\t} = io.ReadWriteCloser(nil)\n\t_ io.ReadWriteCloser = interface {\n\t\tio.Reader\n\t\tio.Writer\n\t\tio.Closer\n\t}(nil)\n\n\t_ interface{ String() string } = fmt.Stringer(nil)\n\t_ fmt.Stringer                 = interface{ String() string }(nil)\n\n\t_ interface{ Error() string } = error(nil)\n\t_ error                       = interface{ Error() string }(nil)\n\n\t_ interface {\n\t\tLen() int\n\t\tLess(i, j int) bool\n\t\tSwap(i, j int)\n\t} = sort.Interface(nil)\n\t_ sort.Interface = interface {\n\t\tLen() int\n\t\tLess(i, j int) bool\n\t\tSwap(i, j int)\n\t}(nil)\n\n\t_ interface {\n\t\tServeHTTP(http.ResponseWriter, *http.Request)\n\t} = http.Handler(nil)\n\t_ http.Handler = interface {\n\t\tServeHTTP(http.ResponseWriter, *http.Request)\n\t}(nil)\n\n\t_ interface {\n\t\tDeadline() (time.Time, bool)\n\t\tDone() <-chan struct{}\n\t\tErr() error\n\t\tValue(key any) any\n\t} = context.Context(nil)\n\t_ context.Context = interface {\n\t\tDeadline() (time.Time, bool)\n\t\tDone() <-chan struct{}\n\t\tErr() error\n\t\tValue(key any) any\n\t}(nil)\n\n\t_ interface {\n\t\tWriteTo(io.Writer) (int64, error)\n\t} = io.WriterTo(nil)\n\t_ io.WriterTo = interface {\n\t\tWriteTo(io.Writer) (int64, error)\n\t}(nil)\n\n\t_ interface{ Flush() } = http.Flusher(nil)\n\t_ http.Flusher         = interface{ Flush() }(nil)\n)\n\nfunc main() { fmt.Println(\"every interface has the methods the table lists\") }\n",
+   "cmd": "$ go run .",
+   "out": "every interface has the methods the table lists\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "covariant.fail.go": {
+   "code": "package main\n\nimport (\n\t\"io\"\n\t\"os\"\n)\n\ntype Opener interface {\n\tOpen() io.Reader\n}\n\n// Open returns *os.File, which is an io.Reader. That is not enough:\n// the result type must be exactly io.Reader.\ntype Config struct{ Path string }\n\nfunc (c Config) Open() *os.File {\n\tf, _ := os.Open(c.Path)\n\treturn f\n}\n\nvar _ Opener = Config{}\n\nfunc main() {}\n",
+   "error": "# example\n./main.go:21:16: cannot use Config{} (value of struct type Config) as Opener value in variable declaration: Config does not implement Opener (wrong type for method Open)\n\t\thave Open() *os.File\n\t\twant Open() io.Reader",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "decorator.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\ntype byLength []string\n\nfunc (s byLength) Len() int           { return len(s) }\nfunc (s byLength) Less(i, j int) bool { return len(s[i]) < len(s[j]) }\nfunc (s byLength) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }\n\n// reverse embeds a sort.Interface. Len and Swap are promoted from whatever\n// it holds; Less is overridden. sort.Reverse is written the same way.\ntype reverse struct {\n\tsort.Interface\n}\n\nfunc (r reverse) Less(i, j int) bool { return r.Interface.Less(j, i) }\n\nfunc main() {\n\twords := []string{\"socket\", \"go\", \"plug\", \"interface\"}\n\tsort.Sort(reverse{byLength(words)})\n\tfmt.Println(\"longest first:\", words)\n}\n",
+   "cmd": "$ go run .",
+   "out": "longest first: [interface socket plug go]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "extension.fail.cs": {
+   "code": "using System.Text;\n\nvar sb = new StringBuilder();\nsb.WriteString(\"an extension method works\\n\");\nReport(sb); // but StringBuilder still is not an ILineWriter\n\nstatic void Report(ILineWriter w) => w.WriteString(\"1. plug\\n\");\n\ninterface ILineWriter\n{\n    void WriteString(string s);\n}\n\nstatic class Extensions\n{\n    public static void WriteString(this StringBuilder sb, string s) => sb.Append(s);\n}\n",
+   "error": "Program.cs(5,8): error CS1503: Argument 1: cannot convert from 'System.Text.StringBuilder' to 'ILineWriter'",
+   "cmd": "$ dotnet run",
+   "lang": "csharp"
+  },
+  "extension.fail.kt": {
+   "code": "interface LineWriter {\n    fun writeString(s: String)\n}\n\n// An extension function gives StringBuilder the method...\nfun StringBuilder.writeString(s: String) { append(s) }\n\nfun report(w: LineWriter) = w.writeString(\"1. plug\\n\")\n\nfun main() {\n    val sb = StringBuilder()\n    sb.writeString(\"an extension function works\\n\")\n    report(sb) // ...but not the interface\n}\n",
+   "error": "Main.kt:13:12: error: argument type mismatch: actual type is 'StringBuilder', but 'LineWriter' was expected.\n    report(sb) // ...but not the interface\n           ^^",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "lang": "kotlin"
+  },
+  "func-types.go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"os\"\n)\n\n// WriterFunc is a function type with a method, so a plain function can be\n// used wherever an io.Writer is wanted.\ntype WriterFunc func(p []byte) (int, error)\n\nfunc (f WriterFunc) Write(p []byte) (int, error) { return f(p) }\n\nfunc main() {\n\tshout := WriterFunc(func(p []byte) (int, error) {\n\t\treturn os.Stdout.Write(bytes.ToUpper(p))\n\t})\n\tfmt.Fprintln(shout, \"written through a function\")\n\n\t// http.HandlerFunc is the same trick for http.Handler, whose one method\n\t// is ServeHTTP.\n\tvar h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintf(w, \"hello from %s\", r.URL.Path)\n\t})\n\trec := httptest.NewRecorder()\n\th.ServeHTTP(rec, httptest.NewRequest(\"GET\", \"/hi\", nil))\n\tfmt.Println(\"the handler wrote:\", rec.Body.String())\n}\n",
+   "cmd": "$ go run .",
+   "out": "WRITTEN THROUGH A FUNCTION\nthe handler wrote: hello from /hi\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "generic-method.fail.go": {
+   "code": "package main\n\nimport \"io\"\n\n// Discard's Write has a type parameter of its own, T (new in Go 1.27).\ntype Discard struct{}\n\nfunc (Discard) Write[T any](p []T) (int, error) { return len(p), nil }\n\nvar _ io.Writer = Discard{}\n\nfunc main() {}\n",
+   "error": "# example\n./main.go:10:19: cannot use Discard{} (value of struct type Discard) as io.Writer value in variable declaration: Discard does not implement io.Writer (wrong type for method Write)\n\t\thave Write[T any]([]T) (int, error)\n\t\twant Write([]byte) (int, error)",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "go-doc.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n)\n\n// Runs `go doc strings.Builder`, so the output below is the real command's.\nfunc main() {\n\tout, err := exec.Command(\"go\", \"doc\", \"strings.Builder\").CombinedOutput()\n\tfmt.Print(string(out))\n\tif err != nil {\n\t\tfmt.Println(err)\n\t\tos.Exit(1)\n\t}\n}\n",
+   "cmd": "$ go run .",
+   "out": "package strings // import \"strings\"\n\ntype Builder struct {\n\t// Has unexported fields.\n}\n    A Builder is used to efficiently build a string using Builder.Write methods.\n    It minimizes memory copying. The zero value is ready to use. Do not copy a\n    non-zero Builder.\n\nfunc (b *Builder) Cap() int\nfunc (b *Builder) Grow(n int)\nfunc (b *Builder) Len() int\nfunc (b *Builder) Reset()\nfunc (b *Builder) String() string\nfunc (b *Builder) Write(p []byte) (int, error)\nfunc (b *Builder) WriteByte(c byte) error\nfunc (b *Builder) WriteRune(r rune) (int, error)\nfunc (b *Builder) WriteString(s string) (int, error)\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "greet-fake.fail.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype DB struct{ names map[int]string }\n\nfunc (db *DB) User(id int) (string, error) { return db.names[id], nil }\n\nfunc message(db *DB, id int) (string, error) {\n\tname, err := db.User(id)\n\treturn \"Welcome back, \" + name + \"!\", err\n}\n\n// A pretend database: a map with the same User method.\ntype fakeUsers map[int]string\n\nfunc (f fakeUsers) User(id int) (string, error) { return f[id], nil }\n\nfunc main() {\n\tfmt.Println(message(fakeUsers{7: \"Zoë\"}, 7))\n}\n",
+   "error": "# example\n./main.go:20:22: cannot use fakeUsers{…} (value of map type fakeUsers) as *DB value in argument to message",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "greet-interface.go": {
+   "code": "package main\n\nimport \"fmt\"\n\ntype DB struct{ names map[int]string }\n\nfunc (db *DB) User(id int) (string, error) { return db.names[id], nil }\n\ntype fakeUsers map[int]string\n\nfunc (f fakeUsers) User(id int) (string, error) { return f[id], nil }\n\n// users is everything message needs, and nothing more.\ntype users interface {\n\tUser(id int) (string, error)\n}\n\nfunc message(u users, id int) (string, error) {\n\tname, err := u.User(id)\n\treturn \"Welcome back, \" + name + \"!\", err\n}\n\nfunc main() {\n\tdb := &DB{names: map[int]string{2: \"Bo\"}}\n\tfmt.Println(message(db, 2))\n\tfmt.Println(message(fakeUsers{7: \"Zoë\"}, 7))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Welcome back, Bo! <nil>\nWelcome back, Zoë! <nil>\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "greet.go": {
+   "code": "package main\n\nimport \"fmt\"\n\n// DB stands in for a real database of users.\ntype DB struct{ names map[int]string }\n\nfunc (db *DB) User(id int) (string, error) {\n\tname, ok := db.names[id]\n\tif !ok {\n\t\treturn \"\", fmt.Errorf(\"no user %d\", id)\n\t}\n\treturn name, nil\n}\n\nfunc message(db *DB, id int) (string, error) {\n\tname, err := db.User(id)\n\tif err != nil {\n\t\treturn \"\", fmt.Errorf(\"welcome: %w\", err)\n\t}\n\treturn \"Welcome back, \" + name + \"!\", nil\n}\n\nfunc main() {\n\tdb := &DB{names: map[int]string{1: \"Ana\", 2: \"Bo\"}}\n\tfmt.Println(message(db, 2))\n\tfmt.Println(message(db, 9))\n}\n",
+   "cmd": "$ go run .",
+   "out": "Welcome back, Bo! <nil>\n welcome: no user 9\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "nil-embedded.panic.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\ntype reverse struct {\n\tsort.Interface\n}\n\nfunc (r reverse) Less(i, j int) bool { return r.Interface.Less(j, i) }\n\nfunc main() {\n\tr := reverse{} // the embedded interface was never set\n\tfmt.Println(\"embedded interface is nil:\", r.Interface == nil)\n\tsort.Sort(r) // calls r.Len(), promoted from a nil interface\n}\n",
+   "cmd": "$ go run .",
+   "out": "embedded interface is nil: true\npanic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x18 pc=0xa33e4]\n\ngoroutine 1 [running]:\nmain.(*reverse).Len(0x20?)\n\t<autogenerated>:1 +0x4\nsort.Sort({0x············, 0x············})\n\t/usr/local/go/src/sort/sort.go:51 +0x2c\nmain.main()\n\t/home/you/example/main.go:17 +0x74\nexit status 2\n",
+   "exit": 2,
+   "lang": "go"
+  },
+  "optional.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n\t\"strings\"\n)\n\n// note is an io.Reader with a second method, WriteTo, which makes it an\n// io.WriterTo as well. io.Copy checks for that with a type assertion.\ntype note struct{ r *strings.Reader }\n\nfunc (n note) Read(p []byte) (int, error) {\n\tfmt.Println(\"  (Read called)\")\n\treturn n.r.Read(p)\n}\n\nfunc (n note) WriteTo(w io.Writer) (int64, error) {\n\tfmt.Println(\"  (WriteTo called)\")\n\treturn n.r.WriteTo(w)\n}\n\nfunc main() {\n\tfmt.Println(\"io.Copy of a note:\")\n\tio.Copy(os.Stdout, note{strings.NewReader(\"  hello\\n\")})\n\n\t// struct{ io.Reader } has only the Read method, so WriteTo is hidden.\n\tfmt.Println(\"io.Copy of the same note, wrapped:\")\n\tio.Copy(os.Stdout, struct{ io.Reader }{note{strings.NewReader(\"  hello\\n\")}})\n}\n",
+   "cmd": "$ go run .",
+   "out": "io.Copy of a note:\n  (WriteTo called)\n  hello\nio.Copy of the same note, wrapped:\n  (Read called)\n  hello\n  (Read called)\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "std-io.go": {
+   "code": "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n\t\"strings\"\n)\n\n// rot13 is an io.Reader that reads from another io.Reader and decodes\n// ROT13 on the way through.\ntype rot13 struct{ src io.Reader }\n\nfunc (r rot13) Read(p []byte) (int, error) {\n\tn, err := r.src.Read(p)\n\tfor i, b := range p[:n] {\n\t\tswitch {\n\t\tcase b >= 'a' && b <= 'z':\n\t\t\tp[i] = 'a' + (b-'a'+13)%26\n\t\tcase b >= 'A' && b <= 'Z':\n\t\t\tp[i] = 'A' + (b-'A'+13)%26\n\t\t}\n\t}\n\treturn n, err\n}\n\n// memFile embeds *bytes.Buffer, which brings Read and Write, and adds\n// Close: together that is an io.ReadWriteCloser.\ntype memFile struct {\n\t*bytes.Buffer\n\tclosed bool\n}\n\nfunc (f *memFile) Close() error {\n\tf.closed = true\n\treturn nil\n}\n\nfunc main() {\n\t// Any Reader into any Writer: a string, decoded, to the terminal.\n\tio.Copy(os.Stdout, rot13{strings.NewReader(\"Uryyb, tbcure\\n\")})\n\n\tvar rwc io.ReadWriteCloser = &memFile{Buffer: new(bytes.Buffer)}\n\tfmt.Fprint(rwc, \"kept in memory\")\n\tdata, _ := io.ReadAll(rwc)\n\trwc.Close()\n\tfmt.Printf(\"read back %q, closed: %v\\n\", data, rwc.(*memFile).closed)\n}\n",
+   "cmd": "$ go run .",
+   "out": "Hello, gopher\nread back \"kept in memory\", closed: true\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "std-sort.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\n// byLength satisfies sort.Interface: Len, Less and Swap.\ntype byLength []string\n\nfunc (s byLength) Len() int           { return len(s) }\nfunc (s byLength) Less(i, j int) bool { return len(s[i]) < len(s[j]) }\nfunc (s byLength) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }\n\nfunc main() {\n\twords := []string{\"socket\", \"go\", \"plug\", \"interface\"}\n\tsort.Sort(byLength(words))\n\tfmt.Println(\"by length:\", words)\n}\n",
+   "cmd": "$ go run .",
+   "out": "by length: [go plug socket interface]\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "wrapper-fixed.go": {
+   "code": "package main\n\nimport (\n\t\"bufio\"\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n)\n\n// shouter wraps a writer and turns everything into capitals.\ntype shouter struct{ io.Writer }\n\nfunc (s shouter) Write(p []byte) (int, error) {\n\treturn s.Writer.Write(bytes.ToUpper(p))\n}\n\n// Flush passes the request on to the writer inside, if it can take it.\nfunc (s shouter) Flush() error {\n\tif f, ok := s.Writer.(interface{ Flush() error }); ok {\n\t\treturn f.Flush()\n\t}\n\treturn nil\n}\n\n// finish flushes w, if w has a Flush method.\nfunc finish(w io.Writer) {\n\tf, ok := w.(interface{ Flush() error })\n\tfmt.Println(\"can flush?\", ok)\n\tif ok {\n\t\tf.Flush()\n\t}\n}\n\nfunc main() {\n\tbuffered := bufio.NewWriter(os.Stdout) // holds text until Flush\n\tw := shouter{buffered}\n\tfmt.Fprintln(w, \"welcome back, bo\")\n\tfinish(w)\n}\n",
+   "cmd": "$ go run .",
+   "out": "can flush? true\nWELCOME BACK, BO\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "wrapper.go": {
+   "code": "package main\n\nimport (\n\t\"bufio\"\n\t\"bytes\"\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n)\n\n// shouter wraps a writer and turns everything into capitals.\ntype shouter struct{ io.Writer }\n\nfunc (s shouter) Write(p []byte) (int, error) {\n\treturn s.Writer.Write(bytes.ToUpper(p))\n}\n\n// finish flushes w, if w has a Flush method.\nfunc finish(w io.Writer) {\n\tf, ok := w.(interface{ Flush() error })\n\tfmt.Println(\"can flush?\", ok)\n\tif ok {\n\t\tf.Flush()\n\t}\n}\n\nfunc main() {\n\tbuffered := bufio.NewWriter(os.Stdout) // holds text until Flush\n\tw := shouter{buffered}\n\tfmt.Fprintln(w, \"welcome back, bo\")\n\tfinish(w)\n}\n",
+   "cmd": "$ go run .",
+   "out": "can flush? false\n",
+   "exit": 0,
+   "lang": "go"
+  },
+  "consumer.v": {
+   "code": "package welcome\n\nimport (\n\t\"errors\"\n\t\"testing\"\n\n\t\"example/store\"\n)\n\n// fakeUsers is a test double: a map with the one method Message needs.\n// No mocking library, no generated code.\ntype fakeUsers map[int]string\n\nfunc (f fakeUsers) User(id int) (string, error) {\n\tif name, ok := f[id]; ok {\n\t\treturn name, nil\n\t}\n\treturn \"\", errors.New(\"no such user\")\n}\n\nfunc TestMessage(t *testing.T) {\n\tgot, err := Message(fakeUsers{7: \"Zoë\"}, 7)\n\tif err != nil || got != \"Welcome back, Zoë!\" {\n\t\tt.Fatalf(\"Message = %q, %v\", got, err)\n\t}\n}\n\nfunc TestMessageUnknownUser(t *testing.T) {\n\t_, err := Message(fakeUsers{}, 7)\n\tif err == nil || err.Error() != \"welcome: no such user\" {\n\t\tt.Fatalf(\"err = %v\", err)\n\t}\n}\n\n// The real *store.DB fits the same interface, without naming it.\nfunc TestWithTheRealStore(t *testing.T) {\n\tdb := store.Open()\n\tdefer db.Close()\n\tgot, err := Message(db, 2)\n\tif err != nil || got != \"Welcome back, Bo!\" {\n\t\tt.Fatalf(\"Message = %q, %v\", got, err)\n\t}\n}\n",
+   "cmd": "$ go test -v",
+   "out": "=== RUN   TestMessage\n--- PASS: TestMessage (0.00s)\n=== RUN   TestMessageUnknownUser\n--- PASS: TestMessageUnknownUser (0.00s)\n=== RUN   TestWithTheRealStore\n--- PASS: TestWithTheRealStore (0.00s)\nPASS\nok  \texample\t0.001s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "store/store.go",
+     "code": "// Package store stands in for a database package. It returns a concrete\n// type, *DB, and declares no interfaces at all.\npackage store\n\nimport \"fmt\"\n\ntype DB struct{ users map[int]string }\n\nfunc Open() *DB { return &DB{users: map[int]string{1: \"Ana\", 2: \"Bo\"}} }\n\nfunc (db *DB) User(id int) (string, error) {\n\tname, ok := db.users[id]\n\tif !ok {\n\t\treturn \"\", fmt.Errorf(\"user %d not found\", id)\n\t}\n\treturn name, nil\n}\n\nfunc (db *DB) AddUser(id int, name string) { db.users[id] = name }\n\nfunc (db *DB) DeleteUser(id int) { delete(db.users, id) }\n\nfunc (db *DB) Close() error { return nil }\n"
+    },
+    {
+     "name": "welcome.go",
+     "code": "// Package welcome is the consumer. It declares the one method it needs\n// from a database, here, beside the code that uses it.\npackage welcome\n\nimport \"fmt\"\n\ntype users interface {\n\tUser(id int) (string, error)\n}\n\nfunc Message(u users, id int) (string, error) {\n\tname, err := u.User(id)\n\tif err != nil {\n\t\treturn \"\", fmt.Errorf(\"welcome: %w\", err)\n\t}\n\treturn \"Welcome back, \" + name + \"!\", nil\n}\n"
+    },
+    {
+     "name": "welcome_test.go",
+     "code": "package welcome\n\nimport (\n\t\"errors\"\n\t\"testing\"\n\n\t\"example/store\"\n)\n\n// fakeUsers is a test double: a map with the one method Message needs.\n// No mocking library, no generated code.\ntype fakeUsers map[int]string\n\nfunc (f fakeUsers) User(id int) (string, error) {\n\tif name, ok := f[id]; ok {\n\t\treturn name, nil\n\t}\n\treturn \"\", errors.New(\"no such user\")\n}\n\nfunc TestMessage(t *testing.T) {\n\tgot, err := Message(fakeUsers{7: \"Zoë\"}, 7)\n\tif err != nil || got != \"Welcome back, Zoë!\" {\n\t\tt.Fatalf(\"Message = %q, %v\", got, err)\n\t}\n}\n\nfunc TestMessageUnknownUser(t *testing.T) {\n\t_, err := Message(fakeUsers{}, 7)\n\tif err == nil || err.Error() != \"welcome: no such user\" {\n\t\tt.Fatalf(\"err = %v\", err)\n\t}\n}\n\n// The real *store.DB fits the same interface, without naming it.\nfunc TestWithTheRealStore(t *testing.T) {\n\tdb := store.Open()\n\tdefer db.Close()\n\tgot, err := Message(db, 2)\n\tif err != nil || got != \"Welcome back, Bo!\" {\n\t\tt.Fatalf(\"Message = %q, %v\", got, err)\n\t}\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "announce": {
+   "starter": "package notify\n\n// Mailer is all Announce needs from an email service.\ntype Mailer interface {\n\tSend(to, subject string) error\n}\n\ntype User struct {\n\tEmail     string\n\tWantsNews bool\n}\n\n// Announce sends subject to every user who wants news, in order, and\n// returns how many it sent. It stops at the first error and returns it\n// wrapped with the address: \"announce: <email>: <the error>\".\nfunc Announce(m Mailer, users []User, subject string) (int, error) {\n\tpanic(\"TODO: loop over users, skip those who don't want news, call m.Send, wrap errors with %w\")\n}\n",
+   "test": "package notify\n\nimport (\n\t\"errors\"\n\t\"slices\"\n\t\"testing\"\n)\n\n// fakeMailer records every address it is asked to send to, and fails for\n// the one in failFor.\ntype fakeMailer struct {\n\tsentTo  []string\n\tfailFor string\n}\n\nvar errBounced = errors.New(\"bounced\")\n\nfunc (f *fakeMailer) Send(to, subject string) error {\n\tif to == f.failFor {\n\t\treturn errBounced\n\t}\n\tf.sentTo = append(f.sentTo, to)\n\treturn nil\n}\n\nvar users = []User{\n\t{\"ana@example.com\", true},\n\t{\"bo@example.com\", false},\n\t{\"cy@example.com\", true},\n\t{\"di@example.com\", true},\n}\n\nfunc TestSendsOnlyToThoseWhoWantNews(t *testing.T) {\n\tm := &fakeMailer{}\n\tn, err := Announce(m, users, \"Go 1.27\")\n\twant := []string{\"ana@example.com\", \"cy@example.com\", \"di@example.com\"}\n\tif err != nil || n != 3 || !slices.Equal(m.sentTo, want) {\n\t\tt.Errorf(\"Announce = %d, %v; sent to %v; want 3, nil; %v\", n, err, m.sentTo, want)\n\t}\n}\n\nfunc TestStopsAtTheFirstError(t *testing.T) {\n\tm := &fakeMailer{failFor: \"cy@example.com\"}\n\tn, err := Announce(m, users, \"Go 1.27\")\n\tif n != 1 || !slices.Equal(m.sentTo, []string{\"ana@example.com\"}) {\n\t\tt.Errorf(\"Announce sent %d (%v), want 1 (only ana)\", n, m.sentTo)\n\t}\n\tif !errors.Is(err, errBounced) || err.Error() != \"announce: cy@example.com: bounced\" {\n\t\tt.Errorf(\"err = %v, want announce: cy@example.com: bounced, wrapping errBounced\", err)\n\t}\n}\n\nfunc TestNoUsers(t *testing.T) {\n\tm := &fakeMailer{}\n\tif n, err := Announce(m, nil, \"Go 1.27\"); n != 0 || err != nil || m.sentTo != nil {\n\t\tt.Errorf(\"Announce(nil) = %d, %v, sent to %v; want 0, nil, nothing\", n, err, m.sentTo)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package notify\n\n// Mailer is all Announce needs from an email service.\ntype Mailer interface {\n\tSend(to, subject string) error\n}\n\ntype User struct {\n\tEmail     string\n\tWantsNews bool\n}\n\n// Announce sends subject to every user who wants news, in order, and\n// returns how many it sent. It stops at the first error and returns it\n// wrapped with the address: \"announce: <email>: <the error>\".\nfunc Announce(m Mailer, users []User, subject string) (int, error) {\n\tpanic(\"TODO: loop over users, skip those who don't want news, call m.Send, wrap errors with %w\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestSendsOnlyToThoseWhoWantNews (0.00s)\npanic: TODO: loop over users, skip those who don't want news, call m.Send, wrap errors with %w [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.Announce(...)\n\t/home/you/example/announce.go:17\nexample.TestSendsOnlyToThoseWhoWantNews(0x············?)\n\t/home/you/example/announce_test.go:35 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package notify\n\nimport \"fmt\"\n\n// Mailer is all Announce needs from an email service.\ntype Mailer interface {\n\tSend(to, subject string) error\n}\n\ntype User struct {\n\tEmail     string\n\tWantsNews bool\n}\n\n// Announce sends subject to every user who wants news, in order, and\n// returns how many it sent. It stops at the first error and returns it\n// wrapped with the address: \"announce: <email>: <the error>\".\nfunc Announce(m Mailer, users []User, subject string) (int, error) {\n\tsent := 0\n\tfor _, u := range users {\n\t\tif !u.WantsNews {\n\t\t\tcontinue\n\t\t}\n\t\tif err := m.Send(u.Email, subject); err != nil {\n\t\t\treturn sent, fmt.Errorf(\"announce: %s: %w\", u.Email, err)\n\t\t}\n\t\tsent++\n\t}\n\treturn sent, nil\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.003s\n",
+    "exit": 0
+   }
+  },
+  "counting-writer": {
+   "starter": "package count\n\nimport \"io\"\n\n// CountingWriter passes every write on to the io.Writer it embeds, and\n// counts the bytes that writer accepted.\ntype CountingWriter struct {\n\tio.Writer\n\tN int64\n}\n\nfunc (c *CountingWriter) Write(p []byte) (int, error) {\n\tpanic(\"TODO: write p to c.Writer, add the n it returns to c.N, return n and the error\")\n}\n\n// Flush flushes the writer underneath if it has a Flush() error method,\n// and does nothing (returning nil) if it has not.\nfunc (c *CountingWriter) Flush() error {\n\tpanic(\"TODO: type-assert c.Writer to interface{ Flush() error }\")\n}\n",
+   "test": "package count\n\nimport (\n\t\"bufio\"\n\t\"bytes\"\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"testing\"\n)\n\nvar _ io.Writer = (*CountingWriter)(nil)\n\nfunc TestCountsAndPassesOn(t *testing.T) {\n\tvar buf bytes.Buffer\n\tc := &CountingWriter{Writer: &buf}\n\tfmt.Fprint(c, \"héllo, \")\n\tfmt.Fprint(c, \"gopher\")\n\tif buf.String() != \"héllo, gopher\" {\n\t\tt.Errorf(\"underlying writer got %q, want %q\", buf.String(), \"héllo, gopher\")\n\t}\n\tif c.N != 14 {\n\t\tt.Errorf(\"N = %d, want 14 (bytes, not letters)\", c.N)\n\t}\n}\n\n// short accepts at most 3 bytes per write, then fails.\ntype short struct{ got []byte }\n\nfunc (s *short) Write(p []byte) (int, error) {\n\tn := min(len(p), 3)\n\ts.got = append(s.got, p[:n]...)\n\treturn n, errors.New(\"disk full\")\n}\n\nfunc TestCountsOnlyWhatWasWritten(t *testing.T) {\n\tc := &CountingWriter{Writer: &short{}}\n\tn, err := c.Write([]byte(\"abcdef\"))\n\tif n != 3 || err == nil || c.N != 3 {\n\t\tt.Errorf(\"Write = %d, %v; N = %d; want 3, disk full; N = 3\", n, err, c.N)\n\t}\n}\n\nfunc TestFlushReachesABufferedWriter(t *testing.T) {\n\tvar buf bytes.Buffer\n\tc := &CountingWriter{Writer: bufio.NewWriter(&buf)}\n\tfmt.Fprint(c, \"buffered\")\n\tif buf.Len() != 0 {\n\t\tt.Fatalf(\"bufio wrote early: %q\", buf.String())\n\t}\n\tif err := c.Flush(); err != nil {\n\t\tt.Fatalf(\"Flush: %v\", err)\n\t}\n\tif buf.String() != \"buffered\" {\n\t\tt.Errorf(\"after Flush the buffer holds %q, want %q\", buf.String(), \"buffered\")\n\t}\n}\n\nfunc TestFlushWithoutAFlusher(t *testing.T) {\n\tc := &CountingWriter{Writer: io.Discard}\n\tif err := c.Flush(); err != nil {\n\t\tt.Errorf(\"Flush on io.Discard = %v, want nil\", err)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package count\n\nimport \"io\"\n\n// CountingWriter passes every write on to the io.Writer it embeds, and\n// counts the bytes that writer accepted.\ntype CountingWriter struct {\n\tio.Writer\n\tN int64\n}\n\nfunc (c *CountingWriter) Write(p []byte) (int, error) {\n\tpanic(\"TODO: write p to c.Writer, add the n it returns to c.N, return n and the error\")\n}\n\n// Flush flushes the writer underneath if it has a Flush() error method,\n// and does nothing (returning nil) if it has not.\nfunc (c *CountingWriter) Flush() error {\n\tpanic(\"TODO: type-assert c.Writer to interface{ Flush() error }\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestCountsAndPassesOn (0.00s)\npanic: TODO: write p to c.Writer, add the n it returns to c.N, return n and the error [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.(*CountingWriter).Write(0x············?, {0x············?, 0x1?, 0x0?})\n\t/home/you/example/counting-writer.go:13 +0x2c\nfmt.Fprint({0x············, 0x············}, {0x············, 0x1, 0x1})\n\t/usr/local/go/src/fmt/print.go:255 +0x74\nexample.TestCountsAndPassesOn(0x············)\n\t/home/you/example/counting-writer_test.go:17 +0xb0\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.007s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package count\n\nimport \"io\"\n\n// CountingWriter passes every write on to the io.Writer it embeds, and\n// counts the bytes that writer accepted.\ntype CountingWriter struct {\n\tio.Writer\n\tN int64\n}\n\nfunc (c *CountingWriter) Write(p []byte) (int, error) {\n\tn, err := c.Writer.Write(p)\n\tc.N += int64(n)\n\treturn n, err\n}\n\n// Flush flushes the writer underneath if it has a Flush() error method,\n// and does nothing (returning nil) if it has not.\nfunc (c *CountingWriter) Flush() error {\n\tif f, ok := c.Writer.(interface{ Flush() error }); ok {\n\t\treturn f.Flush()\n\t}\n\treturn nil\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.001s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

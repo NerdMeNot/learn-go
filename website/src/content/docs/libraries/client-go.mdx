@@ -1,0 +1,167 @@
+---
+title: "Talk to a Kubernetes cluster from Go with client-go"
+description: "What client-go gives a Go program that talks to Kubernetes, a quick example, four places it bites with real runs, and how it compares with other cloud SDKs."
+sidebar:
+  label: "client-go"
+lib:
+  name: "client-go"
+  job: "use-a-cloud-or-a-platform"
+  facts:
+    what: 'client-go is "Go clients for talking to a kubernetes cluster".'
+    source: "From its README. It is a read-only copy: the code is developed inside the main Kubernetes repository and published here by a bot."
+    repo: "https://github.com/kubernetes/client-go"
+    version: "v0.38.0"
+    released: "16 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+The Kubernetes API is HTTP and JSON, so you could list the pods in a namespace with `net/http` and a struct or two. Then look at the program below, about 60 lines that list some pods, and ask the Go toolchain what it pulled in: 583 packages, the standard library's included. That's client-go.
+
+</div>
+
+[client-go](https://github.com/kubernetes/client-go) is, in its README's words, "Go clients for talking to a kubernetes cluster". It reads your kubeconfig, signs in, gives you a typed Go method for every kind of object (`Pods("shop").List(...)`), and has the machinery for programs that *watch* a cluster and react.
+
+## Why it makes sense
+
+Everything the API does is a URL, so for one `GET` you really can skip the library. The trouble starts with the parts around the request: finding the cluster, signing in, decoding every kind of object, and keeping a live view of "all the pods" without asking again every second. The [README's list](https://github.com/kubernetes/client-go/blob/master/README.md#whats-included) covers it: a typed clientset, a dynamic client for kinds you don't have types for, discovery, auth plugins, and `tools/cache` "useful for writing controllers".
+
+You may not need it. If a script only needs `kubectl apply`, run `kubectl`, and for one or two calls the standard library will do.
+
+## Is anyone still looking after it?
+
+Yes, but the work doesn't happen in this repository. Its README calls it an "automatically published staged repository", and issues and pull requests go to [kubernetes/kubernetes](https://github.com/kubernetes/kubernetes), so a recent push here means "Kubernetes made a release".
+
+We used v0.38.0, released 16 December 2026. The last push was 17 December, it isn't archived, it's Apache-2.0, and deps.dev lists no advisories for that version (as of 18 December). Its README table marks 1.32 to 1.34 as actively published by a bot, 1.31 as manual (only severe security bugs patched), and 1.30 and older as manual and deprecated. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+There's no cluster on the machine that ran this page, so the program starts a tiny pretend API server in the same process (the `standin` package, shown below, which serves three pods) and writes a kubeconfig that points at it. Everything after `clientcmd.BuildConfigFromFlags` is what you'd write against a real cluster. We ask for the pods labelled `app=web`, then for a pod that doesn't exist.
+
+<Files guide="libraries-client-go" dir="ws" files={['app/main.go', 'standin/standin.go', 'go.mod']} />
+
+<Session guide="libraries-client-go" run="run" />
+
+The last two lines are the stand-in reporting what client-go sent: plain `GET`s, with the label selector in the query string. The missing pod comes back as a Kubernetes `Status` object that client-go turns into an ordinary Go error, and `apierrors.IsNotFound` asks "was that a 404?".
+
+## What's unusual about it
+
+**It's three modules that move together.** Object types live in `k8s.io/api`, shared plumbing in `k8s.io/apimachinery`, and the client in `k8s.io/client-go`.
+
+**Versions are Kubernetes versions.** For each Kubernetes `v1.x.y` release the client-go major version stays `0`, and the README's compatibility table pairs `v0.34.0` with Kubernetes 1.34. By the same pattern v0.38.0 goes with 1.38. The README also says that because of the `0`, Go APIs "may change in incompatible ways in different versions". (The README's table stops at 1.34, so it's behind the newest tag.)
+
+**It's big.** From a real build of the program above on Linux arm64:
+
+<Session guide="libraries-client-go" run="weight" />
+
+583 packages, and a 36 MB binary. The clientset links every API group Kubernetes has, whether you call it or not.
+
+## Where it bites
+
+<details>
+<summary>The client throttles itself to 5 requests a second</summary>
+
+You write a loop that fetches a few dozen objects, and with a timeout on it, it fails in a way that sounds like the cluster is struggling. Here the stand-in answers instantly, so it isn't. We loop `Get`s with a 2 second deadline, first with the default config and then with `QPS` and `Burst` set:
+
+<Session guide="libraries-client-go" run="bite1" />
+
+`Config.QPS` and `Burst` come back as zero from the kubeconfig, and [zero means the defaults](https://github.com/kubernetes/client-go/blob/v0.38.0/rest/config.go#L127-L136): 5 requests per second, with a burst of 10. Ten go out at once and then one every 200 milliseconds, so a little under 20 requests in 2 seconds (the count varies per run). The error comes from the client's own [rate limiter](https://github.com/kubernetes/client-go/blob/v0.38.0/rest/request.go#L671-L682), before the request is sent. The stand-in received 119 requests in total and refused none.
+
+The client logs a long wait only at [verbosity 3](https://github.com/kubernetes/client-go/blob/v0.38.0/rest/request.go#L689). If your program talks to a cluster a lot, set `QPS` and `Burst` yourself (a negative `QPS` turns the limiter off, per the field's comment).
+
+<Files guide="libraries-client-go" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>An object from an informer's cache is shared, so changing it changes everyone's view</summary>
+
+Informers keep a local copy of the cluster's objects, and a *lister* reads it with no network calls. You take a pod from the lister and flip a label. Here client-go's fake clientset is the "cluster":
+
+<Session guide="libraries-client-go" run="bite2" />
+
+The lister gave us a pointer to the object *in the cache*, not a copy. After `p.Labels["env"] = "staging"` the cache has no prod pods, while the cluster still says `env=prod`, and everything else reading that lister now sees something that never happened. The package says so in a [comment](https://github.com/kubernetes/client-go/blob/v0.38.0/tools/cache/thread_safe_store.go#L37-L45): "you must not modify anything returned by Get or List". Nothing enforces it. The fix is `p.DeepCopy()`, then changing the copy. A checker exists (set `KUBE_CACHE_MUTATION_DETECTOR`), but [it warns](https://github.com/kubernetes/client-go/blob/v0.38.0/tools/cache/mutation_detector.go#L33-L54) that it "will result in memory leakage".
+
+<Files guide="libraries-client-go" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>The pod you get back doesn't know it's a Pod</summary>
+
+You fetch a pod and marshal it to JSON. First what the server sent, then what the typed client gives you:
+
+<Session guide="libraries-client-go" run="bite3" />
+
+The server's reply has `"kind":"Pod","apiVersion":"v1"`. The `pod` you get from `Get` has both fields empty, so the JSON you write doesn't say what it is. That's deliberate: the typed client builds its decoder with [`WithoutConversion()`](https://github.com/kubernetes/client-go/blob/v0.38.0/kubernetes/typed/core/v1/core_client.go#L163), and that decoder [clears the kind on purpose](https://github.com/kubernetes/apimachinery/blob/v0.38.0/pkg/runtime/helper.go#L249-L263). The fix is the last line: ask the scheme for the kind and set it before you marshal.
+
+<Files guide="libraries-client-go" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>The fake clientset ignores field selectors and doesn't name things</summary>
+
+client-go ships `kubernetes/fake`, an in-memory clientset for unit tests. Three pods, two of them running. We list by label, then by field, then create a pod with `GenerateName`:
+
+<Session guide="libraries-client-go" run="bite4" />
+
+The label selector works. The field selector `status.phase=Running` returns all three pods, including the pending one, with no error. The [fake's list code](https://github.com/kubernetes/client-go/blob/v0.38.0/gentype/fake.go#L162) only reads the label part of the options. And `GenerateName`, which a real API server turns into a name that starts with `job-`, gives you a pod whose name is the empty string.
+
+The package documentation's ["Scope and Limitations"](https://github.com/kubernetes/client-go/blob/v0.38.0/testing/doc.go#L21-L27) section says the fake "does not, and will never, fully replicate the behavior of a real kube-apiserver", and lists defaulting, validation and "advanced field selectors" as things it doesn't do.
+
+<Files guide="libraries-client-go" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[AWS SDK](/libraries/aws-sdk/)** is "the v2 AWS SDK for the Go programming language", for S3, DynamoDB and the rest. Its newest root version was v1.51.1 on 17 December 2026; the README asks for Go 1.25 or newer.
+
+**[Google Cloud](/libraries/google-cloud/)** is "Go packages for Google Cloud Platform services" installed one service at a time. `cloud.google.com/go/storage` was at v1.72.0 on 17 December 2026.
+
+**[Azure SDK](/libraries/azure-sdk/)** is Microsoft's Go SDK for Azure, split into client modules (using a service) and management ones (configuring it). `azcore`, the shared core, was at v1.24.1 on 7 December 2026.
+
+**[Docker client](/libraries/docker-client/)** controls a Docker Engine. Its README lists `github.com/moby/moby/client` as the "Go client for the Docker Engine API", and says the older `github.com/docker/docker` module has been deprecated since Docker v29. Newest client: v0.6.4 on 10 December 2026.
+
+**[Stripe](/libraries/stripe/)** is "the official Stripe Go client library", for payments. The major version is in the import path (`github.com/stripe/stripe-go/v87`): v85.2.0 on 27 May, v86.4.2 on 9 September and v87.3.0 on 17 December 2026.
+
+**[go-github](/libraries/go-github/)** is "a Go client library for accessing the GitHub API v3". Latest was v93.0.0 on 15 October 2026.
+
+All seven were checked on 18 December 2026 and none had advisories listed for its newest version. For Kubernetes itself, the choice is client-go or plain `net/http`.
+
+## If an AI writes your client-go code
+
+An assistant will happily write a loop of `Get` calls and a unit test against the fake. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Keep k8s.io/api, k8s.io/apimachinery and k8s.io/client-go on the same v0.x.y version.
+- Set QPS and Burst on rest.Config for anything that makes more than a few requests. The default is 5 requests per second with a burst of 10, and the limiter's wait counts against the context deadline.
+- Never modify an object returned by a lister or informer store. Call DeepCopy() first.
+- Objects from the typed clientset have empty Kind and APIVersion. Set them (scheme.Scheme.ObjectKinds) before marshalling an object to YAML or JSON for kubectl.
+- The fake clientset ignores field selectors and GenerateName. Test those against a real API server, not the fake.
+```
+
+## The health check, in full
+
+client-go, with the six libraries named above for comparison. The GitHub columns say "unknown" in this run because GitHub's unauthenticated rate limit was used up. The pushed and archived facts in the text come from the GitHub API on 18 December 2026: none of the seven repositories was archived, and all had been pushed to in the previous two days.
+
+<Session guide="libraries-client-go" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the plain-HTTP route client-go replaces
+- [context](/learn/context/), for the deadline that bite 1 ran into
+- [Test doubles](/learn/test-doubles/), for what a fake does and doesn't prove
+- [HTTP clients](/libraries/http-clients/), for libraries that sit on top of `net/http`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and client-go v0.38.0 on Linux (arm64). Nothing here talked to a real cluster: the quick example and bites 1 and 3 run against the `httptest` stand-in shown above, and bites 2 and 4 against client-go's in-memory fake. Every output is from a real run. Behaviour against a real API server was not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

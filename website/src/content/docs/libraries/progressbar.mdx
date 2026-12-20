@@ -1,0 +1,144 @@
+---
+title: "Show a progress bar in a Go command-line tool with progressbar"
+description: "How schollz/progressbar adds a progress bar to a Go CLI, a quick example with io.Copy, three places it bites with real runs, and what else to look at."
+sidebar:
+  label: "progressbar"
+lib:
+  name: "progressbar"
+  job: "ask-questions-and-show-progress"
+  facts:
+    what: 'progressbar is "a very simple thread-safe progress bar which should work on every OS without problems".'
+    source: "From its README. The author wrote it for the croc file-transfer tool."
+    repo: "https://github.com/schollz/progressbar"
+    version: "v3.19.1"
+    released: "30 Jun 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your tool chews through a few thousand files and prints one number at the end. It takes a minute, so you add a progress bar, so people stop wondering if it hung. Everyone's happy until someone runs `yourtool > total.txt` and opens the file. The number is in there, but it's stuck to the end of a bar made of block characters. Whether that happens to you depends on one choice you make on the first line, and it's easy to get wrong.
+
+</div>
+
+[progressbar](https://github.com/schollz/progressbar) draws a bar on one line of the terminal and redraws it as you tell it how far you've got. You create it with a total, call `Add(1)` as work finishes, and that's more or less the whole API. It also happens to be an `io.Writer`, so you can drop it into a file copy and get a bytes-per-second bar for free.
+
+## Why it makes sense
+
+You might not need a bar at all. If your tool runs for two seconds, print "done" and go home. If it runs for ten minutes, a log line every thousand items does the job and also works in CI, where nobody's watching a terminal. The standard library has nothing for drawing bars, so a bar means a dependency or a few dozen lines of your own `\r` handling.
+
+What progressbar gives you is the least setup of anything we looked at. `progressbar.Default(total, "resizing")` is a sensible bar with a percentage, a count, a rate and an estimate, drawn on stderr. It's thread-safe, so several goroutines can call `Add` on the same bar. And it's small: its [go.mod](https://github.com/schollz/progressbar/blob/v3.19.1/go.mod) asks for a handful of little modules (colour strings, Unicode widths, `x/term`), nothing big.
+
+Who should look elsewhere? Its README says plainly that the author [does not plan to support multi-line output](https://github.com/schollz/progressbar#progressbar). One bar, one line. If you want three bars at once, one per download, you need a different library, and two of them are further down.
+
+## Is anyone still looking after it?
+
+Yes, with a caveat. The newest tagged release is v3.19.1 from 30 June 2026, which is about five and a half months before we checked. But someone pushed to the repository on 17 December, yesterday. It's MIT licensed, not archived, and has no known security advisories. We can't tell you what's sitting on the main branch since the last tag, so if you care, look before you pin. (This is as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's put two bars in one program. The first counts five images as they're "resized". The second watches a megabyte go through `io.Copy`. This is the whole program:
+
+<Files guide="libraries-progressbar" dir="ws" files={['app/main.go', 'go.mod']} />
+
+The bar writes carriage returns to redraw itself, which doesn't make sense in a recording, so we've run it with `tr` turning each redraw into its own line. In your terminal it's one line that fills up.
+
+<Session guide="libraries-progressbar" run="run" />
+
+Look at the second bar. We never told it about the bytes. `io.MultiWriter(io.Discard, bytesBar)` sends everything the copy moves to the bar as well, and the bar adds up how much went by. Swap `io.Discard` for a file or a network connection and you have a download bar. That's the trick that makes this library nice for tools that move data around.
+
+## What's unusual about it
+
+**Passing `-1` as the total makes it a spinner.** If you don't know how much work there is, like a streaming response with no `Content-Length`, the [README](https://github.com/schollz/progressbar#progress-bar-with-unknown-length) says any bar with length -1 converts itself to a spinner, and there are dozens of spinner styles to pick from. We haven't run this one.
+
+**`Default` and `New` are different programs.** They look like the same bar with different decoration. They aren't, and the next section is about why.
+
+**Options cover the rest.** Width, colours, theme, elapsed time, throttling, [and more](https://pkg.go.dev/github.com/schollz/progressbar/v3#Option). `OptionSetVisibility(false)` turns a bar off, which is what you'd use when stderr isn't a terminal. The library won't do that check for you.
+
+## Where it bites
+
+Three things that will get you. All of them compile, and `go vet` is happy with all of them.
+
+<details>
+<summary>progressbar.New draws on stdout, and your results go there too</summary>
+
+The bar from the lede. We wrote a tiny tool that counts to three, then prints `sum: 42`. We ran it once with `progressbar.New(3)` and once with `progressbar.Default(3)`, both times with stdout sent to a file:
+
+<Session guide="libraries-progressbar" run="stdout" />
+
+With `New`, the bar's redraws are in the file, and the last one has `sum: 42` stuck on the end of it, because the bar never prints a newline. `Default` wrote to stderr, so the file holds exactly what you printed. The difference is in the source: [`NewOptions64` starts with `os.Stdout`](https://github.com/schollz/progressbar/blob/v3.19.1/progressbar.go#L427), and [`Default` passes `OptionSetWriter(os.Stderr)`](https://github.com/schollz/progressbar/blob/v3.19.1/progressbar.go#L562).
+
+If your tool prints anything a person or a script might pipe, use `Default`, or pass `OptionSetWriter(os.Stderr)` yourself.
+
+<Files guide="libraries-progressbar" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>fmt.Println while the bar is up lands on the bar's line</summary>
+
+You want to say which file just finished. So you print it. Same loop twice, the first with `fmt.Println` and the second with [`progressbar.Bprintln`](https://pkg.go.dev/github.com/schollz/progressbar/v3#Bprintln):
+
+<Session guide="libraries-progressbar" run="println" />
+
+The bar's line has no newline on the end, so your text is added to it. We only ran this with the output piped, but the source shows what a real terminal would do: each redraw begins by [overwriting the old line with spaces](https://github.com/schollz/progressbar/blob/v3.19.1/progressbar.go#L1436), so expect your message to be wiped or mangled. `Bprintln` holds your text back and prints it on its own line just before the next redraw. It writes to the bar's writer, so if you pointed the bar at stderr, those lines go to stderr as well.
+
+<Files guide="libraries-progressbar" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>Add returns an error, and the empty-folder case is the one that gets you</summary>
+
+`bar.Add(1)` returns an `error`, and almost every example you'll find ignores it. We tried three ways to make it complain. A bar with a total of zero, which is what you get from `Default(len(files))` when the folder is empty. A bar that gets one more `Add(1)` than it expected. And a bar given a single `Add(5)` against a total of 2:
+
+<Session guide="libraries-progressbar" run="errors" />
+
+The empty folder draws a `0/0` bar that never finishes, and `Add` says [`max must be greater than 0`](https://github.com/schollz/progressbar/blob/v3.19.1/progressbar.go#L706) to nobody. The extra `Add(1)` is silently ignored, which is probably what you want. But the big jump returns [`current number exceeds max`](https://github.com/schollz/progressbar/blob/v3.19.1/progressbar.go#L741) and leaves the bar unfinished. If the total comes from a `len`, check for zero before you make the bar.
+
+<Files guide="libraries-progressbar" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[huh](/libraries/huh/)** is for the other half of this page's job: asking questions. Forms, selects and confirmations in the terminal. It doesn't draw progress bars, so you'd pair it with something that does. Its older module path is deprecated in favour of `charm.land/huh/v2`.
+
+**[Bubbles](/libraries/bubbles/)** has a `progress` component and a `spinner`, along with tables, text inputs and a few other parts. They're built for [Bubble Tea](/libraries/tui/), so you'd be writing a full-screen app, not adding one line to a script. Same story with the module path: it's `charm.land/bubbles/v2` now.
+
+**[PTerm](/libraries/pterm/)** is a "beautify the console" toolkit with progress bars, spinners, tables and prompts, and it has a multi-line live printer, so it's the one to look at if you want several bars on screen.
+
+**[Glamour](/libraries/glamour/)** renders Markdown in the terminal. It isn't a progress library, but it's handy if your tool prints help text or release notes. Its module path moved to `charm.land/glamour/v2` too.
+
+## If an AI writes your progressbar code
+
+Your assistant will happily write `progressbar.New(len(files))`, which draws on stdout. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Create bars with progressbar.Default, or pass progressbar.OptionSetWriter(os.Stderr) to NewOptions. progressbar.New writes to stdout.
+- Never call fmt.Println or log while a bar is on screen. Use progressbar.Bprintln or Bprintf.
+- Check that the total is above zero before creating a bar, and read the error from bar.Add.
+- Turn the bar off with OptionSetVisibility(false) when stderr is not a terminal. The library does not check.
+```
+
+## The health check, in full
+
+progressbar, with the libraries named above for comparison. Three of them have newer module paths, so those are the ones we looked up:
+
+<Session guide="libraries-progressbar" run="health" />
+
+## Related on this site
+
+- [Files, readers and writers](/learn/os-io/), for `io.Copy`, `io.MultiWriter` and why a bar can be a writer
+- [Errors](/learn/errors/), for what to do with the error `Add` hands back
+- [Terminal UI libraries](/libraries/tui/), for Bubble Tea, Bubbles and Lip Gloss in more detail
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and progressbar v3.19.1 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. There was no terminal, so the bar's redraws were piped through `tr` to be readable, and we haven't seen it draw on a real screen. The `-1` spinner, `OptionSetVisibility` and the other libraries' code were not run here. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,439 @@
+{
+ "id": "libraries-temporal",
+ "files": {
+  "ws": {
+   "app/main.go": "// A signup that charges a card, waits out a short trial, then emails a receipt.\n// One program: it starts a worker, runs the workflow, and prints its history.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"log/slog\"\n\t\"time\"\n\n\t\"go.temporal.io/sdk/activity\"\n\t\"go.temporal.io/sdk/client\"\n\ttlog \"go.temporal.io/sdk/log\"\n\t\"go.temporal.io/sdk/worker\"\n\t\"go.temporal.io/sdk/workflow\"\n)\n\nfunc Signup(ctx workflow.Context, email string) (string, error) {\n\tctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{\n\t\tStartToCloseTimeout: 10 * time.Second,\n\t})\n\n\tvar receipt string\n\tif err := workflow.ExecuteActivity(ctx, ChargeCard, email).Get(ctx, &receipt); err != nil {\n\t\treturn \"\", err\n\t}\n\t// The free trial. Imagine 14 days here; the workflow wouldn't mind.\n\tif err := workflow.Sleep(ctx, 2*time.Second); err != nil {\n\t\treturn \"\", err\n\t}\n\tif err := workflow.ExecuteActivity(ctx, SendReceipt, email, receipt).Get(ctx, nil); err != nil {\n\t\treturn \"\", err\n\t}\n\treturn \"signed up \" + email + \", \" + receipt, nil\n}\n\nfunc ChargeCard(ctx context.Context, email string) (string, error) {\n\tfmt.Println(\"charging the card of\", email)\n\treturn \"receipt-1001\", nil\n}\n\nfunc SendReceipt(ctx context.Context, email, receipt string) error {\n\tfmt.Printf(\"emailing %s to %s (attempt %d)\\n\", receipt, email, activity.GetInfo(ctx).Attempt)\n\treturn nil\n}\n\nfunc main() {\n\tctx := context.Background()\n\tc, err := client.Dial(client.Options{HostPort: \"127.0.0.1:7233\", Logger: tlog.NewStructuredLogger(slog.New(slog.DiscardHandler))})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer c.Close()\n\n\tw := worker.New(c, \"signup\", worker.Options{})\n\tw.RegisterWorkflow(Signup)\n\tw.RegisterActivity(ChargeCard)\n\tw.RegisterActivity(SendReceipt)\n\tif err := w.Start(); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer w.Stop()\n\n\trun, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{\n\t\tID:        \"signup-ada\",\n\t\tTaskQueue: \"signup\",\n\t}, Signup, \"ada@example.com\")\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tvar result string\n\tif err := run.Get(ctx, &result); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tfmt.Println(\"result:\", result)\n\n\t// The workflow's whole life is a list of events stored by the server.\n\tfmt.Println(\"\\nhistory of signup-ada:\")\n\tit := c.GetWorkflowHistory(ctx, \"signup-ada\", \"\", false, 0)\n\tfor it.HasNext() {\n\t\te, err := it.Next()\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Printf(\"%3d  %s\\n\", e.GetEventId(), e.GetEventType())\n\t}\n}\n",
+   "crash/main.go": "// The same signup, split into pieces so a worker can be killed in the middle of the trial.\n//\n//\t./signup worker      run a worker until it is killed\n//\t./signup start       start the workflow and return\n//\t./signup result      wait for the workflow to finish\n//\t./signup history     print the events the server has stored\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"log/slog\"\n\t\"os\"\n\t\"time\"\n\n\t\"go.temporal.io/sdk/activity\"\n\t\"go.temporal.io/sdk/client\"\n\ttlog \"go.temporal.io/sdk/log\"\n\t\"go.temporal.io/sdk/worker\"\n\t\"go.temporal.io/sdk/workflow\"\n)\n\nfunc Signup(ctx workflow.Context, email string) (string, error) {\n\tctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{\n\t\tStartToCloseTimeout: 10 * time.Second,\n\t})\n\n\tvar receipt string\n\tif err := workflow.ExecuteActivity(ctx, ChargeCard, email).Get(ctx, &receipt); err != nil {\n\t\treturn \"\", err\n\t}\n\tif err := workflow.Sleep(ctx, 20*time.Second); err != nil { // the free trial\n\t\treturn \"\", err\n\t}\n\tif err := workflow.ExecuteActivity(ctx, SendReceipt, email, receipt).Get(ctx, nil); err != nil {\n\t\treturn \"\", err\n\t}\n\treturn \"signed up \" + email + \", \" + receipt, nil\n}\n\nfunc ChargeCard(ctx context.Context, email string) (string, error) {\n\tnote(fmt.Sprintf(\"charged the card of %s (attempt %d)\", email, activity.GetInfo(ctx).Attempt))\n\treturn \"receipt-1001\", nil\n}\n\nfunc SendReceipt(ctx context.Context, email, receipt string) error {\n\tnote(fmt.Sprintf(\"emailed %s to %s (attempt %d)\", receipt, email, activity.GetInfo(ctx).Attempt))\n\treturn nil\n}\n\n// note stands in for the outside world: a card was charged, an email went out.\n// Once a line is in ledger.txt, no restart can take it back.\nfunc note(line string) {\n\tfmt.Println(line)\n\tf, err := os.OpenFile(\"ledger.txt\", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer f.Close()\n\tfmt.Fprintln(f, line)\n}\n\nfunc main() {\n\tctx := context.Background()\n\tc, err := client.Dial(client.Options{HostPort: \"127.0.0.1:7233\", Logger: tlog.NewStructuredLogger(slog.New(slog.DiscardHandler))})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer c.Close()\n\n\tswitch os.Args[1] {\n\tcase \"worker\":\n\t\tw := worker.New(c, \"signup\", worker.Options{})\n\t\tw.RegisterWorkflow(Signup)\n\t\tw.RegisterActivity(ChargeCard)\n\t\tw.RegisterActivity(SendReceipt)\n\t\tif err := w.Start(); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"worker started\")\n\t\t<-worker.InterruptCh()\n\t\tw.Stop()\n\n\tcase \"start\":\n\t\trun, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{\n\t\t\tID:        \"signup-ada\",\n\t\t\tTaskQueue: \"signup\",\n\t\t}, Signup, \"ada@example.com\")\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"started\", run.GetID())\n\n\tcase \"result\":\n\t\tvar result string\n\t\tif err := c.GetWorkflow(ctx, \"signup-ada\", \"\").Get(ctx, &result); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"result:\", result)\n\n\tcase \"history\":\n\t\tit := c.GetWorkflowHistory(ctx, \"signup-ada\", \"\", false, 0)\n\t\tfor it.HasNext() {\n\t\t\te, err := it.Next()\n\t\t\tif err != nil {\n\t\t\t\tlog.Fatal(err)\n\t\t\t}\n\t\t\tfmt.Printf(\"%3d  %s\\n\", e.GetEventId(), e.GetEventType())\n\t\t}\n\t}\n}\n",
+   "deploy/v1/main.go": "// Version 1 of the signup workflow, as it was deployed.\n//\n//\t./signup-v1 start       start the workflow and return\n//\t./signup-v1 worker      run a worker until it is killed\n//\t./signup-v1 history     print the failures the server has stored for the workflow\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"log/slog\"\n\t\"os\"\n\t\"time\"\n\n\tenums \"go.temporal.io/api/enums/v1\"\n\t\"go.temporal.io/sdk/client\"\n\ttlog \"go.temporal.io/sdk/log\"\n\t\"go.temporal.io/sdk/worker\"\n\t\"go.temporal.io/sdk/workflow\"\n)\n\nfunc Signup(ctx workflow.Context, email string) (string, error) {\n\tctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{\n\t\tStartToCloseTimeout: 10 * time.Second,\n\t})\n\n\tvar receipt string\n\tif err := workflow.ExecuteActivity(ctx, ChargeCard, email).Get(ctx, &receipt); err != nil {\n\t\treturn \"\", err\n\t}\n\tif err := workflow.Sleep(ctx, 20*time.Second); err != nil { // the free trial\n\t\treturn \"\", err\n\t}\n\tif err := workflow.ExecuteActivity(ctx, SendReceipt, email, receipt).Get(ctx, nil); err != nil {\n\t\treturn \"\", err\n\t}\n\treturn \"signed up \" + email + \", \" + receipt, nil\n}\n\nfunc ChargeCard(ctx context.Context, email string) (string, error) {\n\tfmt.Println(\"charging the card of\", email)\n\treturn \"receipt-1001\", nil\n}\n\nfunc SendReceipt(ctx context.Context, email, receipt string) error {\n\tfmt.Printf(\"emailing %s to %s\\n\", receipt, email)\n\treturn nil\n}\n\nfunc main() {\n\tctx := context.Background()\n\tc, err := client.Dial(client.Options{HostPort: \"127.0.0.1:7233\", Logger: tlog.NewStructuredLogger(slog.New(slog.DiscardHandler))})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer c.Close()\n\n\tswitch os.Args[1] {\n\tcase \"worker\":\n\t\tw := worker.New(c, \"signup\", worker.Options{})\n\t\tw.RegisterWorkflow(Signup)\n\t\tw.RegisterActivity(ChargeCard)\n\t\tw.RegisterActivity(SendReceipt)\n\t\tif err := w.Start(); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"worker started\")\n\t\t<-worker.InterruptCh()\n\t\tw.Stop()\n\n\tcase \"start\":\n\t\trun, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{\n\t\t\tID:        \"signup-ada\",\n\t\t\tTaskQueue: \"signup\",\n\t\t}, Signup, \"ada@example.com\")\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"started\", run.GetID())\n\n\tcase \"history\":\n\t\tit := c.GetWorkflowHistory(ctx, \"signup-ada\", \"\", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)\n\t\tfor it.HasNext() {\n\t\t\te, err := it.Next()\n\t\t\tif err != nil {\n\t\t\t\tlog.Fatal(err)\n\t\t\t}\n\t\t\tfmt.Printf(\"%3d  %s\\n\", e.GetEventId(), e.GetEventType())\n\t\t\tif f := e.GetWorkflowTaskFailedEventAttributes(); f != nil {\n\t\t\t\tfmt.Printf(\"     cause: %s\\n     %s\\n\", f.GetCause(), f.GetFailure().GetMessage())\n\t\t\t}\n\t\t}\n\t}\n}\n",
+   "deploy/v2/main.go": "// Version 2 of the signup workflow, as it was deployed.\n//\n//\t./signup-v2 start       start the workflow and return\n//\t./signup-v2 worker      run a worker until it is killed\n//\t./signup-v2 history     print the failures the server has stored for the workflow\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"log/slog\"\n\t\"os\"\n\t\"time\"\n\n\tenums \"go.temporal.io/api/enums/v1\"\n\t\"go.temporal.io/sdk/client\"\n\ttlog \"go.temporal.io/sdk/log\"\n\t\"go.temporal.io/sdk/worker\"\n\t\"go.temporal.io/sdk/workflow\"\n)\n\nfunc Signup(ctx workflow.Context, email string) (string, error) {\n\tctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{\n\t\tStartToCloseTimeout: 10 * time.Second,\n\t})\n\n\t// New in this deploy: write an audit record before charging.\n\tif err := workflow.ExecuteActivity(ctx, Audit, email).Get(ctx, nil); err != nil {\n\t\treturn \"\", err\n\t}\n\tvar receipt string\n\tif err := workflow.ExecuteActivity(ctx, ChargeCard, email).Get(ctx, &receipt); err != nil {\n\t\treturn \"\", err\n\t}\n\tif err := workflow.Sleep(ctx, 20*time.Second); err != nil { // the free trial\n\t\treturn \"\", err\n\t}\n\tif err := workflow.ExecuteActivity(ctx, SendReceipt, email, receipt).Get(ctx, nil); err != nil {\n\t\treturn \"\", err\n\t}\n\treturn \"signed up \" + email + \", \" + receipt, nil\n}\n\nfunc Audit(ctx context.Context, email string) error {\n\tfmt.Println(\"audit record for\", email)\n\treturn nil\n}\n\nfunc ChargeCard(ctx context.Context, email string) (string, error) {\n\tfmt.Println(\"charging the card of\", email)\n\treturn \"receipt-1001\", nil\n}\n\nfunc SendReceipt(ctx context.Context, email, receipt string) error {\n\tfmt.Printf(\"emailing %s to %s\\n\", receipt, email)\n\treturn nil\n}\n\nfunc main() {\n\tctx := context.Background()\n\tc, err := client.Dial(client.Options{HostPort: \"127.0.0.1:7233\", Logger: tlog.NewStructuredLogger(slog.New(slog.DiscardHandler))})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer c.Close()\n\n\tswitch os.Args[1] {\n\tcase \"worker\":\n\t\tw := worker.New(c, \"signup\", worker.Options{})\n\t\tw.RegisterWorkflow(Signup)\n\t\tw.RegisterActivity(ChargeCard)\n\t\tw.RegisterActivity(SendReceipt)\n\t\tw.RegisterActivity(Audit)\n\t\tif err := w.Start(); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"worker started\")\n\t\t<-worker.InterruptCh()\n\t\tw.Stop()\n\n\tcase \"start\":\n\t\trun, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{\n\t\t\tID:        \"signup-ada\",\n\t\t\tTaskQueue: \"signup\",\n\t\t}, Signup, \"ada@example.com\")\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"started\", run.GetID())\n\n\tcase \"history\":\n\t\tit := c.GetWorkflowHistory(ctx, \"signup-ada\", \"\", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)\n\t\tfor it.HasNext() {\n\t\t\te, err := it.Next()\n\t\t\tif err != nil {\n\t\t\t\tlog.Fatal(err)\n\t\t\t}\n\t\t\tfmt.Printf(\"%3d  %s\\n\", e.GetEventId(), e.GetEventType())\n\t\t\tif f := e.GetWorkflowTaskFailedEventAttributes(); f != nil {\n\t\t\t\tfmt.Printf(\"     cause: %s\\n     %s\\n\", f.GetCause(), f.GetFailure().GetMessage())\n\t\t\t}\n\t\t}\n\t}\n}\n",
+   "go.mod": "module example.com/temporalpage\n\ngo 1.27\n\nrequire (\n\tgo.temporal.io/api v1.64.4\n\tgo.temporal.io/sdk v1.53.0\n)\n\nrequire (\n\tgithub.com/davecgh/go-spew v1.1.1 // indirect\n\tgithub.com/facebookgo/clock v0.0.0-20150410010913-600d898af40a // indirect\n\tgithub.com/gogo/protobuf v1.3.2 // indirect\n\tgithub.com/golang/mock v1.6.0 // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.2 // indirect\n\tgithub.com/grpc-ecosystem/grpc-gateway/v2 v2.22.0 // indirect\n\tgithub.com/nexus-rpc/nexus-proto-annotations v0.1.0 // indirect\n\tgithub.com/nexus-rpc/sdk-go v0.8.0 // indirect\n\tgithub.com/pmezard/go-difflib v1.0.0 // indirect\n\tgithub.com/robfig/cron v1.2.0 // indirect\n\tgithub.com/stretchr/objx v0.5.2 // indirect\n\tgithub.com/stretchr/testify v1.10.0 // indirect\n\tgolang.org/x/net v0.58.0 // indirect\n\tgolang.org/x/sync v0.22.0 // indirect\n\tgolang.org/x/sys v0.47.0 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n\tgolang.org/x/time v0.3.0 // indirect\n\tgoogle.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa // indirect\n\tgoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect\n\tgoogle.golang.org/grpc v1.83.2 // indirect\n\tgoogle.golang.org/protobuf v1.36.11 // indirect\n\tgopkg.in/yaml.v3 v3.0.1 // indirect\n)\n",
+   "go.sum": "github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=\ngithub.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=\ngithub.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=\ngithub.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=\ngithub.com/facebookgo/clock v0.0.0-20150410010913-600d898af40a h1:yDWHCSQ40h88yih2JAcL6Ls/kVkSE8GFACTGVnMPruw=\ngithub.com/facebookgo/clock v0.0.0-20150410010913-600d898af40a/go.mod h1:7Ga40egUymuWXxAe151lTNnCv97MddSOVsjpPPkityA=\ngithub.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=\ngithub.com/go-logr/logr v1.4.3/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=\ngithub.com/go-logr/stdr v1.2.2 h1:hSWxHoqTgW2S2qGc0LTAI563KZ5YKYRhT3MFKZMbjag=\ngithub.com/go-logr/stdr v1.2.2/go.mod h1:mMo/vtBO5dYbehREoey6XUKy/eSumjCCveDpRre4VKE=\ngithub.com/gogo/protobuf v1.3.2 h1:Ov1cvc58UF3b5XjBnZv7+opcTcQFZebYjWzi34vdm4Q=\ngithub.com/gogo/protobuf v1.3.2/go.mod h1:P1XiOD3dCwIKUDQYPy72D8LYyHL2YPYrpS2s69NZV8Q=\ngithub.com/golang/mock v1.6.0 h1:ErTB+efbowRARo13NNdxyJji2egdxLGQhRaY+DUumQc=\ngithub.com/golang/mock v1.6.0/go.mod h1:p6yTPP+5HYm5mzsMV8JkE6ZKdX+/wYM6Hr+LicevLPs=\ngithub.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=\ngithub.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=\ngithub.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=\ngithub.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=\ngithub.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\ngithub.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=\ngithub.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.2 h1:sGm2vDRFUrQJO/Veii4h4zG2vvqG6uWNkBHSTqXOZk0=\ngithub.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.2/go.mod h1:wd1YpapPLivG6nQgbf7ZkG1hhSOXDhhn4MLTknx2aAc=\ngithub.com/grpc-ecosystem/grpc-gateway/v2 v2.22.0 h1:asbCHRVmodnJTuQ3qamDwqVOIjwqUPTYmYuemVOx+Ys=\ngithub.com/grpc-ecosystem/grpc-gateway/v2 v2.22.0/go.mod h1:ggCgvZ2r7uOoQjOyu2Y1NhHmEPPzzuhWgcza5M1Ji1I=\ngithub.com/kisielk/errcheck v1.5.0/go.mod h1:pFxgyoBC7bSaBwPgfKdkLd5X25qrDl4LWUI2bnpBCr8=\ngithub.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=\ngithub.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=\ngithub.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=\ngithub.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=\ngithub.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=\ngithub.com/nexus-rpc/nexus-proto-annotations v0.1.0 h1:2fELd+9sqUtNu6Fg//pw8YFsxOvp8vZ8hfP0nHhNI80=\ngithub.com/nexus-rpc/nexus-proto-annotations v0.1.0/go.mod h1:n3UjF1bPCW8llR8tHvbxJ+27yPWrhpo8w/Yg1IOuY0Y=\ngithub.com/nexus-rpc/sdk-go v0.8.0 h1:xQbsF3KHlCwbIt7fMkAk6gx2iE/NYsg9pHRTZgq95VQ=\ngithub.com/nexus-rpc/sdk-go v0.8.0/go.mod h1:FHdPfVQwRuJFZFTF0Y2GOAxCrbIBNrcPna9slkGKPYk=\ngithub.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=\ngithub.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=\ngithub.com/robfig/cron v1.2.0 h1:ZjScXvvxeQ63Dbyxy76Fj3AT3Ut0aKsyd2/tl3DTMuQ=\ngithub.com/robfig/cron v1.2.0/go.mod h1:JGuDeoQd7Z6yL4zQhZ3OPEVHB7fL6Ka6skscFHfmt2k=\ngithub.com/rogpeppe/go-internal v1.11.0 h1:cWPaGQEPrBb5/AsnsZesgZZ9yb1OQ+GOISoDNXVBh4M=\ngithub.com/rogpeppe/go-internal v1.11.0/go.mod h1:ddIwULY96R17DhadqLgMfk9H9tvdUzkipdSkR5nkCZA=\ngithub.com/stretchr/objx v0.5.2 h1:xuMeJ0Sdp5ZMRXx/aWO6RZxdr3beISkG5/G/aIRr3pY=\ngithub.com/stretchr/objx v0.5.2/go.mod h1:FRsXN1f5AsAjCGJKqEizvkpNtU+EGNCLh3NxZ/8L+MA=\ngithub.com/stretchr/testify v1.10.0 h1:Xv5erBjTwe/5IxqUQTdXv5kgmIvbHo3QQyRwhJsOfJA=\ngithub.com/stretchr/testify v1.10.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=\ngithub.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=\ngithub.com/yuin/goldmark v1.2.1/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=\ngithub.com/yuin/goldmark v1.3.5/go.mod h1:mwnBkeHKe2W/ZEtQ+71ViKU8L12m81fl3OWwC1Zlc8k=\ngo.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=\ngo.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=\ngo.opentelemetry.io/otel v1.44.0 h1:JjwHmHpA4iZ3wBxluu2fbbE7j4kqlE8jXyAyPXH7HqU=\ngo.opentelemetry.io/otel v1.44.0/go.mod h1:BMgjTHL9WPRlRjL2oZCBTL4whCGtXch2H4BhOPIAyYc=\ngo.opentelemetry.io/otel/metric v1.44.0 h1:1w0gILTcHdr3YI+ixLyjemwrVnsMURbTZFrSYCdDdmc=\ngo.opentelemetry.io/otel/metric v1.44.0/go.mod h1:8O7hanEPBNgEMmybD3s2VBKcgWOCsA6tzHBPODAiquo=\ngo.opentelemetry.io/otel/sdk v1.44.0 h1:nHYwb9lK+fJPU/dnT6s7W7Z8itMWyqrnVfbheVYrZ58=\ngo.opentelemetry.io/otel/sdk v1.44.0/go.mod h1:Osuydd3Se74nqjAKxid74N5eC+jfEqfTegHRnq58oK0=\ngo.opentelemetry.io/otel/sdk/metric v1.44.0 h1:3LlKgI+VjbVsjNRFZJZAJ30WjXC5VkNRks6si09iEfI=\ngo.opentelemetry.io/otel/sdk/metric v1.44.0/go.mod h1:5B5pMARnXxKhltooO4xUuCBorl65a4EpnTalObqOigA=\ngo.opentelemetry.io/otel/trace v1.44.0 h1:jxF5CsGYCe74MCRx2X4g7WsY/VBKRqqpNvXlX/6gtIk=\ngo.opentelemetry.io/otel/trace v1.44.0/go.mod h1:oLl1jrMQAVo6v3GAggN+1VH9VIz9iUSvW53sW1Q8PIE=\ngo.temporal.io/api v1.64.4 h1:SHiPMuT9j/txHwk9QAsFE4/KNMcXtgD9z9f5L4ERBLU=\ngo.temporal.io/api v1.64.4/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM=\ngo.temporal.io/sdk v1.53.0 h1:Jhlp86xuTHurPGLRH9GPMerezqobdng56lCGl2Yc4ac=\ngo.temporal.io/sdk v1.53.0/go.mod h1:H0KRRzQ/L5EZwtVOIsOyqq16Gm/1meYGJhzwBCZ+lkk=\ngolang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=\ngolang.org/x/crypto v0.0.0-20191011191535-87dc89f01550/go.mod h1:yigFU9vqHzYiE8UmvKecakEJjdnWj3jj499lnFckfCI=\ngolang.org/x/crypto v0.0.0-20200622213623-75b288015ac9/go.mod h1:LzIPMQfyMNhhGPhUkYOs5KpL4U8rLKemX1yGLhDgUto=\ngolang.org/x/mod v0.2.0/go.mod h1:s0Qsj1ACt9ePp/hMypM3fl4fZqREWJwdYDEqhRiZZUA=\ngolang.org/x/mod v0.3.0/go.mod h1:s0Qsj1ACt9ePp/hMypM3fl4fZqREWJwdYDEqhRiZZUA=\ngolang.org/x/mod v0.4.2/go.mod h1:s0Qsj1ACt9ePp/hMypM3fl4fZqREWJwdYDEqhRiZZUA=\ngolang.org/x/net v0.0.0-20190404232315-eb5bcb51f2a3/go.mod h1:t9HGtf8HONx5eT2rtn7q6eTqICYqUVnKs3thJo3Qplg=\ngolang.org/x/net v0.0.0-20190620200207-3b0461eec859/go.mod h1:z5CRVTTTmAJ677TzLLGU+0bjPO0LkuOLi4/5GtJWs/s=\ngolang.org/x/net v0.0.0-20200226121028-0de0cce0169b/go.mod h1:z5CRVTTTmAJ677TzLLGU+0bjPO0LkuOLi4/5GtJWs/s=\ngolang.org/x/net v0.0.0-20201021035429-f5854403a974/go.mod h1:sp8m0HH+o8qH0wwXwYZr8TS3Oi6o0r6Gce1SSxlDquU=\ngolang.org/x/net v0.0.0-20210405180319-a5a99cb37ef4/go.mod h1:p54w0d4576C0XHj96bSt6lcn1PtDYWL6XObtHCRCNQM=\ngolang.org/x/net v0.58.0 h1:ynWG7rqYi4ccpTEuPZ2QGWHktVEM9DMCj9yzDE0Q7To=\ngolang.org/x/net v0.58.0/go.mod h1:YwCddHnFlT7eLQqVprV19OnhLGtc5xOKgE0RyqgfWAU=\ngolang.org/x/sync v0.0.0-20190423024810-112230192c58/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=\ngolang.org/x/sync v0.0.0-20190911185100-cd5d95a43a6e/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=\ngolang.org/x/sync v0.0.0-20201020160332-67f06af15bc9/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=\ngolang.org/x/sync v0.0.0-20210220032951-036812b2e83c/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=\ngolang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=\ngolang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\ngolang.org/x/sys v0.0.0-20190215142949-d0b11bdaac8a/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=\ngolang.org/x/sys v0.0.0-20190412213103-97732733099d/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=\ngolang.org/x/sys v0.0.0-20200930185726-fdedc70b468f/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=\ngolang.org/x/sys v0.0.0-20201119102817-f84b799fce68/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=\ngolang.org/x/sys v0.0.0-20210330210617-4fbd30eecc44/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=\ngolang.org/x/sys v0.0.0-20210510120138-977fb7262007/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=\ngolang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=\ngolang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=\ngolang.org/x/term v0.0.0-20201126162022-7de9c90e9dd1/go.mod h1:bj7SfCRtBDWHUb9snDiAeCFNEtKQo2Wmx5Cou7ajbmo=\ngolang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=\ngolang.org/x/text v0.3.3/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=\ngolang.org/x/text v0.41.0 h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=\ngolang.org/x/text v0.41.0/go.mod h1:jvf1O8ajNzZqhSrQBPbutR/EB83Cc0CFrezNQIwbb5M=\ngolang.org/x/time v0.3.0 h1:rg5rLMjNzMS1RkNLzCG38eapWhnYLFYXDXj2gOlr8j4=\ngolang.org/x/time v0.3.0/go.mod h1:tRJNPiyCQ0inRvYxbN9jk5I+vvW/OXSQhTDSoE431IQ=\ngolang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=\ngolang.org/x/tools v0.0.0-20191119224855-298f0cb1881e/go.mod h1:b+2E5dAYhXwXZwtnZ6UAqBI28+e2cm9otk0dWdXHAEo=\ngolang.org/x/tools v0.0.0-20200619180055-7c47624df98f/go.mod h1:EkVYQZoAsY45+roYkvgYkIh4xh/qjgUK9TdY2XT94GE=\ngolang.org/x/tools v0.0.0-20210106214847-113979e3529a/go.mod h1:emZCQorbCU4vsT4fOWvOPXz4eW1wZW4PmDk9uLelYpA=\ngolang.org/x/tools v0.1.1/go.mod h1:o0xws9oXOQQZyjljx8fwUC0k7L1pTE6eaCbjGeHmOkk=\ngolang.org/x/xerrors v0.0.0-20190717185122-a985d3407aa7/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=\ngolang.org/x/xerrors v0.0.0-20191011141410-1b5146add898/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=\ngolang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=\ngolang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=\ngonum.org/v1/gonum v0.17.0 h1:VbpOemQlsSMrYmn7T2OUvQ4dqxQXU+ouZFQsZOx50z4=\ngonum.org/v1/gonum v0.17.0/go.mod h1:El3tOrEuMpv2UdMrbNlKEh9vd86bmQ6vqIcDwxEOc1E=\ngoogle.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa h1:Kjn0N0tCrDgiAFW+lGO4JZ3ck44CehvJQMAwj9QF0G8=\ngoogle.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa/go.mod h1:q4lMZS6kskjT5HvCPrnnypcDPVJqT/f4nfxmkE7gryY=\ngoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa h1:mZHHdPZl0dbGHCflZgAq/Q468DWVFcU2whhB2KAo8fk=\ngoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa/go.mod h1:4Hqkh8ycfw05ld/3BWL7rJOSfebL2Q+DVDeRgYgxUU8=\ngoogle.golang.org/grpc v1.83.2 h1:EManeRomTObA0BU7I8vXgg/78uE5MJ9M8B39EX2WscU=\ngoogle.golang.org/grpc v1.83.2/go.mod h1:YPI1hK3kDked6iHvgX3tR0y+nX/qpMFKhPgFsokw1S8=\ngoogle.golang.org/protobuf v1.36.11 h1:fV6ZwhNocDyBLK0dj+fg8ektcVegBBuEolpbTQyBNVE=\ngoogle.golang.org/protobuf v1.36.11/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=\ngopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=\ngopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c h1:Hei/4ADfdWqJk1ZMxUNpqntNwaWcugrBjAiHlqqRiVk=\ngopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c/go.mod h1:JHkPIbrfpd72SG/EVd6muEfDQjcINNoR0C8j2r3qZ4Q=\ngopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=\ngopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=\n",
+   "mailer/main.go": "// A workflow with one activity: send a welcome email (a line appended to outbox.txt),\n// then update a CRM (five seconds of sleep). Long enough to kill the worker in between.\n//\n//\t./mailer start       start the workflow and return\n//\t./mailer worker      run a worker until it is killed\n//\t./mailer result      wait for the workflow to finish\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"log/slog\"\n\t\"os\"\n\t\"time\"\n\n\t\"go.temporal.io/sdk/activity\"\n\t\"go.temporal.io/sdk/client\"\n\ttlog \"go.temporal.io/sdk/log\"\n\t\"go.temporal.io/sdk/worker\"\n\t\"go.temporal.io/sdk/workflow\"\n)\n\nfunc Welcome(ctx workflow.Context, email string) error {\n\tctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{\n\t\tStartToCloseTimeout: 10 * time.Second,\n\t})\n\treturn workflow.ExecuteActivity(ctx, SendWelcome, email).Get(ctx, nil)\n}\n\nfunc SendWelcome(ctx context.Context, email string) error {\n\tattempt := activity.GetInfo(ctx).Attempt\n\tif err := sendEmail(email, attempt); err != nil {\n\t\treturn err\n\t}\n\tfmt.Printf(\"attempt %d: email sent. updating the CRM, which takes 5s\\n\", attempt)\n\n\tselect {\n\tcase <-time.After(5 * time.Second):\n\t\tfmt.Printf(\"attempt %d: CRM updated. done\\n\", attempt)\n\t\treturn nil\n\tcase <-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}\n\n// sendEmail stands in for a call to a mail provider. Once it has returned, the email is gone.\nfunc sendEmail(to string, attempt int32) error {\n\tf, err := os.OpenFile(\"outbox.txt\", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer f.Close()\n\t_, err = fmt.Fprintf(f, \"to %s: welcome aboard! (sent by attempt %d)\\n\", to, attempt)\n\treturn err\n}\n\nfunc main() {\n\tctx := context.Background()\n\tc, err := client.Dial(client.Options{HostPort: \"127.0.0.1:7233\", Logger: tlog.NewStructuredLogger(slog.New(slog.DiscardHandler))})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer c.Close()\n\n\tswitch os.Args[1] {\n\tcase \"start\":\n\t\trun, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{\n\t\t\tID:        \"welcome-ada\",\n\t\t\tTaskQueue: \"welcome\",\n\t\t}, Welcome, \"ada@example.com\")\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"started\", run.GetID())\n\n\tcase \"worker\":\n\t\tw := worker.New(c, \"welcome\", worker.Options{})\n\t\tw.RegisterWorkflow(Welcome)\n\t\tw.RegisterActivity(SendWelcome)\n\t\tif err := w.Start(); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Println(\"worker started\")\n\t\t<-worker.InterruptCh()\n\t\tw.Stop()\n\n\tcase \"result\":\n\t\tstart := time.Now()\n\t\tif err := c.GetWorkflow(ctx, \"welcome-ada\", \"\").Get(ctx, nil); err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Printf(\"workflow completed after %s\\n\", time.Since(start).Round(time.Second))\n\t}\n}\n",
+   "native/main.go": "// A workflow that waits with the standard library's time.Sleep instead of workflow.Sleep.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"log\"\n\t\"log/slog\"\n\t\"time\"\n\n\tenums \"go.temporal.io/api/enums/v1\"\n\t\"go.temporal.io/sdk/client\"\n\ttlog \"go.temporal.io/sdk/log\"\n\t\"go.temporal.io/sdk/worker\"\n\t\"go.temporal.io/sdk/workflow\"\n)\n\nfunc Trial(ctx workflow.Context) (string, error) {\n\ttime.Sleep(3 * time.Second) // the free trial\n\treturn \"trial is over\", nil\n}\n\nfunc main() {\n\tctx := context.Background()\n\tc, err := client.Dial(client.Options{HostPort: \"127.0.0.1:7233\", Logger: tlog.NewStructuredLogger(slog.New(slog.DiscardHandler))})\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer c.Close()\n\n\tw := worker.New(c, \"trial\", worker.Options{})\n\tw.RegisterWorkflow(Trial)\n\tif err := w.Start(); err != nil {\n\t\tlog.Fatal(err)\n\t}\n\tdefer w.Stop()\n\n\trun, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{\n\t\tID:        \"trial-ada\",\n\t\tTaskQueue: \"trial\",\n\t}, Trial)\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\n\t// Give it ten seconds. A workflow that is waiting is allowed to take as long as it likes.\n\twaitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)\n\tdefer cancel()\n\tvar result string\n\tif err := run.Get(waitCtx, &result); err != nil {\n\t\tfmt.Println(\"no result after 10s:\", err)\n\t} else {\n\t\tfmt.Println(\"result:\", result)\n\t}\n\n\tit := c.GetWorkflowHistory(ctx, \"trial-ada\", \"\", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)\n\tshown := 0\n\tfor it.HasNext() {\n\t\te, err := it.Next()\n\t\tif err != nil {\n\t\t\tlog.Fatal(err)\n\t\t}\n\t\tfmt.Printf(\"%3d  %s\\n\", e.GetEventId(), e.GetEventType())\n\t\tif f := e.GetWorkflowTaskFailedEventAttributes(); f != nil {\n\t\t\tfmt.Printf(\"     cause: %s\\n     %s\\n\", f.GetCause(), f.GetFailure().GetMessage())\n\t\t}\n\t\tif shown++; shown == 8 {\n\t\t\tfmt.Println(\"     ...\")\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
+   "trial/trial.go": "// Package trial is a workflow that waits fourteen days and then emails the customer.\npackage trial\n\nimport (\n\t\"context\"\n\t\"time\"\n\n\t\"go.temporal.io/sdk/workflow\"\n)\n\nfunc Trial(ctx workflow.Context, email string) (string, error) {\n\tctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{\n\t\tStartToCloseTimeout: time.Minute,\n\t})\n\tif err := workflow.Sleep(ctx, 14*24*time.Hour); err != nil {\n\t\treturn \"\", err\n\t}\n\tvar sent string\n\tif err := workflow.ExecuteActivity(ctx, TrialEnded, email).Get(ctx, &sent); err != nil {\n\t\treturn \"\", err\n\t}\n\treturn sent, nil\n}\n\nfunc TrialEnded(ctx context.Context, email string) (string, error) {\n\treturn \"trial-ended email sent to \" + email, nil\n}\n",
+   "trial/trial_test.go": "package trial\n\nimport (\n\t\"testing\"\n\t\"time\"\n\n\t\"go.temporal.io/sdk/testsuite\"\n)\n\nfunc TestTrialEmailsAfterTwoWeeks(t *testing.T) {\n\tvar suite testsuite.WorkflowTestSuite\n\tenv := suite.NewTestWorkflowEnvironment()\n\tenv.RegisterActivity(TrialEnded)\n\n\tstart := env.Now()\n\tenv.ExecuteWorkflow(Trial, \"ada@example.com\")\n\n\tif !env.IsWorkflowCompleted() {\n\t\tt.Fatal(\"workflow did not complete\")\n\t}\n\tif err := env.GetWorkflowError(); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tvar got string\n\tif err := env.GetWorkflowResult(&got); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif want := \"trial-ended email sent to ada@example.com\"; got != want {\n\t\tt.Fatalf(\"got %q, want %q\", got, want)\n\t}\n\tt.Logf(\"the workflow's clock says %s have passed\", env.Now().Sub(start).Round(time.Hour))\n}\n"
+  }
+ },
+ "sessions": {
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/temporalpage\n\ngo 1.27\n\nrequire (\n\tgo.temporal.io/api v1.64.4\n\tgo.temporal.io/sdk v1.53.0\n)\n\nrequire (\n\tgithub.com/davecgh/go-spew v1.1.1 // indirect\n\tgithub.com/facebookgo/clock v0.0.0-20150410010913-600d898af40a // indirect\n\tgithub.com/gogo/protobuf v1.3.2 // indirect\n\tgithub.com/golang/mock v1.6.0 // indirect\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.2 // indirect\n\tgithub.com/grpc-ecosystem/grpc-gateway/v2 v2.22.0 // indirect\n\tgithub.com/nexus-rpc/nexus-proto-annotations v0.1.0 // indirect\n\tgithub.com/nexus-rpc/sdk-go v0.8.0 // indirect\n\tgithub.com/pmezard/go-difflib v1.0.0 // indirect\n\tgithub.com/robfig/cron v1.2.0 // indirect\n\tgithub.com/stretchr/objx v0.5.2 // indirect\n\tgithub.com/stretchr/testify v1.10.0 // indirect\n\tgolang.org/x/net v0.58.0 // indirect\n\tgolang.org/x/sync v0.22.0 // indirect\n\tgolang.org/x/sys v0.47.0 // indirect\n\tgolang.org/x/text v0.41.0 // indirect\n\tgolang.org/x/time v0.3.0 // indirect\n\tgoogle.golang.org/genproto/googleapis/api v0.0.0-20260526163538-3dc84a4a5aaa // indirect\n\tgoogle.golang.org/genproto/googleapis/rpc v0.0.0-20260526163538-3dc84a4a5aaa // indirect\n\tgoogle.golang.org/grpc v1.83.2 // indirect\n\tgoogle.golang.org/protobuf v1.36.11 // indirect\n\tgopkg.in/yaml.v3 v3.0.1 // indirect\n)\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "run": [
+   {
+    "show": "$ curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "cmd": "curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "cmd": "curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "out": "cli.tar.gz: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "cmd": "tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "out": "temporal version 1.11.0 (Server 1.33.0, UI 2.61.0)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "cmd": "setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "cmd": "for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "out": "SERVING\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run .",
+    "cmd": "go run ./app",
+    "out": "charging the card of ada@example.com\nemailing receipt-1001 to ada@example.com (attempt 1)\nresult: signed up ada@example.com, receipt-1001\n\nhistory of signup-ada:\n  1  WorkflowExecutionStarted\n  2  WorkflowTaskScheduled\n  3  WorkflowTaskStarted\n  4  WorkflowTaskCompleted\n  5  ActivityTaskScheduled\n  6  ActivityTaskStarted\n  7  ActivityTaskCompleted\n  8  WorkflowTaskScheduled\n  9  WorkflowTaskStarted\n 10  WorkflowTaskCompleted\n 11  TimerStarted\n 12  TimerFired\n 13  WorkflowTaskScheduled\n 14  WorkflowTaskStarted\n 15  WorkflowTaskCompleted\n 16  ActivityTaskScheduled\n 17  ActivityTaskStarted\n 18  ActivityTaskCompleted\n 19  WorkflowTaskScheduled\n 20  WorkflowTaskStarted\n 21  WorkflowTaskCompleted\n 22  WorkflowExecutionCompleted\n",
+    "exit": 0
+   },
+   {
+    "show": "$ kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "cmd": "kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "crash": [
+   {
+    "show": "$ curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "cmd": "curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "cmd": "curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "out": "cli.tar.gz: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "cmd": "tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "out": "temporal version 1.11.0 (Server 1.33.0, UI 2.61.0)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "cmd": "setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "cmd": "for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "out": "SERVING\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o signup ./crash",
+    "cmd": "go build -o signup ./crash",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./signup worker",
+    "cmd": "./signup worker",
+    "out": "worker started\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ ./signup start",
+    "cmd": "./signup start",
+    "out": "started signup-ada\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 3",
+    "cmd": "sleep 3",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ kill -9 $(pidof signup)",
+    "cmd": "kill -9 $(pidof signup)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat ledger.txt",
+    "cmd": "cat ledger.txt",
+    "out": "charged the card of ada@example.com (attempt 1)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./signup history",
+    "cmd": "./signup history",
+    "out": "  1  WorkflowExecutionStarted\n  2  WorkflowTaskScheduled\n  3  WorkflowTaskStarted\n  4  WorkflowTaskCompleted\n  5  ActivityTaskScheduled\n  6  ActivityTaskStarted\n  7  ActivityTaskCompleted\n  8  WorkflowTaskScheduled\n  9  WorkflowTaskStarted\n 10  WorkflowTaskCompleted\n 11  TimerStarted\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./signup worker",
+    "cmd": "./signup worker",
+    "out": "worker started\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ ./signup result",
+    "cmd": "./signup result",
+    "out": "result: signed up ada@example.com, receipt-1001\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ cat ledger.txt",
+    "cmd": "cat ledger.txt",
+    "out": "charged the card of ada@example.com (attempt 1)\nemailed receipt-1001 to ada@example.com (attempt 1)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./signup history",
+    "cmd": "./signup history",
+    "out": "  1  WorkflowExecutionStarted\n  2  WorkflowTaskScheduled\n  3  WorkflowTaskStarted\n  4  WorkflowTaskCompleted\n  5  ActivityTaskScheduled\n  6  ActivityTaskStarted\n  7  ActivityTaskCompleted\n  8  WorkflowTaskScheduled\n  9  WorkflowTaskStarted\n 10  WorkflowTaskCompleted\n 11  TimerStarted\n 12  TimerFired\n 13  WorkflowTaskScheduled\n 14  WorkflowTaskStarted\n 15  WorkflowTaskCompleted\n 16  ActivityTaskScheduled\n 17  ActivityTaskStarted\n 18  ActivityTaskCompleted\n 19  WorkflowTaskScheduled\n 20  WorkflowTaskStarted\n 21  WorkflowTaskCompleted\n 22  WorkflowExecutionCompleted\n",
+    "exit": 0
+   },
+   {
+    "show": "$ kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "cmd": "kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "mailer": [
+   {
+    "show": "$ curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "cmd": "curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "cmd": "curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "out": "cli.tar.gz: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "cmd": "tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "out": "temporal version 1.11.0 (Server 1.33.0, UI 2.61.0)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "cmd": "setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "cmd": "for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "out": "SERVING\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o welcome ./mailer",
+    "cmd": "go build -o welcome ./mailer",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./welcome start",
+    "cmd": "./welcome start",
+    "out": "started welcome-ada\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./welcome worker",
+    "cmd": "./welcome worker",
+    "out": "worker started\nattempt 1: email sent. updating the CRM, which takes 5s\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ kill -9 $(pidof welcome)",
+    "cmd": "kill -9 $(pidof welcome)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat outbox.txt",
+    "cmd": "cat outbox.txt",
+    "out": "to ada@example.com: welcome aboard! (sent by attempt 1)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ ./welcome worker",
+    "cmd": "./welcome worker",
+    "out": "worker started\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ ./welcome result",
+    "cmd": "./welcome result",
+    "out": "workflow completed after 16s\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ cat outbox.txt",
+    "cmd": "cat outbox.txt",
+    "out": "to ada@example.com: welcome aboard! (sent by attempt 1)\nto ada@example.com: welcome aboard! (sent by attempt 2)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "cmd": "kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "deploy": [
+   {
+    "show": "$ curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "cmd": "curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "cmd": "curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "out": "cli.tar.gz: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "cmd": "tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "out": "temporal version 1.11.0 (Server 1.33.0, UI 2.61.0)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "cmd": "setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "cmd": "for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "out": "SERVING\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go build -o signup-v1 ./deploy/v1 && go build -o signup-v2 ./deploy/v2",
+    "cmd": "go build -o signup-v1 ./deploy/v1 && go build -o signup-v2 ./deploy/v2",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./signup-v1 worker",
+    "cmd": "./signup-v1 worker",
+    "out": "worker started\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ ./signup-v1 start",
+    "cmd": "./signup-v1 start",
+    "out": "started signup-ada\n",
+    "exit": 0
+   },
+   {
+    "show": "$ sleep 3",
+    "cmd": "sleep 3",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ kill -9 $(pidof signup-v1)",
+    "cmd": "kill -9 $(pidof signup-v1)",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./signup-v2 worker",
+    "cmd": "./signup-v2 worker",
+    "out": "worker started\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ sleep 25",
+    "cmd": "sleep 25",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ ./signup-v2 history",
+    "cmd": "./signup-v2 history",
+    "out": "  1  WorkflowExecutionStarted\n  2  WorkflowTaskScheduled\n  3  WorkflowTaskStarted\n  4  WorkflowTaskCompleted\n  5  ActivityTaskScheduled\n  6  ActivityTaskStarted\n  7  ActivityTaskCompleted\n  8  WorkflowTaskScheduled\n  9  WorkflowTaskStarted\n 10  WorkflowTaskCompleted\n 11  TimerStarted\n 12  TimerFired\n 13  WorkflowTaskScheduled\n 14  WorkflowTaskStarted\n 15  WorkflowTaskFailed\n     cause: NonDeterministicError\n     [TMPRL1100] During replay, a matching Timer command was expected in history event position 11. However, the replayed code did not produce that. Possible causes are nondeterministic workflow definition code, or an incompatible change in the workflow definition.\n 16  WorkflowTaskScheduled\n 17  WorkflowTaskStarted\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "cmd": "kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "native": [
+   {
+    "show": "$ curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "cmd": "curl -sSfL -o cli.tar.gz https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_arm64.tar.gz",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "cmd": "curl -sSfL https://github.com/temporalio/cli/releases/download/v1.11.0/checksums.txt | grep linux_arm64 | sed 's/temporal_cli_1.11.0_linux_arm64.tar.gz/cli.tar.gz/' | sha256sum -c",
+    "out": "cli.tar.gz: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "cmd": "tar -xzf cli.tar.gz -C /usr/local/bin temporal && temporal --version",
+    "out": "temporal version 1.11.0 (Server 1.33.0, UI 2.61.0)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "cmd": "setsid nohup temporal server start-dev --headless --log-level warn > /tmp/server.log 2>&1 < /dev/null &",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "cmd": "for i in $(seq 1 120); do temporal operator cluster health --address 127.0.0.1:7233 >/dev/null 2>&1 && break; sleep 2; done; temporal operator cluster health --address 127.0.0.1:7233",
+    "out": "SERVING\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run .",
+    "cmd": "go run ./native",
+    "out": "no result after 10s: context deadline exceeded\n  1  WorkflowExecutionStarted\n  2  WorkflowTaskScheduled\n  3  WorkflowTaskStarted\n  4  WorkflowTaskFailed\n     cause: WorkflowWorkerUnhandledFailure\n     [TMPRL1101] Potential deadlock detected: workflow goroutine \"root\" didn't yield for over 1s\n  5  WorkflowTaskScheduled\n  6  WorkflowTaskStarted\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "cmd": "kill $(pidof temporal) 2>/dev/null; sleep 2; true",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "trial": [
+   {
+    "show": "$ go test -v",
+    "cmd": "go test -v ./trial",
+    "out": "=== RUN   TestTrialEmailsAfterTwoWeeks\n2026/12/18 11:59:08 DEBUG Auto fire timer TimerID 1 TimerDuration 336h0m0s TimeSkipped 336h0m0s\n2026/12/18 11:59:08 DEBUG handleActivityResult: *workflowservice.RespondActivityTaskCompletedRequest. ActivityID 2 ActivityType TrialEnded\n    trial_test.go:31: the workflow's clock says 336h0m0s have passed\n--- PASS: TestTrialEmailsAfterTwoWeeks (0.00s)\nPASS\nok  \texample.com/temporalpage/trial\t0.004s\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict go.temporal.io/sdk@v1.53.0 github.com/hibiken/asynq github.com/RichardKnop/machinery/v2 github.com/ThreeDotsLabs/watermill github.com/riverqueue/river",
+    "cmd": "go run . -strict go.temporal.io/sdk@v1.53.0 github.com/hibiken/asynq github.com/RichardKnop/machinery/v2 github.com/ThreeDotsLabs/watermill github.com/riverqueue/river",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                               USED     NEWEST   RELEASED    LICENCE  ADVISORIES  SCORECARD  REPOSITORY                          ARCHIVED  LAST PUSH\ngo.temporal.io/sdk                   v1.53.0  v1.53.0  2026-12-08  MIT      0           6.6        github.com/temporalio/sdk-go        unknown   unknown\ngithub.com/hibiken/asynq             -        v0.26.0  2026-02-03  MIT      0           3.6        github.com/hibiken/asynq            unknown   unknown\ngithub.com/RichardKnop/machinery/v2  -        v2.0.16  2025-08-22  MPL-2.0  0           2.9        github.com/richardknop/machinery    unknown   unknown\ngithub.com/ThreeDotsLabs/watermill   -        v1.5.3   2026-08-25  MIT      0           4.5        github.com/threedotslabs/watermill  unknown   unknown\ngithub.com/riverqueue/river          -        v0.51.3  2026-12-18  MPL-2.0  0           5.9        github.com/riverqueue/river         unknown   unknown\n\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

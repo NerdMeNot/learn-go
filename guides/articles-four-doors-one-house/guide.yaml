@@ -1,0 +1,257 @@
+# "Four doors, one house": a shop that refunds orders, at each stage of the article.
+# The database is SQLite (modernc.org/sqlite v1.63.0, pure Go); a row in `refunds` is money leaving.
+#
+# first/         refunds over HTTP with the rule in the handler, and a CLI without the rule
+# copied/        the rule copied into the CLI
+# snippet-fixed/ the handler once somebody has fixed "refunded twice" (only the handler)
+# core/          the rule moved into package refunds, behind one port; HTTP and CLI call it
+# core2/         core + two more ports (Payments, Notifier), a stand-in adapter for each, an
+#                in-memory adapter for Orders, tests every Orders adapter shares (orderstest),
+#                and package app, which plugs the adapters in
+# grpc/          core2 + a gRPC door (gen/ is committed: protoc with protoc-gen-go v1.36.12 and
+#                protoc-gen-go-grpc v1.5.1; grpc v1.84.0) and a tiny client, tools/warehouse
+# kafka/         grpc + a Kafka door (franz-go v1.22.3), kfake as a stand-in broker, and
+#                tools/atonce, which asks for every refund twice at once
+# fixed/         the Orders port changed so checking and saving are one step; _before/ holds
+#                the files that change, so a session can `git diff` against them
+# deps/          fixed + a test that the rules import no adapter; snippet-leak/ is refunds.go
+#                with net/http imported on purpose
+#
+# git is not in the runner image, so the sessions that show a diff install it in an unshown step.
+name: shop
+sessions:
+  first:
+    dir: first
+    steps:
+      - cmd: go test -v ./cmd/http
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/...
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=400
+      - cmd: bin/cli refund 1 400
+      - cmd: sqlite3 shop.db 'SELECT * FROM refunds'
+
+  copied:
+    dir: copied
+    steps:
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/...
+      - cmd: bin/cli refund 1 400
+        expect: fail
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=40
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=40
+      - cmd: sqlite3 shop.db 'SELECT * FROM refunds'
+
+  drift:
+    dir: copied
+    overlay:
+      cmd/http/main.go: snippet-fixed/cmd/http/main.go
+      cmd/http/main_test.go: snippet-fixed/cmd/http/main_test.go
+    steps:
+      - cmd: go test -v ./cmd/http
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/...
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=40
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=40
+      - cmd: bin/cli refund 1 40
+      - cmd: sqlite3 shop.db 'SELECT * FROM refunds'
+      - cmd: grep -n -A1 'Nobody, ever' cmd/http/main.go cmd/cli/main.go
+
+  core:
+    dir: core
+    steps:
+      - cmd: go list -f '{{join .Imports "\n"}}' ./refunds
+      - cmd: go test -v ./refunds
+      - cmd: go test -v ./store
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/...
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=400
+      - cmd: bin/cli refund 1 400
+        expect: fail
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=40
+      - cmd: bin/cli refund 1 40
+        expect: fail
+
+  adapters:
+    dir: core2
+    steps:
+      - cmd: go test -v -run HangsUp ./refunds
+      - cmd: go test -v ./memory ./store
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/...
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=40
+      - cmd: cat payouts.log notifications.log
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=400
+      - cmd: cat payouts.log notifications.log
+
+  grpc:
+    dir: grpc
+    steps:
+      - cmd: |
+          (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1
+          printf 'bin/\nshop.db\n*.log\n' > .git-ignore-tmp
+          git init -q && mv .git-ignore-tmp .git/info/exclude
+          git config user.email you@example.com && git config user.name you
+          git add -A -- . ':!cmd/grpc' ':!proto' ':!gen' ':!tools' && git commit -qm 'http and cli'
+        show: "$ git log --format=%s"
+        timeout: 590
+      - cmd: git --no-pager add . && git --no-pager diff --staged --stat
+        show: "$ git add . && git diff --staged --stat"
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/... ./tools/...
+      - cmd: bin/grpc
+        background: true
+        ready: listening on
+      - cmd: bin/warehouse 1 400
+      - cmd: bin/warehouse 1 40
+      - cmd: bin/cli refund 1 40
+        expect: fail
+
+  kafka:
+    dir: kafka
+    steps:
+      - cmd: |
+          (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1
+          printf 'bin/\nshop.db\ntools/\n*.log\n' > .git-ignore-tmp
+          git init -q && mv .git-ignore-tmp .git/info/exclude
+          git config user.email you@example.com && git config user.name you
+          git add -A -- . ':!cmd/kafka' && git commit -qm 'http, cli and grpc'
+        show: "$ git log --format=%s"
+        timeout: 590
+      - cmd: git --no-pager add . && git --no-pager diff --staged --stat
+        show: "$ git add . && git diff --staged --stat"
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/... ./tools/...
+      - cmd: bin/fakekafka
+        background: true
+        ready: kfake listening
+      - cmd: |-
+          bin/send '{"order":1,"amount":400}'
+      - cmd: |-
+          bin/send '{"order":1,"amount":40}'
+      - cmd: bin/kafka
+        background: true
+        ready: "refunded $40"
+
+  atonce:
+    dir: kafka
+    steps:
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/http ./cmd/grpc ./tools/atonce
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: bin/grpc
+        background: true
+        ready: listening on
+      - cmd: bin/atonce
+        varies: true
+
+  fixed:
+    dir: fixed
+    steps:
+      - cmd: |
+          (apt-get update -qq && apt-get install -y -qq git) >/dev/null 2>&1
+          printf 'bin/\nshop.db\n_before/\n*.log\n' > .git-ignore-tmp
+          git init -q && mv .git-ignore-tmp .git/info/exclude
+          git config user.email you@example.com && git config user.name you
+          cp -R . ../after && cp -R _before/. . && git add -A && git commit -qm 'four doors'
+          cp -R ../after/. .
+        show: "$ git log --format=%s"
+        timeout: 590
+      - cmd: git --no-pager diff --stat
+        show: "$ git diff --stat"
+      - cmd: go test -v ./memory ./store
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/... ./tools/...
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: bin/grpc
+        background: true
+        ready: listening on
+      - cmd: bin/atonce
+      - cmd: bin/cli refund 1 400
+        expect: fail
+      - cmd: curl -s localhost:8080/orders/1/refund -d amount=400
+      - cmd: bin/warehouse 1 400
+      - cmd: bin/fakekafka
+        background: true
+        ready: kfake listening
+      - cmd: |-
+          bin/send '{"order":1,"amount":400}'
+      - cmd: bin/kafka
+        background: true
+        ready: skipping
+      - cmd: grep -c 'order 1:' payouts.log
+        expect: fail
+
+  deps:
+    dir: deps
+    steps:
+      - cmd: |-
+          go list -f '{{range .Imports}}{{$.ImportPath}} {{.}}{{"\n"}}{{end}}' ./... | grep ' shop/'
+      - cmd: go test -v -run NoAdapter ./refunds
+      - cmd: |-
+          go list -deps -f '{{.ImportPath}}' ./refunds | grep -v '/' | tr '\n' ' '
+        show: "$ go list -deps ./refunds | grep -v /"
+
+  deps-leak:
+    dir: deps
+    overlay:
+      refunds/refunds.go: snippet-leak/refunds/refunds.go
+    steps:
+      - cmd: go test -run NoAdapter ./refunds
+        expect: fail
+
+  refusal:
+    dir: deps
+    steps:
+      - cmd: sqlite3 shop.db < schema.sql && go build -o bin/ ./cmd/... ./tools/...
+      - cmd: bin/http
+        background: true
+        ready: listening on
+      - cmd: |-
+          curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/orders/1/refund -d amount=400
+      - cmd: bin/cli refund 1 400; echo "exit status $?"
+      - cmd: bin/grpc
+        background: true
+        ready: listening on
+      - cmd: bin/warehouse 1 400
+      - cmd: bin/fakekafka
+        background: true
+        ready: kfake listening
+      - cmd: |-
+          bin/send '{"order":1,"amount":400}'
+      - cmd: bin/kafka
+        background: true
+        ready: skipping
+      - cmd: |-
+          for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = kafka ] && kill ${p#/proc/}; done; sleep 1
+        show: "$ # stop the Kafka door, then start it again"
+      - cmd: |-
+          bin/send '{"order":1,"amount":40}'
+      - cmd: bin/kafka
+        background: true
+        ready: "refunded $40"
+
+  size-first:
+    dir: first
+    steps:
+      - cmd: wc -l cmd/http/main.go cmd/cli/main.go
+
+  size-core:
+    dir: core
+    steps:
+      - cmd: wc -l refunds/refunds.go store/orders.go cmd/http/main.go cmd/cli/main.go
+
+  versions:
+    dir: fixed
+    steps:
+      - cmd: go version
+      - cmd: go list -m modernc.org/sqlite google.golang.org/grpc github.com/twmb/franz-go github.com/twmb/franz-go/pkg/kfake

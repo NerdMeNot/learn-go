@@ -1,0 +1,251 @@
+{
+ "id": "concurrency-x-sync",
+ "files": {
+  "errgroup": {
+   "afterwait/main.go": "// A bug that compiles: the ctx from WithContext is reused after Wait.\n// Wait cancels it even when every function succeeded.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\n\t\"golang.org/x/sync/errgroup\"\n)\n\nfunc load(ctx context.Context, what string) error {\n\tif err := ctx.Err(); err != nil {\n\t\treturn fmt.Errorf(\"load %s: %w\", what, err)\n\t}\n\treturn nil\n}\n\nfunc main() {\n\tg, ctx := errgroup.WithContext(context.Background())\n\tg.Go(func() error { return load(ctx, \"users\") })\n\tg.Go(func() error { return load(ctx, \"orders\") })\n\tfmt.Println(\"Wait:\", g.Wait())\n\n\t// Later in the same function, the shadowed ctx is still in scope.\n\tfmt.Println(\"after:\", load(ctx, \"report\"))\n}\n",
+   "go.mod": "module example.com/fetch\n\ngo 1.27\n\nrequire golang.org/x/sync v0.25.0\n",
+   "go.sum": "golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=\ngolang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=\n",
+   "group/main.go": "// A zero errgroup.Group: Go starts each function, Wait returns the first\n// error. Without WithContext nothing is canceled: every fetch runs to the end.\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"golang.org/x/sync/errgroup\"\n)\n\nvar finished atomic.Int32\n\nfunc fetch(name string) (string, error) {\n\tdefer finished.Add(1)\n\tif name == \"b\" {\n\t\treturn \"\", errors.New(\"b: 503 Service Unavailable\")\n\t}\n\ttime.Sleep(50 * time.Millisecond)\n\treturn \"page \" + name, nil\n}\n\nfunc main() {\n\tnames := []string{\"a\", \"b\", \"c\", \"d\"}\n\tpages := make([]string, len(names))\n\n\tvar g errgroup.Group\n\tfor i, name := range names {\n\t\tg.Go(func() error {\n\t\t\tpage, err := fetch(name)\n\t\t\tif err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tpages[i] = page\n\t\t\treturn nil\n\t\t})\n\t}\n\terr := g.Wait()\n\n\tfmt.Println(\"Wait returned:\", err)\n\tfmt.Println(\"fetches that ran to the end:\", finished.Load())\n\tfmt.Printf(\"pages: %q\\n\", pages)\n}\n",
+   "limit/main.go": "// SetLimit(3): at most three functions run at once; Go blocks until a slot\n// is free. The peak is measured, not assumed.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"golang.org/x/sync/errgroup\"\n)\n\nfunc main() {\n\tvar active, peak atomic.Int32\n\n\tvar g errgroup.Group\n\tg.SetLimit(3)\n\tstart := time.Now()\n\tfor range 12 {\n\t\tg.Go(func() error {\n\t\t\tn := active.Add(1)\n\t\t\tfor {\n\t\t\t\tp := peak.Load()\n\t\t\t\tif n <= p || peak.CompareAndSwap(p, n) {\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t}\n\t\t\ttime.Sleep(20 * time.Millisecond)\n\t\t\tactive.Add(-1)\n\t\t\treturn nil\n\t\t})\n\t}\n\tg.Wait()\n\n\tfmt.Println(\"tasks: 12, limit: 3, peak running at once:\", peak.Load())\n\t// 12 tasks of 20ms, 3 at a time: at least 4 rounds.\n\tfmt.Println(\"took at least 80ms:\", time.Since(start) >= 80*time.Millisecond)\n}\n",
+   "panics/main.go": "// errgroup does not turn a panic into an error: a panicking function\n// crashes the whole program. Wait may or may not get to print first.\npackage main\n\nimport (\n\t\"fmt\"\n\n\t\"golang.org/x/sync/errgroup\"\n)\n\nfunc parse(rows []string, i int) error {\n\tfmt.Println(\"row:\", rows[i]) // i is out of range for the last call\n\treturn nil\n}\n\nfunc main() {\n\trows := []string{\"a\", \"b\"}\n\tvar g errgroup.Group\n\tg.SetLimit(1) // one at a time, so the output is in order\n\tfor i := range 3 {\n\t\tg.Go(func() error { return parse(rows, i) })\n\t}\n\tfmt.Println(\"Wait:\", g.Wait())\n}\n",
+   "racy/main.go": "// The same idea with the mutex forgotten: every fetch fails, and each\n// goroutine writes firstErr without a lock.\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc fetch(name string) error {\n\treturn errors.New(name + \": 503 Service Unavailable\")\n}\n\nfunc main() {\n\tvar (\n\t\twg       sync.WaitGroup\n\t\tfirstErr error\n\t)\n\tfor _, name := range []string{\"a\", \"b\", \"c\", \"d\"} {\n\t\twg.Go(func() {\n\t\t\tif err := fetch(name); err != nil && firstErr == nil {\n\t\t\t\tfirstErr = err // data race: no lock\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"an error:\", firstErr != nil)\n}\n",
+   "trygo/main.go": "// TryGo starts a function only if the limit has room, and says whether it did.\npackage main\n\nimport (\n\t\"fmt\"\n\n\t\"golang.org/x/sync/errgroup\"\n)\n\nfunc main() {\n\tvar g errgroup.Group\n\tg.SetLimit(2)\n\n\trelease := make(chan struct{})\n\twork := func() error { <-release; return nil }\n\n\tfor i := 1; i <= 3; i++ {\n\t\tfmt.Printf(\"TryGo #%d started: %v\\n\", i, g.TryGo(work))\n\t}\n\n\tclose(release) // let the two running functions finish\n\tg.Wait()\n\tfmt.Println(\"after Wait, TryGo started:\", g.TryGo(work))\n\tg.Wait()\n}\n",
+   "waitgroup/main.go": "// The hand-written version: a WaitGroup, a mutex for the first error, and a\n// cancel function so the other fetches stop once one has failed.\npackage main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"sync\"\n\t\"time\"\n)\n\n// fetch pretends to download a page: \"b\" fails fast, the others are slow\n// and give up as soon as ctx is canceled.\nfunc fetch(ctx context.Context, name string) (string, error) {\n\tif name == \"b\" {\n\t\ttime.Sleep(10 * time.Millisecond)\n\t\treturn \"\", errors.New(\"b: 503 Service Unavailable\")\n\t}\n\tselect {\n\tcase <-time.After(time.Second):\n\t\treturn \"page \" + name, nil\n\tcase <-ctx.Done():\n\t\treturn \"\", fmt.Errorf(\"%s: %w\", name, ctx.Err())\n\t}\n}\n\nfunc main() {\n\tctx, cancel := context.WithCancel(context.Background())\n\tdefer cancel()\n\n\tnames := []string{\"a\", \"b\", \"c\", \"d\"}\n\tpages := make([]string, len(names))\n\n\tvar (\n\t\twg       sync.WaitGroup\n\t\tmu       sync.Mutex\n\t\tfirstErr error\n\t\tall      []error\n\t)\n\tfor i, name := range names {\n\t\twg.Go(func() { // sync.WaitGroup.Go is new in Go 1.25\n\t\t\tpage, err := fetch(ctx, name)\n\t\t\tif err != nil {\n\t\t\t\tmu.Lock()\n\t\t\t\tif firstErr == nil {\n\t\t\t\t\tfirstErr = err\n\t\t\t\t\tcancel() // tell the others to stop\n\t\t\t\t}\n\t\t\t\tall = append(all, err)\n\t\t\t\tmu.Unlock()\n\t\t\t\treturn\n\t\t\t}\n\t\t\tpages[i] = page // each goroutine writes its own index: no lock needed\n\t\t})\n\t}\n\twg.Wait()\n\n\tfmt.Println(\"first error:\", firstErr)\n\tfmt.Println(\"errors seen:\", len(all))\n}\n",
+   "withctx/main.go": "// errgroup.WithContext: the first error cancels ctx, so the slow fetches\n// stop instead of running for a second each.\npackage main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"slices\"\n\t\"sync\"\n\t\"time\"\n\n\t\"golang.org/x/sync/errgroup\"\n)\n\nfunc fetch(ctx context.Context, name string) (string, error) {\n\tif name == \"b\" {\n\t\ttime.Sleep(10 * time.Millisecond)\n\t\treturn \"\", errors.New(\"b: 503 Service Unavailable\")\n\t}\n\tselect {\n\tcase <-time.After(time.Second):\n\t\treturn \"page \" + name, nil\n\tcase <-ctx.Done():\n\t\treturn \"\", fmt.Errorf(\"%s: %w\", name, ctx.Err())\n\t}\n}\n\nfunc main() {\n\tstart := time.Now()\n\tg, ctx := errgroup.WithContext(context.Background())\n\n\tvar mu sync.Mutex\n\tvar outcomes []string\n\tfor _, name := range []string{\"a\", \"b\", \"c\", \"d\"} {\n\t\tg.Go(func() error {\n\t\t\t_, err := fetch(ctx, name)\n\t\t\tif err != nil {\n\t\t\t\tmu.Lock()\n\t\t\t\toutcomes = append(outcomes, err.Error())\n\t\t\t\tmu.Unlock()\n\t\t\t}\n\t\t\treturn err\n\t\t})\n\t}\n\terr := g.Wait()\n\n\tslices.Sort(outcomes) // the goroutines finish in any order\n\tfor _, o := range outcomes {\n\t\tfmt.Println(\" \", o)\n\t}\n\tfmt.Println(\"Wait returned:\", err)\n\tfmt.Println(\"cause:\", context.Cause(ctx))\n\tfmt.Println(\"under 500ms:\", time.Since(start) < 500*time.Millisecond)\n}\n"
+  },
+  "rate": {
+   "allow/main.go": "// Allow never waits: it says yes while there are tokens and no after that,\n// for a caller that drops or rejects the extra events.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"golang.org/x/time/rate\"\n)\n\nfunc main() {\n\tlim := rate.NewLimiter(rate.Every(100*time.Millisecond), 3)\n\n\tallowed, dropped := 0, 0\n\tfor range 10 {\n\t\tif lim.Allow() {\n\t\t\tallowed++\n\t\t} else {\n\t\t\tdropped++\n\t\t}\n\t}\n\tfmt.Println(\"10 at once: allowed\", allowed, \"dropped\", dropped)\n\n\ttime.Sleep(250 * time.Millisecond) // 2.5 tokens come back\n\tallowed = 0\n\tfor range 10 {\n\t\tif lim.Allow() {\n\t\t\tallowed++\n\t\t}\n\t}\n\tfmt.Println(\"250ms later, 10 at once: allowed\", allowed)\n}\n",
+   "go.mod": "module example.com/limit\n\ngo 1.27\n\nrequire golang.org/x/time v0.16.0\n",
+   "go.sum": "golang.org/x/time v0.16.0 h1:vMb6ptszcQMkcwiRTAuNNU50gom6++Q/6gY2hDM6VDE=\ngolang.org/x/time v0.16.0/go.mod h1:rVKOqvZeKvrDKTQiAHJ7wmwP0RzleSphoEA9RcdLA0s=\n",
+   "reserve/main.go": "// Reserve books a future token and says how long to wait for it; Wait\n// refuses up front when a deadline or the burst makes it impossible.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n\n\t\"golang.org/x/time/rate\"\n)\n\nfunc main() {\n\tlim := rate.NewLimiter(rate.Every(100*time.Millisecond), 3)\n\tlim.AllowN(time.Now(), 3) // empty the bucket\n\n\tr := lim.Reserve()\n\tfmt.Println(\"reserved; ok:\", r.OK(), \"delay about\", r.Delay().Round(10*time.Millisecond))\n\tr.Cancel() // not going to use it: the token goes back\n\n\t// More than the burst can never be granted.\n\tfmt.Println(\"ReserveN(5) with burst 3, ok:\", lim.ReserveN(time.Now(), 5).OK())\n\n\tctx := context.Background()\n\tfmt.Println(\"WaitN(5):\", lim.WaitN(ctx, 5))\n\n\t// A deadline shorter than the wait: Wait returns at once instead of sleeping.\n\ttctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)\n\tdefer cancel()\n\tstart := time.Now()\n\terr := lim.Wait(tctx)\n\tfmt.Println(\"Wait with 20ms left:\", err)\n\tfmt.Println(\"returned without waiting:\", time.Since(start) < 10*time.Millisecond)\n}\n",
+   "wait/main.go": "// A token bucket: 10 events a second (one token every 100ms), burst 3.\n// Wait blocks until a token is free; the times show the rate.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n\n\t\"golang.org/x/time/rate\"\n)\n\nfunc main() {\n\tlim := rate.NewLimiter(rate.Every(100*time.Millisecond), 3)\n\tctx := context.Background()\n\n\tstart := time.Now()\n\tvar third time.Duration\n\tfor i := 1; i <= 8; i++ {\n\t\tif err := lim.Wait(ctx); err != nil {\n\t\t\tfmt.Println(\"wait:\", err)\n\t\t\treturn\n\t\t}\n\t\tat := time.Since(start)\n\t\tif i == 3 {\n\t\t\tthird = at\n\t\t}\n\t\tfmt.Printf(\"request %d at %4dms\\n\", i, at.Milliseconds())\n\t}\n\t// After the burst of 3, the rate shows: 5 more requests, one per token.\n\tafter := time.Since(start) - third\n\tfmt.Printf(\"requests 4-8 took %v: %.1f per second\\n\",\n\t\tafter.Round(10*time.Millisecond), 5/after.Seconds())\n}\n"
+  },
+  "semaphore": {
+   "doomed/main.go": "// Asking for more than the semaphore's size can never succeed. With a\n// context that is never canceled, Acquire waits forever.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\n\t\"golang.org/x/sync/semaphore\"\n)\n\nfunc main() {\n\tsem := semaphore.NewWeighted(10)\n\tfmt.Println(\"acquiring 11 of 10...\")\n\tsem.Acquire(context.Background(), 11)\n\tfmt.Println(\"never printed\")\n}\n",
+   "go.mod": "module example.com/jobs\n\ngo 1.27\n\nrequire golang.org/x/sync v0.25.0\n",
+   "go.sum": "golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=\ngolang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=\n",
+   "timeout/main.go": "// Acquire waits for room or for ctx; TryAcquire never waits. Waiters are\n// served in order, so a large request holds back smaller ones behind it.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n\n\t\"golang.org/x/sync/semaphore\"\n)\n\nfunc main() {\n\tsem := semaphore.NewWeighted(10)\n\tctx := context.Background()\n\n\tsem.Acquire(ctx, 6) // 6 of 10 in use, 4 free\n\n\t// 1. Waiting with a deadline: 8 units do not come free in 50ms.\n\ttctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)\n\tdefer cancel()\n\tfmt.Println(\"Acquire(8) with a 50ms timeout:\", sem.Acquire(tctx, 8))\n\n\t// 2. TryAcquire: 4 are free, so 2 succeeds at once.\n\tfmt.Println(\"TryAcquire(2) with 4 free:\", sem.TryAcquire(2))\n\tsem.Release(2)\n\n\t// 3. Now a goroutine queues for 8 and waits.\n\tgot := make(chan struct{})\n\tgo func() {\n\t\tsem.Acquire(ctx, 8)\n\t\tclose(got)\n\t}()\n\ttime.Sleep(50 * time.Millisecond) // let it join the queue\n\n\t// 4 units are still free, but the waiter for 8 is first in line.\n\tfmt.Println(\"TryAcquire(2) with 4 free and a waiter for 8:\", sem.TryAcquire(2))\n\n\tsem.Release(6)\n\t<-got\n\tfmt.Println(\"after Release(6) the waiter got its 8\")\n}\n",
+   "weighted/main.go": "// A weighted semaphore as a memory budget: each job acquires as many units\n// as the megabytes it needs, and the total in use never passes 100.\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"golang.org/x/sync/semaphore\"\n)\n\nfunc main() {\n\tconst budgetMB = 100\n\tsem := semaphore.NewWeighted(budgetMB)\n\tctx := context.Background()\n\n\tvar inUse, peak atomic.Int64\n\tvar wg sync.WaitGroup\n\tfor _, mb := range []int64{60, 30, 30, 20, 50, 10, 80, 40} {\n\t\twg.Go(func() {\n\t\t\tif err := sem.Acquire(ctx, mb); err != nil {\n\t\t\t\tfmt.Println(\"acquire:\", err)\n\t\t\t\treturn\n\t\t\t}\n\t\t\tdefer sem.Release(mb)\n\n\t\t\tn := inUse.Add(mb)\n\t\t\tfor {\n\t\t\t\tp := peak.Load()\n\t\t\t\tif n <= p || peak.CompareAndSwap(p, n) {\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t}\n\t\t\ttime.Sleep(20 * time.Millisecond) // the job's work\n\t\t\tinUse.Add(-mb)\n\t\t})\n\t}\n\twg.Wait()\n\n\tfmt.Println(\"jobs asked for 320 MB in all; budget\", budgetMB, \"MB\")\n\tfmt.Println(\"peak in use at once:\", peak.Load(), \"MB, within budget:\", peak.Load() <= budgetMB)\n}\n"
+  },
+  "singleflight": {
+   "dedupe/main.go": "// Ten goroutines ask for the same user at the same time. Without\n// singleflight the slow lookup runs ten times; with it, once.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"golang.org/x/sync/singleflight\"\n)\n\nvar calls atomic.Int32\n\n// lookup stands in for a slow database query or HTTP call.\nfunc lookup(id string) (string, error) {\n\tcalls.Add(1)\n\ttime.Sleep(100 * time.Millisecond)\n\treturn \"user \" + id, nil\n}\n\nfunc main() {\n\t// 1. Plain calls.\n\tvar wg sync.WaitGroup\n\tfor range 10 {\n\t\twg.Go(func() { lookup(\"42\") })\n\t}\n\twg.Wait()\n\tfmt.Println(\"plain: 10 callers, lookups:\", calls.Swap(0))\n\n\t// 2. Through a singleflight.Group, keyed by what is being looked up.\n\tvar g singleflight.Group\n\tvar shared atomic.Int32\n\tfor range 10 {\n\t\twg.Go(func() {\n\t\t\tv, err, s := g.Do(\"user:42\", func() (any, error) {\n\t\t\t\treturn lookup(\"42\")\n\t\t\t})\n\t\t\tif err == nil && v.(string) == \"user 42\" && s {\n\t\t\t\tshared.Add(1)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"singleflight: 10 callers, lookups:\", calls.Swap(0), \"shared results:\", shared.Load())\n\n\t// 3. Different keys are not merged.\n\tfor _, id := range []string{\"1\", \"2\", \"1\", \"2\"} {\n\t\twg.Go(func() {\n\t\t\tg.Do(\"user:\"+id, func() (any, error) { return lookup(id) })\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"two keys, 4 callers, lookups:\", calls.Swap(0))\n\n\t// 4. It is not a cache: once a call has returned, the next Do calls again.\n\tg.Do(\"user:42\", func() (any, error) { return lookup(\"42\") })\n\tg.Do(\"user:42\", func() (any, error) { return lookup(\"42\") })\n\tfmt.Println(\"one after the other, lookups:\", calls.Load())\n}\n",
+   "dochan/main.go": "// DoChan returns a channel, so a caller can stop waiting. The lookup itself\n// is not canceled: it runs to the end for anyone else who wants it.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"golang.org/x/sync/singleflight\"\n)\n\nvar calls, finished atomic.Int32\n\nfunc lookup() (any, error) {\n\tcalls.Add(1)\n\ttime.Sleep(200 * time.Millisecond)\n\tfinished.Add(1)\n\treturn \"user 42\", nil\n}\n\nfunc main() {\n\tvar g singleflight.Group\n\n\t// An impatient caller: gives up after 50ms.\n\tselect {\n\tcase r := <-g.DoChan(\"user:42\", lookup):\n\t\tfmt.Println(\"got\", r.Val)\n\tcase <-time.After(50 * time.Millisecond):\n\t\tfmt.Println(\"caller 1: gave up after 50ms\")\n\t}\n\n\t// A patient caller joins the call that is still in flight.\n\tr := <-g.DoChan(\"user:42\", lookup)\n\tfmt.Printf(\"caller 2: got %q, shared: %v, err: %v\\n\", r.Val, r.Shared, r.Err)\n\tfmt.Println(\"lookups started:\", calls.Load(), \"finished:\", finished.Load())\n}\n",
+   "forget/main.go": "// Forget drops the key while a call is in flight: the next caller starts a\n// new call instead of joining the old one.\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"golang.org/x/sync/singleflight\"\n)\n\nvar calls atomic.Int32\n\nfunc lookup() (any, error) {\n\tn := calls.Add(1)\n\ttime.Sleep(100 * time.Millisecond)\n\treturn fmt.Sprintf(\"result of call %d\", n), nil\n}\n\nfunc main() {\n\tvar g singleflight.Group\n\tvar wg sync.WaitGroup\n\tresults := make([]string, 2)\n\n\twg.Go(func() {\n\t\tv, _, _ := g.Do(\"config\", lookup)\n\t\tresults[0] = v.(string)\n\t})\n\ttime.Sleep(20 * time.Millisecond) // the first call is now in flight\n\n\tg.Forget(\"config\") // say the config just changed: do not reuse that call\n\n\twg.Go(func() {\n\t\tv, _, _ := g.Do(\"config\", lookup)\n\t\tresults[1] = v.(string)\n\t})\n\twg.Wait()\n\n\tfmt.Println(\"lookups:\", calls.Load())\n\tfmt.Println(\"first caller got: \", results[0])\n\tfmt.Println(\"second caller got:\", results[1])\n}\n",
+   "go.mod": "module example.com/lookup\n\ngo 1.27\n\nrequire golang.org/x/sync v0.25.0\n",
+   "go.sum": "golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=\ngolang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=\n",
+   "sharederr/main.go": "// The result is shared, errors included: one failed lookup fails every\n// caller that was waiting on it.\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"golang.org/x/sync/singleflight\"\n)\n\nvar calls atomic.Int32\n\nfunc lookup() (any, error) {\n\tcalls.Add(1)\n\ttime.Sleep(50 * time.Millisecond)\n\treturn nil, errors.New(\"db: connection reset\")\n}\n\nfunc main() {\n\tvar g singleflight.Group\n\tvar wg sync.WaitGroup\n\tvar failed atomic.Int32\n\tfor range 5 {\n\t\twg.Go(func() {\n\t\t\tif _, err, _ := g.Do(\"user:42\", lookup); err != nil {\n\t\t\t\tfailed.Add(1)\n\t\t\t}\n\t\t})\n\t}\n\twg.Wait()\n\tfmt.Println(\"lookups:\", calls.Load(), \"callers that got the error:\", failed.Load())\n}\n"
+  }
+ },
+ "sessions": {
+  "get": [
+   {
+    "show": "$ go mod init example.com/fetch",
+    "cmd": "go mod init example.com/fetch",
+    "out": "go: creating new go.mod: module example.com/fetch\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go get golang.org/x/sync@v0.25.0 golang.org/x/time@v0.16.0",
+    "cmd": "go get golang.org/x/sync@v0.25.0 golang.org/x/time@v0.16.0",
+    "out": "go: added golang.org/x/sync v0.25.0\ngo: added golang.org/x/time v0.16.0\n",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/fetch\n\ngo 1.27.5\n\nrequire (\n\tgolang.org/x/sync v0.25.0 // indirect\n\tgolang.org/x/time v0.16.0 // indirect\n)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go list -m golang.org/x/sync@latest golang.org/x/time@latest",
+    "cmd": "go list -m golang.org/x/sync@latest golang.org/x/time@latest",
+    "out": "golang.org/x/sync v0.25.0\ngolang.org/x/time v0.16.0\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "pin-errgroup": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "pin-semaphore": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "pin-singleflight": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "pin-rate": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "waitgroup": [
+   {
+    "show": "$ go run ./waitgroup",
+    "cmd": "go run ./waitgroup",
+    "out": "first error: b: 503 Service Unavailable\nerrors seen: 4\n",
+    "exit": 0
+   }
+  ],
+  "racy": [
+   {
+    "show": "$ go run -race ./racy",
+    "cmd": "CGO_ENABLED=1 go run -race ./racy",
+    "out": "==================\nWARNING: DATA RACE\nRead at 0x············ by goroutine 8:\n  main.main.func1()\n      /home/you/fetch/racy/main.go:22 +0xa4\n\nPrevious write at 0x············ by goroutine 11:\n  main.main.func1()\n      /home/you/fetch/racy/main.go:23 +0xb4\n\nGoroutine 8 (running) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n\nGoroutine 11 (finished) created at:\n  sync.(*WaitGroup).Go()\n      /usr/local/go/src/sync/waitgroup.go:238 +0x6c\n==================\nan error: true\nFound 1 data race(s)\nexit status 66\n",
+    "exit": 1,
+    "error": true,
+    "varies": true
+   }
+  ],
+  "group": [
+   {
+    "show": "$ go run ./group",
+    "cmd": "go run ./group",
+    "out": "Wait returned: b: 503 Service Unavailable\nfetches that ran to the end: 4\npages: [\"page a\" \"\" \"page c\" \"page d\"]\n",
+    "exit": 0
+   }
+  ],
+  "withctx": [
+   {
+    "show": "$ go run ./withctx",
+    "cmd": "go run ./withctx",
+    "out": "  a: context canceled\n  b: 503 Service Unavailable\n  c: context canceled\n  d: context canceled\nWait returned: b: 503 Service Unavailable\ncause: b: 503 Service Unavailable\nunder 500ms: true\n",
+    "exit": 0
+   }
+  ],
+  "afterwait": [
+   {
+    "show": "$ go run ./afterwait",
+    "cmd": "go run ./afterwait",
+    "out": "Wait: <nil>\nafter: load report: context canceled\n",
+    "exit": 0
+   }
+  ],
+  "panics": [
+   {
+    "show": "$ go run ./panics",
+    "cmd": "go run ./panics",
+    "out": "row: a\nrow: b\npanic: runtime error: index out of range [2] with length 2\n\ngoroutine 21 [running]:\nmain.parse({0x············?, 0x············?, 0x0?}, 0x············?)\n\t/home/you/fetch/panics/main.go:12 +0x94\nmain.main.func1()\n\t/home/you/fetch/panics/main.go:21 +0x24\ngolang.org/x/sync/errgroup.(*Group).Go.func1()\n\t/home/you/go/pkg/mod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:93 +0x4c\ncreated by golang.org/x/sync/errgroup.(*Group).Go in goroutine 1\n\t/home/you/go/pkg/mod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:78 +0x98\nexit status 2\n",
+    "exit": 1,
+    "error": true,
+    "varies": true
+   }
+  ],
+  "limit": [
+   {
+    "show": "$ go run ./limit",
+    "cmd": "go run ./limit",
+    "out": "tasks: 12, limit: 3, peak running at once: 3\ntook at least 80ms: true\n",
+    "exit": 0
+   }
+  ],
+  "trygo": [
+   {
+    "show": "$ go run ./trygo",
+    "cmd": "go run ./trygo",
+    "out": "TryGo #1 started: true\nTryGo #2 started: true\nTryGo #3 started: false\nafter Wait, TryGo started: true\n",
+    "exit": 0
+   }
+  ],
+  "weighted": [
+   {
+    "show": "$ go run ./weighted",
+    "cmd": "go run ./weighted",
+    "out": "jobs asked for 320 MB in all; budget 100 MB\npeak in use at once: 100 MB, within budget: true\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "sem-timeout": [
+   {
+    "show": "$ go run ./timeout",
+    "cmd": "go run ./timeout",
+    "out": "Acquire(8) with a 50ms timeout: context deadline exceeded\nTryAcquire(2) with 4 free: true\nTryAcquire(2) with 4 free and a waiter for 8: false\nafter Release(6) the waiter got its 8\n",
+    "exit": 0
+   }
+  ],
+  "doomed": [
+   {
+    "show": "$ go run ./doomed",
+    "cmd": "go run ./doomed",
+    "out": "acquiring 11 of 10...\nfatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [chan receive (nil chan)]:\ngolang.org/x/sync/semaphore.(*Weighted).Acquire(0x············, {0x············, 0x············}, 0xb)\n\t/home/you/go/pkg/mod/golang.org/x/sync@v0.25.0/semaphore/semaphore.go:71 +0x210\nmain.main()\n\t/home/you/fetch/doomed/main.go:15 +0x8c\nexit status 2\n",
+    "exit": 1,
+    "error": true
+   }
+  ],
+  "dedupe": [
+   {
+    "show": "$ go run ./dedupe",
+    "cmd": "go run ./dedupe",
+    "out": "plain: 10 callers, lookups: 10\nsingleflight: 10 callers, lookups: 1 shared results: 10\ntwo keys, 4 callers, lookups: 2\none after the other, lookups: 2\n",
+    "exit": 0
+   }
+  ],
+  "sharederr": [
+   {
+    "show": "$ go run ./sharederr",
+    "cmd": "go run ./sharederr",
+    "out": "lookups: 1 callers that got the error: 5\n",
+    "exit": 0
+   }
+  ],
+  "forget": [
+   {
+    "show": "$ go run ./forget",
+    "cmd": "go run ./forget",
+    "out": "lookups: 2\nfirst caller got:  result of call 1\nsecond caller got: result of call 2\n",
+    "exit": 0
+   }
+  ],
+  "dochan": [
+   {
+    "show": "$ go run ./dochan",
+    "cmd": "go run ./dochan",
+    "out": "caller 1: gave up after 50ms\ncaller 2: got \"user 42\", shared: true, err: <nil>\nlookups started: 1 finished: 1\n",
+    "exit": 0
+   }
+  ],
+  "rate-wait": [
+   {
+    "show": "$ go run ./wait",
+    "cmd": "go run ./wait",
+    "out": "request 1 at    0ms\nrequest 2 at    0ms\nrequest 3 at    0ms\nrequest 4 at  109ms\nrequest 5 at  209ms\nrequest 6 at  301ms\nrequest 7 at  408ms\nrequest 8 at  504ms\nrequests 4-8 took 500ms: 9.9 per second\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "allow": [
+   {
+    "show": "$ go run ./allow",
+    "cmd": "go run ./allow",
+    "out": "10 at once: allowed 3 dropped 7\n250ms later, 10 at once: allowed 2\n",
+    "exit": 0
+   }
+  ],
+  "reserve": [
+   {
+    "show": "$ go run ./reserve",
+    "cmd": "go run ./reserve",
+    "out": "reserved; ok: true delay about 100ms\nReserveN(5) with burst 3, ok: false\nWaitN(5): rate: Wait(n=5) exceeds limiter's burst 3\nWait with 20ms left: rate: Wait(n=1) would exceed context deadline\nreturned without waiting: true\n",
+    "exit": 0
+   }
+  ]
+ }
+}

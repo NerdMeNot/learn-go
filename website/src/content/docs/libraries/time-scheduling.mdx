@@ -1,0 +1,225 @@
+---
+title: "Go cron and job scheduling: time, robfig/cron, gocron and rrule-go"
+description: "Scheduling jobs in Go, run for real: the time package first, then robfig/cron v3, gocron v2 and rrule-go, with DST, panic and overlap gotchas."
+sidebar:
+  label: "Time and scheduling"
+library:
+  order: 13
+  group: "Run it in production"
+  need: "Run something on a schedule"
+  libs:
+    - { name: "time", at: "the-standard-library-first-a-timer-loop", about: "Built in. A ticker and a context cover one job on an interval." }
+    - { name: "gocron", at: "the-pick-gocron-v2", about: "Several scheduled jobs, with overlap control and panic handling." }
+    - { name: "robfig/cron", at: "cron-expressions-robfigcron-v3", about: "The classic cron-line scheduler. Still works, no release since 2020." }
+    - { name: "rrule-go", at: "recurrence-rules-rrule-go", about: "Calendar rules, like every second Tuesday of the month." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Every service ends up with a job that runs every few minutes, or at 09:00 on weekdays: a cleanup, a report, a cache refresh. Here you'll do it with the standard library first, then with the two cron libraries Go developers compare, robfig/cron and gocron. Then rrule-go, for the calendar-style rules cron can't express.
+
+Every schedule is checked from the same fixed moment: Friday 6 March 2026 at noon in New York, two days before the clocks there go forward. That way you see what each one does around a daylight-saving change. Every library is at its newest release on 28 November 2026 (the versions are in the note at the end).
+
+<Remember>One job on an interval needs only `time` and a `context`. For several jobs with cron lines, use gocron with `WithSingletonMode`, a panic listener and a schedule in UTC. robfig/cron still works, but has had no release since January 2020.</Remember>
+
+## The standard library first: a timer loop
+
+A scheduler is a loop that works out when the next run is, sleeps until then, and runs the job. With the [`time`](https://pkg.go.dev/time) package the "when" can be a plain function, `func(now time.Time) time.Time`. An interval is one such function, and a daily time on the wall clock of a time zone is another:
+
+<Files guide="libraries-time-scheduling" dir="std" files={['main.go']} />
+<Session guide="libraries-time-scheduling" run="std" only={[0]} />
+
+Because each schedule is a function, you can check it from a fixed time with no waiting. The first three lines show that. The loop itself then ran for real, every 100 ms, and the context stopped it after 350 ms and three runs. `time.AfterFunc` covers one-off jobs: `Stop` returned `true` because it cancelled the call before it ran.
+
+For an interval alone, a [`time.Ticker`](https://pkg.go.dev/time#NewTicker) in a `select` with `ctx.Done()` does the same job. A ticker "will adjust the time interval or drop ticks to make up for slow receivers", so a slow job never builds up a queue of runs. The [time lesson](/learn/time/) covers timers, tickers and time zones, and the [context lesson](/learn/context/) covers stopping loops like this one.
+
+### Gotcha: 02:30 on the day clocks go forward
+
+Look at the third line. On Sunday 8 March 2026, New York clocks jump from 01:59 to 03:00, so 02:30 never happens. The program didn't skip that day and didn't fail: it ran at **01:30 EST**, an hour early. That came from `time.Date`, and its doc says so: "A daylight savings time transition skips or repeats times", and "Date returns a time that is correct in one of the two zones involved in the transition, but it does not guarantee which" ([time.Date](https://pkg.go.dev/time#Date)).
+
+Every scheduler on this page meets this case, and they don't all handle it the same way. The simplest fix is to schedule in UTC, which has no transitions, or to keep local jobs out of the hours between 01:00 and 03:00.
+
+### When the standard library is enough
+
+For one or two jobs on an interval, or one job a day at a fixed time, a timer loop and a context are enough, with no dependency. The program is 2.5 MB ([the numbers](#dependencies-side-by-side)). It stops being enough in three cases: the schedules are cron lines (from configuration, or written by people who know cron); there are many jobs; or you need to control what happens if a job is still running when its next run is due.
+
+## Dates: why you rarely need a library
+
+Other languages have well-known date libraries (Moment and Luxon in JavaScript, Carbon in PHP, Joda-Time before `java.time`). Go has no equivalent in common use, because `time` already does their job. It formats and parses with an example layout instead of `%Y-%m-%d`, keeps a time zone on every `time.Time`, and does calendar arithmetic with `AddDate`. What surprises people is how that arithmetic behaves, so here it is, run:
+
+<Files guide="libraries-time-scheduling" dir="dates" files={['main.go']} />
+<Session guide="libraries-time-scheduling" run="dates" />
+
+- **`time.Parse` with no zone in the layout gives UTC.** The same text with `ParseInLocation` is 09:00 in New York. Use `ParseInLocation` for times people type.
+- **January 31 plus one month is March 3.** `AddDate` normalises "February 31" the way `time.Date` does. The doc's own example: "adding one month to October 31 yields December 1" ([AddDate](https://pkg.go.dev/time#Time.AddDate)). For "the end of next month", use day 0 of the month after it, as the program does for February.
+- **A day is not 24 hours.** Saturday 09:00 plus `24*time.Hour` is Sunday **10:00**, and midnight Sunday to midnight Monday was `23h0m0s`, so dividing hours by 24 counted **0** days. `AddDate(0, 0, 1)` keeps the wall-clock time. Count days with `AddDate`, or between dates built in UTC.
+- **`Truncate(24*time.Hour)` is not midnight.** It "operates on the time as an absolute duration since the zero time; it does not operate on the presentation form of the time" ([Truncate](https://pkg.go.dev/time#Time.Truncate)), so 09:00 in New York truncated to 20:00 the day before. Build local midnight with `time.Date`.
+
+What `time` doesn't have:
+
+- **Business calendars** (holidays, working days), which depend on the country and are usually data your company owns.
+- **Recurrence rules** such as "the second Tuesday of every month", covered [below](#recurrence-rules-rrule-go).
+
+One more thing to know for deployment: `time.LoadLocation` reads the system's time zone database. A container image without one (`scratch`, some distroless images) needs [`time/tzdata`](https://pkg.go.dev/time/tzdata) imported in `main`, which "will increase the size of a program by about 450 KB", or the build tag `-tags timetzdata`.
+
+## Cron expressions: robfig/cron v3
+
+[robfig/cron](/libraries/robfig-cron/) is the Go cron library most code uses: 6,557 known importing modules on pkg.go.dev on 28 November 2026 ([Imported by](https://pkg.go.dev/github.com/robfig/cron/v3?tab=importedby)). gocron, the pick below, uses its parser too. It parses a cron line into a `cron.Schedule`, whose `Next(t)` gives the next run after `t`. So you can check every spec from a fixed time, before anything runs:
+
+<Files guide="libraries-time-scheduling" dir="robfig" files={['main.go']} />
+<Session guide="libraries-time-scheduling" run="robfig" only={[0]} />
+
+The weekday and interval lines do what they say. `CRON_TZ=UTC` makes one schedule run in UTC whatever the location of the scheduler: 09:00 UTC is 04:00 in New York until 8 March and 05:00 after it. The real scheduler at the end ran a job every second three times and stopped. `c.Stop()` returns a context that is done once running jobs have returned, so a shutdown can wait for them. Everything else in the output is a gotcha.
+
+### Gotcha: the daylight-saving days, both ways
+
+`30 2 * * *` has no run on Sunday 8 March: robfig skipped the day, where the timer loop ran an hour early. The package doc warns: "Be aware that jobs scheduled during daylight-savings leap-ahead transitions will not be run!" ([robfig/cron doc, v3.0.1](https://pkg.go.dev/github.com/robfig/cron/v3)). The second "from" line shows the other direction. On Sunday 1 November 2026, 01:30 happens twice, and `30 1 * * *` ran **twice**: at 01:30 EDT and again at 01:30 EST. A nightly billing job at that time charges your customers twice, once a year. In UTC neither happens.
+
+### Gotcha: "the second Tuesday" is every day from the 8th to the 14th, and Tuesdays
+
+`0 9 8-14 * 2` reads like "09:00 on the Tuesday between the 8th and the 14th". It ran on Sunday the 8th, Monday the 9th, Tuesday and Wednesday. When both the day of the month and the day of the week are restricted, cron matches either, not both. robfig's `dayMatches` does exactly that: `return domMatch || dowMatch` unless one of the two is `*` ([spec.go](https://github.com/robfig/cron/blob/v3.0.1/spec.go#L177-L188)). That's classic Unix cron behaviour, and cron has no way to say "the second Tuesday". The usual workaround is a check inside the job. A recurrence rule says it directly ([below](#recurrence-rules-rrule-go)).
+
+### Gotcha: a spec that never runs, and a second field that is not there
+
+- **`0 0 31 2 *` (February 31) parsed without error**, and `Next` returned the zero time. Its doc: "If no time can be found to satisfy the schedule, return the zero time." Added to a scheduler, such a job is accepted and never runs.
+- **`cron.New()` takes five fields.** `*/5 * * * * *`, a six-field line with seconds as many examples online write it, is refused with `expected exactly 5 fields, found 6`. The v3 README explains the change from v1: the seconds field is now opt-in with `cron.New(cron.WithSeconds())`, which then *requires* six fields ([README, v3.0.1](https://github.com/robfig/cron/blob/v3.0.1/README.md)).
+- **`@every 300ms` is every second.** The next run came after `1s`. `cron.Every`: "Delays of less than a second are not supported (will round up to 1 second)."
+
+### Gotcha: a panic in a job ends the program
+
+A job that panics, run once as it is and once with `-recover`, which wraps jobs in `cron.Recover`:
+
+<Files guide="libraries-time-scheduling" dir="snippet-robfig-panic" files={['main.go']} run="robfig-panic" />
+
+Without the wrapper, the nil-map panic in the job's goroutine killed the whole program, with every other job in it. The v3 README says this is intended: "By default, cron will no longer recover panics in jobs that it runs". The package doc at the same tag still lists "Recover any panics from jobs (activated by default)" among its job wrappers. The run settles it: it's not on by default. With `cron.WithChain(cron.Recover(logger))` the panic was logged with its stack, and the second run went ahead.
+
+### Gotcha: a slow job runs on top of itself
+
+A job that takes 2.5 seconds, scheduled every second, as it is and with `-skip` (`cron.SkipIfStillRunning`):
+
+<Files guide="libraries-time-scheduling" dir="snippet-robfig-overlap" files={['main.go']} run="robfig-overlap" />
+
+By default every activation starts the job in a new goroutine, whether the last one has finished or not: three runs were going at once. That's usually wrong for a job that writes to a database or sends emails, because each run does the same work again. `SkipIfStillRunning` skips a run while the previous one is going, and `DelayIfStillRunning` queues it.
+
+### robfig/cron's maintenance
+
+v3.0.1, the newest release, is from **4 January 2020**. The repository is not archived, and its last push was on 8 July 2024 ([the table](#health-as-of-the-run)). Its OpenSSF Scorecard is the lowest on this page. The parser is small, finished and used everywhere, and no advisory is known against it. So it's fine to depend on, and gocron does. But a bug found in it now is unlikely to be fixed in a release, and the doc and README disagree on a default, as the panic run showed.
+
+## The pick: gocron v2
+
+[gocron](/libraries/gocron/) "is a job scheduling package which lets you run Go functions at pre-determined intervals" ([README, v2.23.2](https://github.com/go-co-op/gocron/blob/v2.23.2/README.md)). It's the pick for three reasons the runs below show:
+
+- **It's maintained.** v2.23.2 was released on 18 November 2026.
+- **It takes a clock**, so you can test its schedules and runs without waiting.
+- **It has the options a scheduler in a service needs:** singleton mode, a limit on concurrent jobs, event listeners, and interfaces for a distributed locker or leader elector so that only one replica of a service runs each job.
+
+It's less used than robfig/cron, with 645 known importing modules on pkg.go.dev on the same day.
+
+Jobs are definitions (`DurationJob`, `CronJob`, `DailyJob`, `WeeklyJob`, `MonthlyJob`, `OneTimeJob`) plus a task. This program defines nine with a fake clock from [clockwork](https://github.com/jonboulle/clockwork), prints the next three runs of each, then makes the daily job really run by moving the clock:
+
+<Files guide="libraries-time-scheduling" dir="gocron" files={['main.go']} />
+<Session guide="libraries-time-scheduling" run="gocron" only={[0]} />
+
+Against robfig/cron on the same specs:
+
+- **February 31 is refused** when the job is added: `gocron: CronJob: invalid crontab`. robfig/cron accepted it and would never have run it.
+- **Durations under a second work**: the 300 ms job runs at .300, .600 and .900.
+- **Seconds are a parameter**: `CronJob(spec, true)` takes six fields. With `false`, the six-field line gets robfig's own error, wrapped, because gocron uses robfig's parser.
+- **`WeeklyJob` and `DailyJob`** say "Tuesdays at 09:00" without cron syntax.
+
+The fake clock is what makes the last three lines possible. `clock.BlockUntilContext(ctx, 1)` waits until the scheduler is waiting on the clock, `clock.Advance` moves time to the next run, and the job runs at once. Your own job tests can do the same, with no `time.Sleep`.
+
+`WithClock`'s doc points to clockwork, which is at v0.5.0. That's a v0 module, which the Go docs say "makes no stability or backward compatibility guarantees" ([Module version numbering](https://go.dev/doc/modules/version-numbers)). It is in every gocron build either way, because gocron requires it.
+
+### Gotcha: two different answers for 02:30 on 8 March
+
+`CronJob("30 2 * * *")` skipped 8 March, as robfig/cron does, because it's robfig's parser. `DailyJob` at 02:30 ran on 8 March at **01:30 EST**, as the standard-library loop did, and the fake clock confirmed that it really ran then. One library, two behaviours, depending on how you defined the job. Neither is wrong for an hour that doesn't exist. But if a job must run once a day at a known time, define it in UTC: `gocron.WithLocation(time.UTC)` on the scheduler, or `CRON_TZ=UTC` in the line.
+
+### Gotcha: overlapping runs are the default here too
+
+Here's the same slow job with a fake clock: a one-minute job that doesn't finish while the clock moves three minutes, first as it is, then with `WithSingletonMode(gocron.LimitModeReschedule)`:
+
+<Files guide="libraries-time-scheduling" dir="snippet-gocron-overlap" files={['main.go']} run="gocron-overlap" />
+
+Three runs at once by default, one with singleton mode. Its doc: "WithSingletonMode keeps the job from running again if it is already running." `LimitModeReschedule` skips the overlapping runs; `LimitModeWait` queues them. For most jobs, set it on every job with `gocron.WithGlobalJobOptions` when creating the scheduler.
+
+### Gotcha: a panic ends the program unless a listener asks for it
+
+<Files guide="libraries-time-scheduling" dir="snippet-gocron-panic" files={['main.go']} run="gocron-panic" />
+
+gocron doesn't recover a panic in a task by default either. In its executor, `callJobWithRecover` is used only `if j.afterJobRunsWithPanic != nil` ([executor.go, v2.23.2](https://github.com/go-co-op/gocron/blob/v2.23.2/executor.go)), so the panic killed the program, and every other job with it. With an `AfterJobRunsWithPanic` listener (`-listen`), the panic was reported to it and the next run went ahead. The trace shows the job's id, a random UUID, so it changes between runs.
+
+## Recurrence rules: rrule-go
+
+Calendars use a different language for repeating events: the recurrence rules of iCalendar (`FREQ=MONTHLY;BYDAY=2TU`), which Google Calendar, Outlook and `.ics` files use. They can say what cron cannot: "the second Tuesday", "the last weekday of the month", "every other Friday". [rrule-go](/libraries/rrule-go/) "offers a complete implementation of the recurrence rules documented in the iCalendar RFC", as "a partial port of the rrule module from the excellent python-dateutil library" ([README, v1.8.2](https://github.com/teambition/rrule-go/blob/v1.8.2/README.md)):
+
+<Files guide="libraries-time-scheduling" dir="rrule" files={['main.go']} />
+<Session guide="libraries-time-scheduling" run="rrule" only={[0]} />
+
+The second Tuesday came out right, as did the last weekday (Tuesday 31 March, Thursday 30 April). A misspelt day is an error.
+
+rrule-go isn't a scheduler. `r.After(now, false)` gives the next time, which is the `next` function of the standard-library loop above, so the two fit together with no other library. Two things to know:
+
+- "Every other Friday" counts from the week of `DTSTART`, with weeks starting on Monday by default (`WKST`), so the start date decides which Fridays.
+- 02:30 on 8 March came out as 01:30 EST, the `time.Date` answer again.
+
+Is it worth a dependency? It compiles one module and adds about 115 KB ([below](#dependencies-side-by-side)). Its newest release is from January 2023 and its last push from August 2024, with 148 known importing modules. That's a small, quiet project. Use it when users enter calendar-style rules, or you read `.ics` files. For one "second Tuesday" job, a check of `t.Day()` in the job is simpler.
+
+## Dependencies side by side
+
+Each library session ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts). The takeaway: all three libraries are light. For the standard-library loop:
+
+<Session guide="libraries-time-scheduling" run="std" only={[1, 2, 3, 4]} />
+
+For gocron:
+
+<Session guide="libraries-time-scheduling" run="gocron" only={[1, 2, 3, 4]} />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| time (timer loop) | 2,542,332 | 2 | 1 | 1 |
+| robfig/cron v3.0.1 | 2,733,569 | 3 | 2 | 2 |
+| gocron v2.23.2 | 3,617,583 | 14 | 8 | 5 |
+| rrule-go v1.8.2 | 2,657,091 | 3 | 2 | 2 |
+
+<Session guide="libraries-time-scheduling" run="robfig" only={[1, 2, 3, 4]} title="robfig/cron" />
+<Session guide="libraries-time-scheduling" run="rrule" only={[1, 2, 3, 4]} title="rrule-go" />
+
+robfig/cron and rrule-go have no dependencies of their own. gocron compiles these:
+
+<Session guide="libraries-time-scheduling" run="gocron" only={[5]} />
+
+That's robfig/cron (its parser), clockwork (the clock interface) and `google/uuid` (job ids). The other modules in its build list are test-only requirements.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for every module this page uses, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-time-scheduling" run="health" />
+
+All four passed, with permissive licences. The release dates tell the story of this page: gocron is active, while robfig/cron and rrule-go are quiet, with no push since 2024.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| One job on an interval, stopped with the service | A `time.Ticker` or timer loop with a `context` |
+| One job a day at a fixed time | A timer loop with a `next` function, in UTC |
+| Cron lines, several jobs, overlap and panic handling, tests without waiting | gocron v2, with `WithSingletonMode` and an `AfterJobRunsWithPanic` listener |
+| Only parsing cron lines and computing next runs | robfig/cron v3's `ParseStandard` and `Next` |
+| "The second Tuesday", "the last weekday", rules from calendars | rrule-go's `After`, driving a timer loop |
+| One job in a cluster of replicas | gocron with a distributed locker or elector, or the platform's scheduler (a Kubernetes CronJob) |
+| Date arithmetic and formatting | `time` (`AddDate`, `ParseInLocation`, layouts), no library |
+
+The community is not much divided here. Older code and tutorials use robfig/cron directly, newer code tends to use gocron, and both share a parser. The real choices are the ones the libraries don't make for you. Pick a time zone (UTC unless a person's wall clock is the point), what happens when a run overlaps the last one, and what happens when a job panics. In these runs, all three defaults were the risky option.
+
+## Read more
+
+- [The time lesson](/learn/time/): `Duration`, layouts, time zones, timers and tickers. [Context](/learn/context/) for stopping a loop.
+- [time.Date](https://pkg.go.dev/time#Date), [AddDate](https://pkg.go.dev/time#Time.AddDate), [time/tzdata](https://pkg.go.dev/time/tzdata), [robfig/cron v3](https://pkg.go.dev/github.com/robfig/cron/v3), [gocron v2](https://pkg.go.dev/github.com/go-co-op/gocron/v2), [clockwork](https://pkg.go.dev/github.com/jonboulle/clockwork), [rrule-go](https://pkg.go.dev/github.com/teambition/rrule-go).
+- [How this section picks libraries](/libraries/how-we-pick/), and the [command line and configuration page](/libraries/cli-config/).
+
+<Aside type="note" title="How this page was checked">
+Every program ran on 19 December 2026 in the site's runner image with Go 1.27.5, against the newest releases on proxy.golang.org on 28 November 2026: robfig/cron v3.0.1, gocron v2.23.2, clockwork v0.5.0 and rrule-go v1.8.2. The versions are pinned in each folder's `go.mod` and `go.sum`, and every output shown is from those runs. The schedules are computed from a fixed time or a fake clock, so they are the same on every run. The robfig/cron runs use the real clock. The panic traces (goroutine numbers, gocron's job id) and the health table change between runs and are one run each. Quotations are from each project's README and source at the pinned tag and from the package docs at those versions. The "Imported by" counts are from pkg.go.dev on the same day. The health table is re-run weekly. A newer release may change a detail here; if you find one out of date, that's a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

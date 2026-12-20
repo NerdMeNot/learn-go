@@ -1,0 +1,166 @@
+---
+title: "Scrape and drive a website in Go with Rod"
+description: "What Rod does for browser automation and scraping in Go, a quick example on a JavaScript page, three places it bites with real runs, and the alternatives."
+sidebar:
+  label: "Rod"
+lib:
+  name: "Rod"
+  job: "scrape-or-drive-a-website"
+  facts:
+    what: 'Rod is "a Chrome DevTools Protocol driver for web automation and scraping".'
+    source: "From the repository description. It needs five small helper modules, all named in its go.mod."
+    repo: "https://github.com/go-rod/rod"
+    version: "v0.116.2"
+    released: "12 Jul 2024"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "11 Aug 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You write a scraper. You fetch the page, look for the list of products, and find `<ul id="list"></ul>`. Empty. You open the same page in a browser and there are three products sitting right there. The page is blank when it arrives, and a script fills it in half a second later. Your HTTP client never runs the script, so it never sees them.
+
+</div>
+
+[Rod](https://github.com/go-rod/rod) fixes that by starting a real Chrome or Chromium and steering it from Go. The page loads, the script runs, and you ask the browser what's on screen. You can also type into boxes and click buttons. It talks to the browser over the Chrome DevTools Protocol, the same channel the browser's own developer tools use.
+
+## Why it makes sense
+
+You often don't need a browser at all, and that's good news, because a browser is heavy. If the data you want is in the HTML that comes back, `net/http` and an HTML parser will get it with no browser installed. And if the page loads its data from a JSON address you can see in your browser's network tab, call that address directly. Both are quicker and break less.
+
+Rod is for the pages where that stops working: the content is built by JavaScript, or you have to log in and click through three screens first.
+
+Getting out of it later means rewriting the browser-facing code, because every browser library has its own idea of what a page and a wait look like. Keep that code in one file and it's a small job.
+
+## Is anyone still looking after it?
+
+This one needs a straight answer. We used v0.116.2, the newest release, from 12 July 2024. That's about two and a half years ago. The repository was last pushed to on 11 August 2026, but when I read the newest commits on 18 December, the six latest were sponsors, a logo, the readme and docs. The two before them, from 7 December 2024, were the newest ones that added features. 14 commits sit on `main` after the v0.116.2 tag, and 217 issues are open.
+
+So: MIT licence, not archived, no known security advisories for the version we ran. It's also quiet, with no release in a long time. How much that matters depends on how much of Chrome's behaviour you rely on, since Chrome keeps changing underneath it. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Here's a little shop. Its products are added by a script after the page loads, and there's a search box. The program asks for the page twice: once with `net/http` and once with Rod.
+
+<Files guide="libraries-rod" dir="ws" files={['app/main.go', 'site/site.go', 'go.mod']} />
+
+Rod doesn't come with a browser. On the runner, which is Debian, I installed one first with `apt-get install chromium`, and that gave us this:
+
+<Session guide="libraries-rod" run="browser" only={[1]} />
+
+The first lines of `main` find that Chromium and hand its path to Rod. That looks like extra work, and the first place it bites explains why. Here's the run. Guess what `net/http` sees before you read it:
+
+<Session guide="libraries-rod" run="browser" only={[3]} />
+
+`net/http` got the empty list. Rod waited for the first product, read all three, typed `mug`, clicked, and found one left. The `MustEval` at the end ran a line of JavaScript inside the page and brought the answer back.
+
+## What's unusual about it
+
+**Everything has a twin that panics.** `Element` returns `(*Element, error)` like a good Go citizen. `MustElement` returns just the element, and panics if anything goes wrong. That's why the program above reads like a script, with no `if err != nil` anywhere. It's lovely for a quick job. For something that runs unattended you'll want the plain methods, and the third bite below shows what the panic looks like.
+
+**Lookups wait.** [`Element`](https://github.com/go-rod/rod/blob/v0.116.2/query.go#L140-L143) "retries until an element in the page that matches the CSS selector" shows up. That's why the example never needed a `time.Sleep`. It isn't true of everything, as the second bite shows.
+
+**It turns off Chrome's sandbox if it thinks it's in a container.** When the launcher [sees `/.dockerenv` and friends](https://github.com/go-rod/rod/blob/v0.116.2/lib/launcher/launcher.go#L105-L107) it adds `--no-sandbox`. Rod's own docs mention Chrome's complaint "running as root without --no-sandbox is not supported", and the runner is root inside Docker, so it needed the flag. Fine for a build container. Worth knowing if the pages you open aren't yours.
+
+**It cleans up after itself.** The README says "No zombie browser process after the crash", done by a small helper called [leakless](https://github.com/ysmood/leakless).
+
+## Where it bites
+
+<details>
+<summary>Chromium is installed, and Rod tries to download another one</summary>
+
+The README lists "Automatically find or download browser" as a feature, and [`Connect`](https://github.com/go-rod/rod/blob/v0.116.2/browser.go#L146-L157) says it will "try to launch a local browser, if local browser not found try to download one". So with Chromium installed, a bare `launcher.New().Launch()` should just work. This program asks `launcher.LookPath` where Chromium is, and then tries the plain launcher:
+
+<Session guide="libraries-rod" run="browser" only={[2]} />
+
+`LookPath` found it. The launcher didn't use it. When no path is set, [`getBin`](https://github.com/go-rod/rod/blob/v0.116.2/lib/launcher/launcher.go#L508-L515) goes straight to downloading, and `LookPath` is only called by `NewUserMode` and `Open`. The docs for `launcher.New` do say "It will auto download the browser binary", and the finding part is a separate function you have to call yourself.
+
+On this machine the download fails too. The runner is Linux on arm64, and the table of download locations [has no entry for it](https://github.com/go-rod/rod/blob/v0.116.2/lib/launcher/browser.go#L25-L33), so the first two addresses in the error have a gap where the system name should be. The third one is Playwright's, and it didn't work here either. I didn't dig into why. On other systems the download may work, and I haven't run those. If you're building a Docker image on an M-series Mac, this is the one you'll meet.
+
+So tell Rod where the browser is, as the quick example does:
+
+```go
+path, found := launcher.LookPath()
+browser := rod.New().ControlURL(launcher.New().Bin(path).MustLaunch()).MustConnect()
+```
+
+Rod's command-line `-rod` flag has a [`bin` option](https://github.com/go-rod/rod/blob/v0.116.2/lib/defaults/defaults.go#L113-L115) for this too, which I didn't run.
+
+<Files guide="libraries-rod" dir="ws" files={['detect/main.go']} />
+
+</details>
+
+<details>
+<summary>Elements doesn't wait, and neither does Has</summary>
+
+You've seen `MustElement` wait. So you'd guess `MustElements` waits for the products too. Here are `Has`, `Elements` and `Element`, called in that order straight after the page loads:
+
+<Session guide="libraries-rod" run="browser" only={[4]} />
+
+`Has` says no and `Elements` says zero products, with no error and nothing to tell you the page isn't finished. Their [source](https://github.com/go-rod/rod/blob/v0.116.2/query.go#L195-L197) asks the page once and takes the answer. A scraper that does this prints an empty list and exits happily.
+
+`MustElement` waited, and after that all three were there. So wait for one element you know will be there last, then list them.
+
+<Files guide="libraries-rod" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>One Timeout is one deadline for everything you do after it</summary>
+
+First a lookup for an element that doesn't exist, with the panicking version and the error-returning one. Then a "two seconds ought to be plenty" limit, set once, and four lookups, each preceded by 0.6 seconds of your own work (saving, parsing, waiting your turn):
+
+<Session guide="libraries-rod" run="browser" only={[5]} />
+
+`MustElement` panicked with `context deadline exceeded`, and `rod.Try` caught the panic and handed it back as a `*rod.TryError`. The plain `Element` returns the same error, and `errors.Is` agrees it's `context.DeadlineExceeded`.
+
+Then the limit. Each lookup was instant, and the fourth one failed anyway. [`Timeout`](https://github.com/go-rod/rod/blob/v0.116.2/context.go#L70-L74) returns a clone "with the specified total timeout of all chained sub-operations", and the clock starts when you call it. It doesn't restart for each lookup. If you want "give each lookup two seconds", call `Timeout` for each lookup, or call `CancelTimeout` when you're done with one.
+
+<Files guide="libraries-rod" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[goquery](/libraries/goquery/)** reads HTML you've already got and lets you pick things out with CSS selectors, like jQuery. No browser, so it's quick and light. It fits when the data is in the HTML that comes back, which is not the case for our shop. There's a [goquery page](/libraries/goquery/) on this site.
+
+**[Colly](/libraries/colly/)** is a crawling framework: you register callbacks, give it a starting address, and it follows links, with limits on how fast it goes. It fits when you're visiting a lot of pages that don't need JavaScript. It has [its own page](/libraries/colly/) here too.
+
+**[chromedp](/libraries/chromedp/)** does the same job as Rod: it drives a browser over the DevTools Protocol, with no external driver. Rod's repository has a [side-by-side comparison of examples](https://github.com/go-rod/rod/tree/v0.116.2/lib/examples/compare-chromedp), which is written by Rod's side, so read it with that in mind. Its newest release at the time of writing was v0.24.8, from 8 December 2026.
+
+**[playwright-go](/libraries/playwright-go/)** is Playwright for Go: its README says it automates Chromium, Firefox and WebKit with a single API. It fits when you need Firefox or WebKit as well as Chromium, since Rod speaks the Chrome DevTools Protocol. Its README says you install the driver and browsers with a separate command.
+
+**[Katana](/libraries/katana/)** is a ready-made crawler, which you can run as a command or use as a library. Its README lists a headless mode, JavaScript parsing and scope control, so it fits when you want to crawl a whole site and collect what's on it without writing the crawler.
+
+## If an AI writes your Rod code
+
+An assistant will write `rod.New().MustConnect()` and be pleased with itself. These lines are from what we saw above:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Rod's default launcher does not use an installed Chrome or Chromium: it tries to download one. Call launcher.LookPath(), pass the result to launcher.New().Bin(path), and give that URL to rod.New().ControlURL(...).
+- Page.Elements and Page.Has do not wait. Call page.Element (or ElementR) for something that appears late first, then list.
+- Page.Timeout is one deadline for every call made on the page it returns. Don't set it once at the top of a long job; set it for each step.
+- The Must methods panic. In code that runs unattended, use the plain methods and check the errors, or wrap the Must code in rod.Try.
+```
+
+## The health check, in full
+
+Rod, with the five libraries named above for comparison. GitHub's rate limit stopped the table from filling in its last two columns, so the archived and last-push facts come from the GitHub API, read on 18 December 2026: Rod is not archived, and its last push was on 11 August 2026.
+
+<Session guide="libraries-rod" run="health" />
+
+## Related on this site
+
+- [Scrape HTML with goquery](/libraries/goquery/) and [Scrape and crawl with Colly](/libraries/colly/), for the jobs that don't need a browser
+- [Context](/learn/context/), for what a deadline is and how it travels
+- [Defer, panic and recover](/learn/defer-panic-recover/), for the panics the Must methods raise
+- [net/http](/learn/net-http/), for the client and `httptest` that the examples use
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Rod v0.116.2 on Linux (arm64), driving Chromium 156.0.8078.159 from Debian's package. The shop is a small server inside each program, so no real website was visited. Every program on the page is complete and every output is from a real run. The health table is one run and changes between runs. Not run here: Rod's own browser download on a system where it has a download location (the runner is arm64), macOS, Windows, a visible (non-headless) window, and the other libraries on the page, whose descriptions come from their READMEs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

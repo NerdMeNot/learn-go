@@ -1,0 +1,505 @@
+{
+ "id": "benchmarks-profiles",
+ "title": "Benchmarks and profiles",
+ "seo_title": "Go benchmarks and profiling: b.Loop vs b.N, -benchmem, AllocsPerRun, -count, pprof and -cpuprofile",
+ "part": "testing",
+ "description": "Go benchmarks in depth: b.Loop versus b.N, dead-code pitfalls, -benchmem and AllocsPerRun, honest comparisons with -count, and pprof profiles from tests.",
+ "layout": "steps",
+ "intro": "You have two ways of writing a function and a hunch about which is faster. Go can time them for you, and count the memory they ask for. The catch is that it's easy to get a number that means nothing, so we'll also look at how that happens.",
+ "coming_from": {
+  "python": "`go test -bench` is your `timeit` and `pytest-benchmark`, built into the test runner, and `-cpuprofile` plus `go tool pprof` is your `cProfile` and `pstats`. What's new is that Go is compiled, so if your benchmark throws the result away, the compiler can throw the work away. `timeit` never did that to you.",
+  "typescript": "You don't need to install anything to benchmark, it's in `go test`. A tinybench task becomes `for b.Loop() { ... }`, and where you'd reach for `node --cpu-prof` and Chrome's profiler there's `-cpuprofile` plus `go tool pprof`. And you know this from V8 already: if nobody uses a result, the compiler can optimise it away.",
+  "ruby": "Where you'd pull out `benchmark-ips` or the `Benchmark` module, it's `go test -bench`, and it'll tell you allocations per call too, the way `memory_profiler` would. If you've used `stackprof`, `go tool pprof` reads the same kind of profile, and it's already in the toolchain.",
+  "php": "No PHPBench to install: `go test -bench` does that job. And for the days you'd switch on Xdebug's profiler or open Blackfire, pass `-cpuprofile` or `-memprofile` and read what comes out with `go tool pprof`.",
+  "java": "The good news first: there's no JIT warm-up to wait for. Think of `go test -bench` as a small JMH that lives in the toolchain. It picks the iteration count and reports ns/op and allocations, `b.Loop` plays the part of your `Blackhole`, and you read profiles with `go tool pprof` instead of JFR and JMC.",
+  "kotlin": "You won't sit around waiting for a JIT to warm up. kotlinx-benchmark (and the JMH it runs) becomes `go test -bench`, and `b.Loop` keeps your results alive the way a `Blackhole` does. When you'd reach for async-profiler or JFR, the CPU and memory profiles are read with `go tool pprof`.",
+  "csharp": "Imagine BenchmarkDotNet came built into the test runner. That's `go test -bench`, and `-benchmem` is your `[MemoryDiagnoser]`. There's no class to decorate with attributes, a benchmark is just a function, and profiles come from `go test` flags instead of `dotnet-trace`.",
+  "c": "You can retire the loop around `clock_gettime`. `go test -bench` picks the iteration count and reports ns/op, bytes and allocations per call. `-cpuprofile` is your `perf record` and `go tool pprof` is your `perf report`. And yes, the compiler will delete your unused work, exactly like `gcc -O2` does.",
+  "cpp": "`go test -bench` is Google Benchmark, so you know most of this. `for (auto _ : state)` becomes `for b.Loop()`, which also does your `benchmark::DoNotOptimize` for you. `->Arg(n)` becomes `b.Run`, and `go tool pprof` reads profiles just as gperftools' `pprof` does."
+ },
+ "notes": [
+  "Write `func BenchmarkXxx(b *testing.B)` in a `_test.go` file and put the code you're timing in `for b.Loop() { ... }` (Go 1.24+). `go test -bench=.` runs every benchmark, and `-run=^$` skips the tests.",
+  "Read a result line left to right: the name with GOMAXPROCS on the end (`-4`), how many iterations ran, and the time per iteration. Add `-benchmem` for bytes and allocations per iteration.",
+  "Don't get attached to a timing. They depend on the machine and change from run to run, and every one on this page is one real run on one machine. Allocation counts usually don't change.",
+  "When you want to know *where* the time or memory went, `-cpuprofile cpu.out` and `-memprofile mem.out` write profiles of the run, and `go tool pprof -top cpu.out` lists one by function."
+ ],
+ "test_flags": {
+  "main": [
+   "-bench=.",
+   "-benchmem"
+  ],
+  "join.bench_test.go": [
+   "-benchmem"
+  ],
+  "count.bench_test.go": [
+   "-count=6"
+  ],
+  "cpu": [
+   "-run=^$",
+   "-bench=.",
+   "-cpuprofile=cpu.out"
+  ],
+  "mem": [
+   "-run=^$",
+   "-bench=.",
+   "-benchmem",
+   "-memprofile=mem.out"
+  ]
+ },
+ "output_varies": [
+  "plus.bench_test.go",
+  "join.bench_test.go",
+  "calls.bench_test.go",
+  "deadcode.bench_test.go",
+  "setup.bench_test.go",
+  "sorting.bench_test.go",
+  "count.bench_test.go",
+  "sizes.bench_test.go",
+  "cpu",
+  "mem"
+ ],
+ "gotcha": {
+  "title": "The benchmark says 0 allocations; the program allocates every call",
+  "kind": "wrong",
+  "expected": "benchmark: allocations per NewPoint: 1\nprogram:   allocations per NewPoint: 1",
+  "looks_fine": "`NewPoint` returns a pointer to a new struct, so obviously every call costs one heap allocation. And you've done this properly: the benchmark uses `b.Loop`, the thing that's there to stop the compiler optimising the measured call away.",
+  "go_does": "The benchmark reports 0 allocations. The compiler inlined `NewPoint` into it, saw that the `Point` never leaves the loop, and put it on the stack. Your program stores the pointer in a slice, so there the very same call allocates once each time. `b.Loop` stops the call being deleted. It doesn't make the result escape.",
+  "why": "There's no such thing as how much `NewPoint` allocates. There's how much it allocates *here*, compiled into this caller, after inlining and escape analysis. So use the result the way your real caller does: store it in a package-level variable (a \"sink\"), as the fix does, or benchmark the caller itself.",
+  "run": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\n// NewPoint returns a pointer to a new Point: one allocation per call, it seems.\nfunc NewPoint(x, y int) *Point { return &Point{x, y} }\n\nvar points []*Point\n\nfunc main() {\n\t// The benchmark calls NewPoint and throws the result away.\n\tbench := testing.Benchmark(func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tNewPoint(1, 2)\n\t\t}\n\t})\n\tfmt.Println(\"benchmark: allocations per NewPoint:\", bench.AllocsPerOp())\n\n\t// The program keeps what NewPoint returns.\n\tpoints = make([]*Point, 0, 1000)\n\treal := testing.AllocsPerRun(1000, func() {\n\t\tpoints = append(points, NewPoint(1, 2))\n\t})\n\tfmt.Println(\"program:   allocations per NewPoint:\", real)\n}\n",
+   "cmd": "$ go run .",
+   "out": "benchmark: allocations per NewPoint: 0\nprogram:   allocations per NewPoint: 1\n",
+   "exit": 0
+  },
+  "fixed": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\ntype Point struct{ X, Y int }\n\n// NewPoint returns a pointer to a new Point.\nfunc NewPoint(x, y int) *Point { return &Point{x, y} }\n\nvar points []*Point\n\n// sink is where the benchmark keeps each result, as the program does.\nvar sink *Point\n\nfunc main() {\n\tbench := testing.Benchmark(func(b *testing.B) {\n\t\tfor b.Loop() {\n\t\t\tsink = NewPoint(1, 2)\n\t\t}\n\t})\n\tfmt.Println(\"benchmark: allocations per NewPoint:\", bench.AllocsPerOp())\n\n\tpoints = make([]*Point, 0, 1000)\n\treal := testing.AllocsPerRun(1000, func() {\n\t\tpoints = append(points, NewPoint(1, 2))\n\t})\n\tfmt.Println(\"program:   allocations per NewPoint:\", real)\n}\n",
+   "cmd": "$ go run .",
+   "out": "benchmark: allocations per NewPoint: 1\nprogram:   allocations per NewPoint: 1\n",
+   "exit": 0
+  },
+  "langs": {
+   "python": {
+    "status": "none",
+    "says": "This can't happen to you in CPython, which doesn't move objects to the stack. Every object is created on its private heap, so if the function you benchmark makes an object, the object gets counted."
+   },
+   "typescript": {
+    "status": "none",
+    "says": "V8's optimising compiler does escape analysis too, and can remove an allocation that never escapes. It might already have done this to you, but Node has no standard counter of allocations per call to show it."
+   },
+   "ruby": {
+    "status": "runs",
+    "says": "No surprise here. CRuby counts one object per `Point.new`, used or not, and moves nothing off the heap.",
+    "code": "# The same measurement in Ruby: every Point.new is an object on the heap.\nPoint = Struct.new(:x, :y)\ndef new_point(x, y) = Point.new(x, y)\n\nbefore = GC.stat(:total_allocated_objects)\n1_000_000.times { |i| new_point(i, 2) }\nputs \"objects allocated per new_point: #{((GC.stat(:total_allocated_objects) - before) / 1_000_000.0).round}\"\n",
+    "cmd": "$ ruby main.rb",
+    "out": "objects allocated per new_point: 1\n",
+    "exit": 0
+   },
+   "php": {
+    "status": "none",
+    "says": "PHP creates every object on its heap, and there's no compiler step waiting to remove an unused one, so this one won't get you."
+   },
+   "java": {
+    "status": "wrong",
+    "says": "You can get exactly the same surprise. Once the JIT has compiled the loop, HotSpot's escape analysis removes the `Point` that never escapes, and the thread allocates about nothing per call. It's why JMH has `Blackhole`, and why a benchmark has to use its results the way real code does.",
+    "code": "import java.lang.management.ManagementFactory;\n\n// The same measurement in Java: allocate a Point per call and throw it away, after the JIT\n// has compiled the loop. HotSpot's escape analysis can remove an allocation that never escapes.\npublic class Main {\n    record Point(int x, int y) {}\n\n    static Point newPoint(int x, int y) { return new Point(x, y); }\n\n    static long allocated() {\n        return ((com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean()).getCurrentThreadAllocatedBytes();\n    }\n\n    static long loop(int n) {\n        long sum = 0;\n        for (int i = 0; i < n; i++) sum += newPoint(i, 2).x();\n        return sum;\n    }\n\n    public static void main(String[] args) {\n        for (int i = 0; i < 20; i++) loop(1_000_000); // let the JIT compile it\n        long before = allocated();\n        loop(1_000_000);\n        long perCall = Math.round((allocated() - before) / 1_000_000.0);\n        System.out.println(\"bytes allocated per newPoint, rounded: \" + perCall);\n    }\n}\n",
+    "cmd": "$ javac Main.java && java Main",
+    "out": "bytes allocated per newPoint, rounded: 0\n",
+    "exit": 0
+   },
+   "kotlin": {
+    "status": "wrong",
+    "says": "It's the same JVM, so it's the same surprise: after JIT compilation, your non-escaping `Point` isn't allocated at all.",
+    "code": "import java.lang.management.ManagementFactory\n\n// The same measurement on the JVM: allocate a Point per call and throw it away, after the\n// JIT has compiled the loop. HotSpot's escape analysis can remove an allocation that never escapes.\ndata class Point(val x: Int, val y: Int)\n\nfun newPoint(x: Int, y: Int) = Point(x, y)\n\nfun allocated(): Long =\n    (ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).currentThreadAllocatedBytes\n\nfun loop(n: Int): Long {\n    var sum = 0L\n    for (i in 0 until n) sum += newPoint(i, 2).x\n    return sum\n}\n\nfun main() {\n    repeat(20) { loop(1_000_000) } // let the JIT compile it\n    val before = allocated()\n    loop(1_000_000)\n    println(\"bytes allocated per newPoint, rounded: \" + Math.round((allocated() - before) / 1_000_000.0))\n}\n",
+    "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+    "out": "bytes allocated per newPoint, rounded: 0\n",
+    "exit": 0
+   },
+   "csharp": {
+    "status": "runs",
+    "says": "This page runs a Debug build, where the JIT doesn't optimise, so you see each `new Point` as 24 bytes on the heap. Don't get comfortable: optimised builds of recent .NET versions can also put non-escaping objects on the stack.",
+    "code": "// The same measurement in C#: allocate a Point per call and throw it away. (This page runs\n// a Debug build, in which the JIT does not optimise.)\nlong Loop(int n)\n{\n    long sum = 0;\n    for (int i = 0; i < n; i++) sum += NewPoint(i, 2).X;\n    return sum;\n}\nPoint NewPoint(int x, int y) => new Point(x, y);\n\nfor (int i = 0; i < 50; i++) Loop(1_000_000);\nlong before = GC.GetAllocatedBytesForCurrentThread();\nLoop(1_000_000);\nConsole.WriteLine(\"bytes allocated per NewPoint: \" + (GC.GetAllocatedBytesForCurrentThread() - before) / 1_000_000);\n\nclass Point(int x, int y) { public int X = x; public int Y = y; }\n",
+    "cmd": "$ dotnet run",
+    "out": "bytes allocated per NewPoint: 24\n",
+    "exit": 0
+   },
+   "c": {
+    "status": "none",
+    "says": "You don't get allocations you didn't write. `malloc` is a call you make or you don't. Your optimising compiler may still delete a computation whose result is unused, though."
+   },
+   "cpp": {
+    "status": "none",
+    "says": "`new` is explicit, like in C, but that's less of a promise than it looks. Since C++14 the compiler is allowed to merge or omit allocations made by `new`, which is why your benchmarks have `benchmark::DoNotOptimize` in them."
+   }
+  }
+ },
+ "order": 49,
+ "program": {
+  "go": {
+   "code": "package main\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar text = strings.Repeat(\"the quick brown fox jumps over the lazy dog\\n\", 100)\n\nfunc BenchmarkCountFields(b *testing.B) {\n\tfor b.Loop() {\n\t\tCountFields(text)\n\t}\n}\n\nfunc BenchmarkCountWords(b *testing.B) {\n\tfor b.Loop() {\n\t\tCountWords(text)\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -benchmem",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkCountFields-4   \t   14126\t     95989 ns/op\t   16384 B/op\t       1 allocs/op\nBenchmarkCountWords-4    \t   61166\t     19067 ns/op\t       0 B/op\t       0 allocs/op\nPASS\nok  \texample\t2.622s\n",
+   "exit": 0,
+   "files": [
+    {
+     "name": "main.go",
+     "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\n// CountFields counts the words of s by splitting it: simple, but it builds a slice.\nfunc CountFields(s string) int {\n\treturn len(strings.Fields(s))\n}\n\n// CountWords counts the words of s in one pass, without building anything.\nfunc CountWords(s string) int {\n\tn, inWord := 0, false\n\tfor _, r := range s {\n\t\tspace := r == ' ' || r == '\\n' || r == '\\t'\n\t\tif !space && !inWord {\n\t\t\tn++\n\t\t}\n\t\tinWord = !space\n\t}\n\treturn n\n}\n\nfunc main() {\n\tfmt.Println(CountFields(\"the quick brown fox\"), CountWords(\"the quick brown fox\"))\n}\n"
+    },
+    {
+     "name": "main_test.go",
+     "code": "package main\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar text = strings.Repeat(\"the quick brown fox jumps over the lazy dog\\n\", 100)\n\nfunc BenchmarkCountFields(b *testing.B) {\n\tfor b.Loop() {\n\t\tCountFields(text)\n\t}\n}\n\nfunc BenchmarkCountWords(b *testing.B) {\n\tfor b.Loop() {\n\t\tCountWords(text)\n\t}\n}\n"
+    }
+   ]
+  },
+  "python": {
+   "code": "import timeit\n\ntext = \"the quick brown fox jumps over the lazy dog\\n\" * 100\n\n\ndef count_fields(s):\n    return len(s.split())\n\n\ndef count_words(s):\n    n, in_word = 0, False\n    for ch in s:\n        space = ch in \" \\n\\t\"\n        if not space and not in_word:\n            n += 1\n        in_word = not space\n    return n\n\n\nfor f in (count_fields, count_words):\n    runs, total = timeit.Timer(lambda: f(text)).autorange()\n    print(f\"{f.__name__}: {total / runs * 1e9:.0f} ns per call ({runs} runs)\")\n",
+   "cmd": "$ python3 main.py",
+   "out": "count_fields: 57297 ns per call (5000 runs)\ncount_words: 904765 ns per call (1000 runs)\n",
+   "exit": 0,
+   "varies": true
+  },
+  "typescript": {
+   "code": "// Node has no benchmark runner built in; a timed loop stands in (tinybench and\n// Benchmark.js are the usual libraries).\nconst text = \"the quick brown fox jumps over the lazy dog\\n\".repeat(100);\n\nfunction countFields(s: string): number {\n  return s.split(/\\s+/).filter((w) => w !== \"\").length;\n}\n\nfunction countWords(s: string): number {\n  let n = 0;\n  let inWord = false;\n  for (const ch of s) {\n    const space = ch === \" \" || ch === \"\\n\" || ch === \"\\t\";\n    if (!space && !inWord) n++;\n    inWord = !space;\n  }\n  return n;\n}\n\nfor (const f of [countFields, countWords]) {\n  const runs = 20000;\n  let sink = 0;\n  const start = process.hrtime.bigint();\n  for (let i = 0; i < runs; i++) sink += f(text);\n  const ns = Number(process.hrtime.bigint() - start) / runs;\n  console.log(`${f.name}: ${ns.toFixed(0)} ns per call (${runs} runs, sink ${sink})`);\n}\n",
+   "cmd": "$ tsc --strict --module nodenext --types node main.ts && node main.js",
+   "out": "countFields: 159687 ns per call (20000 runs, sink 18000000)\ncountWords: 131763 ns per call (20000 runs, sink 18000000)\n",
+   "exit": 0
+  },
+  "ruby": {
+   "code": "require \"benchmark\"\n\nTEXT = \"the quick brown fox jumps over the lazy dog\\n\" * 100\n\ndef count_fields(s) = s.split.length\n\ndef count_words(s)\n  n = 0\n  in_word = false\n  s.each_char do |ch|\n    space = ch == \" \" || ch == \"\\n\" || ch == \"\\t\"\n    n += 1 if !space && !in_word\n    in_word = !space\n  end\n  n\nend\n\nruns = 2000\n%i[count_fields count_words].each do |name|\n  seconds = Benchmark.realtime { runs.times { send(name, TEXT) } }\n  puts \"#{name}: #{(seconds / runs * 1e9).round} ns per call (#{runs} runs)\"\nend\n",
+   "cmd": "$ ruby main.rb",
+   "out": "count_fields: 190760 ns per call (2000 runs)\ncount_words: 3045445 ns per call (2000 runs)\n",
+   "exit": 0
+  },
+  "php": {
+   "code": "<?php\n// PHP has no benchmark runner built in; hrtime() around a loop stands in (PHPBench is\n// the usual library).\n$text = str_repeat(\"the quick brown fox jumps over the lazy dog\\n\", 100);\n\nfunction count_fields(string $s): int {\n    return count(preg_split('/\\s+/', $s, -1, PREG_SPLIT_NO_EMPTY));\n}\n\nfunction count_words(string $s): int {\n    $n = 0;\n    $inWord = false;\n    for ($i = 0, $len = strlen($s); $i < $len; $i++) {\n        $space = $s[$i] === ' ' || $s[$i] === \"\\n\" || $s[$i] === \"\\t\";\n        if (!$space && !$inWord) $n++;\n        $inWord = !$space;\n    }\n    return $n;\n}\n\n$runs = 5000;\nforeach (['count_fields', 'count_words'] as $f) {\n    $start = hrtime(true);\n    for ($i = 0; $i < $runs; $i++) $f($text);\n    printf(\"%s: %d ns per call (%d runs)\\n\", $f, (hrtime(true) - $start) / $runs, $runs);\n}\n",
+   "cmd": "$ php main.php",
+   "out": "count_fields: 134353 ns per call (5000 runs)\ncount_words: 991664 ns per call (5000 runs)\n",
+   "exit": 0
+  },
+  "java": {
+   "code": "import java.util.function.ToIntFunction;\n\n// The JDK has no benchmark runner; JMH (from the OpenJDK project) is the standard library\n// for it. A warmed-up, timed loop stands in here.\npublic class Main {\n    static final String TEXT = \"the quick brown fox jumps over the lazy dog\\n\".repeat(100);\n\n    static int countFields(String s) {\n        String t = s.strip();\n        return t.isEmpty() ? 0 : t.split(\"\\\\s+\").length;\n    }\n\n    static int countWords(String s) {\n        int n = 0;\n        boolean inWord = false;\n        for (int i = 0; i < s.length(); i++) {\n            char c = s.charAt(i);\n            boolean space = c == ' ' || c == '\\n' || c == '\\t';\n            if (!space && !inWord) n++;\n            inWord = !space;\n        }\n        return n;\n    }\n\n    static void time(String name, ToIntFunction<String> f) {\n        int runs = 20000;\n        long sink = 0;\n        for (int i = 0; i < runs; i++) sink += f.applyAsInt(TEXT); // warm-up for the JIT\n        long start = System.nanoTime();\n        for (int i = 0; i < runs; i++) sink += f.applyAsInt(TEXT);\n        long ns = (System.nanoTime() - start) / runs;\n        System.out.println(name + \": \" + ns + \" ns per call (\" + runs + \" runs, sink \" + sink + \")\");\n    }\n\n    public static void main(String[] args) {\n        time(\"countFields\", Main::countFields);\n        time(\"countWords\", Main::countWords);\n    }\n}\n",
+   "cmd": "$ javac Main.java && java Main",
+   "out": "countFields: 92324 ns per call (20000 runs, sink 36000000)\ncountWords: 7452 ns per call (20000 runs, sink 36000000)\n",
+   "exit": 0
+  },
+  "kotlin": {
+   "code": "import kotlin.time.measureTime\n\n// Kotlin has no benchmark runner in its standard library (kotlinx-benchmark, built on JMH,\n// is the usual one); measureTime around a warmed-up loop stands in.\nval text = \"the quick brown fox jumps over the lazy dog\\n\".repeat(100)\n\nfun countFields(s: String): Int = s.split(Regex(\"\\\\s+\")).count { it.isNotEmpty() }\n\nfun countWords(s: String): Int {\n    var n = 0\n    var inWord = false\n    for (c in s) {\n        val space = c == ' ' || c == '\\n' || c == '\\t'\n        if (!space && !inWord) n++\n        inWord = !space\n    }\n    return n\n}\n\nfun main() {\n    for ((name, f) in listOf(\"countFields\" to ::countFields, \"countWords\" to ::countWords)) {\n        val runs = 20000\n        var sink = 0L\n        repeat(runs) { sink += f(text) } // warm-up for the JIT\n        val took = measureTime { repeat(runs) { sink += f(text) } }\n        println(\"$name: ${took.inWholeNanoseconds / runs} ns per call ($runs runs, sink $sink)\")\n    }\n}\n",
+   "cmd": "$ kotlinc Main.kt -include-runtime -d main.jar && java -jar main.jar",
+   "out": "countFields: 203188 ns per call (20000 runs, sink 36000000)\ncountWords: 11112 ns per call (20000 runs, sink 36000000)\n",
+   "exit": 0
+  },
+  "csharp": {
+   "code": "using System.Diagnostics;\n\n// .NET has no benchmark runner built in; BenchmarkDotNet is the usual library. A Stopwatch\n// around a warmed-up loop stands in (and this page runs a Debug build).\nvar text = string.Concat(Enumerable.Repeat(\"the quick brown fox jumps over the lazy dog\\n\", 100));\n\nint CountFields(string s) => s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;\n\nint CountWords(string s)\n{\n    int n = 0;\n    bool inWord = false;\n    foreach (char c in s)\n    {\n        bool space = c == ' ' || c == '\\n' || c == '\\t';\n        if (!space && !inWord) n++;\n        inWord = !space;\n    }\n    return n;\n}\n\nforeach (var (name, f) in new (string, Func<string, int>)[] { (\"CountFields\", CountFields), (\"CountWords\", CountWords) })\n{\n    const int runs = 20000;\n    long sink = 0;\n    for (int i = 0; i < runs; i++) sink += f(text); // warm-up for the JIT\n    var sw = Stopwatch.StartNew();\n    for (int i = 0; i < runs; i++) sink += f(text);\n    Console.WriteLine($\"{name}: {sw.Elapsed.TotalNanoseconds / runs:F0} ns per call ({runs} runs, sink {sink})\");\n}\n",
+   "cmd": "$ dotnet run",
+   "out": "CountFields: 153513 ns per call (20000 runs, sink 36000000)\nCountWords: 124837 ns per call (20000 runs, sink 36000000)\n",
+   "exit": 0
+  },
+  "c": {
+   "code": "#include <stdio.h>\n#include <string.h>\n#include <time.h>\n\n// C has no benchmark runner; clock_gettime around a loop stands in. (Google Benchmark is\n// the usual library for C and C++.)\nstatic char text[4500];\n\n// Splitting means copying, as strtok needs a writable buffer.\nstatic int count_fields(const char *s) {\n    static char buf[sizeof text];\n    strcpy(buf, s);\n    int n = 0;\n    for (char *w = strtok(buf, \" \\n\\t\"); w; w = strtok(NULL, \" \\n\\t\")) n++;\n    return n;\n}\n\nstatic int count_words(const char *s) {\n    int n = 0, in_word = 0;\n    for (; *s; s++) {\n        int space = *s == ' ' || *s == '\\n' || *s == '\\t';\n        if (!space && !in_word) n++;\n        in_word = !space;\n    }\n    return n;\n}\n\nstatic double ns_now(void) {\n    struct timespec t;\n    clock_gettime(CLOCK_MONOTONIC, &t);\n    return t.tv_sec * 1e9 + t.tv_nsec;\n}\n\nint main(void) {\n    for (int i = 0; i < 100; i++) strcat(text, \"the quick brown fox jumps over the lazy dog\\n\");\n    const char *names[] = {\"count_fields\", \"count_words\"};\n    int (*fs[])(const char *) = {count_fields, count_words};\n    for (int f = 0; f < 2; f++) {\n        int runs = 20000;\n        long sink = 0;\n        double start = ns_now();\n        for (int i = 0; i < runs; i++) sink += fs[f](text);\n        printf(\"%s: %.0f ns per call (%d runs, sink %ld)\\n\", names[f], (ns_now() - start) / runs, runs, sink);\n    }\n    return 0;\n}\n",
+   "cmd": "$ gcc -Wall -Wextra main.c -o main && ./main",
+   "out": "count_fields: 76754 ns per call (20000 runs, sink 18000000)\ncount_words: 56916 ns per call (20000 runs, sink 18000000)\n",
+   "exit": 0
+  },
+  "cpp": {
+   "code": "#include <chrono>\n#include <iostream>\n#include <sstream>\n#include <string>\n\n// C++ has no benchmark runner in the standard library; std::chrono around a loop stands in.\n// (Google Benchmark is the usual library, with benchmark::DoNotOptimize.)\nint count_fields(const std::string& s) {\n    std::istringstream in(s);\n    std::string w;\n    int n = 0;\n    while (in >> w) n++;\n    return n;\n}\n\nint count_words(const std::string& s) {\n    int n = 0;\n    bool in_word = false;\n    for (char c : s) {\n        bool space = c == ' ' || c == '\\n' || c == '\\t';\n        if (!space && !in_word) n++;\n        in_word = !space;\n    }\n    return n;\n}\n\nint main() {\n    std::string text;\n    for (int i = 0; i < 100; i++) text += \"the quick brown fox jumps over the lazy dog\\n\";\n    using Fn = int (*)(const std::string&);\n    for (auto [name, f] : {std::pair<const char*, Fn>{\"count_fields\", count_fields}, {\"count_words\", count_words}}) {\n        int runs = 5000;\n        long sink = 0;\n        auto start = std::chrono::steady_clock::now();\n        for (int i = 0; i < runs; i++) sink += f(text);\n        auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / runs;\n        std::cout << name << \": \" << static_cast<long>(ns) << \" ns per call (\" << runs << \" runs, sink \" << sink << \")\\n\";\n    }\n}\n",
+   "cmd": "$ g++ -std=c++20 -Wall -Wextra main.cpp -o main && ./main",
+   "out": "count_fields: 132229 ns per call (5000 runs, sink 4500000)\ncount_words: 52858 ns per call (5000 runs, sink 4500000)\n",
+   "exit": 0
+  }
+ },
+ "faq": [],
+ "snippets": {
+  "metric.fail.go": {
+   "code": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc main() {\n\ttext := strings.Repeat(\"the quick brown fox \", 100)\n\tr := testing.Benchmark(func(b *testing.B) {\n\t\twords := 0\n\t\tfor b.Loop() {\n\t\t\twords = len(strings.Fields(text))\n\t\t}\n\t\tb.ReportMetric(words, \"words/op\")\n\t})\n\tfmt.Println(r)\n}\n",
+   "error": "# example\n./main.go:16:18: cannot use words (variable of type int) as float64 value in argument to b.ReportMetric",
+   "cmd": "$ go run .",
+   "lang": "go"
+  },
+  "allocs.fail_test.go": {
+   "code": "package allocs\n\nimport \"testing\"\n\nfunc TestKeySprintfAllocs(t *testing.T) {\n\tn := testing.AllocsPerRun(100, func() {\n\t\tKeySprintf(42)\n\t})\n\tif n != 0 {\n\t\tt.Errorf(\"KeySprintf: %v allocations per call, want 0\", n)\n\t}\n}\n\nfunc TestKeyAppendAllocs(t *testing.T) {\n\tbuf := make([]byte, 0, 32)\n\tn := testing.AllocsPerRun(100, func() {\n\t\tbuf = KeyAppend(buf[:0], 42)\n\t})\n\tif n != 0 {\n\t\tt.Errorf(\"KeyAppend: %v allocations per call, want 0\", n)\n\t}\n}\n",
+   "cmd": "$ go test",
+   "out": "--- FAIL: TestKeySprintfAllocs (0.01s)\n    allocs_test.go:10: KeySprintf: 1 allocations per call, want 0\nFAIL\nexit status 1\nFAIL\texample\t0.018s\n",
+   "exit": 1,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "allocs.go",
+     "code": "package allocs\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n)\n\n// KeySprintf builds a cache key such as \"user:42\" with fmt.Sprintf.\nfunc KeySprintf(id int) string {\n\treturn fmt.Sprintf(\"user:%d\", id)\n}\n\n// KeyAppend builds the same key into a buffer the caller owns.\nfunc KeyAppend(buf []byte, id int) []byte {\n\tbuf = append(buf, \"user:\"...)\n\treturn strconv.AppendInt(buf, int64(id), 10)\n}\n"
+    },
+    {
+     "name": "allocs_test.go",
+     "code": "package allocs\n\nimport \"testing\"\n\nfunc TestKeySprintfAllocs(t *testing.T) {\n\tn := testing.AllocsPerRun(100, func() {\n\t\tKeySprintf(42)\n\t})\n\tif n != 0 {\n\t\tt.Errorf(\"KeySprintf: %v allocations per call, want 0\", n)\n\t}\n}\n\nfunc TestKeyAppendAllocs(t *testing.T) {\n\tbuf := make([]byte, 0, 32)\n\tn := testing.AllocsPerRun(100, func() {\n\t\tbuf = KeyAppend(buf[:0], 42)\n\t})\n\tif n != 0 {\n\t\tt.Errorf(\"KeyAppend: %v allocations per call, want 0\", n)\n\t}\n}\n"
+    }
+   ]
+  },
+  "calls.bench_test.go": {
+   "code": "package calls\n\nimport \"testing\"\n\nvar nums = make([]int, 1000)\n\nfunc BenchmarkSumN(b *testing.B) {\n\tb.Logf(\"function called with b.N = %d\", b.N)\n\tfor i := 0; i < b.N; i++ {\n\t\tSum(nums)\n\t}\n}\n\nfunc BenchmarkSumLoop(b *testing.B) {\n\tb.Logf(\"function called; b.N is %d before the loop\", b.N)\n\tfor b.Loop() {\n\t\tSum(nums)\n\t}\n\tb.Logf(\"after the loop, b.N = %d\", b.N)\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkSumN-4      \t 1420195\t       803.1 ns/op\n--- BENCH: BenchmarkSumN-4\n    calls_test.go:8: function called with b.N = 1\n    calls_test.go:8: function called with b.N = 100\n    calls_test.go:8: function called with b.N = 10000\n    calls_test.go:8: function called with b.N = 1000000\n    calls_test.go:8: function called with b.N = 1420195\nBenchmarkSumLoop-4   \t 1568828\t       717.4 ns/op\n--- BENCH: BenchmarkSumLoop-4\n    calls_test.go:15: function called; b.N is 1 before the loop\n    calls_test.go:19: after the loop, b.N = 1568828\nPASS\nok  \texample\t3.217s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "calls.go",
+     "code": "package calls\n\n// Sum adds up nums.\nfunc Sum(nums []int) int {\n\ttotal := 0\n\tfor _, n := range nums {\n\t\ttotal += n\n\t}\n\treturn total\n}\n"
+    },
+    {
+     "name": "calls_test.go",
+     "code": "package calls\n\nimport \"testing\"\n\nvar nums = make([]int, 1000)\n\nfunc BenchmarkSumN(b *testing.B) {\n\tb.Logf(\"function called with b.N = %d\", b.N)\n\tfor i := 0; i < b.N; i++ {\n\t\tSum(nums)\n\t}\n}\n\nfunc BenchmarkSumLoop(b *testing.B) {\n\tb.Logf(\"function called; b.N is %d before the loop\", b.N)\n\tfor b.Loop() {\n\t\tSum(nums)\n\t}\n\tb.Logf(\"after the loop, b.N = %d\", b.N)\n}\n"
+    }
+   ]
+  },
+  "count.bench_test.go": {
+   "code": "package count\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar text = strings.Repeat(\"the quick brown fox jumps over the lazy dog\\n\", 100)\n\nfunc BenchmarkCountWords(b *testing.B) {\n\tfor b.Loop() {\n\t\tCountWords(text)\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -run=^$ -count=6",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkCountWords-4   \t  207122\t      6747 ns/op\nBenchmarkCountWords-4   \t  155324\t      7588 ns/op\nBenchmarkCountWords-4   \t  178952\t      6519 ns/op\nBenchmarkCountWords-4   \t  151634\t      8012 ns/op\nBenchmarkCountWords-4   \t  132998\t      8028 ns/op\nBenchmarkCountWords-4   \t  146962\t      8168 ns/op\nPASS\nok  \texample\t7.313s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "count.go",
+     "code": "package count\n\n// CountWords counts the words of s in one pass.\nfunc CountWords(s string) int {\n\tn, inWord := 0, false\n\tfor _, r := range s {\n\t\tspace := r == ' ' || r == '\\n' || r == '\\t'\n\t\tif !space && !inWord {\n\t\t\tn++\n\t\t}\n\t\tinWord = !space\n\t}\n\treturn n\n}\n"
+    },
+    {
+     "name": "count_test.go",
+     "code": "package count\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar text = strings.Repeat(\"the quick brown fox jumps over the lazy dog\\n\", 100)\n\nfunc BenchmarkCountWords(b *testing.B) {\n\tfor b.Loop() {\n\t\tCountWords(text)\n\t}\n}\n"
+    }
+   ]
+  },
+  "cpu": {
+   "code": "package top\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestMain runs the tests, then does what a second terminal command would:\n// go tool pprof -top on the profile that -cpuprofile or -memprofile asked for.\n// (Profiles are written when m.Run returns.) This page runs one command per program.\nfunc TestMain(m *testing.M) {\n\tcode := m.Run()\n\tif p := flag.Lookup(\"test.cpuprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=12\", p)\n\t}\n\tif p := flag.Lookup(\"test.memprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=8\", \"-sample_index=alloc_space\", p)\n\t}\n\tos.Exit(code)\n}\n\nfunc pprof(args ...string) {\n\tfmt.Println(\"$ go tool pprof\", strings.Join(args, \" \"))\n\tcmd := exec.Command(\"go\", append([]string{\"tool\", \"pprof\"}, args...)...)\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\tif err := cmd.Run(); err != nil {\n\t\tpanic(err)\n\t}\n}\n",
+   "cmd": "$ go test -run=^$ -bench=. -cpuprofile=cpu.out",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkTopWords-4   \t     892\t   1628074 ns/op\nPASS\n$ go tool pprof -top -nodecount=12 cpu.out\nFile: example.test\nBuild ID: 8ea107eacad31f77859b578bccda8d138ceff612\nType: cpu\nTime: 2026-11-28 18:41:07 UTC\nDuration: 1.46s, Total samples = 1420ms (97.43%)\nShowing nodes accounting for 1100ms, 77.46% of 1420ms total\nShowing top 12 nodes out of 95\n      flat  flat%   sum%        cum   cum%\n     220ms 15.49% 15.49%      350ms 24.65%  strings.Fields\n     220ms 15.49% 30.99%      270ms 19.01%  strings.ToLower\n     170ms 11.97% 42.96%      370ms 26.06%  runtime.mapassign_faststr\n     100ms  7.04% 50.00%      100ms  7.04%  runtime.asyncPreempt\n      70ms  4.93% 54.93%       80ms  5.63%  runtime.findObject\n      70ms  4.93% 59.86%       70ms  4.93%  runtime.lock2\n      60ms  4.23% 64.08%       60ms  4.23%  internal/runtime/maps.memHashAES\n      40ms  2.82% 66.90%       40ms  2.82%  runtime.goschedIfBusy\n      40ms  2.82% 69.72%       40ms  2.82%  runtime.memequal\n      40ms  2.82% 72.54%       40ms  2.82%  runtime.nanotime\n      40ms  2.82% 75.35%       40ms  2.82%  runtime.tryDeferToSpanScan\n      30ms  2.11% 77.46%       30ms  2.11%  runtime.(*mLockProfile).store\nok  \texample\t9.643s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "top.go",
+     "code": "package top\n\nimport (\n\t\"slices\"\n\t\"strings\"\n)\n\n// TopWords returns the n most frequent words of text, most frequent first.\nfunc TopWords(text string, n int) []string {\n\tcounts := map[string]int{}\n\tfor _, w := range strings.Fields(strings.ToLower(text)) {\n\t\tcounts[w]++\n\t}\n\twords := make([]string, 0, len(counts))\n\tfor w := range counts {\n\t\twords = append(words, w)\n\t}\n\tslices.SortFunc(words, func(a, b string) int {\n\t\tif counts[a] != counts[b] {\n\t\t\treturn counts[b] - counts[a]\n\t\t}\n\t\treturn strings.Compare(a, b)\n\t})\n\treturn words[:min(n, len(words))]\n}\n"
+    },
+    {
+     "name": "pprof_test.go",
+     "code": "package top\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestMain runs the tests, then does what a second terminal command would:\n// go tool pprof -top on the profile that -cpuprofile or -memprofile asked for.\n// (Profiles are written when m.Run returns.) This page runs one command per program.\nfunc TestMain(m *testing.M) {\n\tcode := m.Run()\n\tif p := flag.Lookup(\"test.cpuprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=12\", p)\n\t}\n\tif p := flag.Lookup(\"test.memprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=8\", \"-sample_index=alloc_space\", p)\n\t}\n\tos.Exit(code)\n}\n\nfunc pprof(args ...string) {\n\tfmt.Println(\"$ go tool pprof\", strings.Join(args, \" \"))\n\tcmd := exec.Command(\"go\", append([]string{\"tool\", \"pprof\"}, args...)...)\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\tif err := cmd.Run(); err != nil {\n\t\tpanic(err)\n\t}\n}\n"
+    },
+    {
+     "name": "top_test.go",
+     "code": "package top\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar text = strings.Repeat(\"The quick brown fox jumps over the lazy dog, and the dog sleeps. \", 2000)\n\nfunc BenchmarkTopWords(b *testing.B) {\n\tfor b.Loop() {\n\t\tTopWords(text, 3)\n\t}\n}\n"
+    }
+   ]
+  },
+  "deadcode.bench_test.go": {
+   "code": "package deadcode\n\nimport \"testing\"\n\nvar year = 2024\n\n// The old style, result unused: the compiler may delete the call.\nfunc BenchmarkIsLeapN(b *testing.B) {\n\tfor i := 0; i < b.N; i++ {\n\t\tIsLeap(year)\n\t}\n}\n\n// The old style's fix: store each result where the compiler cannot ignore it.\nvar sink bool\n\nfunc BenchmarkIsLeapNSink(b *testing.B) {\n\tfor i := 0; i < b.N; i++ {\n\t\tsink = IsLeap(year)\n\t}\n}\n\n// b.Loop keeps the call and its result alive by itself.\nfunc BenchmarkIsLeapLoop(b *testing.B) {\n\tfor b.Loop() {\n\t\tIsLeap(year)\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkIsLeapN-4       \t1000000000\t         0.4646 ns/op\nBenchmarkIsLeapNSink-4   \t970044498\t         1.330 ns/op\nBenchmarkIsLeapLoop-4    \t408165804\t         3.453 ns/op\nPASS\nok  \texample\t4.291s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "deadcode.go",
+     "code": "package deadcode\n\n// IsLeap reports whether year is a leap year in the Gregorian calendar.\nfunc IsLeap(year int) bool {\n\treturn year%4 == 0 && (year%100 != 0 || year%400 == 0)\n}\n"
+    },
+    {
+     "name": "deadcode_test.go",
+     "code": "package deadcode\n\nimport \"testing\"\n\nvar year = 2024\n\n// The old style, result unused: the compiler may delete the call.\nfunc BenchmarkIsLeapN(b *testing.B) {\n\tfor i := 0; i < b.N; i++ {\n\t\tIsLeap(year)\n\t}\n}\n\n// The old style's fix: store each result where the compiler cannot ignore it.\nvar sink bool\n\nfunc BenchmarkIsLeapNSink(b *testing.B) {\n\tfor i := 0; i < b.N; i++ {\n\t\tsink = IsLeap(year)\n\t}\n}\n\n// b.Loop keeps the call and its result alive by itself.\nfunc BenchmarkIsLeapLoop(b *testing.B) {\n\tfor b.Loop() {\n\t\tIsLeap(year)\n\t}\n}\n"
+    }
+   ]
+  },
+  "escape.v_test.go": {
+   "code": "package escape\n\nimport \"testing\"\n\nvar kept []*Point\n\nfunc TestAllocs(t *testing.T) {\n\tdropped := testing.AllocsPerRun(100, func() {\n\t\tNewPoint(1, 2)\n\t})\n\tt.Logf(\"result dropped: %v allocations per call\", dropped)\n\n\tkept = make([]*Point, 0, 101)\n\tstored := testing.AllocsPerRun(100, func() {\n\t\tkept = append(kept, NewPoint(1, 2))\n\t})\n\tt.Logf(\"result kept:    %v allocations per call\", stored)\n}\n",
+   "cmd": "$ go test -v",
+   "out": "=== RUN   TestAllocs\n    escape_test.go:11: result dropped: 0 allocations per call\n    escape_test.go:17: result kept:    1 allocations per call\n--- PASS: TestAllocs (0.00s)\nPASS\nok  \texample\t0.001s\n",
+   "exit": 0,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "escape.go",
+     "code": "package escape\n\ntype Point struct{ X, Y int }\n\n// NewPoint returns a pointer to a new Point.\nfunc NewPoint(x, y int) *Point { return &Point{x, y} }\n"
+    },
+    {
+     "name": "escape_test.go",
+     "code": "package escape\n\nimport \"testing\"\n\nvar kept []*Point\n\nfunc TestAllocs(t *testing.T) {\n\tdropped := testing.AllocsPerRun(100, func() {\n\t\tNewPoint(1, 2)\n\t})\n\tt.Logf(\"result dropped: %v allocations per call\", dropped)\n\n\tkept = make([]*Point, 0, 101)\n\tstored := testing.AllocsPerRun(100, func() {\n\t\tkept = append(kept, NewPoint(1, 2))\n\t})\n\tt.Logf(\"result kept:    %v allocations per call\", stored)\n}\n"
+    }
+   ]
+  },
+  "join.bench_test.go": {
+   "code": "package list\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar names = strings.Fields(\"milk eggs bread tea rice beans salt soap\")\n\nfunc BenchmarkPlus(b *testing.B) {\n\tfor b.Loop() {\n\t\tPlus(names)\n\t}\n}\n\nfunc BenchmarkJoin(b *testing.B) {\n\tfor b.Loop() {\n\t\tstrings.Join(names, \", \")\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -run=^$ -benchmem",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkPlus-4   \t 6139092\t       189.5 ns/op\t     264 B/op\t       8 allocs/op\nBenchmarkJoin-4   \t23728807\t        54.47 ns/op\t      48 B/op\t       1 allocs/op\nPASS\nok  \texample\t2.458s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "join.go",
+     "code": "package list\n\n// Plus glues the names into one line with +=.\nfunc Plus(names []string) string {\n\tline := \"\"\n\tfor _, name := range names {\n\t\tline += name + \", \"\n\t}\n\treturn line\n}\n"
+    },
+    {
+     "name": "join_test.go",
+     "code": "package list\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar names = strings.Fields(\"milk eggs bread tea rice beans salt soap\")\n\nfunc BenchmarkPlus(b *testing.B) {\n\tfor b.Loop() {\n\t\tPlus(names)\n\t}\n}\n\nfunc BenchmarkJoin(b *testing.B) {\n\tfor b.Loop() {\n\t\tstrings.Join(names, \", \")\n\t}\n}\n"
+    }
+   ]
+  },
+  "mem": {
+   "code": "package top\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestMain runs the tests, then does what a second terminal command would:\n// go tool pprof -top on the profile that -cpuprofile or -memprofile asked for.\n// (Profiles are written when m.Run returns.) This page runs one command per program.\nfunc TestMain(m *testing.M) {\n\tcode := m.Run()\n\tif p := flag.Lookup(\"test.cpuprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=12\", p)\n\t}\n\tif p := flag.Lookup(\"test.memprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=8\", \"-sample_index=alloc_space\", p)\n\t}\n\tos.Exit(code)\n}\n\nfunc pprof(args ...string) {\n\tfmt.Println(\"$ go tool pprof\", strings.Join(args, \" \"))\n\tcmd := exec.Command(\"go\", append([]string{\"tool\", \"pprof\"}, args...)...)\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\tif err := cmd.Run(); err != nil {\n\t\tpanic(err)\n\t}\n}\n",
+   "cmd": "$ go test -run=^$ -bench=. -benchmem -memprofile=mem.out",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkTopWords-4   \t    1209\t    898874 ns/op\t  549508 B/op\t       6 allocs/op\nPASS\n$ go tool pprof -top -nodecount=8 -sample_index=alloc_space mem.out\nFile: example.test\nBuild ID: 8ea107eacad31f77859b578bccda8d138ceff612\nType: alloc_space\nTime: 2026-11-28 18:41:31 UTC\nShowing nodes accounting for 648.56MB, 99.85% of 649.56MB total\nDropped 12 nodes (cum <= 3.25MB)\nShowing top 8 nodes out of 9\n      flat  flat%   sum%        cum   cum%\n  483.12MB 74.38% 74.38%   483.12MB 74.38%  strings.Fields\n  164.44MB 25.32% 99.69%   164.44MB 25.32%  internal/bytealg.MakeNoZero\n       1MB  0.15% 99.85%   648.56MB 99.85%  example.TopWords\n         0     0% 99.85%   648.56MB 99.85%  example.BenchmarkTopWords\n         0     0% 99.85%   164.44MB 25.32%  strings.(*Builder).Grow\n         0     0% 99.85%   164.44MB 25.32%  strings.(*Builder).grow\n         0     0% 99.85%   164.44MB 25.32%  strings.ToLower\n         0     0% 99.85%   649.06MB 99.92%  testing.(*B).run1.func1\nok  \texample\t1.203s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "top.go",
+     "code": "package top\n\nimport (\n\t\"slices\"\n\t\"strings\"\n)\n\n// TopWords returns the n most frequent words of text, most frequent first.\nfunc TopWords(text string, n int) []string {\n\tcounts := map[string]int{}\n\tfor _, w := range strings.Fields(strings.ToLower(text)) {\n\t\tcounts[w]++\n\t}\n\twords := make([]string, 0, len(counts))\n\tfor w := range counts {\n\t\twords = append(words, w)\n\t}\n\tslices.SortFunc(words, func(a, b string) int {\n\t\tif counts[a] != counts[b] {\n\t\t\treturn counts[b] - counts[a]\n\t\t}\n\t\treturn strings.Compare(a, b)\n\t})\n\treturn words[:min(n, len(words))]\n}\n"
+    },
+    {
+     "name": "pprof_test.go",
+     "code": "package top\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n\t\"os/exec\"\n\t\"strings\"\n\t\"testing\"\n)\n\n// TestMain runs the tests, then does what a second terminal command would:\n// go tool pprof -top on the profile that -cpuprofile or -memprofile asked for.\n// (Profiles are written when m.Run returns.) This page runs one command per program.\nfunc TestMain(m *testing.M) {\n\tcode := m.Run()\n\tif p := flag.Lookup(\"test.cpuprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=12\", p)\n\t}\n\tif p := flag.Lookup(\"test.memprofile\").Value.String(); p != \"\" {\n\t\tpprof(\"-top\", \"-nodecount=8\", \"-sample_index=alloc_space\", p)\n\t}\n\tos.Exit(code)\n}\n\nfunc pprof(args ...string) {\n\tfmt.Println(\"$ go tool pprof\", strings.Join(args, \" \"))\n\tcmd := exec.Command(\"go\", append([]string{\"tool\", \"pprof\"}, args...)...)\n\tcmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr\n\tif err := cmd.Run(); err != nil {\n\t\tpanic(err)\n\t}\n}\n"
+    },
+    {
+     "name": "top_test.go",
+     "code": "package top\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar text = strings.Repeat(\"The quick brown fox jumps over the lazy dog, and the dog sleeps. \", 2000)\n\nfunc BenchmarkTopWords(b *testing.B) {\n\tfor b.Loop() {\n\t\tTopWords(text, 3)\n\t}\n}\n"
+    }
+   ]
+  },
+  "parallel.fail_test.go": {
+   "code": "package parallel\n\nimport \"testing\"\n\nfunc TestKey(t *testing.T) {\n\tt.Parallel()\n\tif got := Key(42); got != \"user:42\" {\n\t\tt.Errorf(\"Key(42) = %q\", got)\n\t}\n}\n\nfunc TestKeyAllocs(t *testing.T) {\n\tt.Parallel()\n\tif n := testing.AllocsPerRun(100, func() { Key(42) }); n > 1 {\n\t\tt.Errorf(\"Key: %v allocations per call, want at most 1\", n)\n\t}\n}\n",
+   "cmd": "$ go test",
+   "out": "--- FAIL: TestKeyAllocs (0.00s)\npanic: testing: AllocsPerRun called during parallel test [recovered, repanicked]\n\ngoroutine 20 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\ntesting.AllocsPerRun(0x64?, 0x············?)\n\t/usr/local/go/src/testing/allocs.go:22 +0x164\nexample.TestKeyAllocs(0x············)\n\t/home/you/example/parallel_test.go:14 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.004s\n",
+   "exit": 1,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "parallel.go",
+     "code": "package parallel\n\nimport \"strconv\"\n\n// Key builds a cache key such as \"user:42\".\nfunc Key(id int) string {\n\treturn \"user:\" + strconv.Itoa(id)\n}\n"
+    },
+    {
+     "name": "parallel_test.go",
+     "code": "package parallel\n\nimport \"testing\"\n\nfunc TestKey(t *testing.T) {\n\tt.Parallel()\n\tif got := Key(42); got != \"user:42\" {\n\t\tt.Errorf(\"Key(42) = %q\", got)\n\t}\n}\n\nfunc TestKeyAllocs(t *testing.T) {\n\tt.Parallel()\n\tif n := testing.AllocsPerRun(100, func() { Key(42) }); n > 1 {\n\t\tt.Errorf(\"Key: %v allocations per call, want at most 1\", n)\n\t}\n}\n"
+    }
+   ]
+  },
+  "plus.bench_test.go": {
+   "code": "package list\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar names = strings.Fields(\"milk eggs bread tea rice beans salt soap\")\n\nfunc BenchmarkPlus(b *testing.B) {\n\tfor b.Loop() {\n\t\tPlus(names)\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkPlus-4   \t 9083208\t       130.3 ns/op\nPASS\nok  \texample\t1.185s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "plus.go",
+     "code": "package list\n\n// Plus glues the names into one line with +=.\nfunc Plus(names []string) string {\n\tline := \"\"\n\tfor _, name := range names {\n\t\tline += name + \", \"\n\t}\n\treturn line\n}\n"
+    },
+    {
+     "name": "plus_test.go",
+     "code": "package list\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nvar names = strings.Fields(\"milk eggs bread tea rice beans salt soap\")\n\nfunc BenchmarkPlus(b *testing.B) {\n\tfor b.Loop() {\n\t\tPlus(names)\n\t}\n}\n"
+    }
+   ]
+  },
+  "setup.bench_test.go": {
+   "code": "package setup\n\nimport \"testing\"\n\nvar setupsN, setupsLoop int\n\nfunc BenchmarkHasN(b *testing.B) {\n\tsetupsN++\n\ttable := Table(1_000_000)\n\tb.ResetTimer() // forget the setup's time and allocations\n\tfor i := 0; i < b.N; i++ {\n\t\tHas(table, i)\n\t}\n\tb.Logf(\"b.N = %d: setup has run %d time(s)\", b.N, setupsN)\n}\n\nfunc BenchmarkHasLoop(b *testing.B) {\n\tsetupsLoop++\n\ttable := Table(1_000_000)\n\ti := 0\n\tfor b.Loop() { // the first call to b.Loop resets the timer\n\t\tHas(table, i)\n\t\ti++\n\t}\n\tb.Logf(\"b.N = %d: setup has run %d time(s)\", b.N, setupsLoop)\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkHasN-4      \t56476682\t        39.13 ns/op\n--- BENCH: BenchmarkHasN-4\n    setup_test.go:14: b.N = 1: setup has run 1 time(s)\n    setup_test.go:14: b.N = 100: setup has run 2 time(s)\n    setup_test.go:14: b.N = 10000: setup has run 3 time(s)\n    setup_test.go:14: b.N = 1000000: setup has run 4 time(s)\n    setup_test.go:14: b.N = 56476682: setup has run 5 time(s)\nBenchmarkHasLoop-4   \t27035918\t        45.06 ns/op\n--- BENCH: BenchmarkHasLoop-4\n    setup_test.go:25: b.N = 27035918: setup has run 1 time(s)\nPASS\nok  \texample\t4.911s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "setup.go",
+     "code": "package setup\n\nimport (\n\t\"math/rand/v2\"\n\t\"slices\"\n)\n\n// Table builds a sorted table of n random numbers: the slow setup.\nfunc Table(n int) []int {\n\tr := rand.New(rand.NewPCG(1, 2))\n\tt := make([]int, n)\n\tfor i := range t {\n\t\tt[i] = r.IntN(1 << 30)\n\t}\n\tslices.Sort(t)\n\treturn t\n}\n\n// Has reports whether x is in the sorted table: the work to measure.\nfunc Has(table []int, x int) bool {\n\t_, found := slices.BinarySearch(table, x)\n\treturn found\n}\n"
+    },
+    {
+     "name": "setup_test.go",
+     "code": "package setup\n\nimport \"testing\"\n\nvar setupsN, setupsLoop int\n\nfunc BenchmarkHasN(b *testing.B) {\n\tsetupsN++\n\ttable := Table(1_000_000)\n\tb.ResetTimer() // forget the setup's time and allocations\n\tfor i := 0; i < b.N; i++ {\n\t\tHas(table, i)\n\t}\n\tb.Logf(\"b.N = %d: setup has run %d time(s)\", b.N, setupsN)\n}\n\nfunc BenchmarkHasLoop(b *testing.B) {\n\tsetupsLoop++\n\ttable := Table(1_000_000)\n\ti := 0\n\tfor b.Loop() { // the first call to b.Loop resets the timer\n\t\tHas(table, i)\n\t\ti++\n\t}\n\tb.Logf(\"b.N = %d: setup has run %d time(s)\", b.N, setupsLoop)\n}\n"
+    }
+   ]
+  },
+  "sizes.bench_test.go": {
+   "code": "package sizes\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc BenchmarkLookup(b *testing.B) {\n\tfor _, n := range []int{4, 16, 64, 1024} {\n\t\ts := make([]int, n)\n\t\tm := make(map[int]bool, n)\n\t\tfor i := range n {\n\t\t\ts[i] = i\n\t\t\tm[i] = true\n\t\t}\n\t\tmissing := -1 // the worst case for the slice: scan everything\n\t\tb.Run(fmt.Sprintf(\"slice/n=%d\", n), func(b *testing.B) {\n\t\t\tfor b.Loop() {\n\t\t\t\tInSlice(s, missing)\n\t\t\t}\n\t\t})\n\t\tb.Run(fmt.Sprintf(\"map/n=%d\", n), func(b *testing.B) {\n\t\t\tfor b.Loop() {\n\t\t\t\tInMap(m, missing)\n\t\t\t}\n\t\t})\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkLookup/slice/n=4-4         \t489989605\t         2.518 ns/op\nBenchmarkLookup/map/n=4-4           \t308050407\t         3.602 ns/op\nBenchmarkLookup/slice/n=16-4        \t191139214\t         6.308 ns/op\nBenchmarkLookup/map/n=16-4          \t297374341\t         3.869 ns/op\nBenchmarkLookup/slice/n=64-4        \t50480835\t        24.64 ns/op\nBenchmarkLookup/map/n=64-4          \t301497914\t         4.211 ns/op\nBenchmarkLookup/slice/n=1024-4      \t 3450466\t       339.6 ns/op\nBenchmarkLookup/map/n=1024-4        \t276350134\t         4.129 ns/op\nPASS\nok  \texample\t9.536s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "sizes.go",
+     "code": "package sizes\n\nimport \"slices\"\n\n// InSlice looks x up by scanning a slice.\nfunc InSlice(s []int, x int) bool { return slices.Contains(s, x) }\n\n// InMap looks x up in a map.\nfunc InMap(m map[int]bool, x int) bool { return m[x] }\n"
+    },
+    {
+     "name": "sizes_test.go",
+     "code": "package sizes\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc BenchmarkLookup(b *testing.B) {\n\tfor _, n := range []int{4, 16, 64, 1024} {\n\t\ts := make([]int, n)\n\t\tm := make(map[int]bool, n)\n\t\tfor i := range n {\n\t\t\ts[i] = i\n\t\t\tm[i] = true\n\t\t}\n\t\tmissing := -1 // the worst case for the slice: scan everything\n\t\tb.Run(fmt.Sprintf(\"slice/n=%d\", n), func(b *testing.B) {\n\t\t\tfor b.Loop() {\n\t\t\t\tInSlice(s, missing)\n\t\t\t}\n\t\t})\n\t\tb.Run(fmt.Sprintf(\"map/n=%d\", n), func(b *testing.B) {\n\t\t\tfor b.Loop() {\n\t\t\t\tInMap(m, missing)\n\t\t\t}\n\t\t})\n\t}\n}\n"
+    }
+   ]
+  },
+  "sorting.bench_test.go": {
+   "code": "package sorting\n\nimport (\n\t\"slices\"\n\t\"testing\"\n)\n\nvar input = Shuffled(1000)\n\n// Sorting changes its input, so each pass needs a fresh copy. Here the copy is timed too.\nfunc BenchmarkCopyAndSort(b *testing.B) {\n\tfor b.Loop() {\n\t\ts := slices.Clone(input)\n\t\tslices.Sort(s)\n\t}\n}\n\n// Stopping the timer around the copy. StopTimer and StartTimer cost time themselves:\n// each StopTimer reads the runtime's memory statistics.\nfunc BenchmarkSortStopTimer(b *testing.B) {\n\tfor i := 0; i < b.N; i++ {\n\t\tb.StopTimer()\n\t\ts := slices.Clone(input)\n\t\tb.StartTimer()\n\t\tslices.Sort(s)\n\t}\n}\n\n// What the copy alone costs, to subtract from the first.\nfunc BenchmarkCopyOnly(b *testing.B) {\n\tfor b.Loop() {\n\t\t_ = slices.Clone(input)\n\t}\n}\n",
+   "cmd": "$ go test -bench=. -run=^$",
+   "out": "goos: linux\ngoarch: arm64\npkg: example\nBenchmarkCopyAndSort-4     \t   29072\t     42962 ns/op\nBenchmarkSortStopTimer-4   \t   76178\t     14135 ns/op\nBenchmarkCopyOnly-4        \t  187497\t      5710 ns/op\nPASS\nok  \texample\t10.206s\n",
+   "exit": 0,
+   "varies": true,
+   "lang": "go",
+   "mode": "gotest",
+   "files": [
+    {
+     "name": "sorting.go",
+     "code": "package sorting\n\nimport \"math/rand/v2\"\n\n// Shuffled returns n numbers in a random order.\nfunc Shuffled(n int) []int {\n\tr := rand.New(rand.NewPCG(1, 2))\n\treturn r.Perm(n)\n}\n"
+    },
+    {
+     "name": "sorting_test.go",
+     "code": "package sorting\n\nimport (\n\t\"slices\"\n\t\"testing\"\n)\n\nvar input = Shuffled(1000)\n\n// Sorting changes its input, so each pass needs a fresh copy. Here the copy is timed too.\nfunc BenchmarkCopyAndSort(b *testing.B) {\n\tfor b.Loop() {\n\t\ts := slices.Clone(input)\n\t\tslices.Sort(s)\n\t}\n}\n\n// Stopping the timer around the copy. StopTimer and StartTimer cost time themselves:\n// each StopTimer reads the runtime's memory statistics.\nfunc BenchmarkSortStopTimer(b *testing.B) {\n\tfor i := 0; i < b.N; i++ {\n\t\tb.StopTimer()\n\t\ts := slices.Clone(input)\n\t\tb.StartTimer()\n\t\tslices.Sort(s)\n\t}\n}\n\n// What the copy alone costs, to subtract from the first.\nfunc BenchmarkCopyOnly(b *testing.B) {\n\tfor b.Loop() {\n\t\t_ = slices.Clone(input)\n\t}\n}\n"
+    }
+   ]
+  }
+ },
+ "exercises": {
+  "append-key": {
+   "starter": "package key\n\n// AppendKey appends \"<prefix>:<id>\" to dst and returns the extended slice, like the\n// strconv.Append functions. When dst has room, it must not allocate.\nfunc AppendKey(dst []byte, prefix string, id int) []byte {\n\tpanic(\"TODO: append the prefix, a colon, then strconv.AppendInt\")\n}\n",
+   "test": "package key\n\nimport \"testing\"\n\nfunc TestAppendKey(t *testing.T) {\n\tcases := []struct {\n\t\tprefix string\n\t\tid     int\n\t\twant   string\n\t}{\n\t\t{\"user\", 42, \"user:42\"},\n\t\t{\"user\", 0, \"user:0\"},\n\t\t{\"order\", -7, \"order:-7\"},\n\t\t{\"\", 1, \":1\"},\n\t}\n\tfor _, c := range cases {\n\t\tif got := string(AppendKey(nil, c.prefix, c.id)); got != c.want {\n\t\t\tt.Errorf(\"AppendKey(nil, %q, %d) = %q, want %q\", c.prefix, c.id, got, c.want)\n\t\t}\n\t}\n}\n\nfunc TestAppendKeyKeepsDst(t *testing.T) {\n\tgot := string(AppendKey([]byte(\"key=\"), \"user\", 42))\n\tif got != \"key=user:42\" {\n\t\tt.Errorf(\"AppendKey on \\\"key=\\\" = %q, want %q\", got, \"key=user:42\")\n\t}\n}\n\nfunc TestAppendKeyAllocs(t *testing.T) {\n\tbuf := make([]byte, 0, 64)\n\tn := testing.AllocsPerRun(100, func() {\n\t\tbuf = AppendKey(buf[:0], \"user\", 123456)\n\t})\n\tif n != 0 {\n\t\tt.Errorf(\"AppendKey allocates %v times per call into a buffer with room, want 0\", n)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package key\n\n// AppendKey appends \"<prefix>:<id>\" to dst and returns the extended slice, like the\n// strconv.Append functions. When dst has room, it must not allocate.\nfunc AppendKey(dst []byte, prefix string, id int) []byte {\n\tpanic(\"TODO: append the prefix, a colon, then strconv.AppendInt\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestAppendKey (0.00s)\npanic: TODO: append the prefix, a colon, then strconv.AppendInt [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.AppendKey(...)\n\t/home/you/example/append-key.go:6\nexample.TestAppendKey(0x············?)\n\t/home/you/example/append-key_test.go:17 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.023s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package key\n\nimport \"strconv\"\n\n// AppendKey appends \"<prefix>:<id>\" to dst and returns the extended slice, like the\n// strconv.Append functions. When dst has room, it must not allocate.\nfunc AppendKey(dst []byte, prefix string, id int) []byte {\n\tdst = append(dst, prefix...)\n\tdst = append(dst, ':')\n\treturn strconv.AppendInt(dst, int64(id), 10)\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.003s\n",
+    "exit": 0
+   }
+  },
+  "count-words": {
+   "starter": "package words\n\n// CountWords counts the words of s: runs of characters that are not spaces, where a space\n// is anything unicode.IsSpace says is one. It must not allocate.\nfunc CountWords(s string) int {\n\tpanic(\"TODO: range over s, count the starts of words, and build nothing\")\n}\n",
+   "test": "package words\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestCountWords(t *testing.T) {\n\tcases := []struct {\n\t\tin   string\n\t\twant int\n\t}{\n\t\t{\"\", 0},\n\t\t{\"   \", 0},\n\t\t{\"one\", 1},\n\t\t{\"  two  words \", 2},\n\t\t{\"tabs\\tand\\nnewlines\", 3},\n\t\t{\"crème brûlée\", 2},\n\t\t{\"no break\", 2}, // a no-break space is a space too\n\t\t{\"日本語 テキスト\", 2},\n\t}\n\tfor _, c := range cases {\n\t\tif got := CountWords(c.in); got != c.want {\n\t\t\tt.Errorf(\"CountWords(%q) = %d, want %d\", c.in, got, c.want)\n\t\t}\n\t}\n}\n\nfunc TestCountWordsAllocs(t *testing.T) {\n\ttext := strings.Repeat(\"the quick brown fox \", 50)\n\tif n := testing.AllocsPerRun(100, func() { CountWords(text) }); n != 0 {\n\t\tt.Errorf(\"CountWords allocates %v times per call, want 0\", n)\n\t}\n}\n\nfunc BenchmarkCountWords(b *testing.B) {\n\ttext := strings.Repeat(\"the quick brown fox \", 50)\n\tfor b.Loop() {\n\t\tCountWords(text)\n\t}\n}\n",
+   "starter_run": {
+    "code": "package words\n\n// CountWords counts the words of s: runs of characters that are not spaces, where a space\n// is anything unicode.IsSpace says is one. It must not allocate.\nfunc CountWords(s string) int {\n\tpanic(\"TODO: range over s, count the starts of words, and build nothing\")\n}\n",
+    "cmd": "$ go test",
+    "out": "--- FAIL: TestCountWords (0.00s)\npanic: TODO: range over s, count the starts of words, and build nothing [recovered, repanicked]\n\ngoroutine 19 [running]:\ntesting.tRunner.func1.2({0x············, 0x············})\n\t/usr/local/go/src/testing/testing.go:2125 +0x1a0\ntesting.tRunner.func1()\n\t/usr/local/go/src/testing/testing.go:2128 +0x2c8\npanic({0x············?, 0x············?})\n\t/usr/local/go/src/runtime/panic.go:859 +0x120\nexample.CountWords(...)\n\t/home/you/example/count-words.go:6\nexample.TestCountWords(0x············?)\n\t/home/you/example/count-words_test.go:23 +0x30\ntesting.tRunner(0x············, 0x············)\n\t/usr/local/go/src/testing/testing.go:2195 +0xc4\ncreated by testing.(*T).Run in goroutine 1\n\t/usr/local/go/src/testing/testing.go:2260 +0x3b8\nexit status 2\nFAIL\texample\t0.005s\n",
+    "exit": 1
+   },
+   "solution": {
+    "code": "package words\n\nimport \"unicode\"\n\n// CountWords counts the words of s: runs of characters that are not spaces, where a space\n// is anything unicode.IsSpace says is one. It must not allocate.\nfunc CountWords(s string) int {\n\tn, inWord := 0, false\n\tfor _, r := range s {\n\t\tspace := unicode.IsSpace(r)\n\t\tif !space && !inWord {\n\t\t\tn++\n\t\t}\n\t\tinWord = !space\n\t}\n\treturn n\n}\n",
+    "cmd": "$ go test",
+    "out": "PASS\nok  \texample\t0.007s\n",
+    "exit": 0
+   }
+  }
+ },
+ "mdx": true
+}

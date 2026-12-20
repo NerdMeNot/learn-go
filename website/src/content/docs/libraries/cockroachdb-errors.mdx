@@ -1,0 +1,171 @@
+---
+title: "Add context to errors in Go with cockroachdb/errors"
+description: "What cockroachdb/errors adds to Go's errors: stack traces, hints, redaction and errors.Is across the network. Four places it bites, with real runs."
+sidebar:
+  label: "cockroachdb/errors"
+lib:
+  name: "cockroachdb/errors"
+  job: "add-context-to-errors"
+  facts:
+    what: 'cockroachdb/errors is "Go errors with network portability", meant as a drop-in replacement for the standard errors package and github.com/pkg/errors.'
+    source: "From its README. It pulls in protobuf, Sentry's Go SDK and a handful of smaller modules."
+    repo: "https://github.com/cockroachdb/errors"
+    version: "v1.14.0"
+    released: "18 Jun 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "16 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your order service asks the payment service to charge a card. It's declined, and the error travels back over the network. Now the order service wants to ask: is this the "card declined" error? If all that came back was a sentence, you end up comparing strings and hoping nobody rewords the message. This library sends the error itself, and `errors.Is` still works on the far side.
+
+</div>
+
+[cockroachdb/errors](https://github.com/cockroachdb/errors) comes out of the CockroachDB project. Its [README](https://github.com/cockroachdb/errors/blob/v1.14.0/README.md#L3-L5) calls it "a drop-in replacement to `github.com/pkg/errors` and Go's standard `errors` package", with errors you can encode, send somewhere else and decode again.
+
+## Why it makes sense
+
+If your errors are made and handled inside one process, you probably don't need it. `fmt.Errorf("...: %w", err)` with `errors.Is` and `errors.As` from the [standard library](https://pkg.go.dev/errors) does the everyday job, and [`errors.Join`](https://pkg.go.dev/errors#Join) collects several.
+
+It pays off when an error has more than one reader. The person at the keyboard wants a hint ("try another card"), the developer the stack trace, the bug tracker the message with the customer's email address removed, and another service the error as a value, without parsing it. This library gives each a slot on the same error.
+
+Moving from the standard library is mostly an import change: `errors.New`, `errors.Wrap`, `errors.Is` and `errors.As` are all there.
+
+## Is anyone still looking after it?
+
+Yes, at a gentle pace. We used v1.14.0, released on 18 June 2026 (Apache-2.0, not archived, no known advisories). Before it came v1.13.0 on 27 April 2026 and v1.12.0 on 2 May 2025.
+
+GitHub shows a push on 16 December 2026, but the newest commit on the default branch (`master`) is from 23 September 2026, a dependency bump. I checked that with `gh api` on 18 December. Expect a steady trickle of dependency updates rather than weekly features. [Full check at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Let's charge a card. The charge fails three layers down, and each layer adds something: a message, a stack, and finally a hint for the customer. Does the hint show up when you print the error? And what does `errors.Is` say after the error has been sent over a wire and rebuilt?
+
+<Files guide="libraries-cockroachdb-errors" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-cockroachdb-errors" run="run" />
+
+The plain `%v` line reads like any wrapped error, without the hint. `%+v` is where everything lives: one entry per layer, with the stack trace for each place you wrapped, then a line listing every layer's Go type.
+
+The last stack trace starts at `main.init`: `ErrDeclined` was created when the program started, so that's where it took its stack. That's why the [README](https://github.com/cockroachdb/errors/blob/v1.14.0/README.md#L173-L181) says to return `errors.WithStack(myErr)` when you return a sentinel: now there's also a stack from `charge`. The `[...repeated from below...]` line skips frames already printed.
+
+Then the trip: `EncodeError` turns the error into a protobuf message, we marshal it to bytes and back like a network would, and `DecodeError` rebuilds it. The hint survived, and `errors.Is(far, ErrDeclined)` is still true.
+
+## What's unusual about it
+
+`Wrap` does three things at once. The [README](https://github.com/cockroachdb/errors/blob/v1.14.0/README.md#L148) says it "combines `WithMessage()`, `WithStack()`, `WithSafeDetails()`". So every `Wrap` captures a stack.
+
+Wrapping `nil` gives `nil`: [every wrapper constructor can take a nil error](https://github.com/cockroachdb/errors/blob/v1.14.0/README.md#L132-L133, so `return errors.Wrap(foo(), "foo")` replaces the `if err != nil` check.
+
+Hints and details are for people, so `Error()` doesn't print them. The README has a [table of what each piece shows up in](https://github.com/cockroachdb/errors/blob/v1.14.0/README.md#what-comes-out-of-an-error): message, stack, hint, detail and so on, against `Error()`, `%+v`, safe details and Sentry reports.
+
+It has a view of what's safe to put in a bug report. Here's the same error seen by you, then redacted, then with one value declared safe:
+
+<Files guide="libraries-cockroachdb-errors" dir="ws" files={['redact/main.go']} />
+
+<Session guide="libraries-cockroachdb-errors" run="redact" />
+
+The email address is gone from the redacted version, and so is the `42`: numbers aren't safe unless you say so with `errors.Safe`. The text in the format string is kept, because [the README lists it as PII-free](https://github.com/cockroachdb/errors/blob/v1.14.0/README.md#providing-pii-free-details), so pass values as arguments rather than gluing them into the string. The last line is what a Sentry report's message would say; [`BuildSentryReport`](https://pkg.go.dev/github.com/cockroachdb/errors@v1.14.0#BuildSentryReport) builds one without sending it.
+
+## Where it bites
+
+Four, and I'd like the first on a poster.
+
+<details>
+<summary>Two different errors with the same message are the same error</summary>
+
+A users package and an orders package each have their own `ErrNotFound`. A user lookup fails. Is it an order-not-found error? Try it in both:
+
+<Session guide="libraries-cockroachdb-errors" run="twins" />
+
+In the standard library two `errors.New("not found")` are two errors, because they're two pointers. Here `errors.Is` also treats errors as equal if they have the [same chain of types and the same message](https://github.com/cockroachdb/errors/blob/v1.14.0/markers/markers.go#L80-L105). That's what lets it work after a network hop, when no pointer survives. The package's doc comment [says so](https://github.com/cockroachdb/errors/blob/v1.14.0/markers/markers.go#L35-L39): "Errors can be equal because their network equality marker is the same."
+
+The easy fix is to make every sentinel's message different: `user not found` and `order not found`, as the last two lines show. The same doc comment mentions `errors.Mark` for forcing errors apart, which I haven't run.
+
+<Files guide="libraries-cockroachdb-errors" dir="ws" files={['twins/main.go']} />
+
+</details>
+
+<details>
+<summary>Your own error type comes out the other side as a stranger</summary>
+
+A `QuotaError` with a `Limit` field crosses the wire and the other side asks `errors.As(err, &q)`. First without setup, then after one line of registration:
+
+<Session guide="libraries-cockroachdb-errors" run="hop" />
+
+The message arrives, but the type doesn't. The library can't build a Go value of a type it has never heard of, so you get an "opaque error leaf" with the right words and nothing to `As` into. The [docs for `RegisterLeafDecoder`](https://github.com/cockroachdb/errors/blob/v1.14.0/errbase_api.go#L64-L67) say the same: types that aren't registered are decoded as opaque. Wrapper types need the same treatment with `RegisterWrapperDecoder`. The README suggests registering in `init()` and rebuilding the value from the message, which is what my decoder does with `Sscanf`.
+
+A sentinel made with `errors.New` came through fine in the quick example, so this only bites custom types.
+
+<Files guide="libraries-cockroachdb-errors" dir="ws" files={['hop/main.go']} />
+
+</details>
+
+<details>
+<summary>The same error logs two different ways</summary>
+
+You log an error with a hint and a stack trace using `slog`. Here's the text handler, the JSON handler, and the text handler again with `err.Error()`:
+
+<Session guide="libraries-cockroachdb-errors" run="logs" />
+
+The text handler [formats an error value with `%+v`](https://github.com/golang/go/blob/go1.27.4/src/log/slog/text_handler.go#L126), which here means the hint, the stack and the list of types in one very long line. The JSON handler [calls `Error()`](https://github.com/golang/go/blob/go1.27.4/src/log/slog/json_handler.go#L80-L82) and nothing else. Same error, same call. If you want the stack in JSON logs, you have to put it there yourself.
+
+<Files guide="libraries-cockroachdb-errors" dir="ws" files={['logs/main.go']} />
+
+</details>
+
+<details>
+<summary>It isn't small</summary>
+
+The same tiny program twice, once with the standard library's `errors` and `fmt.Errorf`, once with `errors.Wrap` from this library. We count the packages in the build and the size of the binary:
+
+<Session guide="libraries-cockroachdb-errors" run="weight" />
+
+That's 60 packages against 278, and a binary about 3.6 times as big (8,473,909 bytes against 2,355,269). The extra is protobuf, the Sentry SDK and friends. On a server that's probably a rounding error, the price of the portability and the reports. For a small command-line tool it's a lot to carry just for stack traces.
+
+<Files guide="libraries-cockroachdb-errors" dir="ws" files={['weight/with/main.go', 'weight/without/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[samber/oops](/libraries/samber-oops/)** adds structured context to errors, ready for your logs. Its README describes a builder where you attach a domain, tags, a code, user details and key-value pairs, and it records a stack trace and source fragments. It has no dependencies outside the standard library and sits next to whichever logger you use. Reach for it when your problem is "what was happening when this failed, as fields I can search". The latest version is v1.23.2 from 14 September 2026, MIT, pushed 1 December 2026.
+
+**[go-multierror](/libraries/go-multierror/)** turns a list of errors into one. Its latest release is v1.1.1 from March 2021, and its README recommends [`errors.Join`](https://pkg.go.dev/errors#Join) (Go 1.20 and later) for new projects. It fits older code that already uses it. MPL-2.0, not archived, pushed 23 November 2026.
+
+**The standard library on its own** is the right choice for programs where errors stay in one process and a wrapped message is enough.
+
+## If an AI writes your cockroachdb/errors code
+
+The assistant will write `errors.New("not found")` in every package. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Give every sentinel error its own message. errors.Is in cockroachdb/errors treats two errors with the same type chain and message as the same error, even if they were created separately.
+- Any custom error type that crosses the network needs RegisterLeafDecoder (or RegisterWrapperDecoder for wrappers), or errors.As finds nothing after DecodeError.
+- Hints and details are not in Error(). Read them with errors.FlattenHints and errors.FlattenDetails. Check what your logger prints: slog's text handler prints %+v, its JSON handler prints Error().
+- Pass values to Newf and Wrapf as arguments and keep the format string constant. Redact keeps the format string and hides the arguments unless they are wrapped in errors.Safe.
+```
+
+## The health check, in full
+
+cockroachdb/errors, with the two libraries named above for comparison:
+
+<Session guide="libraries-cockroachdb-errors" run="health" />
+
+GitHub's rate limit ran out, so the last two columns say "unknown". I read those from `gh api` on 18 December 2026: cockroachdb/errors is not archived, pushed 16 December 2026, Apache-2.0. samber/oops is not archived, pushed 1 December 2026, MIT. go-multierror is not archived, pushed 23 November 2026, MPL-2.0.
+
+## Related on this site
+
+- [Errors](/learn/errors/), for wrapping, `errors.Is` and `errors.As` in the standard library
+- [Error log style](/learn/error-log-style/), for deciding where an error is logged and where it is only returned
+- [Logging and observability](/libraries/slog/), for `slog` and the handlers used above
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and cockroachdb/errors v1.14.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Not run here: sending a report to Sentry, and a real network between two services. The "network" in the examples is a protobuf encode and decode in one process. Claims about samber/oops and go-multierror come from their READMEs and GitHub, and I didn't run either library. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

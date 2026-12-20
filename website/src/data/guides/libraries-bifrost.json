@@ -1,0 +1,286 @@
+{
+ "id": "libraries-bifrost",
+ "files": {
+  "ws": {
+   "demo/ask/main.go": "// ask sends one question to Bifrost, like any OpenAI client would, and prints what came back.\npackage main\n\nimport (\n\t\"bufio\"\n\t\"bytes\"\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"strings\"\n\t\"time\"\n)\n\ntype reply struct {\n\tChoices []struct {\n\t\tMessage struct{ Content string }\n\t\tDelta   struct{ Content string }\n\t}\n\tError *struct{ Message string }\n\tExtra struct {\n\t\tRouting struct {\n\t\t\tProvider   string\n\t\t\tIsFallback bool `json:\"is_fallback\"`\n\t\t} `json:\"routing_info\"`\n\t} `json:\"extra_fields\"`\n}\n\nfunc main() {\n\tstream := flag.Bool(\"stream\", false, \"ask for a streamed answer\")\n\tfallback := flag.String(\"fallback\", \"\", \"provider/model to try if the first one fails\")\n\tpatience := flag.Duration(\"patience\", 30*time.Second, \"how long to wait before giving up\")\n\tport := flag.String(\"port\", \"8080\", \"the port Bifrost is on\")\n\tflag.Parse()\n\n\treq := map[string]any{\n\t\t\"model\":    flag.Arg(0),\n\t\t\"stream\":   *stream,\n\t\t\"messages\": []any{map[string]string{\"role\": \"user\", \"content\": \"What's the capital of Australia?\"}},\n\t}\n\tif *fallback != \"\" {\n\t\treq[\"fallbacks\"] = []string{*fallback}\n\t}\n\tbody, _ := json.Marshal(req)\n\n\tstart := time.Now()\n\tclient := &http.Client{Timeout: *patience}\n\tres, err := client.Post(\"http://localhost:\"+*port+\"/v1/chat/completions\", \"application/json\", bytes.NewReader(body))\n\tif err != nil {\n\t\tfmt.Printf(\"no answer after %s. gave up.\\n\", time.Since(start).Round(time.Second))\n\t\treturn\n\t}\n\tdefer res.Body.Close()\n\n\tif strings.HasPrefix(res.Header.Get(\"Content-Type\"), \"text/event-stream\") {\n\t\tfmt.Printf(\"HTTP %d\\n\", res.StatusCode)\n\t\tprintStream(res)\n\t\treturn\n\t}\n\n\tvar r reply\n\tif err := json.NewDecoder(res.Body).Decode(&r); err != nil {\n\t\tfmt.Println(\"could not read the reply:\", err)\n\t\treturn\n\t}\n\tfmt.Printf(\"HTTP %d after %s\", res.StatusCode, time.Since(start).Round(time.Second))\n\tswitch {\n\tcase r.Error != nil:\n\t\tfmt.Printf(\"\\n  error: %s\\n\", r.Error.Message)\n\tcase len(r.Choices) > 0:\n\t\twho := r.Extra.Routing.Provider\n\t\tif r.Extra.Routing.IsFallback {\n\t\t\twho += \" (the fallback)\"\n\t\t}\n\t\tfmt.Printf(\", answered by %s\\n  %s\\n\", who, r.Choices[0].Message.Content)\n\t}\n}\n\nfunc printStream(res *http.Response) {\n\tlines := bufio.NewScanner(res.Body)\n\tfor lines.Scan() {\n\t\tdata, ok := strings.CutPrefix(lines.Text(), \"data: \")\n\t\tif !ok {\n\t\t\tcontinue\n\t\t}\n\t\tif data == \"[DONE]\" {\n\t\t\tfmt.Println(\"  [DONE]\")\n\t\t\treturn\n\t\t}\n\t\tvar r reply\n\t\tif err := json.Unmarshal([]byte(data), &r); err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tswitch {\n\t\tcase r.Error != nil:\n\t\t\tfmt.Printf(\"  error: %s\\n\", r.Error.Message)\n\t\tcase len(r.Choices) > 0 && r.Choices[0].Delta.Content != \"\":\n\t\t\tfmt.Printf(\"  %-7s  %s\\n\", r.Extra.Routing.Provider, r.Choices[0].Delta.Content)\n\t\t}\n\t}\n}\n",
+   "demo/config.json": "{\n  \"$schema\": \"https://www.getbifrost.ai/schema\",\n  \"providers\": {\n    \"primary\": {\n      \"network_config\": { \"base_url\": \"http://127.0.0.1:9101\" },\n      \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": true }\n    },\n    \"backup\": {\n      \"network_config\": { \"base_url\": \"http://127.0.0.1:9102\" },\n      \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": true }\n    }\n  },\n  \"config_store\": { \"enabled\": false },\n  \"logs_store\": { \"enabled\": false }\n}\n",
+   "demo/fake/main.go": "// A pretend model provider. It speaks enough of the OpenAI API to sit behind Bifrost,\n// always gives the same answer, and can be told to misbehave.\npackage main\n\nimport (\n\t\"encoding/json\"\n\t\"flag\"\n\t\"fmt\"\n\t\"log\"\n\t\"net/http\"\n\t\"os\"\n\t\"strings\"\n\t\"time\"\n)\n\nvar answers = map[string]string{\n\t\"primary\": \"The capital of Australia is Canberra.\",\n\t\"backup\":  \"Canberra is the capital of Australia.\",\n}\n\nfunc main() {\n\tname := flag.String(\"name\", \"primary\", \"primary or backup\")\n\tport := flag.String(\"port\", \"9101\", \"port to listen on\")\n\tstatus := flag.Int(\"status\", 200, \"answer every request with this status\")\n\thang := flag.Bool(\"hang\", false, \"accept requests and never answer them\")\n\tdieAfter := flag.Int(\"die-after\", -1, \"crash after streaming this many words\")\n\tflag.Parse()\n\n\thttp.HandleFunc(\"/v1/chat/completions\", func(w http.ResponseWriter, r *http.Request) {\n\t\tvar req struct{ Stream bool }\n\t\tjson.NewDecoder(r.Body).Decode(&req)\n\n\t\tswitch {\n\t\tcase *hang:\n\t\t\t<-r.Context().Done()\n\t\tcase *status != 200:\n\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n\t\t\tw.WriteHeader(*status)\n\t\t\tfmt.Fprintf(w, `{\"error\": {\"message\": %q}}`, http.StatusText(*status))\n\t\tcase req.Stream:\n\t\t\tstream(w, answers[*name], *dieAfter)\n\t\tdefault:\n\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")\n\t\t\tjson.NewEncoder(w).Encode(chunk(\"chat.completion\", \"message\", answers[*name], \"stop\"))\n\t\t}\n\t})\n\n\t// Bifrost downloads a price list when it starts. This lets it download an empty one.\n\thttp.HandleFunc(\"/datasheet\", func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprint(w, \"{}\")\n\t})\n\n\tlog.Printf(\"%s listening on :%s\", *name, *port)\n\tlog.Fatal(http.ListenAndServe(\"127.0.0.1:\"+*port, nil))\n}\n\nfunc chunk(object, field, text string, finish any) map[string]any {\n\treturn map[string]any{\n\t\t\"id\": \"fake\", \"object\": object, \"model\": \"small\",\n\t\t\"choices\": []any{map[string]any{\n\t\t\t\"index\": 0, \"finish_reason\": finish,\n\t\t\tfield: map[string]any{\"role\": \"assistant\", \"content\": text},\n\t\t}},\n\t}\n}\n\nfunc stream(w http.ResponseWriter, answer string, dieAfter int) {\n\tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n\tflush := http.NewResponseController(w).Flush\n\tflush() // the headers: 200, here comes a stream\n\n\tfor i, word := range strings.Fields(answer) {\n\t\tif i == dieAfter {\n\t\t\ttime.Sleep(300 * time.Millisecond)\n\t\t\tos.Exit(1)\n\t\t}\n\t\tevent, _ := json.Marshal(chunk(\"chat.completion.chunk\", \"delta\", word+\" \", nil))\n\t\tfmt.Fprintf(w, \"data: %s\\n\\n\", event)\n\t\tflush()\n\t\ttime.Sleep(200 * time.Millisecond)\n\t}\n\tlast, _ := json.Marshal(chunk(\"chat.completion.chunk\", \"delta\", \"\", \"stop\"))\n\tfmt.Fprintf(w, \"data: %s\\n\\ndata: [DONE]\\n\\n\", last)\n}\n",
+   "demo/go.mod": "module example.com/demo\n\ngo 1.27\n",
+   "demo/offline/config.json": "{\n  \"$schema\": \"https://www.getbifrost.ai/schema\",\n  \"providers\": {\n    \"backup\": {\n      \"network_config\": { \"base_url\": \"http://127.0.0.1:9102\" },\n      \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": true }\n    }\n  },\n  \"framework\": {\n    \"pricing\": {\n      \"pricing_url\": \"http://127.0.0.1:9102/datasheet\",\n      \"model_parameters_url\": \"http://127.0.0.1:9102/datasheet\",\n      \"mcp_library_sync_interval\": 0\n    }\n  },\n  \"config_store\": { \"enabled\": false },\n  \"logs_store\": { \"enabled\": false }\n}\n",
+   "demo/timeout/config.json": "{\n  \"$schema\": \"https://www.getbifrost.ai/schema\",\n  \"providers\": {\n    \"primary\": {\n      \"network_config\": {\n        \"base_url\": \"http://127.0.0.1:9101\",\n        \"default_request_timeout_in_seconds\": 5\n      },\n      \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": true }\n    },\n    \"backup\": {\n      \"network_config\": { \"base_url\": \"http://127.0.0.1:9102\" },\n      \"custom_provider_config\": { \"base_provider_type\": \"openai\", \"is_key_less\": true }\n    }\n  },\n  \"config_store\": { \"enabled\": false },\n  \"logs_store\": { \"enabled\": false }\n}\n"
+  }
+ },
+ "sessions": {
+  "run": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "out": "/usr/local/bin/bifrost-http: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/17 09:31:56 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101",
+    "cmd": "go run ./fake -name primary -port 9101",
+    "out": "2026/12/17 09:31:56 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ bifrost-http -app-dir .",
+    "cmd": "bifrost-http -app-dir .",
+    "out": "2026/12/17 09:31:57 maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n\n╔═══════════════════════════════════════════════════════════╗\n║                                                           ║\n║   ██████╗ ██╗███████╗██████╗  ██████╗ ███████╗████████╗   ║\n║   ██╔══██╗██║██╔════╝██╔══██╗██╔═══██╗██╔════╝╚══██╔══╝   ║\n║   ██████╔╝██║█████╗  ██████╔╝██║   ██║███████╗   ██║      ║\n║   ██╔══██╗██║██╔══╝  ██╔══██╗██║   ██║╚════██║   ██║      ║\n║   ██████╔╝██║██║     ██║  ██║╚██████╔╝███████║   ██║      ║\n║   ╚═════╝ ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ║\n║                                                           ║\n║═══════════════════════════════════════════════════════════║\n║                          v2.9.1                           ║\n║═══════════════════════════════════════════════════════════║\n║                 The Fastest LLM Gateway                   ║\n║═══════════════════════════════════════════════════════════║\n║             https://github.com/maximhq/bifrost            ║\n╚═══════════════════════════════════════════════════════════╝\n\n{\"level\":\"info\",\"time\":\"2026-12-17T09:31:57Z\",\"message\":\"loading configuration from: /home/you/bifrost-demo/demo/config.json\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:31:57Z\",\"message\":\"config store is nil, skipping token refresh worker\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:31:57Z\",\"message\":\"per-user OAuth sweep worker not started: provider or config store is nil\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:31:57Z\",\"message\":\"per-user headers credential sweep worker not started: provider or config store is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:31:57Z\",\"message\":\"pricing sync interval set to 24h0m0s (scheduler checks every 5m0s)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:31:57Z\",\"message\":\"initializing model catalog...\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"initializing MCP catalog...\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"governance plugin requires config store to persist data, running in memory only mode\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"failed to initialize governance plugin: failed to initialize governance store: failed to load governance data from config memory: governance config is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"bifrost client initialized\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"listing all models and adding to model catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"filtered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"unfiltered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"unfiltered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"filtered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"models added to catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"batch accounting sweeper not wired: logging plugin not found (err=plugin logging not found)\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"auth middleware requires config store, skipping auth middleware initialization\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"request body buffer pool limit: 4194304 bytes (buffers above this are released after each request)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"background live model refresh every 1h0m0s (jittered +/-10%)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"Time spent in Bifrost server bootstrap 3648 ms\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"plugin status: telemetry - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"plugin status: governance - error\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"plugin status: compat - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"plugin status: model-catalog-resolver - active\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"[Bifrost MCP] the Bifrost MCP spec is unavailable: the Bifrost MCP needs bifrost_url set: its tool calls address Bifrost through that URL\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:00Z\",\"message\":\"successfully started bifrost, serving UI on http://localhost:8080/\"}\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -fallback backup/small primary/small",
+    "cmd": "go run ./ask -fallback backup/small primary/small",
+    "out": "HTTP 200 after 0s, answered by primary\n  The capital of Australia is Canberra.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkill -9 -f 'fake -name primary'",
+    "cmd": "pkill -9 -f 'fake -name [p]rimary'; sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask -fallback backup/small primary/small",
+    "cmd": "go run ./ask -fallback backup/small primary/small",
+    "out": "HTTP 200 after 0s, answered by backup (the fallback)\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask primary/small",
+    "cmd": "go run ./ask primary/small",
+    "out": "HTTP 502 after 0s\n  error: network error occurred while connecting to provider API (DNS lookup, connection refused, etc.)\n",
+    "exit": 0
+   }
+  ],
+  "stream": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "out": "/usr/local/bin/bifrost-http: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/17 09:32:20 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -die-after 5",
+    "cmd": "go run ./fake -name primary -port 9101 -die-after 5",
+    "out": "2026/12/17 09:32:21 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ bifrost-http -app-dir .",
+    "cmd": "bifrost-http -app-dir .",
+    "out": "2026/12/17 09:32:21 maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n\n╔═══════════════════════════════════════════════════════════╗\n║                                                           ║\n║   ██████╗ ██╗███████╗██████╗  ██████╗ ███████╗████████╗   ║\n║   ██╔══██╗██║██╔════╝██╔══██╗██╔═══██╗██╔════╝╚══██╔══╝   ║\n║   ██████╔╝██║█████╗  ██████╔╝██║   ██║███████╗   ██║      ║\n║   ██╔══██╗██║██╔══╝  ██╔══██╗██║   ██║╚════██║   ██║      ║\n║   ██████╔╝██║██║     ██║  ██║╚██████╔╝███████║   ██║      ║\n║   ╚═════╝ ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ║\n║                                                           ║\n║═══════════════════════════════════════════════════════════║\n║                          v2.9.1                           ║\n║═══════════════════════════════════════════════════════════║\n║                 The Fastest LLM Gateway                   ║\n║═══════════════════════════════════════════════════════════║\n║             https://github.com/maximhq/bifrost            ║\n╚═══════════════════════════════════════════════════════════╝\n\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:21Z\",\"message\":\"loading configuration from: /home/you/bifrost-demo/demo/config.json\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:21Z\",\"message\":\"config store is nil, skipping token refresh worker\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:21Z\",\"message\":\"per-user OAuth sweep worker not started: provider or config store is nil\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:21Z\",\"message\":\"per-user headers credential sweep worker not started: provider or config store is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:21Z\",\"message\":\"pricing sync interval set to 24h0m0s (scheduler checks every 5m0s)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:21Z\",\"message\":\"initializing model catalog...\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"initializing MCP catalog...\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"governance plugin requires config store to persist data, running in memory only mode\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"failed to initialize governance plugin: failed to initialize governance store: failed to load governance data from config memory: governance config is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"bifrost client initialized\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"listing all models and adding to model catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"unfiltered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"unfiltered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"filtered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"filtered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"models added to catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"batch accounting sweeper not wired: logging plugin not found (err=plugin logging not found)\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"auth middleware requires config store, skipping auth middleware initialization\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"request body buffer pool limit: 4194304 bytes (buffers above this are released after each request)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"background live model refresh every 1h0m0s (jittered +/-10%)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"Time spent in Bifrost server bootstrap 3687 ms\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"plugin status: governance - error\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"plugin status: compat - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"plugin status: model-catalog-resolver - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"plugin status: telemetry - active\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"[Bifrost MCP] the Bifrost MCP spec is unavailable: the Bifrost MCP needs bifrost_url set: its tool calls address Bifrost through that URL\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:24Z\",\"message\":\"successfully started bifrost, serving UI on http://localhost:8080/\"}\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -stream -fallback backup/small primary/small",
+    "cmd": "go run ./ask -stream -fallback backup/small primary/small",
+    "out": "HTTP 200\n  primary  The \n  primary  capital \n  primary  of \n  primary  Australia \n  primary  is \n  error: provider closed the stream before sending a completion marker (upstream connection ended mid-stream)\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -die-after 0",
+    "cmd": "go run ./fake -name primary -port 9101 -die-after 0",
+    "out": "2026/12/17 09:32:26 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -stream -fallback backup/small primary/small",
+    "cmd": "go run ./ask -stream -fallback backup/small primary/small",
+    "out": "HTTP 200\n  backup   Canberra \n  backup   is \n  backup   the \n  backup   capital \n  backup   of \n  backup   Australia. \n  [DONE]\n",
+    "exit": 0
+   }
+  ],
+  "offline": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "out": "/usr/local/bin/bifrost-http: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ echo '127.0.0.1 getbifrost.ai' >> /etc/hosts",
+    "cmd": "echo '127.0.0.1 getbifrost.ai' >> /etc/hosts",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ bifrost-http -app-dir . 2>&1 | grep '\"level\":\"fatal\"'",
+    "cmd": "bifrost-http -app-dir . 2>&1 | grep '\"level\":\"fatal\"'",
+    "out": "{\"level\":\"fatal\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"failed to initialize pricing manager: failed to load pricing data into memory: failed to load pricing data from URL: failed to download pricing data: Get \\\"https://getbifrost.ai/datasheet\\\": dial tcp 127.0.0.1:443: connect: connection refused\"}\n",
+    "exit": 0,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/17 09:32:54 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ bifrost-http -app-dir offline",
+    "cmd": "bifrost-http -app-dir offline",
+    "out": "2026/12/17 09:32:54 maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n\n╔═══════════════════════════════════════════════════════════╗\n║                                                           ║\n║   ██████╗ ██╗███████╗██████╗  ██████╗ ███████╗████████╗   ║\n║   ██╔══██╗██║██╔════╝██╔══██╗██╔═══██╗██╔════╝╚══██╔══╝   ║\n║   ██████╔╝██║█████╗  ██████╔╝██║   ██║███████╗   ██║      ║\n║   ██╔══██╗██║██╔══╝  ██╔══██╗██║   ██║╚════██║   ██║      ║\n║   ██████╔╝██║██║     ██║  ██║╚██████╔╝███████║   ██║      ║\n║   ╚═════╝ ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ║\n║                                                           ║\n║═══════════════════════════════════════════════════════════║\n║                          v2.9.1                           ║\n║═══════════════════════════════════════════════════════════║\n║                 The Fastest LLM Gateway                   ║\n║═══════════════════════════════════════════════════════════║\n║             https://github.com/maximhq/bifrost            ║\n╚═══════════════════════════════════════════════════════════╝\n\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"loading configuration from: /home/you/bifrost-demo/demo/offline/config.json\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"config store is nil, skipping token refresh worker\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"per-user OAuth sweep worker not started: provider or config store is nil\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"per-user headers credential sweep worker not started: provider or config store is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"pricing sync interval set to 24h0m0s (scheduler checks every 5m0s)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"initializing model catalog...\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"model-parameters-sync: no parseable records, keeping existing model parameters and capabilities\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"initializing MCP catalog...\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"governance plugin requires config store to persist data, running in memory only mode\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"failed to initialize governance plugin: failed to initialize governance store: failed to load governance data from config memory: governance config is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"bifrost client initialized\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"listing all models and adding to model catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"unfiltered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"filtered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"models added to catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"batch accounting sweeper not wired: logging plugin not found (err=plugin logging not found)\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"auth middleware requires config store, skipping auth middleware initialization\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"request body buffer pool limit: 4194304 bytes (buffers above this are released after each request)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"background live model refresh every 1h0m0s (jittered +/-10%)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"Time spent in Bifrost server bootstrap 14 ms\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"plugin status: compat - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"plugin status: model-catalog-resolver - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"plugin status: telemetry - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"plugin status: governance - error\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"[Bifrost MCP] the Bifrost MCP spec is unavailable: the Bifrost MCP needs bifrost_url set: its tool calls address Bifrost through that URL\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:32:54Z\",\"message\":\"successfully started bifrost, serving UI on http://localhost:8080/\"}\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask backup/small",
+    "cmd": "go run ./ask backup/small",
+    "out": "HTTP 200 after 0s, answered by backup\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ grep -v getbifrost.ai /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "cmd": "grep -v getbifrost.ai /etc/hosts > /tmp/hosts && cat /tmp/hosts > /etc/hosts",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "hang": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "out": "/usr/local/bin/bifrost-http: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/17 09:33:13 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -hang",
+    "cmd": "go run ./fake -name primary -port 9101 -hang",
+    "out": "2026/12/17 09:33:13 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ bifrost-http -app-dir .",
+    "cmd": "bifrost-http -app-dir .",
+    "out": "2026/12/17 09:33:14 maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n\n╔═══════════════════════════════════════════════════════════╗\n║                                                           ║\n║   ██████╗ ██╗███████╗██████╗  ██████╗ ███████╗████████╗   ║\n║   ██╔══██╗██║██╔════╝██╔══██╗██╔═══██╗██╔════╝╚══██╔══╝   ║\n║   ██████╔╝██║█████╗  ██████╔╝██║   ██║███████╗   ██║      ║\n║   ██╔══██╗██║██╔══╝  ██╔══██╗██║   ██║╚════██║   ██║      ║\n║   ██████╔╝██║██║     ██║  ██║╚██████╔╝███████║   ██║      ║\n║   ╚═════╝ ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ║\n║                                                           ║\n║═══════════════════════════════════════════════════════════║\n║                          v2.9.1                           ║\n║═══════════════════════════════════════════════════════════║\n║                 The Fastest LLM Gateway                   ║\n║═══════════════════════════════════════════════════════════║\n║             https://github.com/maximhq/bifrost            ║\n╚═══════════════════════════════════════════════════════════╝\n\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:14Z\",\"message\":\"loading configuration from: /home/you/bifrost-demo/demo/config.json\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:14Z\",\"message\":\"config store is nil, skipping token refresh worker\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:14Z\",\"message\":\"per-user OAuth sweep worker not started: provider or config store is nil\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:14Z\",\"message\":\"per-user headers credential sweep worker not started: provider or config store is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:14Z\",\"message\":\"pricing sync interval set to 24h0m0s (scheduler checks every 5m0s)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:14Z\",\"message\":\"initializing model catalog...\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"initializing MCP catalog...\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"governance plugin requires config store to persist data, running in memory only mode\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"failed to initialize governance plugin: failed to initialize governance store: failed to load governance data from config memory: governance config is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"bifrost client initialized\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"listing all models and adding to model catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"filtered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"unfiltered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"filtered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"unfiltered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"models added to catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"batch accounting sweeper not wired: logging plugin not found (err=plugin logging not found)\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"auth middleware requires config store, skipping auth middleware initialization\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"request body buffer pool limit: 4194304 bytes (buffers above this are released after each request)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"background live model refresh every 1h0m0s (jittered +/-10%)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"Time spent in Bifrost server bootstrap 4708 ms\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"plugin status: model-catalog-resolver - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"plugin status: telemetry - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"plugin status: governance - error\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"plugin status: compat - active\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"[Bifrost MCP] the Bifrost MCP spec is unavailable: the Bifrost MCP needs bifrost_url set: its tool calls address Bifrost through that URL\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:18Z\",\"message\":\"successfully started bifrost, serving UI on http://localhost:8080/\"}\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -patience 20s -fallback backup/small primary/small",
+    "cmd": "go run ./ask -patience 20s -fallback backup/small primary/small",
+    "out": "no answer after 20s. gave up.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ bifrost-http -app-dir timeout -port 8081",
+    "cmd": "bifrost-http -app-dir timeout -port 8081",
+    "out": "2026/12/17 09:33:39 maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n\n╔═══════════════════════════════════════════════════════════╗\n║                                                           ║\n║   ██████╗ ██╗███████╗██████╗  ██████╗ ███████╗████████╗   ║\n║   ██╔══██╗██║██╔════╝██╔══██╗██╔═══██╗██╔════╝╚══██╔══╝   ║\n║   ██████╔╝██║█████╗  ██████╔╝██║   ██║███████╗   ██║      ║\n║   ██╔══██╗██║██╔══╝  ██╔══██╗██║   ██║╚════██║   ██║      ║\n║   ██████╔╝██║██║     ██║  ██║╚██████╔╝███████║   ██║      ║\n║   ╚═════╝ ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ║\n║                                                           ║\n║═══════════════════════════════════════════════════════════║\n║                          v2.9.1                           ║\n║═══════════════════════════════════════════════════════════║\n║                 The Fastest LLM Gateway                   ║\n║═══════════════════════════════════════════════════════════║\n║             https://github.com/maximhq/bifrost            ║\n╚═══════════════════════════════════════════════════════════╝\n\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:39Z\",\"message\":\"loading configuration from: /home/you/bifrost-demo/demo/timeout/config.json\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:39Z\",\"message\":\"config store is nil, skipping token refresh worker\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:39Z\",\"message\":\"per-user OAuth sweep worker not started: provider or config store is nil\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:39Z\",\"message\":\"per-user headers credential sweep worker not started: provider or config store is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:39Z\",\"message\":\"pricing sync interval set to 24h0m0s (scheduler checks every 5m0s)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:39Z\",\"message\":\"initializing model catalog...\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"initializing MCP catalog...\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"governance plugin requires config store to persist data, running in memory only mode\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"failed to initialize governance plugin: failed to initialize governance store: failed to load governance data from config memory: governance config is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"bifrost client initialized\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"listing all models and adding to model catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"unfiltered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"filtered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"filtered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"unfiltered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"models added to catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"batch accounting sweeper not wired: logging plugin not found (err=plugin logging not found)\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"auth middleware requires config store, skipping auth middleware initialization\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"request body buffer pool limit: 4194304 bytes (buffers above this are released after each request)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"background live model refresh every 1h0m0s (jittered +/-10%)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"Time spent in Bifrost server bootstrap 3098 ms\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"plugin status: telemetry - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"plugin status: governance - error\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"plugin status: compat - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"plugin status: model-catalog-resolver - active\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"[Bifrost MCP] the Bifrost MCP spec is unavailable: the Bifrost MCP needs bifrost_url set: its tool calls address Bifrost through that URL\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:33:42Z\",\"message\":\"successfully started bifrost, serving UI on http://localhost:8081/\"}\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask -port 8081 -patience 20s -fallback backup/small primary/small",
+    "cmd": "go run ./ask -port 8081 -patience 20s -fallback backup/small primary/small",
+    "out": "HTTP 200 after 5s, answered by backup (the fallback)\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   }
+  ],
+  "errors": [
+   {
+    "show": "$ apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "cmd": "apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null 2>&1 &&\ncurl -fsSL -o /usr/local/bin/bifrost-http https://downloads.getmaxim.ai/bifrost/v2.9.1/linux/arm64/bifrost-http &&\necho '91817e068e9062ebc5ac36e6f6d8fa69716a0d8c54ac84aede12e7b40d8c0b10  /usr/local/bin/bifrost-http' | sha256sum -c - &&\nchmod +x /usr/local/bin/bifrost-http",
+    "out": "/usr/local/bin/bifrost-http: OK\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name backup -port 9102",
+    "cmd": "go run ./fake -name backup -port 9102",
+    "out": "2026/12/17 09:34:03 backup listening on :9102\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -status 401",
+    "cmd": "go run ./fake -name primary -port 9101 -status 401",
+    "out": "2026/12/17 09:34:03 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ bifrost-http -app-dir .",
+    "cmd": "bifrost-http -app-dir .",
+    "out": "2026/12/17 09:34:03 maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n\n╔═══════════════════════════════════════════════════════════╗\n║                                                           ║\n║   ██████╗ ██╗███████╗██████╗  ██████╗ ███████╗████████╗   ║\n║   ██╔══██╗██║██╔════╝██╔══██╗██╔═══██╗██╔════╝╚══██╔══╝   ║\n║   ██████╔╝██║█████╗  ██████╔╝██║   ██║███████╗   ██║      ║\n║   ██╔══██╗██║██╔══╝  ██╔══██╗██║   ██║╚════██║   ██║      ║\n║   ██████╔╝██║██║     ██║  ██║╚██████╔╝███████║   ██║      ║\n║   ╚═════╝ ╚═╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ║\n║                                                           ║\n║═══════════════════════════════════════════════════════════║\n║                          v2.9.1                           ║\n║═══════════════════════════════════════════════════════════║\n║                 The Fastest LLM Gateway                   ║\n║═══════════════════════════════════════════════════════════║\n║             https://github.com/maximhq/bifrost            ║\n╚═══════════════════════════════════════════════════════════╝\n\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:03Z\",\"message\":\"loading configuration from: /home/you/bifrost-demo/demo/config.json\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:03Z\",\"message\":\"config store is nil, skipping token refresh worker\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:03Z\",\"message\":\"per-user OAuth sweep worker not started: provider or config store is nil\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:03Z\",\"message\":\"per-user headers credential sweep worker not started: provider or config store is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:03Z\",\"message\":\"pricing sync interval set to 24h0m0s (scheduler checks every 5m0s)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:03Z\",\"message\":\"initializing model catalog...\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"initializing MCP catalog...\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"governance plugin requires config store to persist data, running in memory only mode\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"failed to initialize governance plugin: failed to initialize governance store: failed to load governance data from config memory: governance config is nil\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"bifrost client initialized\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"listing all models and adding to model catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"filtered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"filtered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"unfiltered list-models failed for provider primary key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"unfiltered list-models failed for provider backup key : provider API error: 404 page not found\\n: falling back onto the static datasheet\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"models added to catalog\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"batch accounting sweeper not wired: logging plugin not found (err=plugin logging not found)\"}\n{\"level\":\"error\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"auth middleware requires config store, skipping auth middleware initialization\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"request body buffer pool limit: 4194304 bytes (buffers above this are released after each request)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"background live model refresh every 1h0m0s (jittered +/-10%)\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"Time spent in Bifrost server bootstrap 3446 ms\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"plugin status: telemetry - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"plugin status: governance - error\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"plugin status: compat - active\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"plugin status: model-catalog-resolver - active\"}\n{\"level\":\"warn\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"[Bifrost MCP] the Bifrost MCP spec is unavailable: the Bifrost MCP needs bifrost_url set: its tool calls address Bifrost through that URL\"}\n{\"level\":\"info\",\"time\":\"2026-12-17T09:34:07Z\",\"message\":\"successfully started bifrost, serving UI on http://localhost:8080/\"}\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask primary/small",
+    "cmd": "go run ./ask primary/small",
+    "out": "HTTP 401 after 0s\n  error: Unauthorized\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask -fallback backup/small primary/small",
+    "cmd": "go run ./ask -fallback backup/small primary/small",
+    "out": "HTTP 200 after 0s, answered by backup (the fallback)\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   },
+   {
+    "show": "$ pkill -9 -f 'fake -name primary'",
+    "cmd": "pkill -9 -f 'fake -name [p]rimary'; sleep 1",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./fake -name primary -port 9101 -status 400",
+    "cmd": "go run ./fake -name primary -port 9101 -status 400",
+    "out": "2026/12/17 09:34:08 primary listening on :9101\n",
+    "exit": null,
+    "varies": true
+   },
+   {
+    "show": "$ go run ./ask primary/small",
+    "cmd": "go run ./ask primary/small",
+    "out": "HTTP 400 after 0s\n  error: Bad Request\n",
+    "exit": 0
+   },
+   {
+    "show": "$ go run ./ask -fallback backup/small primary/small",
+    "cmd": "go run ./ask -fallback backup/small primary/small",
+    "out": "HTTP 200 after 0s, answered by backup (the fallback)\n  Canberra is the capital of Australia.\n",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/maximhq/bifrost/transports/v2@v2.9.1 github.com/envoyproxy/ai-gateway",
+    "cmd": "go run . -strict github.com/maximhq/bifrost/transports/v2@v2.9.1 github.com/envoyproxy/ai-gateway",
+    "out": "Checked 2026-12-17 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                                    USED    NEWEST  RELEASED    LICENCE     ADVISORIES  SCORECARD  REPOSITORY                        ARCHIVED  LAST PUSH\ngithub.com/maximhq/bifrost/transports/v2  v2.9.1  v2.9.1  2026-12-11  Apache-2.0  0           none       github.com/maximhq/bifrost        no        2026-12-17\ngithub.com/envoyproxy/ai-gateway          -       v1.3.0  2026-11-18  Apache-2.0  0           none       github.com/envoyproxy/ai-gateway  no        2026-12-15\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

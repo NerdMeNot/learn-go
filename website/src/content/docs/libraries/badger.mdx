@@ -1,0 +1,130 @@
+---
+title: "Store data inside your program in Go with Badger"
+description: "Badger is an embeddable key-value database for Go: a quick example, real runs of two surprises, how healthy it is, and when bbolt, Pebble or DuckDB fits better."
+sidebar:
+  label: "Badger"
+lib:
+  name: "Badger"
+  job: "store-data-inside-your-program"
+  facts:
+    what: 'Badger is "an embeddable, persistent and fast key-value (KV) database written in pure Go".'
+    source: "From its README. Its design follows the WiscKey paper, and the README says it is optimised for SSDs."
+    repo: "https://github.com/dgraph-io/badger"
+    version: "v4.9.6"
+    released: "5 Aug 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "9 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your program keeps its short links in a `map[string]string`. It works until you deploy, the process restarts, and every link you ever made is gone. You could write the map to a file on every change. Then two requests arrive at once and both write the file, and now you need a plan for that too. Badger is the plan: a database that lives inside your program, so there's no server to run and nothing to connect to.
+
+</div>
+
+[Badger](https://github.com/dgraph-io/badger) stores keys and values in a directory on disk. A key is some bytes, a value is some bytes, and what the bytes mean is up to you. You ask for the value behind a key, you save a new one, or you walk through all the keys that start with something. Your changes are grouped into transactions, so a crash can't leave half of a change behind.
+
+## Why it makes sense
+
+Be honest with yourself first: you may not need a database at all. If you have a few hundred records and one program writing them, a JSON file saved with [`encoding/json`](https://pkg.go.dev/encoding/json) and `os.WriteFile` is less to learn. And if you want to ask questions like "all the links made last week by this user", you want SQL, so look at the [SQLite drivers](/libraries/sqlite-drivers/). The standard library has no embedded database of its own.
+
+Badger fits when the data is lookups by key, there's a lot of it, and your program writes to it all day. Keys are kept in sorted order, so "everything under `user/42/`" is a cheap scan. It also handles many goroutines using it at once, and the transactions are real ones (more on that in a moment).
+
+## Is anyone still looking after it?
+
+Yes, at a steady pace. We used v4.9.6, released on 5 August 2026. The repository was last pushed to on 9 December, though the newest commit on `main` is from 2 October. It's Apache-2.0, not archived, and has no known security advisories (as of 18 December. [The full check is at the bottom](#the-health-check-in-full)). The module path ends in `/v4`, and there's no v5.
+
+Recent changelog entries are the kind you want to read before an upgrade: July's v4.9.3 and v4.9.4 fixed a deleted key coming back after value-log cleanup, and compaction bringing back deleted data. Those are fixed. They also tell you what sort of bugs a storage engine still finds in year ten.
+
+## A quick example
+
+Let's build a store for short links. This is the whole program:
+
+<Files guide="libraries-badger" dir="ws" files={['app/main.go', 'go.mod']} />
+
+`db.Update` is a read-write transaction and `db.View` is a read-only one. The function you hand them is the transaction. If it returns an error, nothing it did is saved. The iterator starts at `link/` and stops as soon as a key no longer begins with it.
+
+<Session guide="libraries-badger" run="run" />
+
+The scan found both links and skipped `user/ana`, because the keys come out sorted and the loop stops at the first key that doesn't start with `link/`. The last line is the TTL: we told Badger `session/ana` should live for one second, slept 1.5, and it was gone without us deleting anything.
+
+## What's unusual about it
+
+**The values are separate from the keys.** Badger's README says its design comes from the [WiscKey paper](https://www.usenix.org/system/files/conference/fast16/fast16-papers-lu.pdf), which is about keeping keys in the sorted structure and values in a log beside it. That's why you'll see a `.vlog` file in the footprint run below.
+
+**Keys can expire.** [`Entry.WithTTL`](https://pkg.go.dev/github.com/dgraph-io/badger/v4#Entry.WithTTL) is built in, which makes Badger a good home for sessions and caches that should clean themselves up.
+
+**It doesn't stop you from losing a race.** The transactions are concurrent, so two of them can both read a value and both want to change it. One of them gets sent back. That one is the first bite below.
+
+## Where it bites
+
+I went looking for the classic trap, keeping `item.Key()` or a value slice after the iterator moves on. The docs say [that's not allowed](https://github.com/dgraph-io/badger/blob/v4.9.6/iterator.go#L53-L59) and tell you to use `KeyCopy` and `ValueCopy`. I tried it with four small keys and it printed the right thing every time, so I can't show you a break. Copy anyway, since the docs promise nothing. Here are the two that I could reproduce.
+
+<details>
+<summary>Two transactions read the same counter, and one of them is thrown out</summary>
+
+Two requests each want to add one to a visit counter. Both read it, both see 0, both write 1. In most databases the second write quietly wins and you lose a visit. Badger notices:
+
+<Session guide="libraries-badger" run="conflict" />
+
+`b` read a key that `a` changed before `b` committed, so [Badger refuses `b`'s commit](https://github.com/dgraph-io/badger/blob/v4.9.6/txn.go#L526-L533) with `ErrConflict`, whose message is "Transaction Conflict. Please retry". That's the right answer! But nobody retries for you. If you ignore the error from `db.Update`, that visit is lost. Run the whole function again, as the end of the program does, and the counter reaches 2.
+
+<Files guide="libraries-badger" dir="ws" files={['conflict/main.go']} />
+
+</details>
+
+<details>
+<summary>One tiny key, and a 2 GB file next to it</summary>
+
+You write one five-byte value and look in the directory:
+
+<Session guide="libraries-badger" run="footprint" />
+
+While the database is open there's a `000001.vlog` of 2,147,483,646 bytes and a `00001.mem` of 134,217,728. Badger [asks for twice `ValueLogFileSize`](https://github.com/dgraph-io/badger/blob/v4.9.6/value.go#L536) and [twice `MemTableSize`](https://github.com/dgraph-io/badger/blob/v4.9.6/memtable.go#L117) up front. On this runner's filesystem the "on disk" column shows 4,096 bytes for each, so nothing is really using 2 GB. That's only what this one filesystem did, and I didn't test others. After `Close` the log shrinks to 20 bytes.
+
+The same run shows the other surprise. Opening the same directory a second time, even in the same program, fails with "Cannot acquire directory lock". Open it once, share the `*badger.DB` everywhere, and `Close` it when you shut down.
+
+<Files guide="libraries-badger" dir="ws" files={['footprint/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[bbolt](/libraries/bbolt/)** is a single-file key-value store, and it's what etcd uses. Its README says it allows one read-write transaction at a time but any number of readers, and that it's built on a B+tree. If you read a lot, write a little and like having one file you can copy, look here.
+
+**[Pebble](/libraries/pebble/)** is the storage engine under CockroachDB. Its README calls it LevelDB/RocksDB inspired, built for CockroachDB's own needs, and says it leaves out many RocksDB features on purpose. Pick it if you want the same family of design as Badger with a different set of knobs.
+
+**[go-duckdb](/libraries/go-duckdb/)** is a different question. It's DuckDB for analytical queries, in process, through `database/sql`. You use it to ask SQL questions over lots of rows, not to look keys up. Its README has a section on cgo, so check your build setup first.
+
+## If an AI writes your Badger code
+
+Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Badger transactions can fail with badger.ErrConflict when two read the same key and both write it. Check errors.Is(err, badger.ErrConflict) and run the whole db.Update function again.
+- Open each Badger directory once per process. A second badger.Open on the same directory fails with a directory-lock error. Share the *badger.DB and call Close on shutdown.
+- Copy keys and values with KeyCopy and ValueCopy if you keep them after the iterator moves on. The docs require it.
+- A freshly opened Badger directory shows a 2 GB .vlog and a 128 MB .mem in ls. They are preallocated, so don't treat them as a bug.
+```
+
+## The health check, in full
+
+Badger, with the three libraries named above:
+
+<Session guide="libraries-badger" run="health" />
+
+## Related on this site
+
+- [SQLite drivers](/libraries/sqlite-drivers/), for when you want SQL and not keys
+- [Caching](/libraries/caching/), for Ristretto, which Badger itself depends on
+- [Errors](/learn/errors/), for `errors.Is` and why the conflict check uses it
+- [Files and I/O](/learn/os-io/), for the plain-file version of this problem
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and Badger v4.9.6 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

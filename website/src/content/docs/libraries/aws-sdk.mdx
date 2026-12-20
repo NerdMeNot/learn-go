@@ -1,0 +1,164 @@
+---
+title: "Use AWS from Go with the AWS SDK for Go v2"
+description: "What the AWS SDK for Go v2 is, a quick example with no account, three places it bites (silent retries, no timeouts, late errors), and the alternatives."
+sidebar:
+  label: "AWS SDK"
+lib:
+  name: "AWS SDK"
+  job: "use-a-cloud-or-a-platform"
+  facts:
+    what: 'aws-sdk-go-v2 is "the v2 AWS SDK for the Go programming language".'
+    source: "From its README. Each AWS service is its own Go module, and the go.mod files say what they need."
+    repo: "https://github.com/aws/aws-sdk-go-v2"
+    version: "v1.51.1"
+    released: "17 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+You send a message to a queue. The queue stores it, but the reply gets lost on the way back and your code sees a 500. The SDK quietly tries again, the second try works, and your code never hears about it. Then you look in the queue and the message is there twice.
+
+</div>
+
+[The AWS SDK for Go v2](https://github.com/aws/aws-sdk-go-v2) is Amazon's own client for its services: S3, SQS, DynamoDB and many more. You get a client for each service, a method for each thing the service can do, and structs for what goes in and comes out. It also signs every request for you.
+
+## Why it makes sense
+
+An AWS call is an HTTPS request, so [`net/http`](https://pkg.go.dev/net/http) can make one. The hard part is proving who you are. Every request has to be signed with your secret key, and the key has to come from somewhere: an environment variable, a shared config file, a single sign-on session, or the machine you're running on. The SDK looks in those places for you and signs the way AWS expects. For one or two calls, the SDK also has [its signer on its own](https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/aws/signer/v4) for use with `net/http`. I didn't try that here.
+
+For anything bigger, the typed errors, retries and request signing are already done. For a one-off, a shell script that calls the AWS command line is fine.
+
+## Is anyone still looking after it?
+
+Very much. We used v1.51.1, released on 17 December 2026, and the repository was pushed to the same day. It's Apache-2.0 and not archived, and the deps.dev advisory list is empty for the three modules we use (the core, `config` and `service/sqs`). Its [changelog](https://github.com/aws/aws-sdk-go-v2/blob/v1.51.1/CHANGELOG.md) has 12 release entries between 1 and 17 December. That's as of 18 December, and [the full check is at the bottom](#the-health-check-in-full).
+
+Our `go.mod` for one SQS client ended up with 15 AWS-related requirements, 5 we asked for and 10 that `go mod tidy` added.
+
+## A quick example
+
+There's no AWS account or key on the machine that runs these pages, so the page uses a stand-in: a small HTTP server in the same process that understands four SQS calls and keeps messages in a slice. We point the SDK at it with `BaseEndpoint`. Nothing on this page says how real SQS behaves.
+
+The program finds a queue, sends an order, receives it and deletes it, then prints what the stand-in saw.
+
+<Files guide="libraries-aws-sdk" dir="ws" files={['app/main.go', 'fakesqs/fakesqs.go', 'go.mod']} />
+
+<Session guide="libraries-aws-sdk" run="run" />
+
+The last four lines are what you didn't write. Each call carried an `Authorization` header starting `AWS4-HMAC-SHA256`, which is [AWS's request-signing scheme](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html), with the key, region and service name. The key is a made-up example, `AKIDEXAMPLE`.
+
+## What's unusual about it
+
+**Every service is its own Go module.** You `go get` the core, `config`, and one module per service you use. Our program asks for SQS and nothing else, and this is the list of AWS modules in the build:
+
+<Session guide="libraries-aws-sdk" run="mods" />
+
+That's fourteen modules under `github.com/aws/aws-sdk-go-v2`, plus `smithy-go`, which holds the code the generated clients share. `sso`, `ssooidc`, `sts` and `signin` came in through `config`, the module that looks for your credentials.
+
+**Inputs and outputs are pointers.** You write `QueueUrl: aws.String(...)` going in, and `aws.ToString(out.MessageId)` coming out, as the example did. A nil pointer means "not set", which a plain string can't say, and [`aws.ToString`](https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/aws#ToString) gives an empty string instead of a crash if the field is missing.
+
+**Errors come in layers.** Leave out a required field and the SDK refuses before it sends anything. Ask for a queue that isn't there and the service's error code turns into a Go type you can match with `errors.As`. Both, with the stand-in counting requests:
+
+<Session guide="libraries-aws-sdk" run="errs" />
+
+The first never touched the network: the stand-in saw 0 requests. The second is a `*types.QueueDoesNotExist`, and also a [`smithy.APIError`](https://pkg.go.dev/github.com/aws/smithy-go#APIError), which every AWS service error satisfies, so one `errors.As` can read the code for any of them.
+
+<Files guide="libraries-aws-sdk" dir="ws" files={['errs/main.go']} />
+
+## Where it bites
+
+<details>
+<summary>A retry can send the message twice</summary>
+
+The stand-in stores a message and then answers 500, as if the reply got lost on its way back. After that, a service that is just down.
+
+<Session guide="libraries-aws-sdk" run="retry" />
+
+Your code saw no error. The SDK got a 500, sent the request again, and the second try came back fine. But the first had worked, so the queue has two copies. The defaults are [three attempts](https://github.com/aws/aws-sdk-go-v2/blob/v1.51.1/aws/retry/standard.go#L27-L28), and [500, 502, 503 and 504](https://github.com/aws/aws-sdk-go-v2/blob/v1.51.1/aws/retry/standard.go#L62-L69) count as worth retrying. The second part shows the other end: three requests, then an error that says "exceeded maximum number of attempts, 3".
+
+A repeated read is harmless. A repeated "charge this card" isn't. Either make the reader happy with a repeat, or use a FIFO queue, which [can drop duplicate sends](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-exactly-once-processing.html). You can also lower the count with `RetryMaxAttempts` (see the SDK's [retries and timeouts guide](https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-retries-timeouts.html)). I did not run a FIFO queue, because the stand-in doesn't have one.
+
+<Files guide="libraries-aws-sdk" dir="ws" files={['retry/main.go']} />
+
+</details>
+
+<details>
+<summary>With no deadline, a silent server means waiting forever</summary>
+
+The stand-in accepts the request and then never answers. Three calls: a plain `context.Background()`, a one-second deadline, and a read timeout on the HTTP client. I stop watching the first after three seconds, because it wouldn't stop by itself.
+
+<Session guide="libraries-aws-sdk" run="hang" />
+
+The first call was still waiting when I gave up. The SDK has no overall timeout by default. There is [a read timeout in v1.51.1](https://github.com/aws/aws-sdk-go-v2/blob/v1.51.1/internal/timeouts/timeouts.go#L11-L17), but it only switches on if you set `AWS_ENABLE_DEFAULT_SOCKET_TIMEOUT_2026=true`, and the [release notes](https://github.com/aws/aws-sdk-go-v2/blob/v1.51.1/CHANGELOG.md) for 27 August 2026 say the same: "currently available on an opt-in basis". I only ran it without the variable.
+
+The second call gave up on schedule, because the context said so. The third ended too, with the client's [`WithReadTimeout`](https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/aws/transport/http#BuildableClient.WithReadTimeout). It made three requests, because a timeout counts as something to retry. Pass a context with a deadline to every call.
+
+<Files guide="libraries-aws-sdk" dir="ws" files={['hang/main.go']} />
+
+</details>
+
+<details>
+<summary>LoadDefaultConfig says yes when nothing is configured</summary>
+
+I ran this with no region and no credentials anywhere:
+
+<Session guide="libraries-aws-sdk" run="nothing" />
+
+It doesn't, and `cfg.Region` is just empty. The errors turn up on the first real call. Without a region the call fails with "Missing Region". Without credentials it goes down the chain of places to look, then tries three times at `169.254.169.254`, the address of the EC2 instance metadata service, and gives up. On this runner nothing listens there, so the refusal came back at once. The message ends in a connection error, not a sentence about credentials.
+
+Check `cfg.Region` after loading, and make one cheap call at startup.
+
+<Files guide="libraries-aws-sdk" dir="ws" files={['nothing/main.go']} />
+
+</details>
+
+## What else is out there
+
+**[Google Cloud](/libraries/google-cloud/)** is the same idea for Google. One module per service (`go get cloud.google.com/go/firestore@latest` in its README), and by default each client uses Application Default Credentials. The root module is quiet (v0.123.0, September 2025), but `cloud.google.com/go/storage` was v1.72.0 on 17 December. 
+
+**[Azure SDK for Go](/libraries/azure-sdk/)** has "client" modules for using a service and "management" modules for configuring it, and they share one `azcore` module for retries, logging and authentication. The README warns that the old root module is deprecated, so make sure a tutorial uses the `sdk/` modules.
+
+**[client-go](/libraries/client-go/)** talks to a Kubernetes cluster, which is what `kubectl` does. It has a typed clientset, a dynamic client for any resource, and `tools/cache` for writing controllers. Its README says contributions go to `kubernetes/kubernetes`.
+
+**[The Docker client](/libraries/docker-client/)** is a module inside the Moby repository, `github.com/moby/moby/client` (v0.6.4 on 10 December). Moby's README describes the whole project, so use the module's docs on pkg.go.dev. It starts and stops containers through a Docker daemon.
+
+**[Stripe](/libraries/stripe/)** is the official client for payments with Stripe. Its major version is in the import path (`github.com/stripe/stripe-go/v87`), and v87.3.0 came out on 17 December. It isn't a cloud, but the shape is similar: pointer helpers like `stripe.String` in parameter structs.
+
+**[go-github](/libraries/go-github/)** is a typed client for the GitHub REST API. For GraphQL its README points to a different library, `shurcooL/githubv4`. It also puts the major version in the path (v93.0.0, October 2026).
+
+## If an AI writes your AWS SDK code
+
+An assistant will happily write a clean `client.SendMessage(ctx, ...)` and say nothing about any of this. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Every call in the AWS SDK for Go v2 retries by default (3 attempts, on 500, 502, 503 and 504). Treat any write as possibly done twice: make the receiver idempotent or use a FIFO queue's deduplication.
+- Pass a context with a deadline to every call. The SDK sets no timeout of its own, and a silent server blocks a plain context.Background() for good.
+- Check errors with errors.As against the service's types or smithy.APIError. Never match on error text.
+- config.LoadDefaultConfig returning nil does not mean a region or credentials exist. Check cfg.Region, and expect the first call to be where a missing credential shows up.
+- Fields are pointers: use aws.String going in and aws.ToString coming out. Each service is its own module, so run go get for the one you use.
+```
+
+## The health check, in full
+
+The AWS SDK, with the other six clients named above for comparison:
+
+<Session guide="libraries-aws-sdk" run="health" />
+
+GitHub's limit for unauthenticated requests ran out, so the last two columns say "unknown". I read them from the GitHub API on 18 December: none of the seven repositories is archived, and each was pushed to between 17 and 18 December. The scorecard column is a score out of 10 from the OpenSSF project.
+
+## Related on this site
+
+- [context](/learn/context/), for deadlines and cancelation, which the second bite depends on
+- [Errors](/learn/errors/), for `errors.As` and wrapped errors, which the SDK's types build on
+- [Pointers](/learn/pointers/), for why `aws.String` exists
+- [Messaging and RPC](/libraries/messaging-rpc/), for queues and brokers that aren't AWS
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and aws-sdk-go-v2 v1.51.1 (config v1.34.2, credentials v1.22.2, service/sqs v1.55.2) on Linux (arm64). Every output is from a real run against a stand-in for SQS written for this page, so nothing here says how the real service answers, and nothing was run against AWS. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

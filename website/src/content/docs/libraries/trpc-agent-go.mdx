@@ -1,0 +1,171 @@
+---
+title: "Build an agent in Go with tRPC-Agent-Go"
+description: "What Tencent's tRPC-Agent-Go adds to a model call in Go: an agent loop, tools and sessions. A run with no API key, four real bites, and the alternatives."
+sidebar:
+  label: "tRPC-Agent-Go"
+lib:
+  name: "tRPC-Agent-Go"
+  job: "build-an-agent"
+  facts:
+    what: 'tRPC-Agent-Go describes itself as "a Go framework for building production agent systems".'
+    source: "From its README. Add-ons such as other model providers and session stores are separate modules in the same repository, and go list -m all printed 83 lines after a plain go get."
+    repo: "https://github.com/trpc-group/trpc-agent-go"
+    version: "v1.13.0"
+    released: "3 Dec 2026"
+    licence: "Apache-2.0"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your model provider is having a bad afternoon. You call `runner.Run`, and the error it returns is `nil`. You take the text of the last event and show it to your user: "An error occurred during execution. Please contact the service provider." No model wrote that. The library fills it in when an error event arrives with nothing to say. Check `e.Error` before you show anyone an event's text.
+
+</div>
+
+[tRPC-Agent-Go](https://github.com/trpc-group/trpc-agent-go) is Tencent's framework for building agents in Go. You give it a model, some Go functions as tools and an instruction, and it runs the loop for you: ask the model, run the tools it asks for, hand the results back, ask again, until there's an answer. Around that loop it adds sessions, memory, multi-agent setups, graph workflows and OpenTelemetry. We ran only the first few.
+
+## Why it makes sense
+
+For one model call and reading the answer, use the provider's own SDK, or plain `net/http` like [the first-call page](/ai/first-call/) does. A framework buys you nothing there.
+
+It pays off when the program is mostly *around* the model: several tools, a conversation to remember, agents handing work to each other, tracing. The README says the aim is "agent applications that fit Go services: concurrent, observable, easy to deploy". It thanks several Tencent products for "real-world validation", which we can't check from here.
+
+It's a big dependency: after a plain `go get`, `go list -m all` printed [83 lines](#where-it-bites), before Redis or Postgres for sessions.
+
+## Is anyone still looking after it?
+
+Yes. We used v1.13.0, from 3 December 2026, and the last push was 18 December. Apache-2.0, not archived, no known security advisories. The first release, v1.0.0, is from 14 August 2025, and the Go proxy lists 39 versions since, including v1.12.0 on 4 November. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+We have no API key and no model here, so the "model" is a small `httptest` server, `fakeai` (on the second tab), that answers like an OpenAI-compatible provider. It's the only fake: the agent, the runner, the tool and the library's own `openai` model are real, talking HTTP to it. It asks for the calculator, then turns the answer into a sentence.
+
+<Files guide="libraries-trpc-agent-go" dir="ws" files={['app/main.go', 'fakeai/fakeai.go', 'go.mod']} />
+
+<Session guide="libraries-trpc-agent-go" run="run" />
+
+Three things to see. The tool's JSON schema was built from the Go struct, and that's what the model was told. Our description is followed by an "Output schema" line, because [the OpenAI model adds one](https://github.com/trpc-group/trpc-agent-go/blob/v1.13.0/model/openai/openai.go#L1813) to every tool. And one question made many events: a few `preprocessing.*` ones, the call to the tool, its answer, the final text and a `runner.completion`.
+
+## What's unusual about it
+
+**It keeps the conversation for you.** You send the new message with a user ID and a session ID, and the runner keeps the history. Here's what the model was sent on each turn:
+
+<Session guide="libraries-trpc-agent-go" run="memory" />
+
+The second turn sent four messages, because the runner added the first question and answer. A different session or user got a clean start. A new runner, as after a restart, has forgotten Ada. Unless you pass `runner.WithSessionService`, [the runner makes an in-memory one](https://github.com/trpc-group/trpc-agent-go/blob/v1.13.0/runner/runner.go#L401-L404). The Redis, Postgres and other stores are separate modules we didn't run.
+
+**A tool is a plain Go function.** `func(ctx, In) (Out, error)`. The library reflects on `In` and `Out` to build the schemas and unmarshals the model's JSON arguments into `In`, so the struct tags matter a lot.
+
+## Where it bites
+
+We found no bug in the loop itself, only smaller things that compile and pass `go vet`.
+
+<details>
+<summary>A comma in a description cuts it short</summary>
+
+You write a tag the way the README does, with `description=...` inside `jsonschema:"..."`. Here's a rover tool whose latitude is described as "Latitude, in degrees north":
+
+<Session guide="libraries-trpc-agent-go" run="bite3" />
+
+The model is told just "Latitude". The library [splits the tag on commas](https://github.com/trpc-group/trpc-agent-go/blob/v1.13.0/internal/tool/tool.go#L222) and reads each piece as `key=value` or the word `required`. A piece like `in degrees north` is neither, so it's skipped. No error, no log line we saw. The only way to notice is to print the schema.
+
+In that output, `unit` has no `required` in its tag and is listed as required anyway, while `note` isn't. A field [is required unless its JSON tag says `omitempty` or it's a pointer](https://github.com/trpc-group/trpc-agent-go/blob/v1.13.0/internal/tool/tool.go#L407).
+
+We found no other syntax for commas in the code we read. Write the description without them, or give a whole schema by hand with `WithInputSchema`.
+
+<Files guide="libraries-trpc-agent-go" dir="ws" files={['schema/main.go']} />
+
+</details>
+
+<details>
+<summary>Run returns nil when the provider is down, and the answer is made up</summary>
+
+Two runs against the fake provider: in the first it answers every request with a 500, in the second the tool returns an error. The README's example loop, which prints `Delta.Content`, is in there too:
+
+<Session guide="libraries-trpc-agent-go" run="bite2" />
+
+In both, `Run` returned `nil`: that error covers failing to *start*. The provider's failure arrives as an event with `Error` set, and in the first run the final response text is a stock sentence: when an error event has no content, [the runner fills one in](https://github.com/trpc-group/trpc-agent-go/blob/v1.13.0/runner/runner.go#L4383-L4386). If your loop takes that text without looking at `e.Error`, your user sees it.
+
+The README loop printed nothing in either case. It reads streamed chunks, which the README turns on with `GenerationConfig{Stream: true}`; we didn't, and our fake provider can't stream. Without streaming, the text is in `Message.Content` of a `chat.completion` event.
+
+The tool error did *not* end the run: the model was sent `Error: callable tool execution failed: weather service is down`, built from your Go error's text, and got to answer. The model reads and may repeat whatever you put in a tool's error, so write those messages like they're going to a stranger. (The library also logged two timestamped lines, which is why that output varies.)
+
+<Files guide="libraries-trpc-agent-go" dir="ws" files={['errors/main.go']} />
+
+</details>
+
+<details>
+<summary>The tool loop has no limit unless you set one</summary>
+
+Now a model that never stops asking for the tool. We cancel the context after 25 calls so the program can end, then repeat with `WithMaxToolIterations(3)`:
+
+<Session guide="libraries-trpc-agent-go" run="bite1" />
+
+By default there's no cap: the option's own comment says a value of zero or less means "no limit is applied (default, preserves existing behavior)", [in `option.go`](https://github.com/trpc-group/trpc-agent-go/blob/v1.13.0/agent/llmagent/option.go#L429-L435). With the limit, the fourth call to the model is refused and you get an error event. A `context` with a deadline is the other brake. `WithMaxLLMCalls` has the same default; we didn't run it.
+
+<Files guide="libraries-trpc-agent-go" dir="ws" files={['runaway/main.go']} />
+
+</details>
+
+<details>
+<summary>The module path isn't the GitHub path, and the add-ons are other modules</summary>
+
+You copy the repository's URL into `go get`. In a fresh module:
+
+<Session guide="libraries-trpc-agent-go" run="modpath" />
+
+The module is `trpc.group/trpc-go/trpc-agent-go`, though the code lives under `github.com/trpc-group/`, and `go get` with the GitHub path says so at length. The README's imports are right, so this bites if you, or your assistant, type the URL from memory.
+
+The bigger surprise is the fifth command. `model/anthropic` is in the repository, and `go list` can't find it, because it's [its own module](https://github.com/trpc-group/trpc-agent-go/tree/v1.13.0/model/anthropic), with its own `go.mod` and version tags. At v1.13.0 we counted 77 `go.mod` files outside `examples/`, one of them the main module (from GitHub's file tree at the tag, not a run). They include the Anthropic, Gemini, Bedrock and Ollama models, and the Redis, Postgres, MySQL and other session stores. Adding the Anthropic one also upgraded two other modules, `gjson` and `x/sync`. That keeps a Redis client out of your binary, and it means "upgrade the library" can be several `go get` lines.
+
+</details>
+
+## What else is out there
+
+All of these are alive and none is archived.
+
+**[Eino](/libraries/eino/)** is ByteDance's framework, described in its repository as "the ultimate LLM/AI application development framework in Go". It's at v0.9.24 (14 December 2026), before 1.0. It suits typed chains and graphs.
+
+**[Genkit](/libraries/genkit/)** is Google's framework for AI features, with flows, tools and a local developer UI. Its Go module is `github.com/firebase/genkit/go` (v1.15.0, 8 December 2026).
+
+**[ADK for Go](/libraries/adk-for-go/)** is Google's Agent Development Kit, for agents, tools and multi-agent setups. Its module is `google.golang.org/adk/v2` (v2.10.0, 15 December 2026).
+
+**[LangChainGo](/libraries/langchaingo/)** is the LangChain ideas in Go: chains, retrievers and a long list of integrations. It's at v0.1.18 (14 December 2026), MIT.
+
+tRPC-Agent-Go fits if built-in sessions, memory and many storage backends are what you're missing, or you're already in the tRPC ecosystem.
+
+## If an AI writes your tRPC-Agent-Go code
+
+Its first example will probably work. These are what it won't think to do:
+
+```text title="AGENTS.md or CLAUDE.md"
+- The import path is trpc.group/trpc-go/trpc-agent-go, never github.com/trpc-group/.... Model providers other than OpenAI-compatible ones and the session stores are separate modules: go get them by their own path.
+- Check e.Error on every event from runner.Run before using its text. Run's own error only covers failing to start, and an error event's content can be a stock "An error occurred during execution" sentence.
+- Set llmagent.WithMaxToolIterations on every agent. The default is no limit.
+- In a jsonschema struct tag, do not put commas in description=. Everything after the comma is dropped. A field is required unless its json tag has omitempty or it is a pointer. Print the tool's schema once to check it.
+- Text of a tool's returned error is sent to the model. Keep secrets and internal detail out of those messages.
+- Without runner.WithSessionService, history lives in memory and disappears on restart. Reuse one session ID per conversation.
+```
+
+## The health check, in full
+
+tRPC-Agent-Go and the four libraries above:
+
+<Session guide="libraries-trpc-agent-go" run="health" />
+
+## Related on this site
+
+- [Your first model call dies mid-sentence](/ai/first-call/), for the same job with `net/http`
+- [OpenAI SDK](/libraries/openai-sdk/) and [Anthropic SDK](/libraries/anthropic-sdk/), for the model call alone
+- [Context](/learn/context/), for the deadline that stops a runaway loop
+- [Errors](/learn/errors/), for the error style that an error inside an event steps away from
+- [Interfaces](/learn/interfaces/), for `model.Model`, a two-method interface you could fake
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and tRPC-Agent-Go v1.13.0 on Linux (arm64). Every output is from a real run. No real model was called: the model is a stand-in `httptest` server (the `fakeai` package) that doesn't speak the streaming format, so streaming, graph agents, multi-agent teams, MCP, the evaluation tools and every storage backend were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

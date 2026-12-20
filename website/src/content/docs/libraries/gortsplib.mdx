@@ -1,0 +1,162 @@
+---
+title: "Read camera streams in Go with gortsplib"
+description: "Read an RTSP camera stream in Go with gortsplib: a runnable example, four places it bites with real runs (timestamps, lost packets, a panic), and alternatives."
+sidebar:
+  label: "gortsplib"
+lib:
+  name: "gortsplib"
+  job: "work-with-audio-and-video"
+  facts:
+    what: 'gortsplib is an "RTSP client and server library for the Go programming language", "written for MediaMTX".'
+    source: "From its README. It needs Go 1.26 or later."
+    repo: "https://github.com/bluenviron/gortsplib"
+    version: "v5.7.1"
+    released: "1 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "17 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Somebody gives you a security camera's address, `rtsp://something/stream`, and you assume you'll ask it for a picture. You won't get one. What comes down the wire is a trickle of small network packets, and a single video frame can be spread over several of them. In the program below, one keyframe turns up in three pieces. gortsplib does the connecting and negotiating, then hands you the pieces.
+
+</div>
+
+[gortsplib](https://github.com/bluenviron/gortsplib) is a client and a server for RTSP, the protocol a lot of IP cameras use to hand out video. Its README says it was written for [MediaMTX](https://github.com/bluenviron/mediamtx), a media server from the same people. You can read a stream, be the camera, or pass one along.
+
+## Why it makes sense
+
+The standard library has nothing for RTSP. Doing it yourself means reading [RFC 2326](https://datatracker.ietf.org/doc/html/rfc2326), then the packet format, then how each codec is cut into packets. The README lists the formats gortsplib knows: H264, H265, AV1, VP8, VP9, M-JPEG, Opus, AAC, G711 and more.
+
+You might not need any of that. If your camera has a snapshot over plain HTTP, `net/http` will do. If you want to record or convert a stream and don't mind running `ffmpeg`, the FFmpeg options below are less work. And gortsplib doesn't turn video into pixels: you get compressed H264 frames. The README's example that decodes them [needs cgo and the FFmpeg libraries installed](https://github.com/bluenviron/gortsplib/blob/v5.7.1/examples/client-play-format-h264-to-jpeg/main.go#L29).
+
+## Is anyone still looking after it?
+
+Yes. We used v5.7.1, released on 1 December 2026, and someone pushed to the repository on 17 December. It's MIT licensed, not archived, with no known security advisories, as of 18 December ([full check at the bottom](#the-health-check-in-full)). The newest v4 release is from 31 January 2026, so if you copy an old example, check that its import path ends in `/v5`.
+
+## A quick example
+
+There's no camera in the test machine, so `cam/cam.go` is a stand-in: a small RTSP server, also built with gortsplib, that sends fake H264 frames with the right NAL unit types and sizes but no picture inside. It runs on `127.0.0.1`.
+
+`app/main.go` is the part you'd write for a real camera: connect, ask what's on offer, set up the video, register a callback, play. The camera sends twenty frames, a keyframe first and then every fifth, and we print the first seven. How many packets does a 3,000 byte keyframe need, and a 400 byte frame?
+
+<Files guide="libraries-gortsplib" dir="ws" files={['app/main.go', 'cam/cam.go', 'go.mod']} />
+
+<Session guide="libraries-gortsplib" run="run" />
+
+Three packets and one. The keyframe is split, so the callback returns early on `ErrMorePacketsNeeded`: the decoder says "need more packets" for the first two pieces, which is normal.
+
+The PTS (presentation timestamp) is in ticks of the stream's clock, 90,000 a second for H264, so 3,600 ticks is 40 ms, or 25 frames a second. The transport is `UDP` because the client tries that first and [switches to TCP by itself](https://github.com/bluenviron/gortsplib/blob/v5.7.1/client.go#L512) if it must.
+
+## What's unusual about it
+
+**It works on packets.** You get RTP packets in a callback, and a small decoder per format (`CreateDecoder`) joins them into frames (access units).
+
+**The order matters.** `Describe` asks what's there, `Setup` picks a media, `OnPacketRTP` says what to do with its packets, `Play` starts it. Callbacks run on the library's goroutines, hence the `atomic.Int64` counters.
+
+**It logs to the standard logger by default.** When packets go missing or the transport switches to TCP, the client calls `log.Println` unless you [give it a function](https://github.com/bluenviron/gortsplib/blob/v5.7.1/client.go#L717-L733). The server's [OnStreamWriteError](https://github.com/bluenviron/gortsplib/blob/v5.7.1/server_session.go#L513-L522) falls back to a log line too, and is only called if your handler implements it (the optional-interface trick from [interfaces in practice](/learn/interfaces-in-practice/)).
+
+## Where it bites
+
+<details>
+<summary>PacketPTS says "no" until it has seen a keyframe</summary>
+
+I met this writing the example above: my first version asked for the timestamp once per frame, after decoding, and every frame came out at `0`. Here's a cleaner version. You join a camera that's been running a while, so three ordinary frames arrive before the next keyframe, and you print what `PacketPTS` says for each:
+
+<Session guide="libraries-gortsplib" run="bite1" />
+
+The second value answers "do you know yet?". [Only keyframe packets count](https://github.com/bluenviron/gortsplib/blob/v5.7.1/pkg/format/h264.go#L121-L179), and [until one has gone past, the decoder returns `0, false`](https://github.com/bluenviron/gortsplib/blob/v5.7.1/pkg/rtptime/global_decoder.go#L72-L76). After that it adds up the gaps between packet timestamps, so frame 5 is 3,600 ticks later. Look only at the first value and your first frames all happen at time zero. My first version never got a `true`: a split keyframe has to be recognised on its *first* packet, and I only asked on the last.
+
+So ask on every packet, first thing, and skip the packet when the answer is no. [The library's own example does](https://github.com/bluenviron/gortsplib/blob/v5.7.1/examples/client-play-format-h264/main.go#L90-L94).
+
+<Files guide="libraries-gortsplib" dir="ws" files={['bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>A big keyframe loses packets, and nothing returns an error</summary>
+
+Now you're the camera. One keyframe is a megabyte, which comes to 691 packets. You hand them to `WritePacketRTP`, check the error every time, and nothing complains. One reader on TCP, with the server's defaults and then with a bigger queue:
+
+<Session guide="libraries-gortsplib" run="bite2" />
+
+(One run each. The count changed between runs, from about ten to a couple of hundred.) With the default, packets go missing and `WritePacketRTP` still returned `nil` every time. The server queues outbound packets per reader, with a [default size of 256](https://github.com/bluenviron/gortsplib/blob/v5.7.1/server.go#L178-L179). When a packet doesn't fit, [it's thrown away for that reader](https://github.com/bluenviron/gortsplib/blob/v5.7.1/server_stream_format.go#L143-L147) and your handler's `OnStreamWriteError` hears about it, or, without one, the log gets a "write queue is full". The call you made sees none of it. The client noticed too, through its `OnPacketsLost` callback.
+
+Implement `OnStreamWriteError`, even if it only counts, and set `WriteQueueSize` above your largest frame in packets (a power of two, or `Start` errors). 1024 fixed it here.
+
+<Files guide="libraries-gortsplib" dir="ws" files={['bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>OnPacketRTPAny before SetupAll listens to nothing</summary>
+
+`OnPacketRTPAny` sounds convenient: you don't have to say which media. So you register it early. Same stream, ten packets sent, and the only difference is the order:
+
+<Session guide="libraries-gortsplib" run="bite3" />
+
+No error, no panic, no log line, and it's never called. [`OnPacketRTPAny` loops over the media set up so far](https://github.com/bluenviron/gortsplib/blob/v5.7.1/client.go#L2535-L2544) and attaches your callback to each, so before `Setup` there's nothing to attach it to. Register callbacks after `SetupAll`.
+
+<Files guide="libraries-gortsplib" dir="ws" files={['bite3/main.go']} />
+
+</details>
+
+<details>
+<summary>A packet with the wrong payload type crashes the server</summary>
+
+For anyone who forwards packets or builds them by hand: the stream was set up for payload type 96, and we write a packet that says 97:
+
+<Session guide="libraries-gortsplib" run="bite4" />
+
+Instead of an error, the program dies with a nil pointer dereference inside gortsplib, because [the stream looks up the format by payload type and uses the result unchecked](https://github.com/bluenviron/gortsplib/blob/v5.7.1/server_stream.go#L144-L146). Take the payload type from the format (`PayloadType()`) rather than hard-coding it.
+
+<Files guide="libraries-gortsplib" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+## What else is out there
+
+None of these does what gortsplib does. They sit at different points on the road from a camera to a file.
+
+**[go-astiav](/libraries/go-astiav/)** is FFmpeg's libraries (libav) called from Go. It needs cgo and FFmpeg installed, and its README says it only works with one FFmpeg version (n9.0 when we looked) and that breaking changes will come without a `v2`. It's at v0.43.0, and fits decoding, encoding, scaling or filtering video, which gortsplib leaves alone.
+
+**[ffmpeg-go](/libraries/ffmpeg-go/)** builds an `ffmpeg` command line from Go and runs it, so you need `ffmpeg` on your `PATH` and no cgo. It fits converting a file, cutting a clip or grabbing a thumbnail. The last commit was in May 2024, and the newest release, v0.5.0, is from August 2023.
+
+**[beep](/libraries/beep/)** decodes and plays WAV, MP3, Ogg Vorbis, FLAC and MIDI, and writes WAV. Its README says it supports stereo audio only. It plays through a sound device, so we haven't run it.
+
+**[mp4ff](/libraries/mp4ff/)** reads and writes MP4 files box by box, especially the fragmented kind used for streaming (DASH, HLS, CMAF). It was pushed to on the day we checked.
+
+**[tag](/libraries/tag/)** reads the title, artist, album and artwork from MP3, M4A, FLAC and Ogg files, and that's all it does. The last commit was in July 2024, which for a reader of a stable format might mean it's finished.
+
+## If an AI writes your gortsplib code
+
+An assistant will write a client that connects and prints something. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Register OnPacketRTP and OnPacketRTPAny after Setup or SetupAll, never before. Before it, they silently attach to nothing.
+- Call client.PacketPTS on every packet, first, and return when ok is false. A false means no timestamp yet (no keyframe seen), and the 0 that comes with it is not a time.
+- When decoding RTP, treat rtph264.ErrMorePacketsNeeded as "wait for the next packet", not as a failure.
+- When serving, implement OnStreamWriteError and set WriteQueueSize (a power of two) above the packet count of your biggest frame. A nil from WritePacketRTP does not mean the reader got the packet.
+- Packets given to ServerStream.WritePacketRTP must carry the payload type of the format they belong to, or it panics.
+```
+
+## The health check, in full
+
+gortsplib, with the five libraries named above. GitHub's rate limit ran out partway through, so four rows say "unknown". Asking GitHub directly on 18 December 2026: none of the five is archived, and the last pushes were go-astiav 29 October 2026, ffmpeg-go 24 May 2024, beep 16 July 2025, mp4ff 18 December 2026 and tag 30 July 2024.
+
+<Session guide="libraries-gortsplib" run="health" />
+
+## Related on this site
+
+- [Goroutines](/learn/goroutines/), for what it means that the library calls your callback from its own goroutine
+- [Interfaces in practice](/learn/interfaces-in-practice/), for handlers that implement only the methods they care about
+- [Memory model and atomics](/learn/memory-model-atomics/), for why the packet counters are `atomic.Int64`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and gortsplib v5.7.1 on Linux (arm64). Every output is from a real run. We had no camera: server and client run in one process on loopback with fake H264 frames. Real-network packet loss, RTSPS, passwords, decoding frames to pictures and the other libraries were not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,166 @@
+---
+title: "Serve HTTP with fewer allocations in Go using fasthttp"
+description: "What fasthttp does differently from net/http in Go, a quick example, three places it bites with real runs (reused buffers, no cancel, 4 MB limit), and options."
+sidebar:
+  label: "fasthttp"
+lib:
+  name: "fasthttp"
+  job: "do-audio-video-or-low-level-networking"
+  facts:
+    what: 'fasthttp is a "Fast HTTP package for Go. Tuned for high performance."'
+    source: "From its repository description. It needs three modules besides itself: klauspost/compress, valyala/bytebufferpool and molecule-man/go-brrr."
+    repo: "https://github.com/valyala/fasthttp"
+    version: "v1.83.0"
+    released: "13 Dec 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+The first section of the fasthttp README is called "fasthttp might not be for you!" It goes on to say that for most cases `net/http` is much better. I like that. So here's the other half of the story. You write a tiny server that remembers who visited. Three people visit: Ada, Bob and Cyd. You print your list, and it says `cyd cyd cyd`. No error, no panic, nothing in the logs. It's the library doing exactly what it said it would.
+
+</div>
+
+[fasthttp](https://github.com/valyala/fasthttp) is a whole HTTP server and client written from scratch, for people who need to answer a very large number of small requests without making the garbage collector's life hard. It isn't a wrapper around `net/http`. Its handlers look different, its request object is different, and almost everything it hands you is a `[]byte` instead of a `string`.
+
+## Why it makes sense
+
+Be honest with yourself first. If your service waits on a database for most of each request, shaving microseconds off the HTTP layer won't show up anywhere. Use [`net/http`](https://pkg.go.dev/net/http). It speaks HTTP/2, it streams bodies, and far more people have tested it. The fasthttp README says the same: unless you handle "thousands of small to medium requests per second" and need "a consistent low millisecond response time", it "might not be for you".
+
+It makes sense when you've measured, and the cost really is per-request work in the HTTP layer: lots of tiny requests, where allocating and collecting garbage for each one is a cost you can see in a profile. Then the numbers in [the quick example](#a-quick-example) are why you'd look at it.
+
+One more thing: if you're here because you like [Fiber](/libraries/fiber/), this is what's underneath it. The buffer-reuse bite below is one that page shows for Fiber too.
+
+## Is anyone still looking after it?
+
+Yes, actively. We used v1.83.0, released 13 December 2026, and the repository's last push was on 18 December. MIT, not archived, no known security advisories, as of 18 December. The README says Go 1.26 or newer is required and that CI tests Go 1.26 and 1.27. [The full check is at the bottom](#the-health-check-in-full), but GitHub's rate limit blocked the "archived" and "last push" columns of that table, so those two facts came from GitHub's API directly.
+
+## A quick example
+
+A handler, a server on a free local port, and two different clients: the standard library's, and fasthttp's own. Before you run it, guess what the `Server` header says, and whether `net/http`'s client will be happy.
+
+<Files guide="libraries-fasthttp" dir="ws" files={['app/main.go', 'go.mod']} />
+
+<Session guide="libraries-fasthttp" run="run" />
+
+It's plain HTTP on the wire, so any client works. The difference is the handler. It gets a `*fasthttp.RequestCtx` and writes into it, there's no `ResponseWriter`, and `ctx.Path()` and `ctx.Method()` are byte slices (they printed fine with `%s`). `fasthttp.Get(nil, url)` takes a buffer to append the body to, so you can reuse one between calls.
+
+Is it actually cheaper? Here's the same tiny "Hello, world!" answer from fasthttp and from `net/http`, 50,000 requests each down one connection, counting allocations in the whole process:
+
+<Session guide="libraries-fasthttp" run="allocs" />
+
+That's one run on a shared 4-CPU arm64 VM, and the time column will move around. The allocation column is the interesting one: the fasthttp server and my raw client allocated almost nothing per request, and `net/http` allocated a dozen or so. That's the whole idea of the library. It's also a tiny, easy case, so please try your own handler before deciding anything. The README has [much larger benchmarks](https://github.com/valyala/fasthttp/blob/v1.83.0/README.md#http-server-performance-comparison-with-nethttp) on an Intel Xeon. We haven't run those, so we won't quote them.
+
+<details>
+<summary>The allocation program</summary>
+
+<Files guide="libraries-fasthttp" dir="ws" files={['allocs/main.go']} />
+
+</details>
+
+## What's unusual about it
+
+**It isn't `net/http`.** The handler is a `func(ctx *fasthttp.RequestCtx)`, not an `http.Handler`, so middleware written for `net/http` doesn't plug in. There's [an adapter](https://pkg.go.dev/github.com/valyala/fasthttp/fasthttpadaptor) for running a `net/http` handler, but the README says it's "better to write fasthttp request handlers by hand". (We didn't run the adapter.)
+
+**Everything is borrowed.** `ctx.Path()`, `ctx.Method()`, `QueryArgs().Peek(...)` and friends give you bytes that live in the server's reused buffers. They're [valid until your handler returns](https://github.com/valyala/fasthttp/blob/v1.83.0/server.go#L1216-L1219), and that's the next section.
+
+**No router.** The README's FAQ says there are no plans to add one, and lists third-party routers instead.
+
+**Bodies are buffered.** Unless you turn on [`StreamRequestBody`](https://github.com/valyala/fasthttp/blob/v1.83.0/server.go#L496-L503), `ctx.PostBody()` reads the whole body into memory first. That's also why there's a size limit, below.
+
+**HTTP/2 is separate.** The README's FAQ says [HTTP/2 support](https://github.com/fasthttp/http2) is "in progress", and lists "supports HTTP/2.0" under what `net/http` does better.
+
+## Where it bites
+
+<details>
+<summary>The list of visitors that says cyd cyd cyd</summary>
+
+Here's the visitor list. The handler saves the name twice: once as the `[]byte` that `Peek` returned, and once as a `string` it copied. Three people visit in a row on one connection.
+
+<Session guide="libraries-fasthttp" run="keep" />
+
+The saved bytes aren't a copy. They're a window onto the buffer fasthttp uses to read the request, and the next request on that connection writes into the same buffer. By the end, all three windows look at "cyd". Compare that with the line below it: `string(name)` makes a copy, and the copy is right.
+
+The docs do say it: [the bytes are valid until the handler returns](https://github.com/valyala/fasthttp/blob/v1.83.0/server.go#L1236-L1238), and `RequestHandler` [must call `ctx.TimeoutError()` before returning](https://github.com/valyala/fasthttp/blob/v1.83.0/server.go#L137-L143) if it keeps references to the context or its parts. But nothing makes you read that. I only ran this on one connection, so I can't tell you how often it would hit with many. The fix is cheap: copy with `string(...)` or `bytes.Clone` before you store, send to a goroutine, or put it in a cache.
+
+<Files guide="libraries-fasthttp" dir="ws" files={['keep/main.go']} />
+
+</details>
+
+<details>
+<summary>The caller leaves and the handler never hears about it</summary>
+
+In `net/http`, `r.Context()` is cancelled when the client goes away, so you can stop a slow query nobody is waiting for. `RequestCtx` implements `context.Context` too, so you'd expect the same. Both servers below pretend to work for 600 milliseconds, and the caller gives up after 100:
+
+<Session guide="libraries-fasthttp" run="gone" />
+
+`ctx.Done()` didn't fire. The source says why: [it's only closed when the server is shutting down](https://github.com/valyala/fasthttp/blob/v1.83.0/server.go#L3557-L3567), because "creating a new channel for every request is just too expensive". So a database call that takes `ctx` as its context will keep running after the caller has left. I didn't try a fix here. The docs for `RequestHandler` point at [`TimeoutHandler`](https://pkg.go.dev/github.com/valyala/fasthttp#TimeoutHandler) when "response time must be limited", and you can always make your own `context.WithTimeout` inside the handler.
+
+<Files guide="libraries-fasthttp" dir="ws" files={['gone/main.go']} />
+
+</details>
+
+<details>
+<summary>A 5 MB upload gets a 413</summary>
+
+You're accepting an upload, and `net/http` has never complained about size. Here are 1, 4 and 5 MB sent to each server:
+
+<Session guide="libraries-fasthttp" run="big" />
+
+fasthttp refuses bodies over [4 MB by default](https://github.com/valyala/fasthttp/blob/v1.83.0/server.go#L2556-L2560) with `413 Request Entity Too Large`. It's a fair default, since it buffers the body. What your client sees is a race, though: fasthttp answers and hangs up while the client may still be sending. In twelve runs we got the 413 six times and `connection reset by peer` the other six, and the run above is one of the 413s. It's also a surprise when you're moving from `net/http`. `Server.MaxRequestBodySize` raises it, and a value of zero or less [selects the default, it doesn't turn the limit off](https://github.com/valyala/fasthttp/blob/v1.83.0/server.go#L352-L355). The source also warns that a very high limit can let one request use a lot of memory, so set it to what you can really afford. For big uploads, `StreamRequestBody` is the other way. I didn't run either setting here.
+
+<Files guide="libraries-fasthttp" dir="ws" files={['big/main.go']} />
+
+</details>
+
+## What else is out there
+
+This job on the Libraries page is "Do audio, video or low-level networking", so these are neighbours, not substitutes. Which one fits depends on what you're building.
+
+**[net/http](https://pkg.go.dev/net/http)**, from the standard library, is the usual answer for HTTP. Pick it unless you've measured.
+
+**[Pion WebRTC](/libraries/pion-webrtc/)** is WebRTC in pure Go: audio, video and data channels. It's for peer-to-peer calls and media. Its newest release is v4.2.30, and the health check found a v5 release candidate.
+
+**[LiveKit SDK](/libraries/livekit-sdk/)** gives you rooms, tokens and server-side participants. It's where a voice agent starts, and it talks to a LiveKit server.
+
+**[quic-go](/libraries/quic-go/)** is QUIC and HTTP/3, if you need the protocol under HTTP/3 itself.
+
+**[gnet](/libraries/gnet/)** is an event-loop networking framework for very many connections. It's below HTTP: you're working with bytes on connections, not requests. It's also quieter than the others, with its newest release from July 2026.
+
+**[miekg/dns](/libraries/miekg-dns/)** builds or queries DNS.
+
+## If an AI writes your fasthttp code
+
+An assistant that knows `net/http` well will happily write `net/http` habits into a fasthttp handler. These come only from what ran on this page:
+
+```text title="AGENTS.md or CLAUDE.md"
+- In fasthttp handlers, never keep bytes from ctx (Path, Method, QueryArgs().Peek, PostBody and so on) after the handler returns. Copy with string(...) or bytes.Clone before storing, caching or passing to a goroutine.
+- Do not rely on ctx.Done() to learn that the client left. It closes only when the server shuts down. Use your own timeout.
+- A request body over 4 MB is refused by default (a 413, or a connection reset if the client is still sending). Set Server.MaxRequestBodySize on purpose, and remember that zero or less selects the default.
+- fasthttp is not net/http: handlers are func(*fasthttp.RequestCtx), and net/http middleware does not plug in.
+```
+
+## The health check, in full
+
+fasthttp, with the five libraries named above for comparison:
+
+<Session guide="libraries-fasthttp" run="health" />
+
+GitHub's unauthenticated limit was used up, so its last two columns say "unknown". From GitHub's own API on 18 December 2026: fasthttp, Pion WebRTC, LiveKit's SDK, quic-go, gnet and miekg/dns are all not archived. The last pushes were 18 December for fasthttp, Pion and quic-go, 15 December for the LiveKit SDK, 2 December for miekg/dns and 9 July for gnet.
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the standard library's handlers, servers and clients
+- [Context and cancellation](/learn/context/), for what `r.Context()` does that `RequestCtx` doesn't
+- [Fiber](/libraries/fiber/), which is built on fasthttp
+- [chi](/libraries/chi/), for a router that stays on `net/http`
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and fasthttp v1.83.0 on Linux (arm64). Every program on the page is complete and every output is from a real run of it. The servers and clients all ran in one process on the loopback interface. The adapter, `TimeoutHandler`, `MaxRequestBodySize` and `StreamRequestBody` were read about, not run. The health table and the allocation table are one run each and change between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

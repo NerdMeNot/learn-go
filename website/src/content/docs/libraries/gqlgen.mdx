@@ -1,0 +1,181 @@
+---
+title: "Document and serve a GraphQL API in Go with gqlgen"
+description: "What gqlgen generates from a GraphQL schema, a quick example with docs read back from the server, four places it bites with real runs, and the alternatives."
+sidebar:
+  label: "gqlgen"
+lib:
+  name: "gqlgen"
+  job: "document-your-api"
+  facts:
+    what: 'gqlgen is "a Go library for building GraphQL servers without any fuss".'
+    source: "From its README. It is a code generator as well as a library, so a project that uses it picks up a dozen indirect dependencies."
+    repo: "https://github.com/99designs/gqlgen"
+    version: "v0.17.98"
+    released: "22 Oct 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "18 Dec 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Three books, and the database hiccups while looking up the author of the second one. What does the client get? Two good books and one hole? No: `"data": null`, with a `200 OK` on top, and nothing from the other two books. That's how GraphQL is specified, and it's the first thing a REST person trips over.
+
+</div>
+
+[gqlgen](https://github.com/99designs/gqlgen) is for the case where your API is a [GraphQL](https://graphql.org/learn/) one. You write the schema first, a file that lists your types and what can be asked of them. Then `go tool gqlgen generate` writes the plumbing, and you fill in the functions that fetch the data.
+
+## Why it makes sense
+
+The README's pitch is a [schema-first approach](https://github.com/99designs/gqlgen#what-is-gqlgen), type safety ("You should never see `map[string]interface{}` here") and code generation. A description you write next to a field in the schema shows up in GraphQL tools, and it also lands as a comment on the generated Go struct.
+
+Now the part where I talk you out of it. If you have one frontend, written by your own team, that always wants the same shapes, GraphQL is extra machinery. Plain `net/http` handlers returning JSON, described with OpenAPI, will do.
+
+GraphQL earns its keep when several clients, such as a phone app, a website and a partner, each want a different slice of the same data.
+
+## Is anyone still looking after it?
+
+Yes. We used v0.17.98, released on 22 October 2026, and the repository was pushed to on 18 December. It's MIT licensed, not archived, and deps.dev lists no advisories for that version. (As of 18 December. [Full check at the bottom](#the-health-check-in-full).)
+
+The version starts with 0, and [semantic versioning](https://semver.org/#spec-item-4) says a 0.y.z version is for initial development, where anything may change. Pin the version and read the release notes when you bump it.
+
+## A quick example
+
+A tiny library API: books and their authors. Look at the schema first; the text in quotes is documentation.
+
+<Files guide="libraries-gqlgen" dir="ws" files={['app/graph/schema.graphqls', 'app/gqlgen.yml', 'app/graph/schema.resolvers.go', 'app/graph/resolver.go', 'app/main.go', 'go.mod']} />
+
+`schema.resolvers.go` is the only file with real logic: `Books` returns the list and `Book` finds one by id. The `tool` line in `go.mod` is how `go tool gqlgen` finds the generator.
+
+The session generates, shows what came out, then runs the program. It starts the server with `httptest`, asks for a book, and then asks the server to describe itself:
+
+<Session guide="libraries-gqlgen" run="run" />
+
+We wrote a schema with two types and a query, and `generated.go` is 2,676 lines with a header that says not to edit it. The descriptions we wrote in the schema are now comments on the structs.
+
+The second answer is the docs. `title` has a description because we wrote one, and `id` and `author` say `null` because we didn't. A GraphQL playground reads exactly this. (The [template gqlgen's own `init` command uses](https://github.com/99designs/gqlgen/blob/v0.17.98/plugin/servergen/server.gotpl) serves a playground.)
+
+## What's unusual about it
+
+**The schema comes first.** The Go types and the resolver interfaces are generated from it, so the descriptions you write and the code the server runs start from one file.
+
+**You write resolvers, and only where they're needed.** In the quick example the `Book` struct has an `Author` field, so gqlgen reads it directly. When we mark a field `resolver: true` in `gqlgen.yml`, gqlgen asks a function instead, one call per parent object. That's what makes the next bite possible.
+
+**Your resolver file is regenerated around your code.** Its header says "any resolver implementations will be copied through when generating and any unknown code will be moved to the end". Keep your own helpers in other files, like `resolver.go`.
+
+**Errors ride inside a 200.** GraphQL responses have `data` and `errors` side by side.
+
+## Where it bites
+
+Four things. The "database" in each is a map with a counter, or a function that fails on purpose.
+
+<details>
+<summary>One database query per book</summary>
+
+Six books by two authors. The query asks for each book's title and its author's name. How many database queries do you reckon that takes? Then the same query again, with a loader:
+
+<Session guide="libraries-gqlgen" run="bite1" />
+
+Seven: one for the list, then one author lookup per book, though there are only two authors. `Book.author` has its own resolver, so gqlgen calls it once per book. That's the N+1 problem, and [gqlgen's docs](https://gqlgen.com/reference/dataloaders/) recommend [vikstrous/dataloadgen](https://github.com/vikstrous/dataloadgen) for the cure.
+
+The loader collects the `Load` calls made within a millisecond and hands them to one batch function. Each request gets its own loader from a little HTTP middleware, as the docs do.
+
+<Files guide="libraries-gqlgen" dir="ws" files={['bite1/graph/schema.resolvers.go', 'bite1/graph/loader.go', 'bite1/graph/resolver.go', 'bite1/gqlgen.yml', 'bite1/main.go']} />
+
+</details>
+
+<details>
+<summary>One failing field can empty the whole answer</summary>
+
+This is the lede. The lookup fails for the second of three books. The first query asks for `author`, which the schema says is `Author!`, with the exclamation mark meaning "never null". The second asks for `editor`, which is `Author` without one. Both hit the same failure:
+
+<Session guide="libraries-gqlgen" run="bite2" />
+
+When a field that can't be null fails, the [spec says](https://spec.graphql.org/October2021/#sec-Errors-and-Non-Null-Types) the null moves up to the nearest parent that can be null. Here that's all the way to `data`, because `books` is `[Book!]!` too. With `editor` nullable, only that one field is `null`, and the error arrives with a `path` pointing at it.
+
+If a resolver can fail, think hard before putting `!` on its field.
+
+Look at the `message` too. That's the Go error's text, handed to the client as it was: a database address and port. The third run uses `SetErrorPresenter` ([gqlgen's docs on errors](https://gqlgen.com/reference/errors/)) to log the real error and send `internal error` instead.
+
+<Files guide="libraries-gqlgen" dir="ws" files={['bite2/graph/schema.graphqls', 'bite2/graph/resolver.go', 'bite2/main.go']} />
+
+</details>
+
+<details>
+<summary>A short query can ask for a huge answer</summary>
+
+Here a book has an author, and an author has books, so a client can ask for `books { author { books { author ... } } }` as deep as it likes. Guess how fast the answer grows as the query grows by 26 bytes at a time:
+
+<Session guide="libraries-gqlgen" run="bite3" />
+
+The query went from 19 bytes to 123 and the answer from 212 bytes to over 27,000. Nothing in gqlgen stops that by default. [`extension.FixedComplexityLimit`](https://gqlgen.com/reference/complexity/) is the switch: with a limit of 10, five levels still go through and seven are turned away with `COMPLEXITY_LIMIT_EXCEEDED`.
+
+The number it reports is not the answer's size. [Each field in the query counts as one](https://github.com/99designs/gqlgen/blob/v0.17.98/complexity/complexity.go#L132-L138), however long the lists behind it are. So the limit really means "no query this long", and a harmless query with fifty fields is stopped too.
+
+The [doc comment on `ComplexityLimit`](https://github.com/99designs/gqlgen/blob/v0.17.98/graphql/handler/extension/complexity.go#L16-L18) says a rejected query gets a 422 status. In this run it got 200, so check what your own clients see.
+
+<Files guide="libraries-gqlgen" dir="ws" files={['bite3/main.go', 'bite3/graph/schema.graphqls']} />
+
+</details>
+
+<details>
+<summary>With handler.New, the docs are switched off</summary>
+
+You build the server, add a POST transport, and ask it to describe a type. Then you do it again with one more line:
+
+<Session guide="libraries-gqlgen" run="bite4" />
+
+`handler.New` starts with introspection [turned off](https://github.com/99designs/gqlgen/blob/v0.17.98/graphql/executor/executor.go#L59), so it answers `introspection disabled` until you add `extension.Introspection{}`. `handler.NewDefaultServer` adds it, but it's [marked deprecated](https://github.com/99designs/gqlgen/blob/v0.17.98/graphql/handler/server.go#L39-L47) and "not suitable for production use".
+
+With it on, anyone who can reach the endpoint can read the whole schema. The docs show [how to enable it only in development, or per user](https://gqlgen.com/reference/introspection/).
+
+<Files guide="libraries-gqlgen" dir="ws" files={['bite4/main.go']} />
+
+</details>
+
+## What else is out there
+
+The four below document a REST-style API with OpenAPI, a different road from GraphQL.
+
+**[Huma](/libraries/huma/)** ([repo](/libraries/huma/)) is for writing typed handlers and getting the OpenAPI document and validation from them. Its README aims for "documentation that can't get out of date". It fits when you want plain HTTP with the code as the source of truth.
+
+**[oapi-codegen](/libraries/oapi-codegen/)** ([repo](/libraries/oapi-codegen/)) starts from an OpenAPI file and generates the server and client: the same schema-first idea, with OpenAPI as the schema. It fits when the contract is written first, perhaps by another team.
+
+**[ogen](/libraries/ogen/)** ([repo](/libraries/ogen/)) is also an OpenAPI generator, and its README stresses no reflection or `interface{}` and generated validation. It fits when you want that stricter style of generated code.
+
+**[swag](/libraries/swag/)** ([repo](/libraries/swag/)) generates Swagger docs from comments on your handlers. Its README says it produces Swagger 2.0. It fits when you have an existing service and want docs without restructuring it.
+
+If it's GraphQL you want from Go and gqlgen isn't it, [gqlgen's own comparison page](https://gqlgen.com/feature-comparison/) lists other servers. It's written by gqlgen's authors.
+
+## If an AI writes your gqlgen code
+
+An assistant will happily put a resolver on every field and a `!` on everything. Tell it:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Never edit generated.go or models_gen.go. Change schema.graphqls or gqlgen.yml, then run go tool gqlgen generate.
+- A field with its own resolver runs once per parent object. If it hits a database, use a per-request dataloader (dataloadgen) so a list of N costs 2 queries, not N+1.
+- Put ! only on fields whose resolver cannot fail. One error in a non-null field nulls its nearest nullable parent, often the whole data.
+- Build the server with handler.New and add transports yourself. Add extension.Introspection{} only where docs should be public, and FixedComplexityLimit on any endpoint clients you don't control can reach.
+- Set an error presenter so internal error text (hosts, SQL) never reaches clients.
+```
+
+## The health check, in full
+
+gqlgen, with the four libraries named above for comparison:
+
+<Session guide="libraries-gqlgen" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for the handlers and server everything above sits on
+- [Interfaces](/learn/interfaces/), for the resolver interfaces gqlgen generates and you implement
+- [Errors](/learn/errors/), for the Go side of what ends up in GraphQL's `errors` list
+- [chi](/libraries/chi/), for putting `/query` behind a router and middleware
+
+<Aside type="note" title="How this page was checked">
+Checked on 19 December 2026 with Go 1.27.5 and gqlgen v0.17.98 on Linux (arm64). Every output is from a real run. The schema, config and resolver files are written by hand in the layout `gqlgen init` produces (`init` itself was not run), and each session runs `go tool gqlgen generate`. The programs share one module, so each session removes the others first. The playground was not run. The health table is one run and changes between runs. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

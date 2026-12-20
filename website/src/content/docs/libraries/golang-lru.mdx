@@ -1,0 +1,140 @@
+---
+title: "Keep the recent things in memory with golang-lru"
+description: "What golang-lru does for a Go cache: a fixed-size LRU in a few lines. Three real runs where it bites, plus when otter, ristretto or bigcache fit better."
+sidebar:
+  label: "golang-lru"
+lib:
+  name: "golang-lru"
+  job: "caching"
+  facts:
+    what: 'golang-lru "implements a fixed-size thread safe LRU cache. It is based on the cache in Groupcache".'
+    source: "From its README. It also has an expirable package, where every entry lives for a fixed time."
+    repo: "https://github.com/hashicorp/golang-lru"
+    version: "v2.0.7"
+    released: "21 Sep 2023"
+    licence: "MPL-2.0"
+    advisories: "0"
+    pushed: "22 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+Your cache has room for two users, and your most popular user is user 1. Requests come in, and user 1 is asked for four times out of eight. Then two newcomers show up, and the cache throws user 1 out to make room. Nothing is broken. That is exactly what a least-recently-used cache is supposed to do, and golang-lru is the plainest one you can get.
+
+</div>
+
+[golang-lru](https://github.com/hashicorp/golang-lru) keeps the last N things you used and forgets the rest. You say how many entries you want, call `Add` and `Get`, and when it's full the entry nobody has touched for the longest time goes. That's the whole idea of "LRU", and the library does little else.
+
+## Why it makes sense
+
+Say you parse a template or look up a user, and the same few answers come back all day. A bounded cache keeps your memory from growing without end. golang-lru gives you that with one constructor and two methods, and it's safe to call from many goroutines.
+
+When would you not need it? If your keys are a small fixed set (the 200 country codes, say), a `map` behind a `sync.RWMutex` from the standard library is enough, and it never forgets anything. There's no standard library cache that forgets, though, so once you need a limit, you either write the bookkeeping yourself (a map plus a linked list, which is what golang-lru is inside) or you pick one of these.
+
+It also stays out of your way. It compiles in nothing but itself. The [comparison page](/libraries/caching/#dependencies) measured the program 0.2 MB bigger than the same program with a plain map.
+
+## Is anyone still looking after it?
+
+Sort of. We used v2.0.7, the newest release, which came out on 21 September 2023. That's more than three years ago. The repository itself is not asleep: someone pushed to it on 22 November 2026. It's not archived and has no known security advisories. The licence is MPL-2.0, which is the thing to check with whoever reads your company's licence rules (more below). That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).
+
+## A quick example
+
+Eight lookups, a cache with room for two, and a callback that tells us who got thrown out. The loader is `users.go`, a stand-in for a database query that counts how often it's called:
+
+<Files guide="libraries-caching" dir="shared" files={['users.go']} />
+<Files guide="libraries-caching" dir="lru" files={['main.go']} />
+
+`lru.NewWithEvict` takes the size and a function to call on every eviction. Then it's `Get`, and on a miss, load and `Add`. The second half builds an expirable cache, which has the same size limit and lets each entry live 50 milliseconds.
+
+<Session guide="libraries-caching" run="lru" only={[0]} />
+
+Follow user 1. It's a hit twice, then user 3 arrives and pushes out user 2, then user 4 arrives and pushes out user 1, even though 1 was the most asked-for key of the lot. The last two requests miss, so we loaded six times. The expirable cache forgot its entry after the TTL, as promised.
+
+## What's unusual about it
+
+**Everything is one lock.** There's one mutex inside the cache, so reads and writes take turns. That's why it's tiny and why it's easy to reason about.
+
+**It gives you `Keys()` oldest first.** The last line of the run shows `[2 1]`: the next victim is on the left. If you want to see what your cache is holding, it's one call.
+
+**v2 uses generics.** `lru.New[int, string](2)` gives you a typed cache, with no `any` and no type assertions on the way out. The expirable cache lives in a separate package, `lru/expirable`, so you don't import it unless you want it.
+
+## Where it bites
+
+Three things. The first is the nature of the beast, and the other two are code you'll be tempted to write.
+
+<details>
+<summary>It forgets your hottest key as soon as something new comes along</summary>
+
+You saw it in the run above. LRU only remembers *when* a key was last asked for, not *how often*. So a stream of keys that get asked for once can push out the ones everyone wants. The comparison page ran one million requests over 100,000 possible keys, with room for 1,000 entries in each cache:
+
+<Session guide="libraries-caching" run="compare" only={[0]} />
+
+golang-lru kept 62.1%, below ristretto and otter, which count how often a key is asked for and refuse the ones that look like one-offs. This is one run and the exact figures move by a point or so for ristretto and otter between runs. The golang-lru row is the same each time. If your keys are roughly equally popular, LRU is fine. If a few keys get most of the traffic, look at the alternatives below.
+
+</details>
+
+<details>
+<summary>A hundred callers ask for the same missing key, and you run a hundred queries</summary>
+
+The usual way to write a cache is: `Get`, and if it misses, load and `Add`. Each of those two calls takes the lock by itself, but nothing holds the lock in between. So when a key isn't there and a hundred requests arrive together, they all miss, and all of them go and load it:
+
+<Files guide="libraries-caching" dir="snippet-stampede" files={['main.go']} run="stampede" />
+
+The first line is golang-lru, with 100 queries for one key. The second line is otter, which has the load built into `Get` and runs one. The fix with golang-lru is to put a [`singleflight.Group`](https://pkg.go.dev/golang.org/x/sync/singleflight) in front of the load. That's a small piece of extra code you now own.
+
+</details>
+
+<details>
+<summary>Every expirable cache starts a goroutine that never stops</summary>
+
+`expirable.NewLRU` starts a background goroutine to clear out expired entries. The source says so, in a comment you can [read at line 79](https://github.com/hashicorp/golang-lru/blob/v2.0.7/expirable/expirable_lru.go#L79): the done channel is never closed, so that goroutine never exits. If you build a cache per request, per tenant or per test, you leak one goroutine each time:
+
+<Files guide="libraries-caching" dir="snippet-lru-leak" files={['main.go']} run="lru-leak" />
+
+A thousand plain `lru.New` caches left nothing behind. A thousand expirable ones left a thousand goroutines, and each one keeps its cache alive. Build the expirable cache once at start-up and share it. We looked for the same thing in plain `lru.New`, and didn't find it.
+
+</details>
+
+One more thing, which isn't a run. The licence is [MPL-2.0](https://www.mozilla.org/en-US/MPL/2.0/FAQ/), a file-level copyleft. If you ship a program built with it, the source of golang-lru's own files (with any changes you made to them) has to be available under that licence. Your files can have any licence. Some companies want a review before they allow it.
+
+## What else is out there
+
+**[otter](/libraries/otter/)** has size limits, expiry and that single load when a hundred callers miss at once, all in one cache. It kept the most hot keys on the comparison workload, and it has far fewer projects using it.
+
+**[ristretto](/libraries/ristretto/)** decides what is worth admitting at all, and it's built for lots of goroutines hitting the cache together. Its writes are applied a moment later, so a `Set` followed by a `Get` can miss.
+
+**[bigcache](/libraries/bigcache/)** stores millions of entries as bytes, so the garbage collector has nothing to scan. In exchange, every `Get` copies the value out.
+
+The [side-by-side with the same workload](/libraries/caching/) has all four, plus a map and a mutex.
+
+## If an AI writes your golang-lru code
+
+An assistant will write `lru.New` and `Get` then `Add` without blinking. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- golang-lru is plain LRU: it evicts by recency, not popularity. If a few keys carry most traffic, say so and consider otter or ristretto.
+- Do not write Get, load, Add for a key many goroutines can miss at once. Wrap the load in singleflight, or use a cache with a loader.
+- Create an expirable.NewLRU once at start-up. Never one per request, tenant or test: its goroutine never stops.
+- The licence is MPL-2.0. Flag it if this is a distributed product.
+```
+
+## The health check, in full
+
+golang-lru, with the three libraries named above for comparison. This is the comparison page's run from 28 November 2026; the version, licence and advisories above were rechecked on 18 December.
+
+<Session guide="libraries-caching" run="health" />
+
+## Related on this site
+
+- [Maps](/learn/maps/), for the plain `map` that a cache replaces
+- [Generics](/learn/generics/), for why `lru.New[int, string]` is typed
+- [Go in-memory caches compared](/libraries/caching/), for the same workload through each cache
+- [Cache in memory with otter](/libraries/otter/), for the library with the loader built in
+
+<Aside type="note" title="How this page was checked">
+Programs ran on 19 December 2026 with Go 1.27.5 and golang-lru v2.0.7 on Linux (arm64). Every output is from a real run, and the hit-rate and health tables change between runs. Health facts were rechecked on 18 December 2026. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

@@ -1,0 +1,131 @@
+{
+ "id": "libraries-pion-webrtc",
+ "files": {
+  "ws": {
+   "app/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\t\"time\"\n\n\t\"github.com/pion/webrtc/v4\"\n)\n\nfunc check(err error) {\n\tif err != nil {\n\t\tpanic(err)\n\t}\n}\n\nfunc main() {\n\tofferer, err := webrtc.NewPeerConnection(webrtc.Configuration{})\n\tcheck(err)\n\tdefer offerer.Close()\n\tanswerer, err := webrtc.NewPeerConnection(webrtc.Configuration{})\n\tcheck(err)\n\tdefer answerer.Close()\n\n\t// The answering side hears about the channel when the offer arrives.\n\tanswerer.OnDataChannel(func(dc *webrtc.DataChannel) {\n\t\tdc.OnMessage(func(msg webrtc.DataChannelMessage) {\n\t\t\tfmt.Printf(\"answerer got %q on channel %q\\n\", msg.Data, dc.Label())\n\t\t\tcheck(dc.SendText(\"pong\"))\n\t\t})\n\t})\n\n\t// The offering side makes the channel, and speaks when it opens.\n\treply := make(chan string)\n\tdc, err := offerer.CreateDataChannel(\"chat\", nil)\n\tcheck(err)\n\tdc.OnOpen(func() { check(dc.SendText(\"ping\")) })\n\tdc.OnMessage(func(msg webrtc.DataChannelMessage) { reply <- string(msg.Data) })\n\n\t// Signaling. Here it is two function calls in one process. In real life\n\t// these two descriptions (SDP) travel over a WebSocket, an HTTP POST or a\n\t// pasted text box. Gathering must finish first, or the SDP has no addresses.\n\toffer, err := offerer.CreateOffer(nil)\n\tcheck(err)\n\tgathered := webrtc.GatheringCompletePromise(offerer)\n\tcheck(offerer.SetLocalDescription(offer))\n\t<-gathered\n\tfmt.Println(\"offer has a section for:\")\n\tfor _, line := range strings.Split(offerer.LocalDescription().SDP, \"\\r\\n\") {\n\t\tif strings.HasPrefix(line, \"m=\") {\n\t\t\tfmt.Println(\"  \", line)\n\t\t}\n\t}\n\n\tcheck(answerer.SetRemoteDescription(*offerer.LocalDescription()))\n\tanswer, err := answerer.CreateAnswer(nil)\n\tcheck(err)\n\tgathered = webrtc.GatheringCompletePromise(answerer)\n\tcheck(answerer.SetLocalDescription(answer))\n\t<-gathered\n\tcheck(offerer.SetRemoteDescription(*answerer.LocalDescription()))\n\n\tselect {\n\tcase msg := <-reply:\n\t\tfmt.Printf(\"offerer got %q\\n\", msg)\n\tcase <-time.After(10 * time.Second):\n\t\tfmt.Println(\"timed out:\", offerer.ConnectionState(), answerer.ConnectionState())\n\t\treturn\n\t}\n\tfmt.Println(\"offerer is\", offerer.ConnectionState(), \"and answerer is\", answerer.ConnectionState())\n}\n",
+   "bigmsg/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/pion/webrtc/v4\"\n\n\t\"example.com/pion/pair\"\n)\n\n// send makes a fresh connected pair and sends one message of n bytes.\nfunc send(api *webrtc.API, n int) {\n\tofferer, answerer := pair.NewWithAPI(api)\n\tdefer offerer.Close()\n\tdefer answerer.Close()\n\n\tgot := make(chan int, 1)\n\tanswerer.OnDataChannel(func(dc *webrtc.DataChannel) {\n\t\tdc.OnMessage(func(msg webrtc.DataChannelMessage) { got <- len(msg.Data) })\n\t})\n\tdc, err := offerer.CreateDataChannel(\"big\", nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\topen := make(chan struct{})\n\tdc.OnOpen(func() { close(open) })\n\tpair.Connect(offerer, answerer)\n\t<-open\n\n\terr = dc.Send(make([]byte, n))\n\tselect {\n\tcase m := <-got:\n\t\tfmt.Printf(\"  %8d bytes: Send returned %v, the other side received %d\\n\", n, err, m)\n\tcase <-time.After(3 * time.Second):\n\t\tfmt.Printf(\"  %8d bytes: Send returned %v, the other side received nothing\\n\", n, err)\n\t}\n}\n\nfunc main() {\n\tfmt.Println(\"default settings:\")\n\tfor _, n := range []int{512 << 10, 1 << 20, 2 << 20, 8 << 20} {\n\t\tsend(webrtc.NewAPI(), n)\n\t}\n\n\tfmt.Println(\"with SetSCTPMaxReceiveBufferSize(16 MiB):\")\n\tvar settings webrtc.SettingEngine\n\tsettings.SetSCTPMaxReceiveBufferSize(16 << 20)\n\tsend(webrtc.NewAPI(webrtc.WithSettingEngine(settings)), 8<<20)\n}\n",
+   "early/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/pion/webrtc/v4\"\n\n\t\"example.com/pion/pair\"\n)\n\nfunc main() {\n\tofferer, answerer := pair.New()\n\tdefer offerer.Close()\n\tdefer answerer.Close()\n\n\t// The answering side has a handler, so it keeps the channel.\n\tanswerer.OnDataChannel(func(*webrtc.DataChannel) {})\n\n\tdc, err := offerer.CreateDataChannel(\"chat\", nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\n\t// Nothing has been negotiated yet, so the channel is not open.\n\tfmt.Println(\"state right after creating it:\", dc.ReadyState())\n\tfmt.Println(\"SendText right after creating it:\", dc.SendText(\"hello\"))\n\n\topen := make(chan struct{})\n\tdc.OnOpen(func() { close(open) })\n\tpair.Connect(offerer, answerer)\n\tselect {\n\tcase <-open:\n\tcase <-time.After(10 * time.Second):\n\t\tpanic(\"never opened\")\n\t}\n\tfmt.Println(\"state once OnOpen has run:\", dc.ReadyState())\n\tfmt.Println(\"SendText once it is open:\", dc.SendText(\"hello\"))\n}\n",
+   "go.mod": "module example.com/pion\n\ngo 1.27\n\nrequire (\n\tgithub.com/pion/rtp v1.10.6\n\tgithub.com/pion/webrtc/v4 v4.2.30\n)\n\nrequire (\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/pion/datachannel v1.6.4 // indirect\n\tgithub.com/pion/dtls/v3 v3.1.16 // indirect\n\tgithub.com/pion/ice/v4 v4.4.10 // indirect\n\tgithub.com/pion/interceptor v0.1.53 // indirect\n\tgithub.com/pion/logging v0.2.4 // indirect\n\tgithub.com/pion/mdns/v2 v2.2.2 // indirect\n\tgithub.com/pion/randutil v0.1.0 // indirect\n\tgithub.com/pion/rtcp v1.2.21 // indirect\n\tgithub.com/pion/sctp v1.12.3 // indirect\n\tgithub.com/pion/sdp/v3 v3.0.20 // indirect\n\tgithub.com/pion/srtp/v3 v3.1.3 // indirect\n\tgithub.com/pion/stun/v4 v4.0.1 // indirect\n\tgithub.com/pion/transport/v5 v5.1.7 // indirect\n\tgithub.com/pion/turn/v5 v5.1.4 // indirect\n\tgithub.com/wlynxg/anet v0.0.5 // indirect\n\tgolang.org/x/crypto v0.48.0 // indirect\n\tgolang.org/x/net v0.50.0 // indirect\n\tgolang.org/x/sys v0.41.0 // indirect\n\tgolang.org/x/time v0.14.0 // indirect\n)\n",
+   "go.sum": "github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\ngithub.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=\ngithub.com/pion/datachannel v1.6.4 h1:yFynqnFQ2Z+R01+kJmcU6SAMemRst972ZjKJVtb8/4Y=\ngithub.com/pion/datachannel v1.6.4/go.mod h1:AyOmAGX4Y8UHfhGTXwL5bwpIfCD2GPxfm2+h00WJ7nQ=\ngithub.com/pion/dtls/v3 v3.1.16 h1:xZgZsNO24nM3wNGHvmKCt/6J6nwy6KORjFY0YlQGDdA=\ngithub.com/pion/dtls/v3 v3.1.16/go.mod h1:iKFQNYrjsN2TiA2YKKMqB9MOZaFpjFULBI/A4sW0eyc=\ngithub.com/pion/ice/v4 v4.4.10 h1:UP4izFQIMWo8U6/bf9iko39SFw44sewY7OuTiQfen8Q=\ngithub.com/pion/ice/v4 v4.4.10/go.mod h1:zCRRg4Mkpdbx9B+75fd4z2APvIXeIraeUOB7IMPt8mU=\ngithub.com/pion/interceptor v0.1.53 h1:W00SNb3dy49iduRTFcXm5uy9nSF3nNp+QiHjWQOAEjA=\ngithub.com/pion/interceptor v0.1.53/go.mod h1:Xz4HoJ6MgrDNWgbxYHLLfFhGdxZl8RpM4ba/NBzJh68=\ngithub.com/pion/logging v0.2.4 h1:tTew+7cmQ+Mc1pTBLKH2puKsOvhm32dROumOZ655zB8=\ngithub.com/pion/logging v0.2.4/go.mod h1:DffhXTKYdNZU+KtJ5pyQDjvOAh/GsNSyv1lbkFbe3so=\ngithub.com/pion/mdns/v2 v2.2.2 h1:qq9Kj3PnjF0mfSwd8Icu0CXy5aoYdQKnNUIsGPeUpgk=\ngithub.com/pion/mdns/v2 v2.2.2/go.mod h1:ZX5f0AAH1D6TOjdjvcBORZZHaZuG0t9+br78lHEwiJ4=\ngithub.com/pion/randutil v0.1.0 h1:CFG1UdESneORglEsnimhUjf33Rwjubwj6xfiOXBa3mA=\ngithub.com/pion/randutil v0.1.0/go.mod h1:XcJrSMMbbMRhASFVOlj/5hQial/Y8oH/HVo7TBZq+j8=\ngithub.com/pion/rtcp v1.2.21 h1:E+h47KOxpAjIt4x3v2vULufFvR/dGMULl2jTEBlmIGU=\ngithub.com/pion/rtcp v1.2.21/go.mod h1:vX7Es6skWYm4oVvOSC5+4WHLYUTZHcbGNmk5wjzMGH4=\ngithub.com/pion/rtp v1.10.6 h1:1qs356bmniSc89gTF1KFdI0kej7qTdIUSnHOXu3P2EY=\ngithub.com/pion/rtp v1.10.6/go.mod h1:qvV617FVkp5DBUfoHGxP8uOnTI4UaNDJK0z7Sildylk=\ngithub.com/pion/sctp v1.12.3 h1:aiQueEsPrQ5XCCkBnpyfaCo/bUzFvWXhX4zLI46F6Og=\ngithub.com/pion/sctp v1.12.3/go.mod h1:HpnF//zSEYqPQMbDwDMqUPffpT5n/X+Pio8I8oGP50M=\ngithub.com/pion/sdp/v3 v3.0.20 h1:TS6DViqcmp+49f0+mjw9anbr9xY3vJtsZewxAvlMCRQ=\ngithub.com/pion/sdp/v3 v3.0.20/go.mod h1:slIMXDK5OKj0nhISwjfeN18AzTBCt2LYZq9uPw0cU5Q=\ngithub.com/pion/srtp/v3 v3.1.3 h1:O3sfbfWfq/OyEaXRbX02Z0SNQRijS9nDdc/DEb8jxlU=\ngithub.com/pion/srtp/v3 v3.1.3/go.mod h1:v3uQtrCz9LH3aahau0jtzRDsWGwKkh4a0BiBwzzxhtQ=\ngithub.com/pion/stun/v4 v4.0.1 h1:S2ggK4hsUJJKoZfpL90uIqIRTj6xJ0NOIEkXgcpQif0=\ngithub.com/pion/stun/v4 v4.0.1/go.mod h1:byktbPA8U7HjJ2H8w3moP7nzq0Q+kYNulvMLPaubQL4=\ngithub.com/pion/transport/v5 v5.1.7 h1:cE0CkAEx6jEco/XExkh5Ghv6y0YPoGIKlORQrpktkfs=\ngithub.com/pion/transport/v5 v5.1.7/go.mod h1:Qxw6fCEjFWQkRDZOhS4Vf+neJBcihauvA3uyEa1J1F0=\ngithub.com/pion/turn/v5 v5.1.4 h1:8/PKMwSHxy5QvgolkzD5sggFk9NysJd9kJLKvhxYyyU=\ngithub.com/pion/turn/v5 v5.1.4/go.mod h1:T3JEHSNSKOIqZbgWx8hw1ZEW6qFMdjOEbw5wfPDcxtc=\ngithub.com/pion/webrtc/v4 v4.2.30 h1:qQPRWJRy2H7YBrV8x8UdVmW8jmITvUrgIrjknKfUG1M=\ngithub.com/pion/webrtc/v4 v4.2.30/go.mod h1:HTJGRvhPPfQTSeDQ6sDepMBrouATgNNbX9GG27NmTm8=\ngithub.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=\ngithub.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=\ngithub.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=\ngithub.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=\ngo.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=\ngo.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=\ngolang.org/x/crypto v0.48.0 h1:/VRzVqiRSggnhY7gNRxPauEQ5Drw9haKdM0jqfcCFts=\ngolang.org/x/crypto v0.48.0/go.mod h1:r0kV5h3qnFPlQnBSrULhlsRfryS2pmewsg+XfMgkVos=\ngolang.org/x/net v0.50.0 h1:ucWh9eiCGyDR3vtzso0WMQinm2Dnt8cFMuQa9K33J60=\ngolang.org/x/net v0.50.0/go.mod h1:UgoSli3F/pBgdJBHCTc+tp3gmrU4XswgGRgtnwWTfyM=\ngolang.org/x/sys v0.41.0 h1:Ivj+2Cp/ylzLiEU89QhWblYnOE9zerudt9Ftecq2C6k=\ngolang.org/x/sys v0.41.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=\ngolang.org/x/time v0.14.0 h1:MRx4UaLrDotUKUdCIqzPC48t1Y9hANFKIRpNx+Te8PI=\ngolang.org/x/time v0.14.0/go.mod h1:eL/Oa2bBBK0TkX57Fyni+NgnyQQN4LitPmob2Hjnqw4=\n",
+   "latehandler/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/pion/webrtc/v4\"\n\n\t\"example.com/pion/pair\"\n)\n\nfunc main() {\n\tofferer, answerer := pair.New()\n\tdefer offerer.Close()\n\tdefer answerer.Close()\n\n\t// The answerer is handed the channel, but only starts listening half a\n\t// second later (pretend something else had to be set up first).\n\tchannels := make(chan *webrtc.DataChannel, 1)\n\tanswerer.OnDataChannel(func(dc *webrtc.DataChannel) { channels <- dc })\n\n\tdc, err := offerer.CreateDataChannel(\"chat\", nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdc.OnOpen(func() {\n\t\tdc.SendText(\"first\")\n\t\ttime.Sleep(time.Second)\n\t\tdc.SendText(\"second\")\n\t})\n\n\tpair.Connect(offerer, answerer)\n\tremote := <-channels\n\ttime.Sleep(500 * time.Millisecond)\n\n\tgot := make(chan string, 2)\n\tremote.OnMessage(func(msg webrtc.DataChannelMessage) { got <- string(msg.Data) })\n\n\tselect {\n\tcase msg := <-got:\n\t\tfmt.Println(\"the first message the answerer saw:\", msg)\n\tcase <-time.After(5 * time.Second):\n\t\tfmt.Println(\"nothing arrived\")\n\t}\n}\n",
+   "leak/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n\n\t\"example.com/pion/pair\"\n)\n\nfunc main() {\n\tfmt.Println(\"goroutines before:\", runtime.NumGoroutine())\n\n\tofferer, answerer := pair.New()\n\tif _, err := offerer.CreateDataChannel(\"chat\", nil); err != nil {\n\t\tpanic(err)\n\t}\n\tpair.Connect(offerer, answerer)\n\ttime.Sleep(time.Second)\n\tfmt.Println(\"goroutines with one connected pair:\", runtime.NumGoroutine())\n\n\tofferer.Close()\n\tanswerer.Close()\n\ttime.Sleep(time.Second)\n\tfmt.Println(\"goroutines after Close on both:\", runtime.NumGoroutine())\n}\n",
+   "media/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/pion/rtp\"\n\t\"github.com/pion/webrtc/v4\"\n\n\t\"example.com/pion/pair\"\n)\n\nfunc main() {\n\tofferer, answerer := pair.New()\n\tdefer offerer.Close()\n\tdefer answerer.Close()\n\n\t// A track that sends RTP packets exactly as you hand them over.\n\ttrack, err := webrtc.NewTrackLocalStaticRTP(\n\t\twebrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, \"audio\", \"microphone\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tsender, err := offerer.AddTrack(track)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\t// Pion's examples read incoming RTCP like this: interceptors (NACK, for one)\n\t// process it when it is read.\n\tgo func() {\n\t\tbuf := make([]byte, 1500)\n\t\tfor {\n\t\t\tif _, _, err := sender.Read(buf); err != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}()\n\n\tdone := make(chan struct{})\n\tanswerer.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {\n\t\tfmt.Printf(\"track arrived: kind=%s codec=%s payload type=%d\\n\",\n\t\t\tremote.Kind(), remote.Codec().MimeType, remote.PayloadType())\n\t\tfor range 3 {\n\t\t\tpkt, _, err := remote.ReadRTP()\n\t\t\tif err != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tfmt.Printf(\"  seq=%d timestamp=%d payload=%q\\n\", pkt.SequenceNumber, pkt.Timestamp, pkt.Payload)\n\t\t}\n\t\tclose(done)\n\t})\n\n\tpair.Connect(offerer, answerer)\n\n\t// Pion does not capture or encode anything. These are not real Opus\n\t// frames, just bytes: the other side gets them back unchanged.\n\tgo func() {\n\t\tfor i := uint16(0); ; i++ {\n\t\t\terr := track.WriteRTP(&rtp.Packet{\n\t\t\t\tHeader: rtp.Header{\n\t\t\t\t\tVersion:        2,\n\t\t\t\t\tSequenceNumber: 1000 + i,\n\t\t\t\t\tTimestamp:      uint32(960 * (i + 1)),\n\t\t\t\t},\n\t\t\t\tPayload: []byte(fmt.Sprintf(\"frame-%d\", i)),\n\t\t\t})\n\t\t\tif err != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t\ttime.Sleep(20 * time.Millisecond)\n\t\t}\n\t}()\n\n\tselect {\n\tcase <-done:\n\tcase <-time.After(10 * time.Second):\n\t\tfmt.Println(\"timed out\")\n\t}\n}\n",
+   "nogather/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n\t\"time\"\n\n\t\"example.com/pion/pair\"\n)\n\nfunc main() {\n\tofferer, answerer := pair.New()\n\tdefer offerer.Close()\n\tdefer answerer.Close()\n\n\tif _, err := offerer.CreateDataChannel(\"chat\", nil); err != nil {\n\t\tpanic(err)\n\t}\n\n\t// The same signaling as before, minus the wait for gathering.\n\toffer, _ := offerer.CreateOffer(nil)\n\tofferer.SetLocalDescription(offer)\n\tsentOffer := *offerer.LocalDescription()\n\tanswerer.SetRemoteDescription(sentOffer)\n\tanswer, _ := answerer.CreateAnswer(nil)\n\tanswerer.SetLocalDescription(answer)\n\tsentAnswer := *answerer.LocalDescription()\n\tofferer.SetRemoteDescription(sentAnswer)\n\n\tfmt.Println(\"candidates in the offer:\", strings.Count(sentOffer.SDP, \"a=candidate\"))\n\tfmt.Println(\"candidates in the answer:\", strings.Count(sentAnswer.SDP, \"a=candidate\"))\n\ttime.Sleep(5 * time.Second)\n\tfmt.Println(\"offerer: \", offerer.ConnectionState(), \"/ ICE\", offerer.ICEConnectionState())\n\tfmt.Println(\"answerer:\", answerer.ConnectionState(), \"/ ICE\", answerer.ICEConnectionState())\n}\n",
+   "nohandler/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"example.com/pion/pair\"\n)\n\nfunc main() {\n\tofferer, answerer := pair.New()\n\tdefer offerer.Close()\n\tdefer answerer.Close()\n\n\t// The answering side never calls OnDataChannel.\n\tdc, err := offerer.CreateDataChannel(\"chat\", nil)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\topen := make(chan struct{})\n\tdc.OnOpen(func() { close(open) })\n\tpair.Connect(offerer, answerer)\n\t<-open\n\tfmt.Println(\"OnOpen ran, state:\", dc.ReadyState())\n\n\ttime.Sleep(time.Second)\n\tfmt.Println(\"a second later:\", dc.ReadyState())\n\tfmt.Println(\"SendText:\", dc.SendText(\"hello\"))\n}\n",
+   "pair/pair.go": "// Package pair makes two PeerConnections in one process and connects them,\n// so the programs on the page can skip the signaling and show one thing each.\npackage pair\n\nimport (\n\t\"fmt\"\n\t\"time\"\n\n\t\"github.com/pion/webrtc/v4\"\n)\n\n// New returns two PeerConnections that have not met yet.\nfunc New() (offerer, answerer *webrtc.PeerConnection) {\n\treturn NewWithAPI(webrtc.NewAPI())\n}\n\n// NewWithAPI is New for an API built with your own settings.\nfunc NewWithAPI(api *webrtc.API) (offerer, answerer *webrtc.PeerConnection) {\n\tofferer, err := api.NewPeerConnection(webrtc.Configuration{})\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tanswerer, err = api.NewPeerConnection(webrtc.Configuration{})\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\treturn offerer, answerer\n}\n\n// Connect swaps complete descriptions (ICE candidates included) and waits\n// until both sides say \"connected\".\nfunc Connect(offerer, answerer *webrtc.PeerConnection) {\n\tconnected := make(chan struct{}, 2)\n\tfor _, pc := range []*webrtc.PeerConnection{offerer, answerer} {\n\t\tpc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {\n\t\t\tif s == webrtc.PeerConnectionStateConnected {\n\t\t\t\tconnected <- struct{}{}\n\t\t\t}\n\t\t})\n\t}\n\n\toffer, err := offerer.CreateOffer(nil)\n\tcheck(err)\n\tgathered := webrtc.GatheringCompletePromise(offerer)\n\tcheck(offerer.SetLocalDescription(offer))\n\t<-gathered\n\tcheck(answerer.SetRemoteDescription(*offerer.LocalDescription()))\n\n\tanswer, err := answerer.CreateAnswer(nil)\n\tcheck(err)\n\tgathered = webrtc.GatheringCompletePromise(answerer)\n\tcheck(answerer.SetLocalDescription(answer))\n\t<-gathered\n\tcheck(offerer.SetRemoteDescription(*answerer.LocalDescription()))\n\n\tfor range 2 {\n\t\tselect {\n\t\tcase <-connected:\n\t\tcase <-time.After(15 * time.Second):\n\t\t\tpanic(fmt.Sprintf(\"not connected: %s / %s\", offerer.ConnectionState(), answerer.ConnectionState()))\n\t\t}\n\t}\n}\n\nfunc check(err error) {\n\tif err != nil {\n\t\tpanic(err)\n\t}\n}\n",
+   "trickle/main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"time\"\n\n\t\"github.com/pion/webrtc/v4\"\n\n\t\"example.com/pion/pair\"\n)\n\n// line carries candidates to one side. With queue set, it holds them back\n// until that side has the other's description.\ntype line struct {\n\tto    *webrtc.PeerConnection\n\tqueue bool\n\n\tmu      sync.Mutex\n\tready   bool\n\twaiting []webrtc.ICECandidateInit\n\trefused sync.Once\n}\n\nfunc (l *line) add(c webrtc.ICECandidateInit) {\n\tl.mu.Lock()\n\tdefer l.mu.Unlock()\n\tif l.queue && !l.ready {\n\t\tl.waiting = append(l.waiting, c)\n\t\treturn\n\t}\n\tif err := l.to.AddICECandidate(c); err != nil {\n\t\tl.refused.Do(func() { fmt.Println(\"  candidate refused:\", err) })\n\t}\n}\n\nfunc (l *line) descriptionSet() {\n\tl.mu.Lock()\n\tl.ready = true\n\twaiting := l.waiting\n\tl.mu.Unlock()\n\tfor _, c := range waiting {\n\t\tl.add(c)\n\t}\n}\n\nfunc attempt(queue bool) {\n\tofferer, answerer := pair.New()\n\tdefer offerer.Close()\n\tdefer answerer.Close()\n\tif _, err := offerer.CreateDataChannel(\"chat\", nil); err != nil {\n\t\tpanic(err)\n\t}\n\n\ttoAnswerer := &line{to: answerer, queue: queue}\n\ttoOfferer := &line{to: offerer, queue: queue}\n\tofferer.OnICECandidate(func(c *webrtc.ICECandidate) {\n\t\tif c != nil {\n\t\t\ttoAnswerer.add(c.ToJSON())\n\t\t}\n\t})\n\tanswerer.OnICECandidate(func(c *webrtc.ICECandidate) {\n\t\tif c != nil {\n\t\t\ttoOfferer.add(c.ToJSON())\n\t\t}\n\t})\n\n\t// Each description takes a second to arrive, like a slow signaling server.\n\toffer, _ := offerer.CreateOffer(nil)\n\tofferer.SetLocalDescription(offer)\n\ttime.Sleep(time.Second)\n\tanswerer.SetRemoteDescription(offer)\n\ttoAnswerer.descriptionSet()\n\n\tanswer, _ := answerer.CreateAnswer(nil)\n\tanswerer.SetLocalDescription(answer)\n\ttime.Sleep(time.Second)\n\tofferer.SetRemoteDescription(answer)\n\ttoOfferer.descriptionSet()\n\n\ttime.Sleep(5 * time.Second)\n\tfmt.Println(\"  after 5 seconds the offerer is\", offerer.ConnectionState())\n}\n\nfunc main() {\n\tfmt.Println(\"candidates sent as soon as they are found:\")\n\tattempt(false)\n\tfmt.Println(\"candidates held until the other side has the description:\")\n\tattempt(true)\n}\n"
+  }
+ },
+ "sessions": {
+  "pin": [
+   {
+    "show": "$ go mod tidy",
+    "cmd": "go mod tidy",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ cat go.mod",
+    "cmd": "cat go.mod",
+    "out": "module example.com/pion\n\ngo 1.27\n\nrequire (\n\tgithub.com/pion/rtp v1.10.6\n\tgithub.com/pion/webrtc/v4 v4.2.30\n)\n\nrequire (\n\tgithub.com/google/uuid v1.6.0 // indirect\n\tgithub.com/pion/datachannel v1.6.4 // indirect\n\tgithub.com/pion/dtls/v3 v3.1.16 // indirect\n\tgithub.com/pion/ice/v4 v4.4.10 // indirect\n\tgithub.com/pion/interceptor v0.1.53 // indirect\n\tgithub.com/pion/logging v0.2.4 // indirect\n\tgithub.com/pion/mdns/v2 v2.2.2 // indirect\n\tgithub.com/pion/randutil v0.1.0 // indirect\n\tgithub.com/pion/rtcp v1.2.21 // indirect\n\tgithub.com/pion/sctp v1.12.3 // indirect\n\tgithub.com/pion/sdp/v3 v3.0.20 // indirect\n\tgithub.com/pion/srtp/v3 v3.1.3 // indirect\n\tgithub.com/pion/stun/v4 v4.0.1 // indirect\n\tgithub.com/pion/transport/v5 v5.1.7 // indirect\n\tgithub.com/pion/turn/v5 v5.1.4 // indirect\n\tgithub.com/wlynxg/anet v0.0.5 // indirect\n\tgolang.org/x/crypto v0.48.0 // indirect\n\tgolang.org/x/net v0.50.0 // indirect\n\tgolang.org/x/sys v0.41.0 // indirect\n\tgolang.org/x/time v0.14.0 // indirect\n)\n",
+    "exit": 0
+   }
+  ],
+  "run": [
+   {
+    "show": "$ go run ./app",
+    "cmd": "go run ./app",
+    "out": "offer has a section for:\n   m=application 9 UDP/DTLS/SCTP webrtc-datachannel\nanswerer got \"ping\" on channel \"chat\"\nofferer got \"pong\"\nofferer is connected and answerer is connected\n",
+    "exit": 0
+   }
+  ],
+  "media": [
+   {
+    "show": "$ go run ./media",
+    "cmd": "go run ./media",
+    "out": "track arrived: kind=audio codec=audio/opus payload type=111\n  seq=1000 timestamp=960 payload=\"frame-0\"\n  seq=1001 timestamp=1920 payload=\"frame-1\"\n  seq=1002 timestamp=2880 payload=\"frame-2\"\n",
+    "exit": 0
+   }
+  ],
+  "early": [
+   {
+    "show": "$ go run ./early",
+    "cmd": "go run ./early",
+    "out": "state right after creating it: connecting\nSendText right after creating it: io: read/write on closed pipe\nstate once OnOpen has run: open\nSendText once it is open: <nil>\n",
+    "exit": 0
+   }
+  ],
+  "nohandler": [
+   {
+    "show": "$ go run ./nohandler",
+    "cmd": "go run ./nohandler",
+    "out": "OnOpen ran, state: closed\na second later: closed\nSendText: io: read/write on closed pipe\n",
+    "exit": 0
+   }
+  ],
+  "latehandler": [
+   {
+    "show": "$ go run ./latehandler",
+    "cmd": "go run ./latehandler",
+    "out": "the first message the answerer saw: second\n",
+    "exit": 0
+   }
+  ],
+  "nogather": [
+   {
+    "show": "$ go run ./nogather",
+    "cmd": "go run ./nogather",
+    "out": "candidates in the offer: 0\ncandidates in the answer: 0\nofferer:  connecting / ICE checking\nanswerer: connecting / ICE checking\n",
+    "exit": 0
+   }
+  ],
+  "trickle": [
+   {
+    "show": "$ go run ./trickle",
+    "cmd": "go run ./trickle",
+    "out": "candidates sent as soon as they are found:\n  candidate refused: InvalidStateError: remote description is not set\n  candidate refused: InvalidStateError: remote description is not set\n  after 5 seconds the offerer is connecting\ncandidates held until the other side has the description:\n  after 5 seconds the offerer is connected\n",
+    "exit": 0
+   }
+  ],
+  "leak": [
+   {
+    "show": "$ go run ./leak",
+    "cmd": "go run ./leak",
+    "out": "goroutines before: 1\ngoroutines with one connected pair: 43\ngoroutines after Close on both: 1\n",
+    "exit": 0,
+    "varies": true
+   }
+  ],
+  "bigmsg": [
+   {
+    "show": "$ go run ./bigmsg",
+    "cmd": "go run ./bigmsg",
+    "out": "default settings:\n    524288 bytes: Send returned <nil>, the other side received 524288\n   1048576 bytes: Send returned <nil>, the other side received 1048576\n   2097152 bytes: Send returned <nil>, the other side received nothing\n   8388608 bytes: Send returned <nil>, the other side received nothing\nwith SetSCTPMaxReceiveBufferSize(16 MiB):\n   8388608 bytes: Send returned <nil>, the other side received 8388608\n",
+    "exit": 0
+   }
+  ],
+  "fmt": [
+   {
+    "show": "$ gofmt -l .",
+    "cmd": "gofmt -l .",
+    "out": "",
+    "exit": 0
+   },
+   {
+    "show": "$ go vet ./...",
+    "cmd": "go vet ./...",
+    "out": "",
+    "exit": 0
+   }
+  ],
+  "health": [
+   {
+    "show": "$ go run ./health -strict github.com/pion/webrtc/v4@v4.2.30 github.com/livekit/server-sdk-go/v2 github.com/quic-go/quic-go github.com/panjf2000/gnet/v2 github.com/valyala/fasthttp github.com/miekg/dns",
+    "cmd": "go run . -strict github.com/pion/webrtc/v4@v4.2.30 github.com/livekit/server-sdk-go/v2 github.com/quic-go/quic-go github.com/panjf2000/gnet/v2 github.com/valyala/fasthttp github.com/miekg/dns",
+    "out": "Checked 2026-12-18 (UTC): proxy.golang.org, api.deps.dev, api.github.com\n\nMODULE                               USED     NEWEST   RELEASED    LICENCE            ADVISORIES  SCORECARD  REPOSITORY                        ARCHIVED  LAST PUSH\ngithub.com/pion/webrtc/v4            v4.2.30  v4.2.30  2026-12-13  MIT, BSD-3-Clause  0           5.8        github.com/pion/webrtc            unknown   unknown\ngithub.com/livekit/server-sdk-go/v2  -        v2.20.1  2026-11-25  Apache-2.0         0           7.3        github.com/livekit/server-sdk-go  unknown   unknown\ngithub.com/quic-go/quic-go           -        v0.66.0  2026-11-24  MIT                0           7.6        github.com/quic-go/quic-go        unknown   unknown\ngithub.com/panjf2000/gnet/v2         -        v2.10.0  2026-07-03  Apache-2.0         0           2.5        github.com/panjf2000/gnet         unknown   unknown\ngithub.com/valyala/fasthttp          -        v1.83.0  2026-12-13  MIT                0           6.0        github.com/valyala/fasthttp       unknown   unknown\ngithub.com/miekg/dns                 -        v1.1.74  2026-12-02  BSD-3-Clause       0           5.6        github.com/miekg/dns              unknown   unknown\n\n- github.com/pion/webrtc/v4: a newer major version exists: github.com/pion/webrtc/v5 v5.0.0-rc.5 (2026-11-27)\n- api.github.com: rate limit reached; archived and last push are unknown for the rest\n",
+    "exit": 0,
+    "varies": true
+   }
+  ]
+ }
+}

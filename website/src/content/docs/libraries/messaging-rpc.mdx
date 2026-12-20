@@ -1,0 +1,280 @@
+---
+title: "Go gRPC, Connect, NATS and Kafka clients compared, with protobuf"
+description: "Go RPC and messaging run for real: net/http + JSON, protobuf, gRPC-Go over bufconn, Connect, embedded NATS, and kafka-go, franz-go and confluent-kafka-go."
+sidebar:
+  label: "Messaging and RPC"
+library:
+  order: 11
+  group: "Talk to other systems"
+  need: "Call your own services"
+  libs:
+    - { name: "Connect", at: "the-pick-connect", about: "RPC on plain net/http. Speaks gRPC, gRPC-Web and its own protocol, so browsers can call it." }
+    - { name: "gRPC-Go", at: "grpc-go", about: "The standard gRPC implementation, with the widest ecosystem." }
+    - { name: "Kitex", url: "https://github.com/cloudwego/kitex", about: "ByteDance's RPC framework. Thrift first, with Protobuf and gRPC support." }
+    - { name: "Netpoll", url: "https://github.com/cloudwego/netpoll", about: "ByteDance's non-blocking network layer, the kind of thing you build an RPC framework on." }
+    - { name: "NATS", at: "messaging-nats", about: "Lightweight pub/sub and request/reply. Small enough to embed." }
+    - { name: "franz-go", at: "the-pick-for-kafka-franz-go", about: "A pure Go Kafka client with very full protocol support." }
+    - { name: "kafka-go", at: "segmentiokafka-go", about: "A pure Go Kafka client with a simple reader and writer API." }
+    - { name: "confluent-kafka-go", at: "confluent-kafka-go-the-c-library-through-cgo", about: "Confluent's client, on top of librdkafka. Needs cgo." }
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Remember, Session } from '../../../components/guide'
+
+Services talk to each other in two ways. One calls another and waits for the answer (RPC), or they pass messages through a broker without waiting (messaging). This page covers both.
+
+For RPC, you'll build a small greeter, with a unary `Greet` call and a server-streaming `Countdown`. First with the standard library, then with gRPC-Go and with Connect from one Protocol Buffers schema. For messaging, the same few messages go through NATS and through three Kafka clients.
+
+Every library is at its newest release on 28 November 2026 (the versions are in the note at the end), run with Go 1.27.5.
+
+<Remember>Between services you own, JSON over `net/http` is often enough. When you want a schema, generated clients and streaming, pick Connect: it mounts on a plain `net/http` mux, and it speaks gRPC too. For messaging, NATS for request/reply and fan-out, and franz-go for Kafka.</Remember>
+
+## What ran, and what did not
+
+Everything on this page ran, but not everything ran against the real thing. Here's which is which:
+
+- **The RPC programs** (standard library, gRPC, Connect) run client and server in one program: real HTTP, real HTTP/2 and real gRPC framing on a local port or an in-memory listener.
+- **NATS** runs against a real NATS server, `nats-server/v2`, embedded in the same program. That's the server you'd deploy, started as a library.
+- **Kafka** has no broker in the runner image. The three Kafka clients talk to **kfake**, a fake Kafka cluster from the franz-go repository that speaks the Kafka wire protocol and keeps everything in memory. It proves that each client's real API produces and consumes over the real protocol. It proves nothing about a real broker's behaviour: replication, rebalancing, retention or performance.
+
+## The standard library first: JSON over net/http
+
+Two services that need to talk can use what Go already ships: an `http.ServeMux` route per call, `encoding/json` for the bodies, and, for a stream, one JSON value per line, flushed as it's written:
+
+<Files guide="libraries-messaging-rpc" dir="std" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="std" only={[0]} />
+
+This is RPC in everything but name. Each call is a route, the request and response are Go structs, errors are status codes, and the stream arrives line by line, because `http.NewResponseController(w).Flush()` sends each line as it's written. Any language can call it, and `curl` can debug it. What you write by hand is the part a schema would generate: the struct on each side (kept in step by discipline), the client functions, and the error convention.
+
+The standard library also has [`net/rpc`](https://pkg.go.dev/net/rpc), and its documentation says: "The net/rpc package is frozen and is not accepting new features." It uses Go's `gob` encoding by default, so only Go can call it. Don't start anything new with it.
+
+### When JSON over HTTP is enough
+
+For most services that a single team owns, JSON over HTTP is enough: a few endpoints, clients in one or two languages, a browser among them. It has no dependencies (the counts are [below](#dependencies-side-by-side)), and every proxy, log and tool understands it. [net/http](/learn/net-http/) and [encoding/json](/learn/encoding-json/) cover the server side. A schema starts to pay when many teams or languages call the same API, when the payloads are large or frequent enough for binary encoding to matter, or when you want streaming calls with types on both ends.
+
+## Protocol Buffers: the schema both RPC libraries use
+
+gRPC and Connect both start from a `.proto` file: the messages and the service, with a number for each field. This is the one every program below uses:
+
+<Files guide="libraries-messaging-rpc" dir="proto" files={['greet/v1/greet.proto', 'buf.gen.yaml']} title="Protocol Buffers" />
+
+You generate the Go code rather than write it. The runner image has no `protoc`, so this page uses [buf](https://buf.build/docs/) v1.75.0 (run with `go run`, nothing installed globally) and the three Go plugins, each pinned: `protoc-gen-go` for the messages, `protoc-gen-go-grpc` for gRPC, and `protoc-gen-connect-go` for Connect (from the v2 module). The session regenerates the code and compares it with the committed copy, which every RPC program on the page uses:
+
+<Session guide="libraries-messaging-rpc" run="gen" only={[1, 2, 3, 4, 5, 6]} />
+
+The runtime library is [google.golang.org/protobuf](https://pkg.go.dev/google.golang.org/protobuf). The old module, `github.com/golang/protobuf`, has a README that says "It has been superseded by the `google.golang.org/protobuf` module" and "We recommend that new code use the `google.golang.org/protobuf` module" ([golang/protobuf README, v1.5.4](https://github.com/golang/protobuf/blob/v1.5.4/README.md)). It's deprecated, and the [health table](#health-as-of-the-run) flags it. Tutorials that import `github.com/golang/protobuf/proto` or `jsonpb` predate 2020. Here are the messages on their own:
+
+<Files guide="libraries-messaging-rpc" dir="protobuf" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="protobuf" only={[0]} />
+
+`{Name: "Ada"}` is 5 bytes on the wire: a tag byte for field 1, a length, and the three letters. `protojson` gives the JSON form, and you have to use it instead of `encoding/json`. Its documentation says that `encoding/json` "does not operate correctly on protocol buffer messages" ([protojson](https://pkg.go.dev/google.golang.org/protobuf/encoding/protojson)). Two more lines matter:
+
+- **An empty name is 0 bytes.** A proto3 field set to its zero value isn't sent, so the receiver can't tell `""` from "not set". Mark a field `optional` in the schema when that difference matters. The generated Go field then becomes a pointer, and nil means "not set".
+- **Getters are nil-safe.** `GetName()` on a nil message returned `""` instead of panicking. Use the getters when reading messages that came over the network.
+
+### Gotcha: a message is not a plain struct
+
+A generated message looks like a struct with a few fields, but it also carries internal state. Comparing two with `==`, as you would two plain structs, doesn't compile:
+
+<Files guide="libraries-messaging-rpc" dir="snippet-proto-compare" files={['main.go']} run="proto-compare" />
+
+Use `proto.Equal`, which "reports whether two messages are equal, by recursively comparing the fields of the message" ([proto.Equal](https://pkg.go.dev/google.golang.org/protobuf/proto#Equal)). Copying a message by value does compile, and it runs:
+
+<Files guide="libraries-messaging-rpc" dir="snippet-proto-copy" files={['main.go']} run="proto-copy" />
+
+The output is right, but `go vet` refuses it: the message contains a `sync.Mutex`, and a copied mutex is a bug waiting to happen. Pass messages as pointers, and use `proto.Clone` when you need a copy. `copylocks` isn't among the checks `go test` runs by itself, so run `go vet` (or a linter that includes it) in CI.
+
+## The pick: Connect
+
+Connect "is a slim library for building browser and gRPC-compatible HTTP APIs". "Handlers and clients support three protocols: gRPC, gRPC-Web, and Connect's own protocol", and "Under the hood, Connect is just Protocol Buffers and the standard library: no custom HTTP implementation, no new name resolution or load balancing APIs, and no surprises. Everything you already know about `net/http` still applies" ([Connect README, v2.0.2](https://github.com/connectrpc/connect-go/blob/v2.0.2/README.md)). That's why it's this page's pick. `connecthttp.Mount` puts ordinary `http.Handler`s on an ordinary `ServeMux`, so the middleware, `httptest` and servers you use with [net/http](/learn/net-http/) all work with it. The README says "This module, `connectrpc.com/connect/v2`, is stable" and "We will _not_ make breaking changes in the 2.x series of releases."
+
+Watch the version. v2, a new module path (`connectrpc.com/connect/v2`), was released in October 2026, and "Module `connectrpc.com/connect` is the `v1` module. It remains stable and supported indefinitely." Its [v2 guide](https://github.com/connectrpc/connect-go/blob/v2.0.2/docs/v2-guide.md) lists what changed. Generated methods take and return plain messages: "v1 generated code wraps every message in `connect.Request[T]` or `connect.Response[T]`", and v2 drops the wrappers, which "match the shape gRPC-Go and Twirp use". The core no longer imports `net/http`. HTTP is one transport, `connecthttp`, and `connectinprocess` calls a server directly for tests. Tutorials and code written before then use v1. A `connect-go-v2-migrate` tool does most of the move.
+
+Here's the greeter, served by `httptest` with HTTP/1.1 and unencrypted HTTP/2 (h2c) on one port. Since Go 1.24, `http.Protocols` turns h2c on with no extra module ([Go 1.24 release notes](https://go.dev/doc/go1.24#nethttppkgnethttp)). The handler prints the protocol and codec each call arrived with, read from `connect.CallInfoForServerContext`. Three clients call it:
+
+<Files guide="libraries-messaging-rpc" dir="connect" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="connect" only={[0]} />
+
+- **The generated Connect client** made the unary call and read the stream over HTTP/1.1, in the Connect protocol with the binary (`proto`) codec. The error came back typed, with the code `invalid_argument`. The stream ended with `io.EOF` from `Receive`.
+- **A plain `http.Post` with a JSON body** got the same answer, with no generated code at all. The handler saw the `json` codec. The error is JSON too: `{"code":"invalid_argument","message":"name is required"}`. This is what the README means by "Calling a Connect API is as easy as using `curl`." A browser, a shell script or a team without protobuf tooling can call the service.
+- **The same client with `connecthttp.WithGRPC()`** spoke the gRPC protocol to the same handler over h2c. The handler saw `grpc`.
+
+### Gotcha: an empty 415, a plain error with no message, and a stream's error comes late
+
+<Files guide="libraries-messaging-rpc" dir="snippet-connect-edges" files={['main.go']} run="connect-edges" />
+
+- **A POST with `text/plain`** got `415 Unsupported Media Type` and an empty body. The only hint is the `Accept-Post` header, which lists what the handler accepts. Look there first when a hand-written client gets a 415.
+- **A plain Go error from a handler** reached the client as `unknown`, with no message. That is deliberate in v2: "only a locally authored `*connect.Error` is serialized to the wire. Any other error reaches the client as a bare code with no message" (the v2 guide), so a database error's text can't leak to callers. It also means a bug shows up on the client as a bare `unknown`, which makes it hard to debug from that side. Return `connect.NewError` with the code and message you mean the caller to see, and attach the cause with `WithCause`, which is "local only, never serialized", for your own logs.
+- **The streaming call to a method the server doesn't implement returned no error.** The error arrived at the first `Receive`. Code that checks only the call's error thinks the stream opened fine. Handle every error `Receive` returns, not just `io.EOF`.
+
+### Connect and gRPC clients together
+
+Connect's gRPC support is real gRPC. A client built with gRPC-Go called the Connect server below, first over h2c, then over a server that speaks only HTTP/1.1:
+
+<Files guide="libraries-messaging-rpc" dir="interop" files={['main.go']} run="interop" />
+
+gRPC-Go worked over h2c and failed over HTTP/1.1. gRPC is defined as "gRPC carried over HTTP2 framing" ([gRPC over HTTP2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md)), and gRPC-Go's client sends HTTP/2 frames to a server that answers with HTTP/1.1 text, hence "frame too large, note that the frame header looked like an HTTP/1.1 header". Connect's own client in gRPC mode did get an answer over HTTP/1.1, because Connect implements both ends. Don't rely on that with any other gRPC client: serve h2c or TLS with HTTP/2 when gRPC clients call you.
+
+## gRPC-Go
+
+[gRPC-Go](/libraries/grpc-go/) is "The Go implementation of gRPC: A high performance, open source, general RPC framework that puts mobile and HTTP/2 first" ([gRPC-Go README, v1.85.0](https://github.com/grpc/grpc-go/blob/v1.85.0/README.md)). It's gRPC's own Go implementation, and it has what Connect leaves out on purpose ("no new name resolution or load balancing APIs", in Connect's README): client-side load balancing, name resolution and xDS for service meshes. Its server is its own HTTP/2 server, not `net/http`. This program runs server and client over [`bufconn`](https://pkg.go.dev/google.golang.org/grpc/test/bufconn), an in-memory listener, so no port is opened:
+
+<Files guide="libraries-messaging-rpc" dir="grpc" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="grpc" only={[0]} />
+
+The server embeds `UnimplementedGreetServiceServer`, which, in the generated code's words, "must be embedded to have forward compatible implementations": a method added to the schema later answers `Unimplemented` instead of breaking the build. Errors are a code and a message, made with `status.Error` and read with `status.Code`. A call with a 50 ms deadline against a handler that takes a second ended with `DeadlineExceeded`. The deadline travels with the request, so the handler's `ctx` is cancelled too, which is why it selects on `ctx.Done()`. The program prints only the code here, because in two runs the message after it differed ("context deadline exceeded" in one, "stream terminated by RST_STREAM with error code: CANCEL" in the other), depending on which side noticed first. Test for the code, never the text.
+
+### Gotcha: the client fails at the first call, not at NewClient
+
+`grpc.NewClient`'s doc says "No I/O is performed" ([NewClient](https://pkg.go.dev/google.golang.org/grpc#NewClient)), so a wrong target isn't an error until a call is made. A service can start up looking healthy and fail on its first request:
+
+<Files guide="libraries-messaging-rpc" dir="snippet-grpc-dial" files={['main.go']} run="grpc-dial" />
+
+- **No credentials option is an error**, with a message that says what to add. gRPC-Go won't quietly use plaintext.
+- **`"bufnet"` was accepted by `NewClient`**, and the first call failed with `Unavailable` and "name resolver error: produced zero addresses". The doc explains it: "The default resolver is "dns"", so `bufnet` was looked up as a host name. `passthrough:///bufnet` hands the name to the dialer unchanged. The older `grpc.Dial`, now deprecated, used "passthrough" "for backward compatibility" ([DialContext](https://pkg.go.dev/google.golang.org/grpc#DialContext)), so tests copied from older code break when moved to `NewClient`.
+- **A method the server doesn't implement** answers `Unimplemented`, from the embedded struct.
+
+## The alternatives compared: Connect or gRPC-Go
+
+Both libraries use the same `.proto` file and the same message code, and each can call the other. So the choice is between servers:
+
+- Choose **Connect** when the service lives in an ordinary `net/http` server, when browsers or `curl` call it, or when you want HTTP/1.1 to work. It's lighter ([below](#dependencies-side-by-side)), and its handlers fit the middleware you already use.
+- Choose **gRPC-Go** when you need what only it has: client-side load balancing and name resolution, xDS, or a team and tools already built around it. Plan for HTTP/2 end to end, including proxies and load balancers.
+
+The community is split here. Both are maintained and past v1. The licences are in the [health table](#health-as-of-the-run).
+
+## Messaging: NATS
+
+Messaging changes the question from "call this service" to "publish this, and whoever is interested receives it". [NATS](https://nats.io) is "a simple, secure and performant communications system for digital systems, services and devices" ([nats-server README, v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/README.md)), and its Go client is [nats.go](/libraries/nats/). The server is written in Go too, and you can embed it. This program starts a real NATS server inside itself and connects to it:
+
+<Files guide="libraries-messaging-rpc" dir="nats" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="nats" only={[0]} />
+
+`orders.*` received both subjects: subjects are dot-separated, and `*` matches one token. Request/reply is built in. `nc.Request` publishes with a private reply subject and waits for one answer, so NATS covers simple RPC as well. Embedding the server like this is a good way to test NATS code without Docker. In production the server is usually a separate process or cluster.
+
+### Gotcha: a message nobody is subscribed to is gone
+
+`order 1` was published before the subscription existed. `Publish` returned no error and the message was never delivered. Core NATS delivers to whoever is subscribed at that moment and stores nothing. So a consumer that restarts misses what was published meanwhile, and the publisher never finds out. When messages must survive that, use JetStream, which the client README calls "the built-in NATS persistence system" ([nats.go README, v1.56.0](https://github.com/nats-io/nats.go/blob/v1.56.0/README.md)), from the `nats.go/jetstream` package.
+
+Requests behave better. A request to a subject with no subscriber failed with `nats: no responders available for request` (`nats.ErrNoResponders`), not with a timeout, so the caller can tell "nobody is listening" from "too slow".
+
+### What embedding the server costs
+
+The program compiles in 12 modules, but most of them are the server's:
+
+<Session guide="libraries-messaging-rpc" run="nats" only={[5, 6]} title="NATS" />
+
+The client alone needs four modules besides itself: `nkeys` and `nuid` (NATS's own), `klauspost/compress` and `golang.org/x/crypto`. The server adds `jwt`, `highwayhash`, `x/time` and the Antithesis SDK, at a version named `v0.9.0-default-no-op`. Import the server only in tests, and a service that only connects stays small.
+
+## Messaging: Kafka clients
+
+Kafka is a log rather than a message bus. Messages are kept for a set time, each consumer tracks its own position (offset) in a topic's partitions, and messages with the same key go to the same partition, in order. This page runs three Go clients. A fourth, [IBM/sarama](https://github.com/IBM/sarama) (formerly Shopify's, the one kafka-go's README calls "by far the most popular" when it was written), isn't run here. Each client below produces three messages to `orders` and reads them back. kfake is started first as its own process, as a broker would be. All three ran against the same fake, with [the caveat above](#what-ran-and-what-did-not).
+
+<Files guide="libraries-messaging-rpc" dir="kfake" files={['main.go']} title="kfake (the fake cluster)" />
+
+### The pick for Kafka: franz-go
+
+[franz-go](/libraries/franz-go/) describes itself as "an all-encompassing Apache Kafka client fully written in Go", aiming "to provide **every Kafka feature** from Apache Kafka v0.8.0 onward", including transactions, and it is "Written in pure Go (no wrapper lib for a C library or other bindings)" ([franz-go README, v1.22.3](https://github.com/twmb/franz-go/blob/v1.22.3/README.md)). It's the pick for Kafka because it's pure Go, takes a `context` on its calls, covers "Kafka >= 0.8.0 through v4.4+" by its README, released v1.22.3 this month, and comes with an admin package (`kadm`) and kfake for tests:
+
+<Files guide="libraries-messaging-rpc" dir="franz" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="franz" only={[0, 1]} />
+
+`ProduceSync` returned each record with its partition and offset filled in. `PollFetches` returned them in order. Producing to a topic that doesn't exist, with a two-second context, reported `UNKNOWN_TOPIC_OR_PARTITION`. franz-go doesn't create topics unless asked to: `kgo.AllowAutoTopicCreation` "enables topics to be auto created if they do not exist when fetching their metadata" ([kgo](https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo#AllowAutoTopicCreation)). Create topics on purpose, with the partition count you want.
+
+### segmentio/kafka-go
+
+[kafka-go](/libraries/kafka-go/) came from Segment because, in its README's words, the options at the time were "not ideal". It "provides both low and high level APIs for interacting with Kafka, mirroring concepts and implementing interfaces of the Go standard library" ([kafka-go README, v0.4.51](https://github.com/segmentio/kafka-go/blob/v0.4.51/README.md)). Its `Writer` and `Reader` are the simplest API of the three:
+
+<Files guide="libraries-messaging-rpc" dir="kafkago" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="kafkago" only={[0, 1]} />
+
+Two things to weigh. It's still v0, and its README says it "is currently tested with Kafka versions 0.10.1.0 to 2.7.1" and that "newer features available in the Kafka API may not yet be implemented in the client". And it has a gotcha in plain sight.
+
+#### Gotcha: each synchronous write waits for the batch timeout
+
+Three `WriteMessages` calls of one message each took **3 seconds**. The `Writer` collects messages into batches and flushes a batch when it's full or when `BatchTimeout` passes, and "The default is to flush at least every second" ([writer.go, v0.4.51](https://github.com/segmentio/kafka-go/blob/v0.4.51/writer.go)). A synchronous write of a single message waits for that flush. With `BatchTimeout: 10 * time.Millisecond` the same three writes printed `0s`, rounded to the nearest 100 ms. A service that writes one event per request with the defaults adds up to a second to each request. Set `BatchTimeout`, write many messages per call, or set `Async: true` and handle errors in `Completion`.
+
+One more surprise came up. A first version of this program dialled `localhost:9092`, and kafka-go tried `[::1]:9092` and got "connection refused". kfake listens on `127.0.0.1` only, and kafka-go dialled the IPv6 address. The programs use `127.0.0.1`. The same refusal can happen against any broker bound to IPv4 only.
+
+### confluent-kafka-go: the C library, through cgo
+
+[confluent-kafka-go](/libraries/confluent-kafka-go/) is Confluent's client, a wrapper around [librdkafka](https://github.com/confluentinc/librdkafka), Confluent's C client, which its README calls "a finely tuned C client". Its README says: "`CGO_ENABLED` must NOT be set to `0` since the Go client is based on the C library librdkafka", and it ships prebuilt librdkafka binaries for common platforms, with `-tags musl` needed on Alpine ([confluent-kafka-go README, v2.16.1](https://github.com/confluentinc/confluent-kafka-go/blob/v2.16.1/README.md)). The runner builds with `CGO_ENABLED=0`. Here's what that looks like, then the build with cgo on (the image has gcc), then the run:
+
+<Files guide="libraries-messaging-rpc" dir="confluent" files={['main.go']} />
+<Session guide="libraries-messaging-rpc" run="confluent" only={[0, 1, 3]} />
+
+#### Gotcha: without cgo, the error does not mention cgo
+
+`CGO_ENABLED=0 go build` failed with "undefined: TopicPartition", "undefined: Consumer" and more, inside the library. Nothing in it says "cgo", so you could spend a while looking in the wrong place. The files that define those types (`kafka.go`, `consumer.go` and most of the package) have `import "C"`. Without cgo they're left out of the build, and the rest of the package refers to types that aren't there. If a Docker build or a cross-compile fails this way, it needs a C toolchain and `CGO_ENABLED=1`.
+
+That's the real cost of this client. A build needs a C compiler for the target, so cross-compiling is no longer just `GOOS` and `GOARCH`, and the prebuilt librdkafka covers only the platforms its README lists. With cgo on, it built and ran against kfake. Note also that `Produce` only queues the message. The result arrives later on `p.Events()`.
+
+Choose it when you want librdkafka's behaviour and configuration names, or Confluent's own client, and you accept cgo.
+
+## Dependencies side by side
+
+Each session ended with the [four dependency counts](/libraries/how-we-pick/#the-four-dependency-counts). The takeaway: Connect stays light, gRPC-Go and the embedded NATS server weigh more, and confluent-kafka-go's counts can't see its C library. Here are the standard-library greeter and Connect:
+
+<Session guide="libraries-messaging-rpc" run="std" only={[1, 2, 3, 4]} />
+<Session guide="libraries-messaging-rpc" run="connect" only={[1, 2, 3, 4]} title="Connect" />
+
+| | Program size (bytes) | `go mod graph` lines | Modules in the build list | Modules compiled in |
+| --- | --- | --- | --- | --- |
+| net/http + encoding/json | 9,831,261 | 2 | 1 | 1 |
+| protobuf v1.36.12 (messages only) | 5,611,896 | 6 | 4 | 2 |
+| Connect v2.0.2 | 13,204,743 | 10 | 5 | 3 |
+| gRPC-Go v1.85.0 | 15,187,604 | 58 | 40 | 7 |
+| nats.go v1.56.0 + embedded nats-server v2.15.3 | 23,933,233 | 61 | 25 | 12 |
+| franz-go v1.22.3 | 11,848,656 | 13 | 5 | 5 |
+| kafka-go v0.4.51 | 9,201,650 | 17 | 13 | 4 |
+| confluent-kafka-go v2.16.1 (cgo) | 13,577,848 | 100 | 98 | 2 |
+
+<Session guide="libraries-messaging-rpc" run="protobuf" only={[1, 2, 3, 4]} title="protobuf" />
+<Session guide="libraries-messaging-rpc" run="grpc" only={[1, 2, 3, 4, 5]} title="gRPC-Go" />
+<Session guide="libraries-messaging-rpc" run="nats" only={[1, 2, 3, 4]} title="NATS" />
+<Session guide="libraries-messaging-rpc" run="franz" only={[2, 3, 4, 5, 6]} title="franz-go" />
+<Session guide="libraries-messaging-rpc" run="kafkago" only={[2, 3, 4, 5, 6]} title="kafka-go" />
+<Session guide="libraries-messaging-rpc" run="confluent" only={[4, 5, 6]} title="confluent-kafka-go" />
+
+The protobuf program is smaller than the standard-library one because it has no HTTP server in it. Connect compiles only itself and protobuf on top of the program. gRPC-Go adds `golang.org/x/net` (its HTTP/2), `x/sys`, `x/text` and `genproto` for the status type, and its build is the largest of the RPC options. The NATS figure includes the embedded server ([the client alone](#what-embedding-the-server-costs) is five modules). The kfake cluster is a module of its own and is not counted in any Kafka row.
+
+confluent-kafka-go is the odd row: 98 modules in the build list, yet only 2 compiled in. Its `go.mod` requires what its schema-registry and serialisation packages use (Avro, JSON Schema, protobuf, and AWS, Azure, Google Cloud and Vault clients for encryption keys), among them the deprecated `github.com/golang/protobuf`. A program that imports only `kafka` compiles none of them, but `go` still reads them to choose versions. What it does compile in, and these counts can't see, is librdkafka: C code linked through cgo. Its build also stopped being a plain Go build.
+
+## Health, as of the run
+
+The [shared health check](/libraries/how-we-pick/#how-health-is-checked) for every module this page runs, in the order the page discusses them, with `-strict` (a deprecated module, an archived repository or an advisory on the version used fails the run):
+
+<Session guide="libraries-messaging-rpc" run="health" />
+
+And the deprecated protobuf module, which no program here imports, checked without `-strict` so it shows its notes rather than failing the run:
+
+<Session guide="libraries-messaging-rpc" run="health-old" />
+
+No advisories and nothing archived among the eight. kafka-go is the one to note: it's still v0, it's the only one that hadn't released since August 2026, and its OpenSSF Scorecard was the lowest here. deps.dev had no Scorecard for confluent-kafka-go (`none`).
+
+The old `github.com/golang/protobuf`, still pushed to, is reported as deprecated, with its own advice: "Use the "google.golang.org/protobuf" module instead." It's still required by confluent-kafka-go's `go.mod` ([above](#dependencies-side-by-side)), so it can turn up in your build list without anyone choosing it.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| A few calls between services you own, any client language, `curl` to debug | JSON over `net/http` |
+| A schema, generated clients and streaming, in an ordinary `net/http` server | Connect |
+| gRPC's load balancing, name resolution or xDS, or an existing gRPC estate | gRPC-Go, with HTTP/2 end to end |
+| Messages as Go types on the wire | `google.golang.org/protobuf` (never `github.com/golang/protobuf` in new code) |
+| Fan-out, request/reply and simple queues, with a server you can embed in tests | NATS (JetStream when messages must be kept) |
+| A Kafka client in pure Go with every feature | franz-go |
+| The simplest Kafka API, and v0 with older-protocol testing is acceptable | kafka-go, with `BatchTimeout` set |
+| librdkafka's behaviour and Confluent's client, and cgo is acceptable | confluent-kafka-go |
+
+The broker choice (NATS, Kafka or something else) is an architecture decision this page doesn't try to settle. What the runs show is the client side. JSON over HTTP still answers many service-to-service needs. Connect adds a schema without leaving `net/http`, which makes the choice cheap to undo. That's why it's the pick over gRPC-Go for new services.
+
+## Read more
+
+- [net/http](/learn/net-http/), [encoding/json](/learn/encoding-json/) and [context](/learn/context/), which every RPC call above carries. [Errors](/learn/errors/) for wrapping and checking the errors these clients return.
+- [protobuf-go](https://pkg.go.dev/google.golang.org/protobuf), [Protocol Buffers' Go tutorial](https://protobuf.dev/getting-started/gotutorial/), [Connect v2](https://pkg.go.dev/connectrpc.com/connect/v2) and its [v2 guide](https://github.com/connectrpc/connect-go/blob/v2.0.2/docs/v2-guide.md), [gRPC-Go](https://pkg.go.dev/google.golang.org/grpc), [nats.go](https://pkg.go.dev/github.com/nats-io/nats.go), [franz-go's kgo](https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo), [kafka-go](https://pkg.go.dev/github.com/segmentio/kafka-go), [confluent-kafka-go](https://pkg.go.dev/github.com/confluentinc/confluent-kafka-go/v2/kafka).
+- [How this section picks libraries](/libraries/how-we-pick/) and [HTTP clients and resilience](/libraries/http-clients/) for calling HTTP APIs with retries and timeouts.
+
+<Aside type="note" title="How this page was checked">
+On 28 November 2026 the newest releases of google.golang.org/protobuf (v1.36.12), gRPC-Go (v1.85.0), protoc-gen-go-grpc (v1.6.2), Connect (v2.0.2, and its protoc-gen-connect-go; v1.21.1 is the newest v1), buf (v1.75.0), nats.go (v1.56.0), nats-server (v2.15.3), franz-go (v1.22.3), kafka-go (v0.4.51) and confluent-kafka-go (v2.16.1) were the newest on proxy.golang.org, with kfake at its newest pseudo-version (v0.0.0-20261127044302-899cc3164d3c), and every program on this page ran against them in the site's runner image with Go 1.27.5. The versions are pinned in each folder's `go.mod` and `go.sum`, written by `go get` and `go mod tidy` in the same image, and the generated code was made by the `buf generate` session shown. Every output is from those runs. No real Kafka broker was used: the Kafka clients ran against kfake, a fake cluster, and the page says so where it matters. The two gRPC deadline messages quoted were seen on two runs while the page was written. The health tables change between runs and are one run each. Quotations are from each project's README and source at the pinned tag and from the package docs at those versions. The health tables are re-run weekly. A newer release may change a detail here, and a detail found out of date is a bug in this page. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>

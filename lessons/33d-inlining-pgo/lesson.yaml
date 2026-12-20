@@ -1,0 +1,128 @@
+# Code lives beside this file (main.go, main.py, ...). Outputs are generated, never typed.
+title: "Inlining, bounds checks and PGO"
+seo_title: "Go inlining and PGO: -gcflags=-m, the budget of 80, go:noinline, bounds check elimination, default.pgo"
+part: "performance"
+description: "How the Go compiler inlines (budget 80, -gcflags=-m=2, go:noinline), removes bounds checks, devirtualises calls, and what PGO with default.pgo changes."
+layout: steps
+intro: >-
+  Go's compiler makes choices about your code that you never see. One of them can decide whether a
+  tiny function costs next to nothing or leaves a bit of garbage behind on every call. Let's ask it
+  what it decided, and see what you can do about it.
+coming_from:
+  python: >-
+    You're used to CPython running your bytecode as written: the call stays a call, and every object
+    goes to the heap. Go's compiler inlines small functions before the program ever runs, and you can
+    see it in the run: the inlined `NewPoint` costs no heap allocation, and the same function called
+    costs one.
+  typescript: >-
+    V8 does this to you all the time, inlining hot functions while the program runs (the Node run
+    shows it did with `newPoint`). Go decides once, at compile time, from the code's size, and
+    `-gcflags=-m` prints every decision. A profile can change them, like V8's feedback does, but only
+    when you rebuild with it.
+  ruby: >-
+    In the run, CRuby made a heap object for every `Point.new`. Go's compiler inlines small functions
+    at build time, and once it has, a value that never leaves the caller needs no heap at all: 0
+    allocations in the run, 1 with inlining switched off.
+  php: >-
+    PHP frees each `Point` as soon as nothing refers to it, so they don't pile up, but each one is
+    still made on the heap. Go inlines small functions while compiling, and the inlined `NewPoint`
+    makes its `Point` on the caller's stack, with no heap allocation at all.
+  java: >-
+    You know the trick already: HotSpot inlines hot methods at run time (the run shows `inline (hot)`),
+    and escape analysis then removes allocations. Go does both at compile time, with no warm-up, and
+    `-gcflags=-m` prints the decisions. Go's PGO plays the part of the JIT's profile, fed in at build
+    time.
+  kotlin: >-
+    On the JVM, HotSpot inlines `newPoint` once it's hot, as the run shows. Go's compiler decides
+    before the program runs, from a cost budget. There's no equivalent of Kotlin's `inline fun`. The
+    only switch you get is `//go:noinline`, and it goes the other way.
+  csharp: >-
+    You're used to nudging the JIT with `AggressiveInlining` and `NoInlining` (in the Debug build this
+    page runs, both allocate 24 bytes). Go gives you only `//go:noinline`. The compiler inlines by
+    budget at build time, and the run shows 0 allocations when it does, 1 when it doesn't.
+  c: >-
+    In C you return a small struct by copy and only allocate when you `malloc`. In Go, `&Point{}` may
+    or may not reach the heap: if `NewPoint` is inlined, the compiler can see the pointer never leaves
+    the caller, and keeps the value on the stack. `//go:noinline` is GCC's `noinline` attribute.
+  cpp: >-
+    You know that `inline` in C++ is mostly about linkage and the optimiser does the choosing. Go has
+    no `inline` keyword at all, only `//go:noinline`. The part that's new is that inlining decides
+    allocations: Go's `&Point{}` stays on the stack when the compiler can see the pointer's whole life.
+notes:
+  - >-
+    `testing.AllocsPerRun` counts heap allocations per call. `NewPoint` gets inlined, so the compiler
+    can see that the `Point` never leaves the closure, and puts it on the stack: 0.
+  - >-
+    `NewPointCalled` is the identical function, except `//go:noinline` (no space after `//`) stops the
+    compiler inlining it. Now its `&Point{}` outlives the call, so it has to go to the heap: 1 per call.
+  - >-
+    You'll get these same counts on every run. They follow from the compiler's decisions, and timing
+    doesn't come into it.
+gotcha:
+  title: "A defer stops a small function from being inlined, and every call allocates"
+  kind: wrong
+  expected: "heap allocations per NewPoint: 0"
+  looks_fine: >-
+    `NewPoint` is three lines. You want to count how many get made, so you add `defer count()`, the way
+    you'd use a `finally` or a scope guard anywhere else. What could that possibly cost?
+  go_does: >-
+    An allocation on every call. Go 1.27's inliner refuses any function that contains a `defer`
+    (`-gcflags=-m=2` says `cannot inline NewPoint: unhandled op DEFER`). And once `NewPoint` isn't
+    inlined, it's returning a pointer that outlives it, so the `Point` goes to the heap.
+  why: >-
+    It was inlining that let escape analysis see the caller only reads the `Point`. Lose one and you
+    lose the other. So keep `defer` out of tiny functions on hot paths. Here the deferred call can
+    simply run before the `return`, as the fix does, and `NewPoint` is inlined again.
+  langs:
+    python:
+      status: none
+      says: >-
+        You can't make this mistake. CPython doesn't inline, and every object is created on the heap with
+        or without a `try`/`finally`.
+    typescript:
+      status: none
+      says: >-
+        V8 decides inlining at run time, and this page doesn't show what a `try`/`finally` does to that
+        decision.
+    ruby:
+      status: none
+      says: >-
+        CRuby allocates every object on the heap whatever the method looks like, so an `ensure` block has
+        no allocation to add.
+    php:
+      status: none
+      says: >-
+        Every PHP object is a heap object already, and a `finally` block can't change that.
+    java:
+      status: runs
+      says: >-
+        You get away with it. With the bookkeeping in `finally`, HotSpot still inlines `newPoint` once it's
+        hot, and escape analysis removes the `Point`: 0 bytes per call after warm-up.
+    kotlin:
+      status: runs
+      says: >-
+        Same as Java: the `finally` block doesn't stop the JIT inlining `newPoint`, and after warm-up the
+        `Point` is never allocated.
+    csharp:
+      status: none
+      says: >-
+        We can't show you this one. C# programs on this page run as Debug builds, in which the JIT inlines
+        nothing, `finally` or no `finally`.
+    c:
+      status: none
+      says: >-
+        There's no `defer` in C, and a struct returned by value is never on the heap.
+    cpp:
+      status: none
+      says: >-
+        A destructor or scope guard runs at the end of the scope. Whether that stops inlining is up to the
+        optimiser, and nothing allocates unless you write `new`.
+test_flags:
+  inline-report: ["-gcflags=example/shapes=-m=2"]
+  points: ["-gcflags=example/points=-m"]
+  midstack: ["-gcflags=example/shapes=-m=2"]
+  bce: ["-gcflags=example/wire=-d=ssa/check_bce"]
+  devirt: ["-gcflags=example/shapes=-m"]
+output_varies:
+  - main.ts
+  - pgo-speed

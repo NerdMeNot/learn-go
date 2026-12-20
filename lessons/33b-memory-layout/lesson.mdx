@@ -1,0 +1,275 @@
+Picture a delivery company. Its program keeps a million parcels in memory, and for each one it notes three things: is it fragile, what does it weigh, and is it going express. So far you've chosen types like these for what they can hold. This time we'll ask how much room they take, because a million of anything adds up.
+
+Room in memory is counted in **bytes**. A `bool`, a yes or no, takes one byte. An `int64`, a whole number with a wide range, takes eight.
+
+## How big is one parcel?
+
+Here's the parcel as a struct. One byte, eight bytes, one byte. Before you open the output, add it up.
+
+<Snippet file="parcel.go" guess />
+
+24, when the three fields only need 10. (`unsafe.Sizeof` tells you how many bytes a value takes. The package name sounds alarming, but this is a sum the compiler works out while building your program, and asking changes nothing.)
+
+## Where the other bytes went
+
+Let's ask where each field sits. `unsafe.Offsetof` gives the **offset** of a field: how many bytes it starts from the beginning of the struct.
+
+<Snippet file="offsets.go" />
+
+`Fragile` is at byte 0 and is one byte long, so you'd expect `Weight` at byte 1. It's at byte 8.
+
+That's because of **alignment**. A processor likes each value to start at a position that suits its size, so Go starts an `int64` at a multiple of 8. To get there it skips seven bytes. Those skipped bytes are called **padding**: they're part of your struct, and nothing is ever stored in them.
+
+The other seven are at the end. `Express` sits at byte 16, and the struct carries on to 24. In a list of parcels the next one starts where this one stops, and its `Weight` has to land on a multiple of 8 too. So Go rounds the whole struct up.
+
+## Put the big field first
+
+Go lays fields out in the order you write them. So what if we write them in a different order?
+
+<Snippet file="reordered.go" />
+
+Nothing was removed. We moved one line, and each parcel went from 24 bytes to 16. Across a million parcels that's 8 million bytes saved.
+
+<Memory
+  title="The same three fields, in two orders"
+  stack={[
+    { name: 'p', type: 'Parcel', cells: ['Fragile: 1', 'padding: 7', 'Weight: 8', 'Express: 1', 'padding: 7'], note: '24 bytes' },
+    { name: 'q', type: 'PackedParcel', cells: ['Weight: 8', 'Fragile: 1', 'Express: 1', 'padding: 6'], note: '16 bytes' },
+  ]}
+  caption="The numbers are bytes. With the big field first, the two `bool`s sit side by side and share what used to be padding."
+/>
+
+The habit is: biggest first, small ones together at the end. The number in a type's name is its size in bits, and eight bits make a byte, so an `int32` is 4 bytes, a `uint16` is 2 and a `uint8` is 1.
+
+Please don't go and reorder every struct you own. Fields grouped by meaning are much easier to read, so save this for the structs you have a great many of. `go vet` won't mention field order. There is a separate tool, the [`fieldalignment` analyzer](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/fieldalignment), that "detects structs that would use less memory if their fields were sorted". It isn't part of the standard toolchain and it only cares about size, so read what it suggests before you accept it.
+
+<Coming only="c cpp">
+These are the layout rules you know, and the programs folded at the bottom of the page give the same 24 and 16 bytes. What's missing is the controls: Go has no `#pragma pack`, no `alignas` and no bit-fields.
+</Coming>
+
+## A string is 16 bytes, however long
+
+Parcels need an address, and an address is text. Does a longer address make a bigger struct?
+
+<Snippet file="string-size.go" />
+
+Five bytes of text or six thousand, the string itself is 16 bytes. That's because a string value holds two things: a **pointer** to where the text is kept, and the length. The text lives somewhere else.
+
+A slice works the same way, with three parts: a pointer, a length and a capacity. That's why handing a long string or a big slice to a function is cheap. Only the small part is copied.
+
+## The parcels, or their addresses?
+
+Now the million. You can keep them as a `[]Parcel`, a slice with the parcels themselves in it, or as a `[]*Parcel`, a slice of pointers to parcels. Both look tidy in code.
+
+An **allocation** is one request for a piece of memory from the **heap**, the pool the garbage collector looks after. `testing.AllocsPerRun`, which you met with benchmarks, counts them. How many does each kind of slice need?
+
+<Snippet file="allocs.go" guess />
+
+One, against a million and one. A `[]Parcel` is a single block with the parcels sitting in it side by side. A `[]*Parcel` is one block of addresses, and then every parcel is a separate piece of memory somewhere else.
+
+<Memory
+  title="Parcels in the slice, or addresses in the slice"
+  stack={[
+    { name: 'byValue', type: '[]Parcel', cells: ['ptr', 'len 3', 'cap 3'], to: 'values' },
+    { name: 'byPointer', type: '[]*Parcel', cells: ['ptr', 'len 3', 'cap 3'], to: 'pointers' },
+  ]}
+  heap={[
+    { id: 'values', label: 'one block', cells: ['parcel 0', 'parcel 1', 'parcel 2'] },
+    { id: 'pointers', label: 'a block of addresses', cells: ['ptr', 'ptr', 'ptr'], links: [{ cell: 0, to: 'p0' }, { cell: 1, to: 'p1' }, { cell: 2, to: 'p2' }] },
+    { id: 'p0', cells: ['parcel 0'] },
+    { id: 'p1', cells: ['parcel 1'] },
+    { id: 'p2', cells: ['parcel 2'] },
+  ]}
+  caption="Three parcels instead of a million. The first way takes one piece of the heap, the second takes four."
+/>
+
+## What the collector has to read
+
+The garbage collector finds out what's still in use by following pointers. So it has to **scan**, meaning read through, any memory that might hold one. Memory with no pointers in it can be left alone.
+
+Let's build the million parcels three ways and ask. The third way adds an `Address` string to each parcel, and remember, a string has a pointer inside.
+
+<Snippet file="scan.go" />
+
+Read the three lines one at a time.
+
+- `[]Parcel` is a number and two `bool`s, over and over. No pointers, so nothing to scan.
+- `[]*Parcel` takes more memory, because you're storing the parcels *and* their addresses. The collector has to read every address.
+- `[]Labelled` has to be scanned from end to end. One `string` field in the struct put the whole slice on the collector's list.
+
+So the data that's cheapest to keep a lot of is a slice of structs with plain numbers and `bool`s inside.
+
+## Next door, or across town
+
+There's one more difference, and it's about speed. Your processor has a **cache**, a small and very fast memory that it fills from the big slow one a chunk at a time. If the next thing you want is right beside the last one, it's often already there.
+
+This benchmark adds up a million weights three ways: parcels side by side, pointers to parcels allocated one after another, and the same pointers shuffled into a random order.
+
+<Snippet file="walk.bench" />
+
+Your times will be different, and these change from run to run. Look at the order of them. Side by side wins. Pointers in allocation order do nearly as well here, because the parcels happened to land next to each other. Shuffled pointers are much slower, since almost every step jumps somewhere new. A program that has been creating and dropping parcels all day can easily look more like the shuffled case.
+
+<Coming only="java kotlin">
+A Java `ArrayList<Parcel>` is Go's `[]*Parcel`: an array of references, each parcel a separate object. Keeping the structs themselves in the array is what [Project Valhalla](https://openjdk.org/projects/valhalla/) aims to bring to the JVM. In Go it's what `[]Parcel` already does.
+</Coming>
+
+<Coming only="python ruby php typescript">
+Your lists and arrays hold references to objects, which is the `[]*Parcel` kind. Go's `[]Parcel` is closer to a NumPy array or a typed array, one block with the values in it, and you get it for any struct.
+</Coming>
+
+## Keep 64 bytes, pay for the whole file
+
+Each parcel comes with a big scan file, and all you need from it is the first 64 bytes. You slice those off and forget about the file. How much memory is still in use?
+
+<Snippet file="keep-header.go" guess />
+
+The whole 100 MiB stayed. `file[:64]` doesn't copy anything. It's a small window onto the file's array, and the collector frees an array whole or not at all. While you hold the window, the array stays.
+
+`slices.Clone` makes a new 64-byte array and copies the bytes into it. Now nothing points at the big one, and it can go.
+
+<Memory
+  title="A window onto the file, or your own copy"
+  stack={[
+    { name: 'header = file[:64]', cells: ['ptr', 'len 64'], to: 'file', toCell: 0 },
+    { name: 'header = slices.Clone(header)', cells: ['ptr', 'len 64'], to: 'copy' },
+  ]}
+  heap={[
+    { id: 'file', label: 'the file, 100 MiB', cells: ['64 bytes', 'everything else'] },
+    { id: 'copy', label: 'a new array', cells: ['64 bytes'] },
+  ]}
+  caption="The top row keeps the whole file alive. The bottom row points only at its own copy, so nothing holds on to the file."
+/>
+
+It's easy to do this by accident. A cache filled with little slices of big request bodies will hold every one of those bodies, and so will pieces from `bytes.Split` kept after you're done with the buffer.
+
+## A piece of a string keeps the string
+
+Strings behave the same way. You read a long line, cut the tracking code off the front, keep the code and forget the line. But a piece cut from a string shares the original's text.
+
+<Snippet file="substring.go" />
+
+Fifty short codes were holding 50 MB of lines. [`strings.Clone`](https://pkg.go.dev/strings#Clone) gives each code its own copy, and then the lines could go. Don't sprinkle it everywhere, though. Its documentation says a copy "can be important when retaining only a small substring of a much larger string", and also that "Clone should typically be used only rarely, and only when profiling indicates that it is needed."
+
+If your trouble is that you keep the *same* string over and over, a country or a depot name, there's a tool for keeping one copy of each. It's in [unique, weak and cleanups](/learn/unique-weak-cleanup/).
+
+## A map doesn't shrink
+
+The company keeps a map of parcels on the road. On a busy day it holds a million. Every one gets delivered and deleted. How much memory does the empty map use?
+
+<Snippet file="map-shrink.go" guess />
+
+As much as when it was full. `len` is 0, but the room the map made for a million entries is still there, and `clear`, which empties a map in one go, keeps it too. Only a new map gave the memory back, because then the old one was garbage. Go 1.24 rebuilt maps on [Swiss tables](https://go.dev/blog/swisstable), and they still don't shrink. [Issue 20135](https://go.dev/issue/20135), "runtime: shrink map as elements are deleted", is open.
+
+Most of the time you won't care. You will with a long-lived map that swells and empties, such as sessions during a traffic spike. The fix is to move what's left into a new map once it has fallen far below its peak:
+
+```go
+if len(parcels) < peak/4 { // far below its largest size
+	fresh := make(map[int]Parcel, len(parcels))
+	maps.Copy(fresh, parcels)
+	parcels = fresh
+}
+```
+
+That's the heart of it. Everything below is for when you want more, and you can skip to the [exercises](#your-turn) now.
+
+<p class="lr-layer" id="layer-deeper">Going deeper</p>
+
+## The sizes of everything else
+
+`unsafe.Sizeof` has a partner, `unsafe.Alignof`, which says what multiple a type has to start at. Here are both for the common types on a 64-bit machine:
+
+<Snippet file="sizes.go" />
+
+`any` and `error` are interface values, 16 bytes each: one half says what type is inside, the other where the data is. A map, a channel and a function value are a single pointer. The spec fixes the sizes of the numeric types and the smallest alignments ([Size and alignment guarantees](https://go.dev/ref/spec#Size_and_alignment_guarantees)). The rest is how Go's compiler does it on 64-bit platforms. The [`reflect`](https://pkg.go.dev/reflect#StructField) package gives the same numbers while a program runs.
+
+<details>
+<summary>Why Offsetof wants a field</summary>
+
+An offset is a distance from the start of a struct, so `unsafe.Offsetof` needs you to name a field. Hand it a whole value and the program doesn't build:
+
+<Snippet file="offsetof.fail.go" />
+
+</details>
+
+## When the order isn't yours to choose
+
+Sometimes something outside your program fixes the order of the fields, for instance a file format you read with `encoding/binary`, or a struct shared with C. Leave those alone. And on 32-bit platforms, a 64-bit number used with the `sync/atomic` functions must be 64-bit aligned, which the first word of an allocated struct is guaranteed to be ([`sync/atomic`](https://pkg.go.dev/sync/atomic)). The `atomic.Int64` and `atomic.Uint64` types are aligned for you.
+
+## Fields with nothing in them
+
+Some types hold no information at all, such as the empty struct `struct{}`. They take zero bytes, which is why you'll see `map[string]struct{}` used as a set, and `chan struct{}` used as a signal:
+
+<Snippet file="zero-size.go" />
+
+`Last` is 16 bytes and `First` is 8, though they hold the same fields. You're allowed to take a pointer to a struct's last field, and if that field took no room, the pointer would point past the struct into whatever comes next. So Go pads it. Put zero-size fields first. Also, never use the address of a zero-size value as an identity: the spec says "two distinct zero-size variables may have the same address in memory".
+
+## Limiting a slice doesn't free the array
+
+A slice expression can take a third number, `file[:64:64]`, which sets the capacity as well. That stops `append` writing into the rest of the array. Does it also let the rest go?
+
+<Snippet file="full-slice.panic.go" />
+
+No. 100 MB was still in use with only 64 bytes within reach. Use the third number to protect a buffer from `append`, and `slices.Clone` or `bytes.Clone` to let a buffer go. [Slices in depth](/learn/slices-in-depth/#a-small-slice-can-keep-a-big-array-alive) has more on how slices share arrays.
+
+## In scope isn't the same as in use
+
+You might assume a big local variable stays in memory until its function returns. The collector keeps what the program is still going to use, and that can be less:
+
+<Snippet file="liveness.go" />
+
+`data` was still in scope on the second line, but nothing was going to touch it again, so the 100 MiB was collected. When something the collector can't see depends on a value, [`runtime.KeepAlive`](https://pkg.go.dev/runtime#KeepAlive) marks it as used up to that point.
+
+## Small allocations are rounded up
+
+Ask the heap for 40 bytes and you get 48. Small objects are rounded up to one of a fixed set of **size classes** (8, 16, 24, 32, 48, 64 and so on up to 32 KB), and larger ones get whole pages. The table is in [sizeclasses.go](https://cs.opensource.google/go/go/+/refs/tags/go1.27.5:src/internal/runtime/gc/sizeclasses.go). So trimming a struct you allocate one at a time only helps if it drops into a smaller class. Inside a slice there's no rounding between the elements, which is why padding matters most there.
+
+The runtime also keeps objects without pointers on separate pages from the rest, and that's how it can skip a `[]Parcel` without looking inside.
+
+## Maps and pointers
+
+The pointer rule applies to maps too. A map whose keys and values hold no pointers, such as `map[int]int`, isn't scanned. A `map[string]*Parcel` is scanned key by key and value by value.
+
+The same goes for types that only look plain. `time.Time` keeps a pointer to its time zone, so a `[]time.Time` is scanned.
+
+## One slice per field
+
+Suppose all you ever want from a million parcels is their total weight. A slice of structs drags the other fields through the cache too. You can turn it inside out:
+
+```go
+type Parcels struct { // one slice per field, all the same length
+	Weights []int64
+	Fragile []bool
+	Express []bool
+}
+```
+
+Now adding up `Weights` reads only weights, with no padding between them. The price is in your code: adding a parcel means appending to every slice and keeping the lengths equal. Reach for it only when a profile shows that one such loop matters.
+
+<p class="lr-layer" id="layer-practice">Practice</p>
+
+## Your turn
+
+Put each exercise's file and its test file in a folder, run `go mod init example` once, and run `go test`.
+
+<Exercise name="pack" title="Pack a struct">
+There are a million of these `Session`s in a slice, the fields are in the order somebody thought of them, and each one is 40 bytes. Reorder them so that `unsafe.Sizeof(Session{})` is 32. Keep every field with its name and type, because the test checks both. Biggest first, and let the small ones share the last 8 bytes.
+</Exercise>
+
+<Exercise name="headers" title="Keep the headers, not the files">
+Write `Headers(files, n)`, which returns the first `n` bytes of each file (the whole file if it's shorter), as copies that don't keep the files' arrays alive. The tests check the contents, a short file and an empty one, that the result's capacity isn't the file's, and that changing a file afterwards doesn't change its header. `min(n, len(f))` gives you whichever is smaller, and `slices.Clone` makes the copy.
+</Exercise>
+
+## What you can do now
+
+- Say why a struct is bigger than its fields added together, and shrink it by reordering them.
+- Choose between a slice of values and a slice of pointers, knowing what each costs.
+- Spot the three ways a little data holds on to a lot of memory: a small slice, a small substring, a map that used to be big.
+
+To find out *which* of these your own program is paying for, you measure it. That's [Profiling in depth](/learn/profiling-in-depth/), next.
+
+## Read more
+
+- [`unsafe`](https://pkg.go.dev/unsafe) and the spec's [size and alignment guarantees](https://go.dev/ref/spec#Size_and_alignment_guarantees).
+- [`slices.Clone`](https://pkg.go.dev/slices#Clone), [`bytes.Clone`](https://pkg.go.dev/bytes#Clone) and [`strings.Clone`](https://pkg.go.dev/strings#Clone).
+- The GC guide's [eliminating heap allocations](https://go.dev/doc/gc-guide#Eliminating_heap_allocations), and [`runtime/metrics`](https://pkg.go.dev/runtime/metrics).
+- [Faster Go maps with Swiss Tables](https://go.dev/blog/swisstable) on the Go blog.

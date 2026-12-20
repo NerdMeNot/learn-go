@@ -1,0 +1,128 @@
+---
+title: "Retry, time out and break circuits on HTTP calls in Go with failsafe-go"
+description: "What failsafe-go adds to net/http: retries, timeouts and a circuit breaker as one policy set on a plain http.Client, with real runs, two gotchas, alternatives."
+sidebar:
+  label: "failsafe-go"
+lib:
+  name: "failsafe-go"
+  job: "http-clients"
+  facts:
+    what: 'failsafe-go is "fault tolerance and resilience patterns for Go", policies you wrap around a function or an HTTP client.'
+    source: "From its GitHub description and README. Its failsafehttp package wraps an http.RoundTripper."
+    repo: "https://github.com/failsafe-go/failsafe-go"
+    version: "v0.9.8"
+    released: "30 Sep 2026"
+    licence: "MIT"
+    advisories: "0"
+    pushed: "23 Nov 2026"
+    checked: "18 December 2026"
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import { Files, Session } from '../../../components/guide'
+
+<div class="lr-lede">
+
+The service you call goes down at 3 a.m. Your code retries, which is sensible. Every copy of your code retries, three times each, with no pause, on a service that is already on its knees. You've turned one outage into a small denial-of-service attack, and you wrote it yourself. The missing piece is a rule that says "after this many failures in a row, stop calling for a while". That rule is a circuit breaker, and failsafe-go lets you add one next to your retries without leaving `net/http`.
+
+</div>
+
+[failsafe-go](https://github.com/failsafe-go/failsafe-go) is a set of resilience *policies*: retry, timeout, circuit breaker, fallback, bulkhead, rate limiter and hedge. You build the ones you want and wrap them around a function. For HTTP there's a `failsafehttp` package that turns the same policies into an `http.RoundTripper`, so what you hold at the end is still an ordinary `*http.Client`.
+
+## Why it makes sense
+
+You might not need it. One shared `http.Client` with a `Timeout`, a context per call and a retry loop of about 50 lines covers a lot of services. The [comparison page](/libraries/http-clients/#the-standard-library-first-nethttp) shows that loop. If you only want a retrying client, [go-retryablehttp](/libraries/go-retryablehttp/) is a smaller change.
+
+failsafe-go starts to earn its place when you want several of these at once. Retry, a per-call timeout and a breaker are separate ideas, and hand-writing how they interact (does a retry count as a new failure for the breaker? does the timeout cover all attempts or each one?) is where homemade code gets subtle. Here you list the policies in order and the library does the interleaving. The same policies also wrap non-HTTP calls, such as a database query or a message publish, so you learn the model once.
+
+Be honest about the cost, too. It's a big toolkit, and it's **v0**: the Go docs say a v0 module [makes no stability or backward compatibility guarantees](https://go.dev/doc/modules/version-numbers).
+
+## Is anyone still looking after it?
+
+Yes. We used v0.9.8, released on 30 September 2026, and someone pushed to the repository on 23 November. It's MIT licensed, not archived, and has no known security advisories. (That's as of 18 December. [The full check is at the bottom](#the-health-check-in-full).)
+
+## A quick example
+
+Let's make three kinds of client against a test server that fails on purpose: one that retries, one with a timeout, one with a circuit breaker. This is the whole program:
+
+<Files guide="libraries-http-clients" dir="failsafe" files={['main.go', 'go.mod']} />
+
+Look at how each client is built: `failsafehttp.NewRoundTripper(nil, policy)`. The `nil` means "use the default transport underneath". The retry policy starts from `NewRetryPolicyBuilder()`, which already knows what's worth retrying on HTTP. We only gave it a backoff and a limit of three retries. Here's the run:
+
+<Session guide="libraries-http-clients" run="failsafe" only={[0]} />
+
+Walk through it. Two 503s and then a 200. A 429 that said `Retry-After: 1`, and we waited at least a second. A POST whose five-byte body arrived again on the second try, which is a thing hand-rolled loops often forget. A 404 that was *not* retried, because retrying "no such page" never helps.
+
+Then the interesting part, number 8. After three 503s in a row the breaker went from closed to open. The fourth call failed straight away with `circuit breaker open`, and the server log shows it never got there. After the delay, the breaker let one trial call through, it worked, and the breaker closed again.
+
+## What's unusual about it
+
+**Policies are values, and the order you list them in matters.** For `failsafe.With`, the [doc comment](https://github.com/failsafe-go/failsafe-go/blob/v0.9.8/executor.go#L94-L102) says `With(fallback, retryPolicy, circuitBreaker)` gives you `Fallback(RetryPolicy(CircuitBreaker(func)))`: the last one listed sits closest to your call. We only ran the `failsafehttp` round tripper with one policy each, so we haven't confirmed it orders the same way. Read that comment before you stack two.
+
+**Retry defaults know about HTTP.** The [doc comment](https://github.com/failsafe-go/failsafe-go/blob/v0.9.8/failsafehttp/policy.go#L22-L24) says it retries "non-terminal HTTP errors and responses", up to 2 times by default, and uses a `Retry-After` header when there is one. We saw both in the run.
+
+**Timeouts are a policy, not a client setting.** `timeout.New[*http.Response](300*time.Millisecond)` gave `timeout exceeded` against a server that waits two seconds (request 7 in the run). By the composition rule above, listing it before the retry policy should make it cover all attempts, and after should make it cover each one. We didn't run that combination.
+
+## Where it bites
+
+Two things from the recorded run. Both compile and both look fine in a code review.
+
+<details>
+<summary>"Retries exceeded" puts the whole response in the error</summary>
+
+Look at request 5. The server always says 503, so the retries run out and the error comes back as `retries exceeded. last result: &{503 Service Unavailable 503 HTTP/1.1 1 1 ...`. The program trimmed it so the page stays stable between runs. The real message continues with the response's headers, including a `Date`, and pointer addresses.
+
+The [source](https://github.com/failsafe-go/failsafe-go/blob/v0.9.8/retrypolicy/retry.go#L29) shows why: the error's text is `fmt.Sprintf("retries exceeded. last result: %v, last error: %v", ...)`. Put that in a log and every failure looks like a new kind of error, so grouping by message stops working. Request 6 is the fix. `ReturnLastFailure()` hands back the last 503 as a normal response, and then you check `resp.StatusCode` like you would without retries. If you'd rather keep the error, `retrypolicy.IsExceededError(err)` was `true` in request 5, so you can test for it and log your own short message.
+
+</details>
+
+<details>
+<summary>The breaker only counts what you tell it to count</summary>
+
+In request 8 the breaker opened after three 503s because we wrote `HandleIf(func(r *http.Response, err error) bool { return err != nil || r.StatusCode >= 500 })`. That line isn't decoration. With no conditions at all, the [source](https://github.com/failsafe-go/failsafe-go/blob/v0.9.8/policy/policy.go#L67-L69) decides a call failed only when `err != nil`, and an HTTP 503 arrives with a nil error. We did not run the version without `HandleIf` here, so this part comes from reading the code, not from an output. A breaker built the lazy way would sit closed for a service answering 503 forever.
+
+The opposite mistake exists too. If the condition says "anything 400 or above", a client making bad requests will open its own breaker against a healthy service. Decide which answers mean "the service is unwell": 5xx, timeouts, refused connections. Count those.
+
+</details>
+
+## What else is out there
+
+**[net/http on its own](/libraries/http-clients/#the-standard-library-first-nethttp)** is enough for most services: a client with a `Timeout`, a context per call and a small retry function. You write the policy and its tests yourself.
+
+**[go-retryablehttp](/libraries/go-retryablehttp/)** is HashiCorp's HTTP client that retries for you. It's the smallest change to existing code, and it doesn't do circuit breakers.
+
+**[resty](/libraries/resty/)** is a friendlier client API, with retries and JSON handling built in.
+
+**[backoff](/libraries/backoff/)** is exponential backoff for any function, HTTP or not. It only retries.
+
+**[gobreaker](/libraries/gobreaker/)** is just a circuit breaker: stop calling something that's down. It pairs well with a retry library if you want the two as separate pieces.
+
+For the same flaky server run through each of them, and the dependency sizes side by side, see the [full comparison](/libraries/http-clients/).
+
+## If an AI writes your failsafe-go code
+
+An assistant will happily produce a retry policy and call it resilient. Paste this into its instructions:
+
+```text title="AGENTS.md or CLAUDE.md"
+- Build HTTP clients with failsafehttp.NewRoundTripper and failsafehttp.NewRetryPolicyBuilder, not a bare retrypolicy, so 429, 5xx and Retry-After are handled.
+- Add ReturnLastFailure() to HTTP retry policies. Without it the final error embeds the whole http.Response in its message.
+- Give every circuit breaker a HandleIf that says which responses count as failures. Without one, only a non-nil error counts, and an HTTP 503 is not an error.
+- Pin failsafe-go to an exact version. It is v0 and may change its API between releases.
+```
+
+## The health check, in full
+
+failsafe-go with the other libraries on the comparison page. This run was recorded on 28 November 2026; the facts at the top are from 18 December.
+
+<Session guide="libraries-http-clients" run="health" />
+
+## Related on this site
+
+- [net/http](/learn/net-http/), for clients, servers and `RoundTripper`
+- [Context and cancellation](/learn/context/), for the context each call carries
+- [Test doubles](/learn/test-doubles/), for `httptest` servers and fake `RoundTripper`s
+- [Go HTTP clients compared](/libraries/http-clients/), for the same server run through six approaches
+
+<Aside type="note" title="How this page was checked">
+The programs and outputs come from the recorded runs of the comparison page, made on 19 December 2026 with Go 1.27.5 and failsafe-go v0.9.8 on Linux (arm64) against a local test server. The version, release date, licence, advisory count and last push were re-checked on 18 December 2026. The breaker without `HandleIf` was not run. Outputs that change from run to run, such as timings, are from an earlier run on Go 1.27.4.
+</Aside>
